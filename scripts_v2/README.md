@@ -31,7 +31,7 @@ util/stream_parsers.py 三种 agent CLI(claude/agy/codex)流式 JSON 归一化�
 edd/store.py          SQLite 领域库(corpus/stems/todo/units/events/bisect_state)
 edd/events.py         只追加事件流与日志轮转
 edd/projection.py     只读查询、工作流层级与状态投影
-edd/watch.py          alforce status(文本/JSON)与 alforce watch(Rich Live 看板)
+edd/watch.py          alforce status(文本/JSON)与 alforce watch(Textual 看板)
 edd/mod.py            模块注册表(MODULES)与遗留测试辅助 run_flow(零生产调用)
 edd/modules/          原子模块集(按域分文件)
   ├── tdd_mods.py     tdd 步骤:todo_parse/next_entry/focus_entry/

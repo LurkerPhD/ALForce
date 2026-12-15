@@ -1,4 +1,4 @@
-"""Presentation layer (Rich Live watch dashboard & status text) for ``state.db``.
+"""Presentation layer (Textual TUI dashboard & plain-text status) for ``state.db``.
 
 Strictly presentation only — all SQL queries and tree grouping live in
 :mod:`edd.projection`.
@@ -6,30 +6,18 @@ Strictly presentation only — all SQL queries and tree grouping live in
 
 from __future__ import annotations
 
-import io
 import re
-import select
 import sys
-import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from rich import box
-from rich.console import Console, Group
-from rich.layout import Layout
-from rich.live import Live
-from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
-from rich.tree import Tree
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import DataTable, Static, TabbedContent, TabPane, Tree
 
-from alcorpora.verify import log
-from .projection import (
-    build_workflow_tree_data,
-    collect_snapshot,
-    format_snapshot_json,
-)
+from .projection import build_workflow_tree_data, collect_snapshot, format_snapshot_json
 
 
 def _fmt_duration(seconds: float | None) -> str:
@@ -89,7 +77,7 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
                 f" attempt={u['attempt']} elapsed={elapsed}"
             )
     else:
-        lines.append("  (none)")
+        lines.append('  (none)')
 
     recent_u = snapshot.get('recent_units') or []
     if recent_u:
@@ -157,7 +145,7 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
 
     corpora = snapshot.get('corpora') or {}
     if corpora:
-        lines.append("\nCorpora:")
+        lines.append('\nCorpora:')
         for cname, info in sorted(corpora.items()):
             parts = ', '.join(
                 f"{k}={v}" for k, v in sorted(info['counts'].items())
@@ -188,197 +176,6 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
         )
 
     return '\n'.join(lines) + '\n'
-
-
-@dataclass
-class WatchState:
-    """Interactive state for the Rich Live watch dashboard."""
-
-    lang: str = 'zh'
-    focus: str = 'page'  # 'page' (whole overview) | 'units' | 'tools'
-    page_offset: int = 0
-    page_total_lines: int = 0
-    tree_total_lines: int = 0
-    viewport_height: int = 24
-    unit_offset: int = 0
-    unit_limit: int = 12
-    tool_offset: int = 0
-    tool_limit: int = 12
-    unit_cursor: int = 0
-    tool_cursor: int = 0
-    tool_rows_total: int = 0
-    tree_line_start: int = 0
-    show_detail: bool = True
-
-
-def _clamp_offset(offset: int, total: int, limit: int) -> int:
-    if total <= limit:
-        return 0
-    return max(0, min(offset, total - limit))
-
-
-def apply_watch_key(
-    state: WatchState,
-    key: str,
-    *,
-    units_total: int,
-    tools_total: int,
-    page_total: int | None = None,
-    viewport_height: int | None = None,
-) -> bool:
-    """Apply one keystroke to *state*. Returns True if the user requested quit."""
-    if key in ('q', 'Q', '\x03'):
-        return True
-    if key in ('l', 'L'):
-        state.lang = 'en' if state.lang == 'zh' else 'zh'
-        return False
-    if key in ('i', 'I'):
-        state.show_detail = not state.show_detail
-        return False
-    if key == '\t':
-        order = ('page', 'units', 'tools')
-        idx = order.index(state.focus) if state.focus in order else 0
-        state.focus = order[(idx + 1) % len(order)]
-        return False
-    if key == '0':
-        state.focus = 'page'
-        return False
-    if key == '1':
-        state.focus = 'units'
-        return False
-    if key == '2':
-        state.focus = 'tools'
-        return False
-
-    p_tot = state.page_total_lines if page_total is None else page_total
-    p_lim = max(1, state.viewport_height if viewport_height is None else viewport_height)
-
-    def _nav_action(limit_val: int) -> tuple[str, int] | None:
-        if key in ('j', '\x1b[B', '\x1bOB'):
-            return ('rel', 1)
-        if key in ('k', '\x1b[A', '\x1bOA'):
-            return ('rel', -1)
-        if key in ('d', ' ', '\x1b[6~'):
-            return ('page', max(1, limit_val // 2))
-        if key in ('u', 'b', '\x1b[5~'):
-            return ('page', -max(1, limit_val // 2))
-        if key in ('g', '\x1b[H', '\x1bOH', '\x1b[1~'):
-            return ('top', 0)
-        if key in ('G', '\x1b[F', '\x1bOF', '\x1b[4~'):
-            return ('end', 0)
-        return None
-
-    if state.focus == 'units':
-        has_tree = state.tree_total_lines > 0
-        total = state.tree_total_lines if has_tree else units_total
-        limit = p_lim if has_tree else max(1, state.unit_limit)
-        act = _nav_action(limit)
-        if act is None:
-            return False
-        kind, delta = act
-        if total <= 0:
-            state.unit_cursor = 0
-            state.unit_offset = 0
-            return False
-        cur = max(0, min(total - 1, state.unit_cursor))
-        if kind in ('rel', 'page'):
-            cur = max(0, min(total - 1, cur + delta))
-        elif kind == 'top':
-            cur = 0
-        else:
-            cur = total - 1
-        state.unit_cursor = cur
-        off = _clamp_offset(state.unit_offset, total, limit)
-        if cur < off:
-            off = cur
-        elif cur >= off + limit:
-            off = cur - limit + 1
-        state.unit_offset = _clamp_offset(off, total, limit)
-        return False
-
-    if state.focus == 'tools':
-        limit = max(1, state.tool_limit)
-        act = _nav_action(limit)
-        if act is None:
-            return False
-        kind, delta = act
-        vis_rows = state.tool_rows_total if state.tool_rows_total > 0 else min(tools_total, limit)
-        if tools_total <= 0 or vis_rows <= 0:
-            state.tool_cursor = 0
-            state.tool_offset = 0
-            return False
-        cur = max(0, min(vis_rows - 1, state.tool_cursor))
-        off = _clamp_offset(state.tool_offset, tools_total, limit)
-        if kind == 'rel':
-            nxt = cur + delta
-            if 0 <= nxt < vis_rows:
-                cur = nxt
-            elif nxt >= vis_rows and off + vis_rows < tools_total:
-                off = _clamp_offset(off + delta, tools_total, limit)
-                cur = vis_rows - 1
-            elif nxt < 0 and off > 0:
-                off = _clamp_offset(off + delta, tools_total, limit)
-                cur = 0
-        elif kind == 'page':
-            off = _clamp_offset(off + delta, tools_total, limit)
-            cur = max(0, min(vis_rows - 1, cur))
-        elif kind == 'top':
-            off = 0
-            cur = 0
-        else:
-            off = _clamp_offset(tools_total, tools_total, limit)
-            cur = vis_rows - 1
-        state.tool_cursor = cur
-        state.tool_offset = off
-        return False
-
-    # focus == 'page' (Overview)
-    act = _nav_action(p_lim)
-    if act is None:
-        return False
-    kind, delta = act
-    if kind == 'rel' and state.tree_total_lines > 0:
-        t_tot = state.tree_total_lines
-        t_start = max(0, state.tree_line_start)
-        t_end = t_start + t_tot - 1
-        cur = max(0, min(t_tot - 1, state.unit_cursor))
-        off = _clamp_offset(state.page_offset, p_tot, p_lim)
-        if delta > 0:
-            if cur < t_tot - 1:
-                cur += 1
-                line_idx = t_start + cur
-                if line_idx < off:
-                    off = line_idx
-                elif line_idx >= off + p_lim:
-                    off = line_idx - p_lim + 1
-            else:
-                off += 1
-        else:
-            if off > t_end:
-                off -= 1
-            elif cur > 0:
-                cur -= 1
-                line_idx = t_start + cur
-                if line_idx < off:
-                    off = line_idx
-                elif line_idx >= off + p_lim:
-                    off = line_idx - p_lim + 1
-            else:
-                off = max(0, off - 1)
-        state.unit_cursor = cur
-        state.page_offset = _clamp_offset(off, p_tot, p_lim)
-        return False
-
-    off = state.page_offset
-    if kind in ('rel', 'page'):
-        off += delta
-    elif kind == 'top':
-        off = 0
-        state.unit_cursor = 0
-    else:
-        off = max(0, p_tot - p_lim)
-    state.page_offset = _clamp_offset(off, p_tot, p_lim)
-    return False
 
 
 _WF_TOKENS_ZH_TO_EN = (
@@ -761,311 +558,33 @@ _STAGE_META = {
 }
 
 
-def _attach_wf_node(
-    parent_branch: Tree,
-    wf_node: dict[str, Any],
+def _merge_tree_units(
+    snapshot: dict[str, Any],
     *,
-    active_keys: set[str],
-    lang: str,
-    depth: int,
-) -> None:
-    w_style = _wf_layer_style(depth)
-    label = f'[{w_style}]{_translate_wf_label(str(wf_node["workflow_id"]), lang)}[/{w_style}]'
-    node = parent_branch.add(label)
-    child_depth = min(3, depth + 1)
-
-    for entry in wf_node.get('entries') or ():
-        if entry.get('type') == 'unit':
-            u = entry['unit']
-            is_act = u.get('status') in ('running', '', None) and u['unit_key'] in active_keys
-            leaf = node.add(
-                _format_unit_leaf(u, is_active=is_act, lang=lang)
+    include_active: bool,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    active = snapshot.get('active_units') or []
+    recent = snapshot.get('recent_units') or []
+    active_keys = {u['unit_key'] for u in active}
+    if include_active:
+        seen_keys: set[tuple[Any, ...]] = set()
+        merged_units: list[dict[str, Any]] = []
+        for u in active + recent:
+            uid = u.get('id')
+            k: tuple[Any, ...] = (
+                ('id', int(uid))
+                if uid is not None
+                else ('key', u['unit_key'], int(u.get('attempt', 1)), str(u.get('started') or ''))
             )
-            for child_wf in entry.get('children') or ():
-                _attach_wf_node(leaf, child_wf, active_keys=active_keys, lang=lang, depth=child_depth)
-        else:
-            _attach_wf_node(
-                node,
-                entry['workflow'],
-                active_keys=active_keys,
-                lang=lang,
-                depth=child_depth,
-            )
+            if k not in seen_keys:
+                seen_keys.add(k)
+                merged_units.append(u)
+    else:
+        merged_units = recent
+    return merged_units, active_keys
 
 
-def _build_workflow_tree(
-    units: list[dict[str, Any]],
-    *,
-    active_keys: set[str],
-    lang: str,
-    corpora: dict[str, dict[str, Any]] | None = None,
-) -> Tree:
-    """Render structured tree from :func:`projection.build_workflow_tree_data`."""
-    root_label = '工作流执行树' if lang == 'zh' else 'Workflow Tree'
-    tree = Tree(f'[bold cyan]{root_label}[/bold cyan]')
-    groups = build_workflow_tree_data(units, active_keys=active_keys, corpora=corpora)
-    if not groups:
-        empty_msg = '(暂无执行单元)' if lang == 'zh' else '(no units recorded)'
-        tree.add(f'[dim]{empty_msg}[/dim]')
-        return tree
-
-    for grp in groups:
-        if grp['is_global']:
-            global_label = '全局' if lang == 'zh' else 'Global'
-            c_branch = tree.add(f'[bold bright_blue]{global_label}[/bold bright_blue]')
-            for wf_node in grp['workflows']:
-                _attach_wf_node(c_branch, wf_node, active_keys=active_keys, lang=lang, depth=0)
-            continue
-
-        reentry_sfx = (
-            ('（重入）' if lang == 'zh' else ' (re-entry)')
-            if grp.get('is_reentry')
-            else ''
-        )
-        suffix = f" [dim](total={grp['total']})[/dim]" if grp['total'] is not None else ''
-        c_branch = tree.add(
-            f"[bold bright_magenta]{grp['corpus']}{reentry_sfx}[/bold bright_magenta]{suffix}"
-        )
-        for st_grp in grp['stages']:
-            zh_lbl, en_lbl, st_style = _STAGE_META[st_grp['stage']]
-            s_lbl = zh_lbl if lang == 'zh' else en_lbl
-            s_branch = c_branch.add(f'[{st_style}]{s_lbl}[/{st_style}]')
-            for wf_node in st_grp['workflows']:
-                _attach_wf_node(s_branch, wf_node, active_keys=active_keys, lang=lang, depth=1)
-        for wf_node in grp['workflows']:
-            _attach_wf_node(c_branch, wf_node, active_keys=active_keys, lang=lang, depth=1)
-
-    return tree
-
-
-@dataclass(frozen=True)
-class _TreeRow:
-    """One display line in the selectable flattened workflow tree."""
-
-    row_type: str  # 'corpus' | 'stage' | 'workflow' | 'unit' | 'empty'
-    prefix: str
-    label_markup: str
-    is_active: bool = False
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
-def _flatten_wf_node(
-    wf_node: dict[str, Any],
-    *,
-    indent: str,
-    is_last: bool,
-    active_keys: set[str],
-    lang: str,
-    depth: int,
-    out: list[_TreeRow],
-) -> None:
-    branch = '└── ' if is_last else '├── '
-    child_indent = indent + ('    ' if is_last else '│   ')
-    w_style = _wf_layer_style(depth)
-    wf_id = str(wf_node['workflow_id'])
-    stats = wf_node.get('stats') or {}
-    dur_tag = (
-        f" [dim]({_fmt_duration(stats.get('duration_s'))})[/dim]"
-        if stats.get('duration_s') is not None
-        else ''
-    )
-    label = f'[{w_style}]{_translate_wf_label(wf_id, lang)}[/{w_style}]{dur_tag}'
-    out.append(_TreeRow(
-        row_type='workflow',
-        prefix=indent + branch,
-        label_markup=label,
-        payload={
-            'workflow_id': wf_id,
-            'depth': depth,
-            'stats': stats,
-        },
-    ))
-
-    child_depth = min(3, depth + 1)
-    entries = list(wf_node.get('entries') or ())
-    for idx, entry in enumerate(entries):
-        e_last = idx == len(entries) - 1
-        e_branch = '└── ' if e_last else '├── '
-        e_indent = child_indent + ('    ' if e_last else '│   ')
-        if entry.get('type') == 'unit':
-            u = entry['unit']
-            is_act = u.get('status') in ('running', '', None) and u['unit_key'] in active_keys
-            out.append(_TreeRow(
-                row_type='unit',
-                prefix=child_indent + e_branch,
-                label_markup=_format_unit_leaf(u, is_active=is_act, lang=lang),
-                is_active=is_act,
-                payload=u,
-            ))
-            child_wfs = list(entry.get('children') or ())
-            for c_idx, child_wf in enumerate(child_wfs):
-                _flatten_wf_node(
-                    child_wf,
-                    indent=e_indent,
-                    is_last=(c_idx == len(child_wfs) - 1),
-                    active_keys=active_keys,
-                    lang=lang,
-                    depth=child_depth,
-                    out=out,
-                )
-        else:
-            _flatten_wf_node(
-                entry['workflow'],
-                indent=child_indent,
-                is_last=e_last,
-                active_keys=active_keys,
-                lang=lang,
-                depth=child_depth,
-                out=out,
-            )
-
-
-def _flatten_workflow_tree(
-    units: list[dict[str, Any]],
-    *,
-    active_keys: set[str],
-    lang: str,
-    corpora: dict[str, dict[str, Any]] | None = None,
-) -> list[_TreeRow]:
-    """Flatten :func:`projection.build_workflow_tree_data` into 1-line selectable rows."""
-    groups = build_workflow_tree_data(units, active_keys=active_keys, corpora=corpora)
-    if not groups:
-        empty_msg = '(暂无执行单元)' if lang == 'zh' else '(no units recorded)'
-        return [_TreeRow(row_type='empty', prefix='', label_markup=f'[dim]{empty_msg}[/dim]', payload={})]
-
-    rows: list[_TreeRow] = []
-    for g_idx, grp in enumerate(groups):
-        g_last = g_idx == len(groups) - 1
-        g_branch = '└── ' if g_last else '├── '
-        g_indent = '    ' if g_last else '│   '
-        g_stats = grp.get('stats') or {}
-        dur_tag = (
-            f" [dim]({_fmt_duration(g_stats.get('duration_s'))})[/dim]"
-            if g_stats.get('duration_s') is not None
-            else ''
-        )
-        if grp['is_global']:
-            global_label = '全局' if lang == 'zh' else 'Global'
-            rows.append(_TreeRow(
-                row_type='corpus',
-                prefix=g_branch,
-                label_markup=f'[bold bright_blue]{global_label}[/bold bright_blue]{dur_tag}',
-                payload={
-                    'corpus': '',
-                    'is_global': True,
-                    'is_reentry': False,
-                    'total': None,
-                    'stats': g_stats,
-                },
-            ))
-            wfs = list(grp.get('workflows') or ())
-            for w_idx, wf_node in enumerate(wfs):
-                _flatten_wf_node(
-                    wf_node,
-                    indent=g_indent,
-                    is_last=(w_idx == len(wfs) - 1),
-                    active_keys=active_keys,
-                    lang=lang,
-                    depth=0,
-                    out=rows,
-                )
-            continue
-
-        reentry_sfx = (
-            ('（重入）' if lang == 'zh' else ' (re-entry)')
-            if grp.get('is_reentry')
-            else ''
-        )
-        suffix = f" [dim](total={grp['total']})[/dim]" if grp['total'] is not None else ''
-        cname = str(grp.get('corpus') or '')
-        rows.append(_TreeRow(
-            row_type='corpus',
-            prefix=g_branch,
-            label_markup=f'[bold bright_magenta]{cname}{reentry_sfx}[/bold bright_magenta]{suffix}{dur_tag}',
-            payload={
-                'corpus': cname,
-                'is_global': False,
-                'is_reentry': bool(grp.get('is_reentry')),
-                'total': grp.get('total'),
-                'stats': g_stats,
-                'corpus_info': (corpora or {}).get(cname),
-            },
-        ))
-        stages = list(grp.get('stages') or ())
-        other_wfs = list(grp.get('workflows') or ())
-        total_children = len(stages) + len(other_wfs)
-        child_pos = 0
-        for st_grp in stages:
-            s_last = child_pos == total_children - 1
-            child_pos += 1
-            s_branch = g_indent + ('└── ' if s_last else '├── ')
-            s_indent = g_indent + ('    ' if s_last else '│   ')
-            zh_lbl, en_lbl, st_style = _STAGE_META[st_grp['stage']]
-            s_lbl = zh_lbl if lang == 'zh' else en_lbl
-            s_stats = st_grp.get('stats') or {}
-            s_dur = (
-                f" [dim]({_fmt_duration(s_stats.get('duration_s'))})[/dim]"
-                if s_stats.get('duration_s') is not None
-                else ''
-            )
-            rows.append(_TreeRow(
-                row_type='stage',
-                prefix=s_branch,
-                label_markup=f'[{st_style}]{s_lbl}[/{st_style}]{s_dur}',
-                payload={
-                    'corpus': cname,
-                    'stage': st_grp['stage'],
-                    'stats': s_stats,
-                },
-            ))
-            s_wfs = list(st_grp.get('workflows') or ())
-            for w_idx, wf_node in enumerate(s_wfs):
-                _flatten_wf_node(
-                    wf_node,
-                    indent=s_indent,
-                    is_last=(w_idx == len(s_wfs) - 1),
-                    active_keys=active_keys,
-                    lang=lang,
-                    depth=1,
-                    out=rows,
-                )
-        for wf_node in other_wfs:
-            o_last = child_pos == total_children - 1
-            child_pos += 1
-            _flatten_wf_node(
-                wf_node,
-                indent=g_indent,
-                is_last=o_last,
-                active_keys=active_keys,
-                lang=lang,
-                depth=1,
-                out=rows,
-            )
-    return rows
-
-
-def _render_selectable_tree_grid(
-    rows: list[_TreeRow],
-    *,
-    cursor: int,
-    start: int = 0,
-    end: int | None = None,
-    highlight: bool = True,
-) -> Table:
-    """Render 1-line-per-row selectable tree grid with full-width cursor highlight."""
-    grid = Table.grid(expand=True, padding=0)
-    grid.add_column(ratio=1, no_wrap=True, overflow='ellipsis')
-    sliced = rows[start:end]
-    for idx, row in enumerate(sliced, start=start):
-        selected = highlight and idx == cursor
-        marker = ('▶ ', 'bold bright_yellow') if selected else ('  ', '')
-        line = Text.assemble(marker, (row.prefix, 'dim'))
-        line.append_text(Text.from_markup(row.label_markup))
-        grid.add_row(line, style='on grey23' if selected else '')
-    return grid
-
-
-def _fmt_kv_value(val: Any, *, max_len: int = 140) -> str:
+def _fmt_kv_value(val: Any, *, max_len: int = 160) -> str:
     if isinstance(val, list):
         shown = ', '.join(str(x) for x in val[:6])
         if len(val) > 6:
@@ -1078,25 +597,167 @@ def _fmt_kv_value(val: Any, *, max_len: int = 140) -> str:
     return val_s[:max_len] + ('...' if len(val_s) > max_len else '')
 
 
-def _render_hover_panel(
-    item: dict[str, Any] | None,
-    *,
-    lang: str,
-) -> Panel:
-    """Render event-specific hover/detail inspector for the selected item."""
+def _build_header_text(snapshot: dict[str, Any]) -> Text:
+    header = Text()
+    header.append('ALForce Watch  ', style='bold cyan')
+    header.append(f"({snapshot['collected_at']})  ", style='dim')
+    header.append(snapshot['db_path'], style='white')
+    if not snapshot['db_exists']:
+        header.append('  [state.db not found]', style='bold yellow')
+
+    stop = snapshot.get('stop_requested')
+    if stop:
+        header.append('\n')
+        active = snapshot.get('active_units') or []
+        waiting = ''
+        if active:
+            u0 = active[0]
+            waiting = (
+                f" — waiting for {u0['unit_key']}"
+                f" (elapsed {_fmt_duration(u0.get('elapsed_s'))})"
+            )
+        reason = f" [{stop['reason']}]" if stop.get('reason') else ''
+        header.append(
+            f"STOP REQUESTED at {stop['ts']}{reason}{waiting}",
+            style='bold white on red',
+        )
+    return header
+
+
+def _build_progress_text(snapshot: dict[str, Any], lang: str) -> Text:
     zh = lang == 'zh'
+    prog_lines = Text()
+    prog_lines.append('实时进度\n' if zh else 'Live Progress\n', style='bold bright_blue')
+    hb = snapshot.get('latest_heartbeat')
+    if hb:
+        hb_state = hb.get('state')
+        in_flight = hb.get('in_flight_tool')
+        if zh:
+            st_extra = ''
+            if hb_state:
+                st_lbl = (
+                    f'工具中({in_flight})'
+                    if hb_state == 'running_tool' and in_flight
+                    else ('等待模型' if hb_state == 'waiting_model' else str(hb_state))
+                )
+                st_extra = (
+                    f"  状态={st_lbl}"
+                    f"  静默={_fmt_duration(hb.get('idle_s'))}"
+                    f"  工具数={hb.get('tool_calls', 0)}"
+                )
+            prog_lines.append('心跳: ', style='bold')
+            prog_lines.append(
+                f"{hb['ts']}  耗时={_fmt_duration(hb.get('elapsed_s'))}{st_extra}"
+                f"  最近工具={hb.get('last_tool_call') or '-'}"
+                f"  行数={hb.get('output_lines', 0)}"
+                f"  字节={hb.get('output_bytes', 0)}\n"
+            )
+        else:
+            st_extra = ''
+            if hb_state:
+                st_lbl = f"{hb_state}({in_flight})" if in_flight else str(hb_state)
+                st_extra = (
+                    f"  state={st_lbl}"
+                    f"  idle={_fmt_duration(hb.get('idle_s'))}"
+                    f"  tools={hb.get('tool_calls', 0)}"
+                )
+            prog_lines.append('Heartbeat: ', style='bold')
+            prog_lines.append(
+                f"{hb['ts']}  elapsed={_fmt_duration(hb.get('elapsed_s'))}{st_extra}"
+                f"  last_tool={hb.get('last_tool_call') or '-'}"
+                f"  lines={hb.get('output_lines', 0)}"
+                f"  bytes={hb.get('output_bytes', 0)}\n"
+            )
+    else:
+        prog_lines.append('心跳: ' if zh else 'Heartbeat: ', style='bold')
+        prog_lines.append('(无)\n' if zh else '(none)\n', style='dim')
+
+    if usage := snapshot.get('latest_agent_usage'):
+        prog_lines.append(_usage_text(usage, lang) + '\n', style='cyan')
+
+    bp = snapshot.get('build_progress')
+    if bp:
+        lbl = f" ({bp['label']})" if bp.get('label') else ''
+        prog_lines.append(('构建' if zh else 'Build') + f'{lbl}: ', style='bold blue')
+        prog_lines.append(f"[{bp['current']}/{bp['total']}] ({bp['pct']:.1f}%)  {bp['line']}\n")
+
+    tp = snapshot.get('test_progress') or {}
+    if tp.get('total'):
+        parts = ', '.join(f"{k}={v}" for k, v in sorted(tp['counts'].items()))
+        lat = tp.get('latest') or {}
+        if zh:
+            prog_lines.append('测试: ', style='bold magenta')
+            prog_lines.append(
+                f"共{tp['total']} ({parts})  最新={lat.get('test', '-')} [{lat.get('status', '-')}]\n"
+            )
+        else:
+            prog_lines.append('Tests: ', style='bold magenta')
+            prog_lines.append(
+                f"total={tp['total']} ({parts})  latest={lat.get('test', '-')} [{lat.get('status', '-')}]\n"
+            )
+
+    bnp = snapshot.get('bench_progress') or {}
+    if bnp.get('total'):
+        parts = ', '.join(f"{k}={v}" for k, v in sorted(bnp['counts'].items()))
+        lat = bnp.get('latest') or {}
+        if zh:
+            prog_lines.append('基准: ', style='bold green')
+            prog_lines.append(
+                f"共{bnp['total']} ({parts})  最新={lat.get('case_id', '-')} [{lat.get('status', '-')}]\n"
+            )
+        else:
+            prog_lines.append('Bench: ', style='bold green')
+            prog_lines.append(
+                f"total={bnp['total']} ({parts})  latest={lat.get('case_id', '-')} [{lat.get('status', '-')}]\n"
+            )
+
+    return prog_lines
+
+
+def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 22) -> Text:
+    zh = lang == 'zh'
+    out = Text()
+    out.append('语料汇总\n' if zh else 'Corpus Summary\n', style='bold bright_white')
+    labels = (
+        ('convert', 'F2C问题排查进度' if zh else 'F2C translation', 'bright_cyan'),
+        ('build', 'cpp编译问题排查进度' if zh else 'C++ compilation', 'bright_blue'),
+        ('runtime', '运行问题排查进度' if zh else 'Runtime', 'bright_green'),
+    )
+    corpora = snapshot.get('corpora') or {}
+    entries = sorted(corpora.items()) or [('', {})]
+    for idx, (name, info) in enumerate(entries):
+        if idx > 0:
+            out.append('\n')
+        total = int(info.get('total', 0) or 0)
+        if name:
+            out.append(f'{name}\n', style='bold bright_white')
+        for key, label, color in labels:
+            passed = int((info.get('progress') or {}).get(key, 0) or 0)
+            filled = bar_width * passed // total if total else 0
+            cnt_s = f'{passed}/{total}' if total else '—'
+            pct_s = f'{passed / total:.1%}' if total else ('暂无数据' if zh else 'No data')
+            out.append(f'  {label:<18} ')
+            out.append('━' * filled, style=color)
+            out.append('┄' * max(0, bar_width - filled), style='dim')
+            out.append(f'  {cnt_s:>7}  {pct_s}\n')
+    return out
+
+
+def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
+    """Build vertical, event-type-specific hover inspector content."""
+    zh = lang == 'zh'
+    lines = Text()
     title = '详细信息 (Hover)' if zh else 'Detail Inspector (Hover)'
+    lines.append(f'{title}\n', style='bold bright_cyan')
+
     if not item or not item.get('kind'):
         msg = (
-            '使用 j/k 或 ↑↓ 上下移动光标查看模块用时与详细事件信息；按 i 收起/展开'
+            '使用 j/k、↑↓ 或鼠标点击选中条目，查看模块用时与详细事件信息；按 i 收起/展开'
             if zh
-            else 'Use j/k or arrows to inspect duration and event-specific metadata; press i to toggle'
+            else 'Use j/k, arrows, or mouse click to inspect duration and event-specific metadata; press i to toggle'
         )
-        return Panel(Text(msg, style='dim'), title=title, box=box.ROUNDED, border_style='bright_cyan')
-
-    kind = str(item['kind'])
-    data = item.get('data') or {}
-    lines = Text()
+        lines.append(msg, style='dim')
+        return lines
 
     def _add_pair(k_zh: str, k_en: str, val: Any, *, style: str = 'white') -> None:
         if val is None or val == '':
@@ -1131,13 +792,15 @@ def _render_hover_panel(
         if in_tok is not None or out_tok is not None:
             _add_pair('Tokens', 'Tokens', f'in={in_tok or 0} / out={out_tok or 0}', style='bright_blue')
 
+    kind = str(item['kind'])
+    data = item.get('data') or {}
+
     if kind == 'corpus':
         is_global = bool(data.get('is_global'))
         cname = ('全局队列' if zh else 'Global Queue') if is_global else str(data.get('corpus') or '-')
         if data.get('is_reentry'):
             cname += '（重入）' if zh else ' (re-entry)'
-        badge = '语料段' if zh else 'Corpus'
-        _add_pair('类型', 'Type', badge, style='bold bright_magenta')
+        _add_pair('类型', 'Type', '语料段' if zh else 'Corpus', style='bold bright_magenta')
         _add_pair('名称', 'Name', cname, style='bold white')
         _add_stats_block(data.get('stats') or {})
         c_info = data.get('corpus_info')
@@ -1172,7 +835,12 @@ def _render_hover_panel(
         _add_pair('后端', 'Backend', data.get('backend') or '-', style='bright_cyan')
         _add_pair('时间', 'Time', data.get('ts') or '-', style='dim')
         _add_pair('Call ID', 'Call ID', data.get('tool_call_id') or '-', style='dim')
-        _add_pair('所属单元', 'Unit', data.get('unit_key') or '-', style=_unit_category_style(str(data.get('unit_key') or ''), ''))
+        _add_pair(
+            '所属单元',
+            'Unit',
+            data.get('unit_key') or '-',
+            style=_unit_category_style(str(data.get('unit_key') or ''), ''),
+        )
         wf_raw = str(data.get('workflow_id') or '')
         wf_shown = wf_raw if (zh or not wf_raw) else _translate_wf_label(wf_raw, 'en')
         _add_pair('工作流', 'Workflow', wf_shown or '-', style='bright_blue')
@@ -1185,7 +853,11 @@ def _render_hover_panel(
             _add_pair('输入参数', 'Input', _fmt_kv_value(inp, max_len=240), style='white')
         else:
             _add_pair('摘要', 'Summary', data.get('summary') or '-', style='white')
-        meta_extras = [f'{k}={detail[k]}' for k in ('duration_ms', 'status', 'exit_code', 'is_error', 'error') if k in detail]
+        meta_extras = [
+            f'{k}={detail[k]}'
+            for k in ('duration_ms', 'status', 'exit_code', 'is_error', 'error')
+            if k in detail
+        ]
         if meta_extras:
             _add_pair('附加信息', 'Meta', '  '.join(meta_extras), style='yellow')
     elif kind == 'unit':
@@ -1211,7 +883,6 @@ def _render_hover_panel(
             _add_pair('Commit', 'Commit', str(data['git_commit'])[:12], style='bright_cyan')
         _add_pair('单元Key', 'UnitKey', raw_ukey, style='dim')
 
-        # Event-type-specific details
         kl = ukind.lower()
         shown_keys: set[str] = set()
         if kl in ('et_agent', 'tdd_agent_fix') or raw_ukey.startswith(('fix:et_agent:', 'tdd:fix:')):
@@ -1223,10 +894,19 @@ def _render_hover_panel(
             if usage:
                 cost = usage.get('total_cost_usd')
                 cost_s = f'${cost:.4f}' if isinstance(cost, (int, float)) else '-'
-                tok_s = f"in={usage.get('input_tokens') or 0} out={usage.get('output_tokens') or 0} cache={usage.get('cache_read_input_tokens') or 0}"
+                tok_s = (
+                    f"in={usage.get('input_tokens') or 0} "
+                    f"out={usage.get('output_tokens') or 0} "
+                    f"cache={usage.get('cache_read_input_tokens') or 0}"
+                )
                 _add_pair('消耗', 'Usage', f'{cost_s} ({tok_s})', style='bright_blue')
             if hb:
-                _add_pair('心跳', 'Heartbeat', f"last={hb.get('last_tool_call') or '-'} lines={hb.get('output_lines', 0)} @ {hb.get('ts', '')}", style='dim')
+                _add_pair(
+                    '心跳',
+                    'Heartbeat',
+                    f"last={hb.get('last_tool_call') or '-'} lines={hb.get('output_lines', 0)} @ {hb.get('ts', '')}",
+                    style='dim',
+                )
             shown_keys.update({'agent', 'backend'})
         elif kl == 'et_commit_gap' or raw_ukey.startswith('fix:commit_gap:'):
             cases = res_data.get('gap_cases') or res_data.get('cases') or res_data.get('test_files')
@@ -1288,578 +968,546 @@ def _render_hover_panel(
             extra_txt = ', '.join(f'{k}={_fmt_kv_value(v, max_len=80)}' for k, v in extra_items[:4])
             _add_pair('附加字段', 'Payload', extra_txt, style='dim')
 
-    return Panel(lines, title=title, box=box.ROUNDED, border_style='bright_cyan')
+    return lines
 
 
-def _page_range_label(offset: int, shown: int, total: int, lang: str) -> str:
-    if total == 0 or shown == 0:
-        return '0/0' if lang == 'en' else '0/0 条'
-    start = offset + 1
-    end = offset + shown
-    return f'{start}-{end}/{total}'
+def _collect_collapsed_keys(node: Any, out: set[str]) -> None:
+    if isinstance(node.data, dict) and '_node_key' in node.data and not node.is_expanded:
+        out.add(str(node.data['_node_key']))
+    for child in node.children:
+        _collect_collapsed_keys(child, out)
 
 
-def _render_header_panel(snapshot: dict[str, Any]) -> tuple[Panel, int]:
-    header = Text()
-    header.append('ALForce Watch  ', style='bold cyan')
-    header.append(f"({snapshot['collected_at']})  ", style='dim')
-    header.append(snapshot['db_path'], style='white')
-    if not snapshot['db_exists']:
-        header.append('  [state.db not found]', style='bold yellow')
-
-    stop = snapshot.get('stop_requested')
-    rows = 3
-    if stop:
-        rows = 4
-        header.append('\n')
-        active = snapshot.get('active_units') or []
-        waiting = ''
-        if active:
-            u0 = active[0]
-            waiting = (
-                f" — waiting for {u0['unit_key']}"
-                f" (elapsed {_fmt_duration(u0.get('elapsed_s'))})"
-            )
-        reason = f" [{stop['reason']}]" if stop.get('reason') else ''
-        header.append(
-            f"STOP REQUESTED at {stop['ts']}{reason}{waiting}",
-            style='bold white on red',
-        )
-    return Panel(header, border_style='red' if stop else 'cyan'), rows
+def _find_node_by_key(node: Any, target_key: str) -> Any | None:
+    if isinstance(node.data, dict) and node.data.get('_node_key') == target_key:
+        return node
+    for child in node.children:
+        found = _find_node_by_key(child, target_key)
+        if found is not None:
+            return found
+    return None
 
 
-def _merge_tree_units(
+def _last_expanded_node(node: Any) -> Any | None:
+    if not node.children:
+        return node
+    if node.is_expanded:
+        return _last_expanded_node(node.children[-1])
+    return node
+
+
+def _populate_workflow_tree(
+    tree: Tree[dict[str, Any]],
     snapshot: dict[str, Any],
     *,
-    include_active: bool,
-) -> tuple[list[dict[str, Any]], set[str]]:
-    active = snapshot.get('active_units') or []
-    recent = snapshot.get('recent_units') or []
-    active_keys = {u['unit_key'] for u in active}
-    if include_active:
-        seen_keys: set[tuple[Any, ...]] = set()
-        merged_units: list[dict[str, Any]] = []
-        for u in active + recent:
-            uid = u.get('id')
-            k: tuple[Any, ...] = (
-                ('id', int(uid))
-                if uid is not None
-                else ('key', u['unit_key'], int(u.get('attempt', 1)), str(u.get('started') or ''))
-            )
-            if k not in seen_keys:
-                seen_keys.add(k)
-                merged_units.append(u)
-    else:
-        merged_units = recent
-    return merged_units, active_keys
-
-
-def _render_units_panel(
-    snapshot: dict[str, Any],
-    st: WatchState,
-    *,
-    focused: bool,
-    highlight_cursor: bool = False,
-) -> Panel:
-    lang = st.lang
-    recent = snapshot.get('recent_units') or []
-    merged_units, active_keys = _merge_tree_units(snapshot, include_active=(st.unit_offset == 0))
-
-    units_total = int(snapshot.get('units_total', len(merged_units)))
-    u_rng = _page_range_label(st.unit_offset, len(recent), units_total, lang)
-    base_title = (
-        f'工作流与执行历史 [{u_rng}]' if lang == 'zh'
-        else f'Workflow Tree & Units [{u_rng}]'
-    )
-    title = f'[bold black on bright_yellow] ▶ {base_title} [/bold black on bright_yellow]' if focused else base_title
-    if highlight_cursor:
-        rows = _flatten_workflow_tree(
-            merged_units,
-            active_keys=active_keys,
-            lang=lang,
-            corpora=snapshot.get('corpora'),
-        )
-        cur = max(0, min(max(0, len(rows) - 1), st.unit_cursor))
-        body: Any = _render_selectable_tree_grid(rows, cursor=cur, highlight=True)
-    else:
-        body = _build_workflow_tree(
-            merged_units,
-            active_keys=active_keys,
-            lang=lang,
-            corpora=snapshot.get('corpora'),
-        )
-    return Panel(
-        body,
-        title=title,
-        box=box.DOUBLE if focused else box.ROUNDED,
-        border_style='bright_yellow' if focused else 'cyan',
-    )
-
-
-def _render_progress_panel(snapshot: dict[str, Any], lang: str) -> Panel:
-    prog_lines = Text()
-    hb = snapshot.get('latest_heartbeat')
-    if hb:
-        hb_state = hb.get('state')
-        in_flight = hb.get('in_flight_tool')
-        if lang == 'zh':
-            st_extra = ''
-            if hb_state:
-                st_lbl = f"工具中({in_flight})" if hb_state == 'running_tool' and in_flight else (
-                    '等待模型' if hb_state == 'waiting_model' else str(hb_state)
-                )
-                st_extra = (
-                    f"  状态={st_lbl}"
-                    f"  静默={_fmt_duration(hb.get('idle_s'))}"
-                    f"  工具数={hb.get('tool_calls', 0)}"
-                )
-            prog_lines.append('心跳: ', style='bold')
-            prog_lines.append(
-                f"{hb['ts']}  耗时={_fmt_duration(hb.get('elapsed_s'))}{st_extra}"
-                f"  最近工具={hb.get('last_tool_call') or '-'}"
-                f"  行数={hb.get('output_lines', 0)}"
-                f"  字节={hb.get('output_bytes', 0)}\n"
-            )
-        else:
-            st_extra = ''
-            if hb_state:
-                st_lbl = f"{hb_state}({in_flight})" if in_flight else str(hb_state)
-                st_extra = (
-                    f"  state={st_lbl}"
-                    f"  idle={_fmt_duration(hb.get('idle_s'))}"
-                    f"  tools={hb.get('tool_calls', 0)}"
-                )
-            prog_lines.append('Heartbeat: ', style='bold')
-            prog_lines.append(
-                f"{hb['ts']}  elapsed={_fmt_duration(hb.get('elapsed_s'))}{st_extra}"
-                f"  last_tool={hb.get('last_tool_call') or '-'}"
-                f"  lines={hb.get('output_lines', 0)}"
-                f"  bytes={hb.get('output_bytes', 0)}\n"
-            )
-    else:
-        prog_lines.append('心跳: ' if lang == 'zh' else 'Heartbeat: ', style='bold')
-        prog_lines.append('(无)\n' if lang == 'zh' else '(none)\n', style='dim')
-
-    if usage := snapshot.get('latest_agent_usage'):
-        prog_lines.append(_usage_text(usage, lang) + '\n', style='cyan')
-
-    bp = snapshot.get('build_progress')
-    if bp:
-        lbl = f" ({bp['label']})" if bp.get('label') else ''
-        prog_lines.append(('构建' if lang == 'zh' else 'Build') + f'{lbl}: ', style='bold blue')
-        prog_lines.append(
-            f"[{bp['current']}/{bp['total']}] ({bp['pct']:.1f}%)  {bp['line']}\n"
-        )
-
-    tp = snapshot.get('test_progress') or {}
-    if tp.get('total'):
-        parts = ', '.join(f"{k}={v}" for k, v in sorted(tp['counts'].items()))
-        lat = tp.get('latest') or {}
-        if lang == 'zh':
-            prog_lines.append('测试: ', style='bold magenta')
-            prog_lines.append(
-                f"共{tp['total']} ({parts})"
-                f"  最新={lat.get('test', '-')} [{lat.get('status', '-')}]\n"
-            )
-        else:
-            prog_lines.append('Tests: ', style='bold magenta')
-            prog_lines.append(
-                f"total={tp['total']} ({parts})"
-                f"  latest={lat.get('test', '-')} [{lat.get('status', '-')}]\n"
-            )
-
-    bnp = snapshot.get('bench_progress') or {}
-    if bnp.get('total'):
-        parts = ', '.join(f"{k}={v}" for k, v in sorted(bnp['counts'].items()))
-        lat = bnp.get('latest') or {}
-        if lang == 'zh':
-            prog_lines.append('基准: ', style='bold green')
-            prog_lines.append(
-                f"共{bnp['total']} ({parts})"
-                f"  最新={lat.get('case_id', '-')} [{lat.get('status', '-')}]\n"
-            )
-        else:
-            prog_lines.append('Bench: ', style='bold green')
-            prog_lines.append(
-                f"total={bnp['total']} ({parts})"
-                f"  latest={lat.get('case_id', '-')} [{lat.get('status', '-')}]\n"
-            )
-
-    prog_title = '实时进度' if lang == 'zh' else 'Live Progress'
-    return Panel(prog_lines, title=prog_title, border_style='blue')
-
-
-def _build_scrollbar_text(offset: int, visible: int, total: int, height: int) -> Text:
-    """Build a fixed-height vertical scrollbar column ('█' thumb on '░' track)."""
-    h = max(1, int(height))
-    bar = Text()
-    if total <= 0 or visible >= total:
-        for i in range(h):
-            if i:
-                bar.append('\n')
-            bar.append(' │', style='dim')
-        return bar
-
-    thumb_h = max(1, min(h, round(h * max(1, visible) / total)))
-    max_off = max(1, total - max(1, visible))
-    clamped = min(max_off, max(0, offset))
-    thumb_top = round((h - thumb_h) * clamped / max_off)
-    for i in range(h):
-        if i:
-            bar.append('\n')
-        if thumb_top <= i < thumb_top + thumb_h:
-            bar.append(' █', style='bold bright_yellow')
-        else:
-            bar.append(' ░', style='dim')
-    return bar
-
-
-def _with_scrollbar(
-    content: Any,
-    *,
-    offset: int,
-    visible: int,
-    total: int,
-    height: int,
-) -> Table:
-    """Place a vertical scrollbar on the right edge of *content*."""
-    grid = Table.grid(expand=True, padding=0)
-    grid.add_column(ratio=1)
-    grid.add_column(width=2, no_wrap=True)
-    grid.add_row(content, _build_scrollbar_text(offset, visible, total, height))
-    return grid
-
-
-def _render_scrolled_panel(
-    renderable: Any,
-    *,
-    width: int,
-    viewport_h: int,
-    offset: int,
-    title_prefix: str,
     lang: str,
-) -> tuple[Panel, int, int]:
-    """Render *renderable* into a line-sliced focused Panel with a right-side scrollbar."""
-    buf = io.StringIO()
-    vcons = Console(
-        file=buf,
-        width=max(36, width - 6),
-        force_terminal=True,
-        color_system='256',
-    )
-    vcons.print(renderable)
-    all_lines = buf.getvalue().splitlines()
-    total_lines = len(all_lines)
-    clamped_off = _clamp_offset(offset, total_lines, viewport_h)
-    visible = all_lines[clamped_off:clamped_off + viewport_h]
-    sliced = Text.from_ansi('\n'.join(visible))
-    rng = _page_range_label(clamped_off, len(visible), total_lines, lang)
-    title = f'[bold black on bright_yellow] ▶ {title_prefix} [{rng}] [/bold black on bright_yellow]'
-    body = _with_scrollbar(
-        sliced,
-        offset=clamped_off,
-        visible=len(visible),
-        total=total_lines,
-        height=viewport_h,
-    )
-    panel = Panel(
-        body,
-        title=title,
-        box=box.DOUBLE,
-        border_style='bright_yellow',
-    )
-    return panel, total_lines, clamped_off
+) -> None:
+    """Populate a Textual ``Tree`` from projection data while keeping state."""
+    merged_units, active_keys = _merge_tree_units(snapshot, include_active=True)
+    corpora = snapshot.get('corpora')
+    groups = build_workflow_tree_data(merged_units, active_keys=active_keys, corpora=corpora)
 
+    prev_key = (
+        tree.cursor_node.data.get('_node_key')
+        if tree.cursor_node is not None and isinstance(tree.cursor_node.data, dict)
+        else None
+    )
+    collapsed: set[str] = set()
+    _collect_collapsed_keys(tree.root, collapsed)
 
-def _render_tools_renderable(
-    snapshot: dict[str, Any],
-    st: WatchState,
-    *,
-    focused: bool,
-    scrollbar_height: int | None = None,
-) -> Any:
-    lang = st.lang
-    tool_calls = snapshot.get('recent_tool_calls') or []
-    tools_total = int(snapshot.get('tool_calls_total', len(tool_calls)))
-    t_rng = _page_range_label(st.tool_offset, len(tool_calls), tools_total, lang)
-    base_title = (
-        f'工具调用历史 [{t_rng}]' if lang == 'zh'
-        else f'Agent Tool Calls [{t_rng}]'
+    tree.clear()
+    tree.root.label = Text.from_markup(
+        f"[bold cyan]{'工作流执行树' if lang == 'zh' else 'Workflow Tree'}[/bold cyan]"
     )
-    tools_table = Table(
-        title=None if focused else base_title,
-        expand=True,
-        box=box.SIMPLE if focused else box.ROUNDED,
-    )
-    if lang == 'zh':
-        tools_table.add_column('时间', style='dim', no_wrap=True)
-        tools_table.add_column('单元', no_wrap=True)
-        tools_table.add_column('工具', no_wrap=True)
-        tools_table.add_column('详情')
-    else:
-        tools_table.add_column('Time', style='dim', no_wrap=True)
-        tools_table.add_column('Unit', no_wrap=True)
-        tools_table.add_column('Tool', no_wrap=True)
-        tools_table.add_column('Detail')
-    if tool_calls:
-        st.tool_rows_total = len(tool_calls)
-        cur_tool = max(0, min(len(tool_calls) - 1, st.tool_cursor))
-        for idx, tc in enumerate(tool_calls):
-            ukey = str(tc.get('unit_key') or '-')
-            tname = str(tc.get('tool_name') or '-')
-            selected = focused and idx == cur_tool
-            ts_cell: Any = (
-                Text.assemble(('▶ ', 'bold bright_yellow'), (tc['ts'], 'dim'))
-                if selected
-                else (Text.assemble(('  ', ''), (tc['ts'], 'dim')) if focused else tc['ts'])
+
+    if not groups:
+        empty_msg = '(暂无执行单元)' if lang == 'zh' else '(no units recorded)'
+        tree.root.add_leaf(
+            Text.from_markup(f'[dim]{empty_msg}[/dim]'),
+            data={'_node_key': 'empty', 'kind': None, 'data': {}},
+        )
+        return
+
+    def _add_wf(
+        parent_node: Any,
+        wf_node: dict[str, Any],
+        *,
+        depth: int,
+        key_prefix: str,
+    ) -> None:
+        wf_id = str(wf_node['workflow_id'])
+        wf_key = f'{key_prefix}/wf:{wf_id}'
+        stats = wf_node.get('stats') or {}
+        dur_tag = (
+            f" [dim]({_fmt_duration(stats.get('duration_s'))})[/dim]"
+            if stats.get('duration_s') is not None
+            else ''
+        )
+        w_style = _wf_layer_style(depth)
+        wf_label = Text.from_markup(
+            f'[{w_style}]{_translate_wf_label(wf_id, lang)}[/{w_style}]{dur_tag}'
+        )
+        branch = parent_node.add(
+            wf_label,
+            data={
+                '_node_key': wf_key,
+                'kind': 'workflow',
+                'data': {'workflow_id': wf_id, 'depth': depth, 'stats': stats},
+            },
+            expand=(wf_key not in collapsed),
+        )
+        child_depth = min(3, depth + 1)
+        for idx, entry in enumerate(wf_node.get('entries') or ()):
+            if entry.get('type') == 'unit':
+                u = entry['unit']
+                is_act = u.get('status') in ('running', '', None) and u['unit_key'] in active_keys
+                uid = u.get('id')
+                u_key = (
+                    f'unit:{uid}'
+                    if uid is not None
+                    else f'unit:{wf_id}:{idx}:{u["unit_key"]}:{u.get("attempt", 1)}'
+                )
+                u_payload = {
+                    '_node_key': u_key,
+                    'kind': 'unit',
+                    'data': u,
+                }
+                u_label = Text.from_markup(_format_unit_leaf(u, is_active=is_act, lang=lang))
+                children_wfs = list(entry.get('children') or ())
+                if children_wfs:
+                    u_node = branch.add(
+                        u_label,
+                        data=u_payload,
+                        expand=(u_key not in collapsed),
+                    )
+                    for c_wf in children_wfs:
+                        _add_wf(u_node, c_wf, depth=child_depth, key_prefix=u_key)
+                else:
+                    branch.add_leaf(u_label, data=u_payload)
+            else:
+                _add_wf(
+                    branch,
+                    entry['workflow'],
+                    depth=child_depth,
+                    key_prefix=f'{wf_key}/{idx}',
+                )
+
+    for g_idx, grp in enumerate(groups):
+        g_stats = grp.get('stats') or {}
+        dur_tag = (
+            f" [dim]({_fmt_duration(g_stats.get('duration_s'))})[/dim]"
+            if g_stats.get('duration_s') is not None
+            else ''
+        )
+        if grp['is_global']:
+            g_key = f'corpus:{g_idx}:global'
+            g_lbl = Text.from_markup(
+                f"[bold bright_blue]{'全局' if lang == 'zh' else 'Global'}[/bold bright_blue]{dur_tag}"
             )
-            tools_table.add_row(
-                ts_cell,
-                Text(_format_unit_key_display(ukey), style=_unit_category_style(ukey, '')),
-                Text(tname, style=_tool_name_style(tname)),
-                tc.get('summary') or '',
-                style='on grey23' if selected else None,
+            c_node = tree.root.add(
+                g_lbl,
+                data={
+                    '_node_key': g_key,
+                    'kind': 'corpus',
+                    'data': {
+                        'corpus': '',
+                        'is_global': True,
+                        'is_reentry': False,
+                        'total': None,
+                        'stats': g_stats,
+                    },
+                },
+                expand=(g_key not in collapsed),
             )
-    else:
-        st.tool_rows_total = 0
-        tools_table.add_row('-', '-', '(暂无工具调用)' if lang == 'zh' else '(no tool calls yet)', '')
+            for wf_node in grp['workflows']:
+                _add_wf(c_node, wf_node, depth=0, key_prefix=g_key)
+            continue
 
-    if focused:
-        title = f'[bold black on bright_yellow] ▶ {base_title} [/bold black on bright_yellow]'
-        body: Any = tools_table
-        if scrollbar_height is not None:
-            body = _with_scrollbar(
-                tools_table,
-                offset=st.tool_offset,
-                visible=len(tool_calls),
-                total=tools_total,
-                height=scrollbar_height,
+        cname = str(grp.get('corpus') or '')
+        reentry_sfx = (
+            ('（重入）' if lang == 'zh' else ' (re-entry)')
+            if grp.get('is_reentry')
+            else ''
+        )
+        suffix = f" [dim](total={grp['total']})[/dim]" if grp['total'] is not None else ''
+        g_key = f'corpus:{g_idx}:{cname}'
+        c_lbl = Text.from_markup(
+            f'[bold bright_magenta]{cname}{reentry_sfx}[/bold bright_magenta]{suffix}{dur_tag}'
+        )
+        c_node = tree.root.add(
+            c_lbl,
+            data={
+                '_node_key': g_key,
+                'kind': 'corpus',
+                'data': {
+                    'corpus': cname,
+                    'is_global': False,
+                    'is_reentry': bool(grp.get('is_reentry')),
+                    'total': grp.get('total'),
+                    'stats': g_stats,
+                    'corpus_info': (corpora or {}).get(cname),
+                },
+            },
+            expand=(g_key not in collapsed),
+        )
+        for st_grp in grp['stages']:
+            st_name = str(st_grp['stage'])
+            zh_lbl, en_lbl, st_style = _STAGE_META[st_name]
+            s_lbl = zh_lbl if lang == 'zh' else en_lbl
+            s_stats = st_grp.get('stats') or {}
+            s_dur = (
+                f" [dim]({_fmt_duration(s_stats.get('duration_s'))})[/dim]"
+                if s_stats.get('duration_s') is not None
+                else ''
             )
-        return Panel(body, title=title, box=box.DOUBLE, border_style='bright_yellow')
-    return tools_table
+            s_key = f'{g_key}/stage:{st_name}'
+            s_node = c_node.add(
+                Text.from_markup(f'[{st_style}]{s_lbl}[/{st_style}]{s_dur}'),
+                data={
+                    '_node_key': s_key,
+                    'kind': 'stage',
+                    'data': {'corpus': cname, 'stage': st_name, 'stats': s_stats},
+                },
+                expand=(s_key not in collapsed),
+            )
+            for wf_node in st_grp['workflows']:
+                _add_wf(s_node, wf_node, depth=1, key_prefix=s_key)
+        for wf_node in grp['workflows']:
+            _add_wf(c_node, wf_node, depth=1, key_prefix=g_key)
+
+    target = _find_node_by_key(tree.root, prev_key) if prev_key else None
+    if target is None and tree.root.children:
+        target = tree.root.children[0]
+    if target is not None:
+        tree.move_cursor(target, animate=False)
 
 
-@dataclass(frozen=True)
-class _StageBar:
-    completed: int
-    total: int
-    color: str
+class AlforceWatchApp(App[None]):
+    """Interactive read-only Textual dashboard for ``.alforce/state.db``."""
 
-    def __rich_console__(self, console, options):
-        width = options.max_width
-        filled = width * self.completed // self.total if self.total else 0
-        yield Text.assemble(('━' * filled, self.color), ('┄' * (width - filled), 'dim'))
+    CSS = """
+    Screen {
+        layout: vertical;
+    }
+    #header-bar {
+        height: auto;
+        border: round cyan;
+        padding: 0 1;
+    }
+    #header-bar.stop-active {
+        border: round red;
+    }
+    #body {
+        height: 1fr;
+    }
+    #main-pane {
+        width: 1fr;
+        height: 1fr;
+    }
+    #tabs {
+        height: 1fr;
+    }
+    #tabs > ContentSwitcher {
+        height: 1fr;
+    }
+    TabPane {
+        height: 1fr;
+        padding: 0;
+    }
+    #overview-tree, #units-tree, #tools-table {
+        height: 1fr;
+    }
+    #overview-summary {
+        height: auto;
+        max-height: 42%;
+        border-top: solid $primary;
+        padding: 0 1;
+    }
+    #overview-progress {
+        margin-bottom: 1;
+    }
+    #hover-pane {
+        width: 44;
+        min-width: 34;
+        max-width: 56;
+        height: 1fr;
+        border: round cyan;
+        padding: 0 1;
+    }
+    #hover-pane.hidden {
+        display: none;
+    }
+    #footer-bar {
+        height: 2;
+        padding: 0 1;
+        background: $panel;
+    }
+    """
 
-
-def _render_corpus_table(snapshot: dict[str, Any], lang: str) -> Table:
-    zh = lang == 'zh'
-    table = Table(title='语料汇总' if zh else 'Corpus Summary', expand=True,
-                  show_header=False, box=box.ROUNDED, border_style='dim')
-    table.add_column(style='bold', no_wrap=True)
-    table.add_column(ratio=1)
-    table.add_column(justify='right', no_wrap=True)
-    table.add_column(justify='right', no_wrap=True)
-    labels = (
-        ('convert', 'F2C问题排查进度' if zh else 'F2C translation', 'bright_cyan'),
-        ('build', 'cpp编译问题排查进度' if zh else 'C++ compilation', 'bright_blue'),
-        ('runtime', '运行问题排查进度' if zh else 'Runtime', 'bright_green'),
-    )
-    corpora = snapshot.get('corpora') or {}
-    for name, info in sorted(corpora.items()) or [('', {})]:
-        total = info.get('total', 0)
-        if name:
-            table.add_row(Text(name, style='bold bright_white'), '', '', '')
-        for key, label, color in labels:
-            passed = info.get('progress', {}).get(key, 0)
-            bar = _StageBar(passed, total, color)
-            table.add_row(label, bar, f'{passed}/{total}' if total else '—',
-                          f'{passed / total:.1%}' if total else ('暂无数据' if zh else 'No data'))
-        table.add_section()
-    return table
-
-
-def _render_footer(st: WatchState) -> Text:
-    lang = st.lang
-    tabs = (
-        [('page', '0:整页'), ('units', '1:工作流树'), ('tools', '2:工具历史')]
-        if lang == 'zh'
-        else [('page', '0:Overview'), ('units', '1:Workflow Tree'), ('tools', '2:Tool Calls')]
-    )
-    parts: list[str] = []
-    for key_id, lbl in tabs:
-        if st.focus == key_id:
-            parts.append(f'[bold black on bright_yellow] ▶ {lbl} [/bold black on bright_yellow]')
-        else:
-            parts.append(f'[dim]  {lbl}  [/dim]')
-    tab_bar = ' '.join(parts)
-    if lang == 'zh':
-        keys = '[dim]j/k/↑↓:移动选中  u/d/PgUp/PgDn:翻页  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  l:English  q:退出[/dim]'
-    else:
-        keys = '[dim]j/k/Arrows:Move/Select  u/d/PgUp/PgDn:Page  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  l:中文  q:Quit[/dim]'
-    return Text.from_markup(f'{tab_bar}\n{keys}')
-
-
-def build_dashboard(
-    snapshot: dict[str, Any],
-    *,
-    state: WatchState | None = None,
-) -> Group:
-    """Build a Rich renderable dashboard from *snapshot*."""
-    st = state or WatchState()
-    lang = st.lang
-    header_panel, _ = _render_header_panel(snapshot)
-    renderables: list[Any] = [
-        header_panel,
-        _render_units_panel(snapshot, st, focused=False),
-        _render_progress_panel(snapshot, lang),
-        _render_tools_renderable(snapshot, st, focused=False),
-        _render_corpus_table(snapshot, lang),
-        _render_footer(st),
+    BINDINGS = [
+        Binding('q', 'quit', 'Quit', show=False, priority=True),
+        Binding('Q', 'quit', 'Quit', show=False, priority=True),
+        Binding('l', 'toggle_lang', 'Lang', show=False, priority=True),
+        Binding('L', 'toggle_lang', 'Lang', show=False, priority=True),
+        Binding('i', 'toggle_hover', 'Hover', show=False, priority=True),
+        Binding('I', 'toggle_hover', 'Hover', show=False, priority=True),
+        Binding('0', 'show_tab("tab-page")', 'Overview', show=False, priority=True),
+        Binding('1', 'show_tab("tab-units")', 'Tree', show=False, priority=True),
+        Binding('2', 'show_tab("tab-tools")', 'Tools', show=False, priority=True),
+        Binding('tab', 'cycle_tab', 'Cycle tab', show=False, priority=True),
+        Binding('j', 'cursor_down', 'Down', show=False),
+        Binding('k', 'cursor_up', 'Up', show=False),
+        Binding('g', 'cursor_top', 'Top', show=False),
+        Binding('G', 'cursor_bottom', 'End', show=False),
+        Binding('r', 'refresh_now', 'Refresh', show=False, priority=True),
     ]
-    return Group(*renderables)
 
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        corpus: str | None = None,
+        interval: float = 1.0,
+        lang: str = 'zh',
+        unit_limit: int = 2000,
+        tool_limit: int = 200,
+    ) -> None:
+        super().__init__()
+        self.db_path = db_path
+        self.corpus = corpus
+        self.interval = max(0.2, float(interval))
+        self.lang = 'en' if lang == 'en' else 'zh'
+        self.unit_limit = max(20, int(unit_limit))
+        self.tool_limit = max(20, int(tool_limit))
+        self.show_detail = True
+        self.snapshot: dict[str, Any] = {}
+        self._tool_items: dict[str, dict[str, Any]] = {}
+        self._tool_order: list[str] = []
+        self._tools_lang: str | None = None
 
-def _selected_hover_item(
-    snapshot: dict[str, Any],
-    state: WatchState,
-    tree_rows: list[_TreeRow] | None = None,
-) -> dict[str, Any] | None:
-    if state.focus == 'tools':
-        tool_calls = snapshot.get('recent_tool_calls') or []
-        if not tool_calls:
-            return None
-        cur = max(0, min(len(tool_calls) - 1, state.tool_cursor))
-        state.tool_cursor = cur
-        return {'kind': 'tool_call', 'data': tool_calls[cur]}
-    rows = tree_rows
-    if rows is None:
-        merged_units, active_keys = _merge_tree_units(snapshot, include_active=True)
-        rows = _flatten_workflow_tree(
-            merged_units,
-            active_keys=active_keys,
-            lang=state.lang,
-            corpora=snapshot.get('corpora'),
-        )
-    if not rows or rows[0].row_type == 'empty':
-        return None
-    cur = max(0, min(len(rows) - 1, state.unit_cursor))
-    state.unit_cursor = cur
-    chosen = rows[cur]
-    return {'kind': chosen.row_type, 'data': chosen.payload}
+    def compose(self) -> ComposeResult:
+        yield Static(id='header-bar')
+        with Horizontal(id='body'):
+            with Vertical(id='main-pane'):
+                with TabbedContent(initial='tab-page', id='tabs'):
+                    with TabPane('0:整页' if self.lang == 'zh' else '0:Overview', id='tab-page'):
+                        ov_tree: Tree[dict[str, Any]] = Tree('', id='overview-tree')
+                        ov_tree.show_root = False
+                        yield ov_tree
+                        with VerticalScroll(id='overview-summary'):
+                            yield Static(id='overview-progress')
+                            yield Static(id='overview-corpus')
+                    with TabPane('1:工作流树' if self.lang == 'zh' else '1:Workflow Tree', id='tab-units'):
+                        u_tree: Tree[dict[str, Any]] = Tree('', id='units-tree')
+                        u_tree.show_root = False
+                        yield u_tree
+                    with TabPane('2:工具历史' if self.lang == 'zh' else '2:Tool Calls', id='tab-tools'):
+                        table: DataTable[Any] = DataTable(id='tools-table', cursor_type='row')
+                        yield table
+            with VerticalScroll(id='hover-pane'):
+                yield Static(id='hover-content')
+        yield Static(id='footer-bar')
 
+    def on_mount(self) -> None:
+        self.refresh_snapshot()
+        self.set_interval(self.interval, self.refresh_snapshot)
+        self.query_one('#overview-tree', Tree).focus()
 
-def build_interactive_layout(
-    snapshot: dict[str, Any],
-    *,
-    state: WatchState,
-    width: int,
-    height: int,
-) -> Layout:
-    """Build a fixed-screen Layout so footer, hover inspector, and active focus never clip."""
-    header_panel, header_rows = _render_header_panel(snapshot)
-    footer_rows = 2
-    hover_width = max(34, min(52, width * 36 // 100)) if (state.show_detail and width >= 72) else 0
-    main_width = max(36, width - hover_width) if hover_width > 0 else width
-    main_height = max(6, height - header_rows - footer_rows)
-    viewport_h = max(3, main_height - 2)
-    state.viewport_height = viewport_h
+    def _active_tab_id(self) -> str:
+        tabs = self.query_one('#tabs', TabbedContent)
+        return tabs.active or 'tab-page'
 
-    selected_item: dict[str, Any] | None = None
-    if state.focus == 'page':
-        merged_units, active_keys = _merge_tree_units(snapshot, include_active=(state.unit_offset == 0))
-        tree_rows = _flatten_workflow_tree(
-            merged_units,
-            active_keys=active_keys,
-            lang=state.lang,
-            corpora=snapshot.get('corpora'),
-        )
-        state.tree_total_lines = 0 if (len(tree_rows) == 1 and tree_rows[0].row_type == 'empty') else len(tree_rows)
-        state.tree_line_start = 1
-        selected_item = _selected_hover_item(snapshot, state, tree_rows)
+    def _active_widget(self) -> Tree[dict[str, Any]] | DataTable[Any]:
+        tab_id = self._active_tab_id()
+        if tab_id == 'tab-units':
+            return self.query_one('#units-tree', Tree)
+        if tab_id == 'tab-tools':
+            return self.query_one('#tools-table', DataTable)
+        return self.query_one('#overview-tree', Tree)
 
-        body_group = Group(
-            _render_units_panel(snapshot, state, focused=False, highlight_cursor=True),
-            _render_progress_panel(snapshot, state.lang),
-            _render_tools_renderable(snapshot, state, focused=False),
-            _render_corpus_table(snapshot, state.lang),
-        )
-        title_prefix = '整页总览' if state.lang == 'zh' else 'Overview'
-        main_renderable, total_lines, clamped_off = _render_scrolled_panel(
-            body_group,
-            width=main_width,
-            viewport_h=viewport_h,
-            offset=state.page_offset,
-            title_prefix=title_prefix,
-            lang=state.lang,
-        )
-        state.page_total_lines = total_lines
-        state.page_offset = clamped_off
-    elif state.focus == 'units':
-        merged_units, active_keys = _merge_tree_units(snapshot, include_active=True)
-        tree_rows = _flatten_workflow_tree(
-            merged_units,
-            active_keys=active_keys,
-            lang=state.lang,
-            corpora=snapshot.get('corpora'),
-        )
-        total_lines = len(tree_rows)
-        state.tree_total_lines = 0 if (total_lines == 1 and tree_rows[0].row_type == 'empty') else total_lines
-        state.tree_line_start = 0
-        selected_item = _selected_hover_item(snapshot, state, tree_rows)
+    def _update_hover(self, item: dict[str, Any] | None) -> None:
+        self.query_one('#hover-content', Static).update(_build_hover_text(item, lang=self.lang))
 
-        cur = max(0, min(max(0, total_lines - 1), state.unit_cursor))
-        state.unit_cursor = cur
-        clamped_off = _clamp_offset(state.unit_offset, total_lines, viewport_h)
-        state.unit_offset = clamped_off
+    def _sync_hover_from_active(self) -> None:
+        widget = self._active_widget()
+        if isinstance(widget, Tree):
+            node = widget.cursor_node
+            data = node.data if node is not None and isinstance(node.data, dict) else None
+            if data and data.get('kind'):
+                self._update_hover({'kind': data['kind'], 'data': data.get('data')})
+            else:
+                self._update_hover(None)
+        else:
+            if not self._tool_order:
+                self._update_hover(None)
+                return
+            row_idx = max(0, min(len(self._tool_order) - 1, widget.cursor_row))
+            key = self._tool_order[row_idx]
+            tc = self._tool_items.get(key)
+            self._update_hover({'kind': 'tool_call', 'data': tc} if tc else None)
 
-        vis_end = min(total_lines, clamped_off + viewport_h)
-        grid = _render_selectable_tree_grid(
-            tree_rows,
-            cursor=cur,
-            start=clamped_off,
-            end=vis_end,
-            highlight=state.tree_total_lines > 0,
+    def _render_tab_labels_and_footer(self) -> None:
+        zh = self.lang == 'zh'
+        tabs = self.query_one('#tabs', TabbedContent)
+        tab_titles = (
+            ('tab-page', '0:整页' if zh else '0:Overview'),
+            ('tab-units', '1:工作流树' if zh else '1:Workflow Tree'),
+            ('tab-tools', '2:工具历史' if zh else '2:Tool Calls'),
         )
-        title_prefix = '工作流与执行历史' if state.lang == 'zh' else 'Workflow Tree & Units'
-        rng = _page_range_label(clamped_off, max(0, vis_end - clamped_off), total_lines, state.lang)
-        title = f'[bold black on bright_yellow] ▶ {title_prefix} [{rng}] [/bold black on bright_yellow]'
-        body = _with_scrollbar(
-            grid,
-            offset=clamped_off,
-            visible=max(0, vis_end - clamped_off),
-            total=total_lines,
-            height=viewport_h,
-        )
-        main_renderable = Panel(body, title=title, box=box.DOUBLE, border_style='bright_yellow')
-    else:
-        main_renderable = _render_tools_renderable(
-            snapshot,
-            state,
-            focused=True,
-            scrollbar_height=viewport_h,
-        )
-        selected_item = _selected_hover_item(snapshot, state)
+        for pid, lbl in tab_titles:
+            tabs.get_tab(pid).label = lbl
 
-    layout = Layout()
-    if hover_width > 0:
-        hover_panel = _render_hover_panel(selected_item, lang=state.lang)
-        body_layout = Layout(name='body')
-        body_layout.split_row(
-            Layout(main_renderable, name='main', ratio=1),
-            Layout(hover_panel, name='hover', size=hover_width),
+        active = self._active_tab_id()
+        parts: list[str] = []
+        for pid, lbl in tab_titles:
+            if active == pid:
+                parts.append(f'[bold black on bright_yellow] ▶ {lbl} [/bold black on bright_yellow]')
+            else:
+                parts.append(f'[dim]  {lbl}  [/dim]')
+        tab_bar = ' '.join(parts)
+        if zh:
+            keys = '[dim]j/k/↑↓:移动选中  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q:退出[/dim]'
+        else:
+            keys = '[dim]j/k/Arrows:Move/Select  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q:Quit[/dim]'
+        self.query_one('#footer-bar', Static).update(Text.from_markup(f'{tab_bar}\n{keys}'))
+
+    def _populate_tools_table(self) -> None:
+        table = self.query_one('#tools-table', DataTable)
+        prev_key: str | None = None
+        if self._tool_order and 0 <= table.cursor_row < len(self._tool_order):
+            prev_key = self._tool_order[table.cursor_row]
+
+        if self._tools_lang != self.lang:
+            table.clear(columns=True)
+            cols = ('时间', '单元', '工具', '详情') if self.lang == 'zh' else ('Time', 'Unit', 'Tool', 'Detail')
+            table.add_columns(*cols)
+            self._tools_lang = self.lang
+        else:
+            table.clear(columns=False)
+
+        self._tool_items = {}
+        self._tool_order = []
+        tool_calls = self.snapshot.get('recent_tool_calls') or []
+        if tool_calls:
+            for idx, tc in enumerate(tool_calls):
+                row_key = f"tc:{tc.get('id', idx)}"
+                ukey = str(tc.get('unit_key') or '-')
+                tname = str(tc.get('tool_name') or '-')
+                table.add_row(
+                    Text(str(tc.get('ts') or '-'), style='dim'),
+                    Text(_format_unit_key_display(ukey), style=_unit_category_style(ukey, '')),
+                    Text(tname, style=_tool_name_style(tname)),
+                    str(tc.get('summary') or ''),
+                    key=row_key,
+                )
+                self._tool_items[row_key] = tc
+                self._tool_order.append(row_key)
+            target_row = self._tool_order.index(prev_key) if prev_key in self._tool_items else 0
+            table.move_cursor(row=target_row, animate=False)
+        else:
+            empty_msg = '(暂无工具调用)' if self.lang == 'zh' else '(no tool calls yet)'
+            table.add_row('-', '-', empty_msg, '')
+
+    def refresh_snapshot(self) -> None:
+        self.snapshot = collect_snapshot(
+            self.db_path,
+            corpus=self.corpus,
+            recent_units=self.unit_limit,
+            recent_tools=self.tool_limit,
         )
-        layout.split_column(
-            Layout(header_panel, name='header', size=header_rows),
-            body_layout,
-            Layout(_render_footer(state), name='footer', size=footer_rows),
+        self._apply_snapshot_render()
+
+    def _apply_snapshot_render(self) -> None:
+        header_bar = self.query_one('#header-bar', Static)
+        header_bar.update(_build_header_text(self.snapshot))
+        header_bar.set_class(bool(self.snapshot.get('stop_requested')), 'stop-active')
+
+        _populate_workflow_tree(
+            self.query_one('#overview-tree', Tree),
+            self.snapshot,
+            lang=self.lang,
         )
-    else:
-        layout.split_column(
-            Layout(header_panel, name='header', size=header_rows),
-            Layout(main_renderable, name='main', ratio=1),
-            Layout(_render_footer(state), name='footer', size=footer_rows),
+        _populate_workflow_tree(
+            self.query_one('#units-tree', Tree),
+            self.snapshot,
+            lang=self.lang,
         )
-    return layout
+        self.query_one('#overview-progress', Static).update(_build_progress_text(self.snapshot, self.lang))
+        self.query_one('#overview-corpus', Static).update(_build_corpus_text(self.snapshot, self.lang))
+        self._populate_tools_table()
+        self._render_tab_labels_and_footer()
+        self._sync_hover_from_active()
+
+    def on_tree_node_highlighted(self, event: Tree.NodeHighlighted[dict[str, Any]]) -> None:
+        if event.control is not self._active_widget():
+            return
+        data = event.node.data if isinstance(event.node.data, dict) else None
+        if data and data.get('kind'):
+            self._update_hover({'kind': data['kind'], 'data': data.get('data')})
+        else:
+            self._update_hover(None)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table is not self._active_widget():
+            return
+        rkey = str(event.row_key.value) if event.row_key is not None else ''
+        tc = self._tool_items.get(rkey)
+        self._update_hover({'kind': 'tool_call', 'data': tc} if tc else None)
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if event.tabbed_content.id != 'tabs':
+            return
+        self._render_tab_labels_and_footer()
+        self._active_widget().focus()
+        self._sync_hover_from_active()
+
+    def action_toggle_lang(self) -> None:
+        self.lang = 'en' if self.lang == 'zh' else 'zh'
+        self._apply_snapshot_render()
+
+    def action_toggle_hover(self) -> None:
+        self.show_detail = not self.show_detail
+        self.query_one('#hover-pane', VerticalScroll).set_class(not self.show_detail, 'hidden')
+
+    def action_show_tab(self, tab_id: str) -> None:
+        tabs = self.query_one('#tabs', TabbedContent)
+        tabs.active = tab_id
+        self._render_tab_labels_and_footer()
+        self._active_widget().focus()
+        self._sync_hover_from_active()
+
+    def action_cycle_tab(self) -> None:
+        order = ('tab-page', 'tab-units', 'tab-tools')
+        cur = self._active_tab_id()
+        idx = order.index(cur) if cur in order else 0
+        self.action_show_tab(order[(idx + 1) % len(order)])
+
+    def action_cursor_down(self) -> None:
+        self._active_widget().action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        self._active_widget().action_cursor_up()
+
+    def action_cursor_top(self) -> None:
+        widget = self._active_widget()
+        if isinstance(widget, Tree):
+            if widget.root.children:
+                widget.move_cursor(widget.root.children[0], animate=False)
+        elif self._tool_order:
+            widget.move_cursor(row=0, animate=False)
+
+    def action_cursor_bottom(self) -> None:
+        widget = self._active_widget()
+        if isinstance(widget, Tree):
+            if widget.root.children:
+                last = _last_expanded_node(widget.root.children[-1])
+                if last is not None:
+                    widget.move_cursor(last, animate=False)
+        elif self._tool_order:
+            widget.move_cursor(row=len(self._tool_order) - 1, animate=False)
+
+    def action_refresh_now(self) -> None:
+        self.refresh_snapshot()
 
 
 def run_status(
@@ -1880,165 +1528,23 @@ def run_status(
     return 0
 
 
-def _read_key_nonblocking(fd: int, timeout_s: float) -> str | None:
-    """Read one key or ANSI escape sequence from *fd* within *timeout_s*."""
-    import os
-    ready, _, _ = select.select([fd], [], [], timeout_s)
-    if not ready:
-        return None
-    raw = os.read(fd, 1)
-    if not raw:
-        return None
-    ch = raw.decode('utf-8', errors='ignore')
-    if ch != '\x1b':
-        return ch
-    seq = ch
-    for _ in range(6):
-        r2, _, _ = select.select([fd], [], [], 0.05)
-        if not r2:
-            break
-        nxt_raw = os.read(fd, 1)
-        if not nxt_raw:
-            break
-        nxt = nxt_raw.decode('utf-8', errors='ignore')
-        seq += nxt
-        if len(seq) >= 3 and (nxt.isalpha() or nxt == '~'):
-            break
-    return seq
-
-
-def _adaptive_limits(cons: Console, unit_limit: int | None, tool_limit: int | None) -> tuple[int, int]:
-    """Fit visible rows cleanly within the terminal height when limits aren't pinned."""
-    height = getattr(getattr(cons, 'size', None), 'height', 40) or 40
-    avail = max(6, height - 18)
-    u_lim = unit_limit if unit_limit is not None else max(3, min(12, avail // 2))
-    t_lim = tool_limit if tool_limit is not None else max(3, min(12, avail - u_lim))
-    return max(1, int(u_lim)), max(1, int(t_lim))
-
-
 def run_watch(
     db_path: Path | str | None = None,
     *,
     corpus: str | None = None,
     interval: float = 1.0,
-    once: bool = False,
-    console: Console | None = None,
     lang: str = 'zh',
-    unit_limit: int | None = None,
-    tool_limit: int | None = None,
+    unit_limit: int = 2000,
+    tool_limit: int = 200,
 ) -> int:
-    """Run the Rich Live watch dashboard (or render one frame with ``once=True``)."""
-    refresh_s = max(0.1, float(interval))
-    cons = Console() if console is None else console
-    u_lim, t_lim = _adaptive_limits(cons, unit_limit, tool_limit)
-    state = WatchState(
-        lang='en' if lang == 'en' else 'zh',
-        unit_limit=u_lim,
-        tool_limit=t_lim,
+    """Run the interactive Textual live dashboard and return 0."""
+    app = AlforceWatchApp(
+        db_path,
+        corpus=corpus,
+        interval=interval,
+        lang=lang,
+        unit_limit=unit_limit,
+        tool_limit=tool_limit,
     )
-    use_tty = False
-
-    def _fetch() -> dict[str, Any]:
-        req_units = state.unit_limit
-        req_unit_offset = state.unit_offset
-        if use_tty:
-            h = getattr(getattr(cons, 'size', None), 'height', 40) or 40
-            if state.focus == 'units':
-                req_units = max(2000, state.unit_limit)
-                req_unit_offset = 0
-            elif state.focus == 'tools' and tool_limit is None:
-                state.tool_limit = max(6, h - 10)
-            elif state.focus == 'page':
-                state.unit_limit = u_lim
-                state.tool_limit = t_lim
-                req_units = state.unit_limit
-        return collect_snapshot(
-            db_path,
-            corpus=corpus,
-            recent_units=req_units,
-            recent_tools=state.tool_limit,
-            unit_offset=req_unit_offset,
-            tool_offset=state.tool_offset,
-        )
-
-    if once:
-        snap = _fetch()
-        cons.print(build_dashboard(snap, state=state))
-        return 0
-
-    use_tty = False
-    fd = -1
-    old_termios = None
-    try:
-        if sys.stdin is not None and sys.stdin.isatty():
-            import termios
-            import tty
-            fd = sys.stdin.fileno()
-            old_termios = termios.tcgetattr(fd)
-            tty.setcbreak(fd)
-            new_mode = termios.tcgetattr(fd)
-            new_mode[3] &= ~(termios.ECHO | termios.ICANON)
-            termios.tcsetattr(fd, termios.TCSADRAIN, new_mode)
-            use_tty = True
-    except Exception:
-        use_tty = False
-
-    def _render_frame(s_snap: dict[str, Any]) -> Any:
-        if use_tty:
-            sz = getattr(cons, 'size', None)
-            w = getattr(sz, 'width', 120) or 120
-            h = getattr(sz, 'height', 40) or 40
-            return build_interactive_layout(s_snap, state=state, width=w, height=h)
-        return build_dashboard(s_snap, state=state)
-
-    try:
-        snap = _fetch()
-        with Live(
-            _render_frame(snap),
-            console=cons,
-            screen=use_tty,
-            auto_refresh=False,
-        ) as live:
-            live.refresh()
-            while True:
-                if use_tty:
-                    key = _read_key_nonblocking(fd, refresh_s)
-                    if key is not None:
-                        should_quit = apply_watch_key(
-                            state,
-                            key,
-                            units_total=int(snap.get('units_total', 0)),
-                            tools_total=int(snap.get('tool_calls_total', 0)),
-                            page_total=state.page_total_lines,
-                            viewport_height=state.viewport_height,
-                        )
-                        if should_quit:
-                            break
-                        # Drain any queued burst keys before redrawing once
-                        while True:
-                            extra = _read_key_nonblocking(fd, 0.0)
-                            if extra is None:
-                                break
-                            if apply_watch_key(
-                                state,
-                                extra,
-                                units_total=int(snap.get('units_total', 0)),
-                                tools_total=int(snap.get('tool_calls_total', 0)),
-                                page_total=state.page_total_lines,
-                                viewport_height=state.viewport_height,
-                            ):
-                                should_quit = True
-                                break
-                        if should_quit:
-                            break
-                else:
-                    time.sleep(refresh_s)
-                snap = _fetch()
-                live.update(_render_frame(snap), refresh=True)
-    except KeyboardInterrupt:
-        log.raw('')
-    finally:
-        if use_tty and old_termios is not None:
-            import termios
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)
+    app.run()
     return 0

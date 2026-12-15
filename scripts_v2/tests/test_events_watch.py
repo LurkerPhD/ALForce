@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import io
-import pytest
+import asyncio
 import json
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from rich.console import Console
+import pytest
+from textual.widgets import DataTable, Static, Tree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'util'))
@@ -21,6 +21,43 @@ from edd import agent as edd_agent  # noqa: E402
 from edd import events, runner, state as st, store, todo_v2, watch, webprogress  # noqa: E402
 from flow import run as flow_run  # noqa: E402
 from stream_parsers import StreamEvent  # noqa: E402
+
+
+def _static_text(app: watch.AlforceWatchApp, selector: str) -> str:
+    content = app.query_one(selector, Static).content
+    return getattr(content, 'plain', str(content))
+
+
+def _textual_tree_text(tree: Tree) -> str:
+    lines: list[str] = []
+
+    def _walk(node, depth: int) -> None:
+        if depth >= 0:
+            lbl = node.label.plain if hasattr(node.label, 'plain') else str(node.label)
+            lines.append(('  ' * depth) + lbl)
+        for ch in node.children:
+            _walk(ch, depth + 1)
+
+    _walk(tree.root, -1)
+    return '\n'.join(lines)
+
+
+def _render_tree_text(
+    units: list[dict],
+    *,
+    active_keys: set[str] | None = None,
+    lang: str = 'zh',
+    corpora: dict | None = None,
+) -> str:
+    ak = active_keys or set()
+    active_list = [u for u in units if u.get('unit_key') in ak]
+    tree: Tree = Tree('')
+    watch._populate_workflow_tree(
+        tree,
+        {'active_units': active_list, 'recent_units': units, 'corpora': corpora},
+        lang=lang,
+    )
+    return _textual_tree_text(tree)
 
 
 def _make_store(tmp_path: Path) -> store.Store:
@@ -311,28 +348,36 @@ class TestStatusAndWatch:
         assert payload['todo']['open'] == 1
         assert payload['todo']['done'] == 1
 
-    def test_watch_once_renders_dashboard_within_latency_budget(self, tmp_path: Path):
+    def test_textual_watch_renders_dashboard_within_latency_budget(self, tmp_path: Path):
         db_path = tmp_path / 'state.db'
         with store.Store(db_path) as s:
             _populate_store(s)
 
-        buf = io.StringIO()
-        console = Console(file=buf, width=120, force_terminal=False)
-        t0 = time.monotonic()
-        rc = watch.run_watch(db_path, corpus='build_demo', interval=1.0, once=True, console=console)
-        elapsed = time.monotonic() - t0
+        async def _run() -> tuple[float, str]:
+            t0 = time.monotonic()
+            app = watch.AlforceWatchApp(db_path, corpus='build_demo', interval=1.0)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                elapsed = time.monotonic() - t0
+                text = '\n'.join([
+                    _static_text(app, '#header-bar'),
+                    _textual_tree_text(app.query_one('#overview-tree', Tree)),
+                    _static_text(app, '#overview-progress'),
+                    _static_text(app, '#overview-corpus'),
+                    _static_text(app, '#hover-content'),
+                ])
+                await pilot.press('q')
+            return elapsed, text
 
-        assert rc == 0
-        assert elapsed < 2.0, f'watch --once exceeded 2s latency budget: {elapsed:.3f}s'
-        rendered = buf.getvalue()
+        elapsed, rendered = asyncio.run(_run())
+        assert elapsed < 2.0, f'textual watch exceeded 2s latency budget: {elapsed:.3f}s'
         assert 'ALForce Watch' in rendered
         assert 'STOP REQUESTED' in rendered
-        assert 'u_tdd_fix:e1:1' in rendered
+        assert 'demo' in rendered
         assert '[7/10]' in rendered
         assert 'Bash' in rendered
-        assert 'demo' in rendered
 
-    def test_cli_watch_once_and_missing_db(self, tmp_path: Path, capsys):
+    def test_cli_status_and_missing_db_plus_textual_watch(self, tmp_path: Path, capsys):
         missing = tmp_path / 'does_not_exist.db'
         rc_st = alforce_cli.main(['status', '--db', str(missing), '--json'])
         assert rc_st == 0
@@ -340,9 +385,19 @@ class TestStatusAndWatch:
         assert payload['db_exists'] is False
         assert payload['active_units'] == []
 
-        rc_wt = alforce_cli.main(['watch', '--db', str(missing), '--once'])
-        assert rc_wt == 0
+        rc_txt = alforce_cli.main(['status', '--db', str(missing)])
+        assert rc_txt == 0
         assert 'not found' in capsys.readouterr().out
+
+        async def _check_missing() -> str:
+            app = watch.AlforceWatchApp(missing)
+            async with app.run_test(size=(100, 24)) as pilot:
+                await pilot.pause()
+                hdr = _static_text(app, '#header-bar')
+                await pilot.press('q')
+                return hdr
+
+        assert 'state.db not found' in asyncio.run(_check_missing())
 
 
 class TestWebprogressStoreDerivation:
@@ -535,13 +590,33 @@ class TestWatchTreeScrollingAndBilingual:
                 started='2026-12-14 15:53:50',
             )
 
-        snap = watch.collect_snapshot(db_path, recent_units=20)
-        st = watch.WatchState(lang='zh', unit_limit=20, tool_limit=10)
+        async def _run() -> tuple[str, str]:
+            app = watch.AlforceWatchApp(db_path, unit_limit=20, tool_limit=10)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause()
+                out_zh = '\n'.join([
+                    _static_text(app, '#header-bar'),
+                    _textual_tree_text(app.query_one('#overview-tree', Tree)),
+                    _static_text(app, '#overview-progress'),
+                    _static_text(app, '#overview-corpus'),
+                    _static_text(app, '#hover-content'),
+                    _static_text(app, '#footer-bar'),
+                ])
+                await pilot.press('l')
+                await pilot.pause()
+                assert app.lang == 'en'
+                out_en = '\n'.join([
+                    _static_text(app, '#header-bar'),
+                    _textual_tree_text(app.query_one('#overview-tree', Tree)),
+                    _static_text(app, '#overview-progress'),
+                    _static_text(app, '#overview-corpus'),
+                    _static_text(app, '#hover-content'),
+                    _static_text(app, '#footer-bar'),
+                ])
+                await pilot.press('q')
+            return out_zh, out_en
 
-        buf_zh = io.StringIO()
-        Console(file=buf_zh, width=140, force_terminal=False).print(watch.build_dashboard(snap, state=st))
-        out_zh = buf_zh.getvalue()
-        assert '工作流执行树' in out_zh
+        out_zh, out_en = asyncio.run(_run())
         assert 'demo' in out_zh
         assert '① 转译阶段' in out_zh
         assert '全局' in out_zh
@@ -556,17 +631,11 @@ class TestWatchTreeScrollingAndBilingual:
         for leaked_en in ('Workflow Tree', 'Live Progress', 'Heartbeat:', 'Scope', 'Breakdown', 'Focus:'):
             assert leaked_en not in out_zh, leaked_en
 
-        # Toggle language live with 'l' -> only 'l:中文' toggle hint may contain CJK
-        assert watch.apply_watch_key(st, 'l', units_total=4, tools_total=0) is False
-        assert st.lang == 'en'
-        buf_en = io.StringIO()
-        Console(file=buf_en, width=140, force_terminal=False).print(watch.build_dashboard(snap, state=st))
-        out_en = buf_en.getvalue()
+        # After pressing 'l': only 'l:中文' toggle hint may contain CJK
         assert 'l:中文' in out_en
         import re
         out_en_body = out_en.replace('l:中文', '')
         assert not re.search(r'[\u4e00-\u9fff]', out_en_body), f'CJK leaked in English mode: {out_en}'
-        assert 'Workflow Tree' in out_en
         assert 'demo' in out_en
         assert '1. F2C Convert' in out_en
         assert 'Global' in out_en
@@ -576,130 +645,59 @@ class TestWatchTreeScrollingAndBilingual:
         assert 'EDD-Fix-TDD-demo-gap_a-try1-154500' in out_en
         assert 'TDD-drain-queue-1214_155350' in out_en
 
-    def test_apply_watch_key_scrolling_and_quit(self):
-        st = watch.WatchState(lang='zh', focus='page', page_total_lines=50, viewport_height=10, unit_limit=5, tool_limit=5)
-        # Whole-page scrolling first
-        assert watch.apply_watch_key(st, 'j', units_total=20, tools_total=12) is False
-        assert st.page_offset == 1
-        watch.apply_watch_key(st, 'd', units_total=20, tools_total=12)
-        assert st.page_offset == 6
-        watch.apply_watch_key(st, 'G', units_total=20, tools_total=12)
-        assert st.page_offset == 40
-        watch.apply_watch_key(st, 'g', units_total=20, tools_total=12)
-        assert st.page_offset == 0
-
-        # Tab cycles page -> units -> tools -> page
-        watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
-        assert st.focus == 'units'
-        watch.apply_watch_key(st, 'j', units_total=20, tools_total=12)
-        assert st.unit_cursor == 1
-        assert st.unit_offset == 0
-        for _ in range(5):
-            watch.apply_watch_key(st, 'j', units_total=20, tools_total=12)
-        assert st.unit_cursor == 6
-        assert st.unit_offset == 2
-        watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
-        assert st.focus == 'tools'
-        watch.apply_watch_key(st, '\x1b[B', units_total=20, tools_total=12)
-        assert st.tool_cursor == 1
-        for _ in range(4):
-            watch.apply_watch_key(st, '\x1b[B', units_total=20, tools_total=12)
-        assert st.tool_cursor == 4
-        assert st.tool_offset == 1
-        watch.apply_watch_key(st, 'i', units_total=20, tools_total=12)
-        assert st.show_detail is False
-        watch.apply_watch_key(st, 'i', units_total=20, tools_total=12)
-        assert st.show_detail is True
-        watch.apply_watch_key(st, '0', units_total=20, tools_total=12)
-        assert st.focus == 'page'
-        assert watch.apply_watch_key(st, 'q', units_total=20, tools_total=12) is True
-
-    def test_watch_real_pty_shortcuts_l_and_q(self, tmp_path: Path):
-        import os
-        import pty
-        import select
-        import subprocess
-
+    def test_textual_watch_navigation_tabs_jk_hover_toggle_and_quit(self, tmp_path: Path):
         db_path = tmp_path / 'state.db'
         with store.Store(db_path) as s:
             _populate_store(s)
 
-        master_fd, slave_fd = pty.openpty()
-        env = dict(os.environ)
-        env['TERM'] = 'xterm-256color'
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).resolve().parents[1] / 'alforce_cli.py'),
-                'watch',
-                '--db',
-                str(db_path),
-                '--interval',
-                '0.2',
-            ],
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        os.close(slave_fd)
+        async def _run() -> None:
+            app = watch.AlforceWatchApp(db_path, interval=60.0)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                assert app._active_tab_id() == 'tab-page'
+                ov = app.query_one('#overview-tree', Tree)
+                first_node = ov.cursor_node
+                await pilot.press('j')
+                await pilot.pause()
+                assert ov.cursor_node is not first_node
 
-        chunks: list[bytes] = []
+                await pilot.press('k')
+                await pilot.pause()
+                assert ov.cursor_node is first_node
 
-        def _drain(wait_s: float) -> bytes:
-            end = time.monotonic() + wait_s
-            out = bytearray()
-            while time.monotonic() < end:
-                r, _, _ = select.select([master_fd], [], [], 0.05)
-                if not r:
-                    if out:
-                        break
-                    continue
-                try:
-                    data = os.read(master_fd, 4096)
-                except OSError:
-                    break
-                if not data:
-                    break
-                out.extend(data)
-            chunks.append(bytes(out))
-            return bytes(out)
+                # Tab cycles tab-page -> tab-units -> tab-tools -> tab-page
+                await pilot.press('tab')
+                await pilot.pause()
+                assert app._active_tab_id() == 'tab-units'
 
-        try:
-            # Wait for initial Chinese dashboard frame with pinned footer tab bar
-            seen_zh = False
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                chunk = _drain(0.25).decode('utf-8', errors='ignore')
-                if '0:整页' in chunk and '整页总览' in chunk:
-                    seen_zh = True
-                    break
-            assert seen_zh, f'initial ZH frame + footer not seen: {b"".join(chunks).decode("utf-8", errors="ignore")[-600:]}'
+                await pilot.press('tab')
+                await pilot.pause()
+                assert app._active_tab_id() == 'tab-tools'
+                tbl = app.query_one('#tools-table', DataTable)
+                assert tbl.cursor_row == 0
+                await pilot.press('j')
+                await pilot.pause()
+                assert tbl.cursor_row == 1
+                await pilot.press('k')
+                await pilot.pause()
+                assert tbl.cursor_row == 0
 
-            # Switch to sub-page 1 (工作流树), then 2 (工具历史), then toggle 'l' to EN
-            os.write(master_fd, b'1')
-            _drain(0.2)
-            os.write(master_fd, b'l')
-            seen_en = False
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                chunk = _drain(0.2).decode('utf-8', errors='ignore')
-                if 'Workflow Tree' in chunk and '0:Overview' in chunk:
-                    seen_en = True
-                    break
-            assert seen_en, f'live EN frame after pressing 1 + l not seen: {b"".join(chunks).decode("utf-8", errors="ignore")[-600:]}'
+                # Toggle hover sidebar with 'i'
+                hp = app.query_one('#hover-pane')
+                assert not hp.has_class('hidden')
+                await pilot.press('i')
+                await pilot.pause()
+                assert hp.has_class('hidden')
+                await pilot.press('i')
+                await pilot.pause()
+                assert not hp.has_class('hidden')
 
-            # Press 'q' to quit cleanly
-            os.write(master_fd, b'q')
-            rc = proc.wait(timeout=5)
-            assert rc == 0
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=2)
-            os.close(master_fd)
+                await pilot.press('0')
+                await pilot.pause()
+                assert app._active_tab_id() == 'tab-page'
+                await pilot.press('q')
+
+        asyncio.run(_run())
 
     def test_workflow_tree_scroll_keeps_corpus_order_stable(self, tmp_path: Path):
         db_path = tmp_path / 'state.db'
@@ -745,92 +743,24 @@ class TestWatchTreeScrollingAndBilingual:
                     finished=f'2026-12-14 15:46:{47 + i:02d}',
                 )
 
-        snap = watch.collect_snapshot(db_path, recent_units=2000, unit_offset=0)
-        st = watch.WatchState(lang='zh', focus='units')
+        async def _run() -> str:
+            app = watch.AlforceWatchApp(db_path, unit_limit=2000, interval=60.0)
+            async with app.run_test(size=(100, 20)) as pilot:
+                await pilot.pause()
+                await pilot.press('1')
+                await pilot.pause()
+                utree = app.query_one('#units-tree', Tree)
+                out = _textual_tree_text(utree)
+                await pilot.press('G')
+                await pilot.pause()
+                assert utree.cursor_node is not None
+                await pilot.press('q')
+                return out
 
-        def _render_frame() -> str:
-            buf = io.StringIO()
-            Console(file=buf, width=100, height=16, force_terminal=False).print(
-                watch.build_interactive_layout(snap, state=st, width=100, height=16)
-            )
-            return buf.getvalue()
-
-        frames: list[str] = [_render_frame()]
-        assert st.tree_total_lines > st.viewport_height
-        max_offset = st.tree_total_lines - st.viewport_height
-
-        seen_global = False
-        seen_reentry = False
-        for _ in range(st.tree_total_lines):
-            if st.unit_offset >= max_offset:
-                break
-            watch.apply_watch_key(
-                st,
-                'j',
-                units_total=snap['units_total'],
-                tools_total=0,
-                viewport_height=st.viewport_height,
-            )
-            out = _render_frame()
-            frames.append(out)
-            if '全局' in out:
-                seen_global = True
-            if 'netcdf_fortran（重入）' in out:
-                seen_reentry = True
-
-        assert st.unit_offset == max_offset
-        assert seen_global
-        assert seen_reentry
-        full_tree_txt = '\n'.join(frames)
+        full_tree_txt = asyncio.run(_run())
+        assert '全局' in full_tree_txt
+        assert 'netcdf_fortran（重入）' in full_tree_txt
         assert full_tree_txt.index('netcdf_fortran') < full_tree_txt.index('全局') < full_tree_txt.index('netcdf_fortran（重入）')
-        assert len(frames) > 1
-
-    def test_interactive_layout_renders_scrollbar_moving_with_scroll(self, tmp_path: Path):
-        top_bar = watch._build_scrollbar_text(0, 10, 100, 10).plain.splitlines()
-        bot_bar = watch._build_scrollbar_text(90, 10, 100, 10).plain.splitlines()
-        assert '█' in top_bar[0] and '░' in top_bar[-1]
-        assert '░' in bot_bar[0] and '█' in bot_bar[-1]
-
-        db_path = tmp_path / 'state.db'
-        with store.Store(db_path) as s:
-            for i in range(18):
-                s.units.start(
-                    f'edd:step_{i:02d}:build_demo',
-                    workflow_id='EDD主流程-demo-续跑-1214_160000',
-                    kind='convert',
-                    started=f'2026-12-14 16:00:{i:02d}',
-                )
-                s.units.finish(
-                    f'edd:step_{i:02d}:build_demo',
-                    status='completed',
-                    finished=f'2026-12-14 16:00:{i:02d}',
-                )
-
-        snap = watch.collect_snapshot(db_path, recent_units=200, unit_offset=0)
-        st_top = watch.WatchState(lang='zh', focus='units', unit_offset=0)
-        buf_top = io.StringIO()
-        Console(file=buf_top, width=100, height=20, force_terminal=False).print(
-            watch.build_interactive_layout(snap, state=st_top, width=100, height=20)
-        )
-        top_lines = buf_top.getvalue().splitlines()
-        assert len(top_lines) == 20
-
-        st_bot = watch.WatchState(
-            lang='zh',
-            focus='units',
-            unit_offset=max(0, st_top.tree_total_lines - st_top.viewport_height),
-        )
-        buf_bot = io.StringIO()
-        Console(file=buf_bot, width=100, height=20, force_terminal=False).print(
-            watch.build_interactive_layout(snap, state=st_bot, width=100, height=20)
-        )
-        bot_lines = buf_bot.getvalue().splitlines()
-        assert len(bot_lines) == 20
-
-        top_thumb_idx = next(idx for idx, line in enumerate(top_lines) if '█' in line)
-        bot_thumb_idx = next(idx for idx, line in enumerate(bot_lines) if '█' in line)
-        assert any('░' in line for line in top_lines)
-        assert bot_thumb_idx > top_thumb_idx
 
     def test_category_color_styles_and_ansi_distinction(self):
         wf_styles = {watch._wf_layer_style(lvl) for lvl in (0, 1, 2, 3)}
@@ -909,36 +839,22 @@ class TestWatchTreeScrollingAndBilingual:
                 'elapsed_s': 12.0,
             },
         ]
-        tree_zh = watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_a:1'}, lang='zh')
-        tree_en = watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_a:1'}, lang='en')
-
-        buf_plain = io.StringIO()
-        Console(file=buf_plain, width=140, force_terminal=False).print(tree_zh)
-        plain = buf_plain.getvalue()
+        plain = _render_tree_text(units, active_keys={'tdd:fix:gap_a:1'}, lang='zh')
         assert '[F2C转译]' in plain
         assert '[Agent提取]' in plain
         assert '[Agent修复]' in plain
 
-        buf_en = io.StringIO()
-        Console(file=buf_en, width=140, force_terminal=False).print(tree_en)
-        plain_en = buf_en.getvalue()
+        plain_en = _render_tree_text(units, active_keys={'tdd:fix:gap_a:1'}, lang='en')
         import re
         assert not re.search(r'[\u4e00-\u9fff]', plain_en), plain_en
         assert '[Convert]' in plain_en
         assert '[Agent-Extract]' in plain_en
         assert '[Agent-Fix]' in plain_en
 
-        buf_ansi = io.StringIO()
-        Console(
-            file=buf_ansi,
-            width=140,
-            force_terminal=True,
-            color_system='256',
-            no_color=False,  # Explicitly test ANSI output even on NO_COLOR hosts.
-        ).print(tree_zh)
-        ansi = buf_ansi.getvalue()
-        assert '\x1b[' in ansi
-        assert '38;5;' in ansi
+        from rich.text import Text
+        styled = Text.from_markup(watch._format_unit_leaf(units[2], is_active=True, lang='zh'))
+        assert len(styled.spans) >= 3
+        assert any('deep_pink2' in str(sp.style) for sp in styled.spans)
 
     def test_format_unit_key_display_strips_long_hashes(self):
         h64a = 'a' * 64
@@ -1053,11 +969,7 @@ class TestWatchTreeScrollingAndBilingual:
             },
         ]
 
-        buf_zh = io.StringIO()
-        Console(file=buf_zh, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_r:1'}, lang='zh')
-        )
-        out_zh = buf_zh.getvalue()
+        out_zh = _render_tree_text(units, active_keys={'tdd:fix:gap_r:1'}, lang='zh')
         i_conv = out_zh.index('① 转译阶段')
         i_build = out_zh.index('② 编译阶段')
         i_run = out_zh.index('③ 运行验证阶段')
@@ -1066,11 +978,7 @@ class TestWatchTreeScrollingAndBilingual:
         assert i_build < out_zh.index('gap_b') < i_run
         assert i_run < out_zh.index('gap_r')
 
-        buf_en = io.StringIO()
-        Console(file=buf_en, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_r:1'}, lang='en')
-        )
-        out_en = buf_en.getvalue()
+        out_en = _render_tree_text(units, active_keys={'tdd:fix:gap_r:1'}, lang='en')
         import re
         assert not re.search(r'[\u4e00-\u9fff]', out_en), out_en
         assert (
@@ -1122,11 +1030,7 @@ class TestWatchTreeScrollingAndBilingual:
 
         snap = watch.collect_snapshot(db_path, recent_units=20)
         merged, active = watch._merge_tree_units(snap, include_active=True)
-        buf = io.StringIO()
-        Console(file=buf, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(merged, active_keys=active, lang='zh')
-        )
-        out = buf.getvalue()
+        out = _render_tree_text(merged, active_keys=active, lang='zh')
         i_conv = out.index('① 转译阶段')
         i_build = out.index('② 编译阶段')
         assert i_conv < out.index('EDD↳提取↳TDD-demo-gap_conv-第1轮-154500') < i_build
@@ -1172,11 +1076,7 @@ class TestWatchTreeScrollingAndBilingual:
                 'finished': '2026-12-14 16:01:00',
             },
         ]
-        buf = io.StringIO()
-        Console(file=buf, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys=set(), lang='zh')
-        )
-        out = buf.getvalue()
+        out = _render_tree_text(units, active_keys=set(), lang='zh')
         assert out.index('第1轮') < out.index('第2轮')
         assert out.index('修改 src/ 修复 gap_x') < out.index('提交 src/ 修复 gap_x')
 
@@ -1214,11 +1114,7 @@ class TestWatchTreeScrollingAndBilingual:
 
         snap = watch.collect_snapshot(db_path, recent_units=20)
         merged, active = watch._merge_tree_units(snap, include_active=True)
-        buf = io.StringIO()
-        Console(file=buf, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(merged, active_keys=active, lang='zh')
-        )
-        out = buf.getvalue()
+        out = _render_tree_text(merged, active_keys=active, lang='zh')
         lines = out.splitlines()
         conv_line = next(line for line in lines if '全量转译候选文件' in line)
         fix_line = next(line for line in lines if 'EDD↳提取-demo-转换失败-a-第1轮-150000' in line)
@@ -1278,19 +1174,11 @@ class TestWatchTreeScrollingAndBilingual:
                 'finished': '2026-12-14 15:01:02',
             },
         ]
-        buf_zh = io.StringIO()
-        Console(file=buf_zh, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys=set(), lang='zh')
-        )
-        out_zh = buf_zh.getvalue()
+        out_zh = _render_tree_text(units, active_keys=set(), lang='zh')
         assert '未通过' in out_zh
         assert out_zh.index('提交 gap 用例') < out_zh.index('EDD↳提取↳TDD') < out_zh.index('确认 TDD 已关闭')
 
-        buf_en = io.StringIO()
-        Console(file=buf_en, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys=set(), lang='en')
-        )
-        out_en = buf_en.getvalue()
+        out_en = _render_tree_text(units, active_keys=set(), lang='en')
         assert 'not passed' in out_en
 
     def test_stage_gate_milestones_render_in_zh_and_en(self):
@@ -1329,21 +1217,13 @@ class TestWatchTreeScrollingAndBilingual:
                 'finished': '2026-12-15 01:00:03',
             },
         ]
-        buf_zh = io.StringIO()
-        Console(file=buf_zh, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys=set(), lang='zh')
-        )
-        out_zh = buf_zh.getvalue()
+        out_zh = _render_tree_text(units, active_keys=set(), lang='zh')
         assert out_zh.count('[阶段通过]') == 3
         assert '✓ 转译阶段全部通过 (85/85)' in out_zh
         assert '✓ 全 C++ 编译全部通过 (85/85)' in out_zh
         assert '✓ 运行验证全部通过 (85/85 PASS)' in out_zh
 
-        buf_en = io.StringIO()
-        Console(file=buf_en, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(units, active_keys=set(), lang='en')
-        )
-        out_en = buf_en.getvalue()
+        out_en = _render_tree_text(units, active_keys=set(), lang='en')
         assert out_en.count('[Stage Pass]') == 3
         assert '✓ Convert stage passed (85/85)' in out_en
         assert '✓ All-C++ build stage passed (85/85)' in out_en
@@ -1355,6 +1235,7 @@ class TestWatchTreeScrollingAndBilingual:
 
         proj_src = Path(projection.__file__).read_text(encoding='utf-8')
         assert 'rich' not in proj_src
+        assert 'textual' not in proj_src
         assert check_watch_presentation_only.check_file(Path(watch.__file__)) == []
 
         # Negative checks: AST gate deterministically catches DB/JSON/structural leaks.
@@ -1416,20 +1297,12 @@ class TestWatchTreeScrollingAndBilingual:
         assert snap['stop_requested'] is not None
         assert snap['stop_requested']['reason'] == 'hang'
 
-        buf_zh = io.StringIO()
-        Console(file=buf_zh, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='zh')
-        )
-        out_zh = buf_zh.getvalue()
+        out_zh = _render_tree_text(snap['recent_units'], active_keys=set(), lang='zh')
         assert '[控制指令]' in out_zh
         assert '发送暂停指令 (manual pause)' in out_zh
         assert '发送中止指令 (hang)' in out_zh
 
-        buf_en = io.StringIO()
-        Console(file=buf_en, width=140, force_terminal=False).print(
-            watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='en')
-        )
-        out_en = buf_en.getvalue()
+        out_en = _render_tree_text(snap['recent_units'], active_keys=set(), lang='en')
         assert '[Control]' in out_en
         assert 'Send stop signal (manual pause)' in out_en
         assert 'Send abort signal (hang)' in out_en
@@ -1527,11 +1400,7 @@ def test_setup_stage_precedes_convert_and_rowid_breaks_same_second_ties(tmp_path
         'u_et_commit_gap',
     ]
 
-    buf = io.StringIO()
-    Console(file=buf, width=140, force_terminal=False).print(
-        watch._build_workflow_tree(snap['recent_units'], active_keys=set(), corpora=snap['corpora'], lang='zh')
-    )
-    rendered = buf.getvalue()
+    rendered = _render_tree_text(snap['recent_units'], active_keys=set(), corpora=snap['corpora'], lang='zh')
     assert '⓪ 前置准备' in rendered
     assert '② 编译阶段' not in rendered
     assert rendered.index('用例结构校验') < rendered.index('Fortran 安全校验') < rendered.index('确认可复现失败') < rendered.index('提交 gap 用例')
@@ -1571,11 +1440,7 @@ def test_state_aware_heartbeat_projection_and_render(tmp_path: Path):
         ('zh', ('状态=工具中(Bash)', '静默=7.5s', '工具数=3')),
         ('en', ('state=running_tool(Bash)', 'idle=7.5s', 'tools=3')),
     ):
-        buf = io.StringIO()
-        Console(file=buf, width=160, force_terminal=False).print(
-            watch._render_progress_panel(snap, lang)
-        )
-        panel_out = buf.getvalue()
+        panel_out = watch._build_progress_text(snap, lang).plain
         for token in expected:
             assert token in panel_out
 
@@ -1642,11 +1507,7 @@ def test_chronological_segments_lifecycle_and_crashed_render(tmp_path: Path):
         )
 
     snap = watch.collect_snapshot(db, recent_units=50)
-    buf_zh = io.StringIO()
-    Console(file=buf_zh, width=160, force_terminal=False).print(
-        watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='zh')
-    )
-    zh_txt = buf_zh.getvalue()
+    zh_txt = _render_tree_text(snap['recent_units'], active_keys=set(), lang='zh')
     assert zh_txt.index('proj_a') < zh_txt.index('全局') < zh_txt.index('proj_a（重入）')
     assert '异常退出' in zh_txt
     assert '启动 (EDD, allcpp, claude)' in zh_txt
@@ -1654,11 +1515,7 @@ def test_chronological_segments_lifecycle_and_crashed_render(tmp_path: Path):
     assert '退出 (EDD: manual stop)' in zh_txt
     assert zh_txt.count('提炼最小复现 (第1次)') == 2
 
-    buf_en = io.StringIO()
-    Console(file=buf_en, width=160, force_terminal=False).print(
-        watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='en')
-    )
-    en_txt = buf_en.getvalue()
+    en_txt = _render_tree_text(snap['recent_units'], active_keys=set(), lang='en')
     assert 'Global' in en_txt and 'proj_a (re-entry)' in en_txt
     assert 'crashed' in en_txt
 
@@ -1686,9 +1543,7 @@ def test_corpus_progress_distinguishes_conversion_build_and_runtime(tmp_path):
         db.units.start('next', corpus='sample', kind='u_convert_candidates')
         assert progress() == {'convert': 1, 'build': 1, 'runtime': 1}
     for snap in [projection.collect_snapshot(path), {'corpora': {}}]:
-        stream = io.StringIO()
-        Console(file=stream, width=80, color_system=None).print(watch._render_corpus_table(snap, 'zh'))
-        rendered = stream.getvalue()
+        rendered = watch._build_corpus_text(snap, 'zh').plain
         assert '语料汇总' in rendered and '待修' not in rendered
         assert rendered.count('┄') >= 3
         if snap['corpora']:
@@ -1718,18 +1573,9 @@ def test_usage_latest_report_is_scoped_by_run_and_corpus(tmp_path):
     assert usage['cache_read_input_tokens'] == 0
     assert '1,234' in watch.render_status_text(snap)
     for lang, label in [('zh', '最近上报'), ('en', 'Latest usage')]:
-        stream = io.StringIO()
-        Console(file=stream, width=95, color_system=None).print(watch._render_progress_panel(snap, lang))
-        text = stream.getvalue()
+        text = watch._build_progress_text(snap, lang).plain
         for field in (label, '1,234', 'reused', 'claude', '$1.24', '—'):
             assert field in text
-
-
-def _render_layout_text(snap: dict, state: watch.WatchState, *, width: int = 120, height: int = 40) -> str:
-    buf = io.StringIO()
-    cons = Console(file=buf, width=width, height=height, force_terminal=False, color_system=None)
-    cons.print(watch.build_interactive_layout(snap, state=state, width=width, height=height))
-    return buf.getvalue()
 
 
 def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
@@ -1820,42 +1666,54 @@ def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
             result={'n_pass': 95, 'n_total': 95},
         )
 
-    snap = watch.collect_snapshot(db_path, recent_units=50, recent_tools=20)
-    st = watch.WatchState(lang='zh', focus='units')
+    async def _run() -> tuple[list[str], list[str]]:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        seen_zh: list[str] = []
+        seen_en: list[str] = []
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press('1')
+            await pilot.pause()
+            main_pane = app.query_one('#main-pane')
+            hover_pane = app.query_one('#hover-pane')
+            assert hover_pane.region.x >= main_pane.region.right
 
-    # Step through selectable tree rows and verify hover content changes per event type
-    seen_renders: list[str] = []
-    for _ in range(12):
-        txt = _render_layout_text(snap, st)
-        seen_renders.append(txt)
-        watch.apply_watch_key(
-            st, 'j',
-            units_total=int(snap['units_total']),
-            tools_total=int(snap['tool_calls_total']),
-        )
+            for _ in range(12):
+                seen_zh.append(_static_text(app, '#hover-content'))
+                await pilot.press('j')
+                await pilot.pause()
 
-    joined = '\n---\n'.join(seen_renders)
+            await pilot.press('l')
+            await pilot.pause()
+            await pilot.press('g')
+            await pilot.pause()
+            for _ in range(12):
+                seen_en.append('\n'.join([
+                    _static_text(app, '#header-bar'),
+                    _textual_tree_text(app.query_one('#units-tree', Tree)),
+                    _static_text(app, '#hover-content'),
+                    _static_text(app, '#footer-bar'),
+                ]))
+                await pilot.press('j')
+                await pilot.pause()
+            await pilot.press('q')
+        return seen_zh, seen_en
+
+    seen_zh, seen_en = asyncio.run(_run())
+    joined = '\n---\n'.join(seen_zh)
     assert '详细信息 (Hover)' in joined
-    assert '4m 00s' in joined  # corpus/workflow duration
-    assert 'b.f90' in joined  # convert failed_stems
-    assert '35.0s' in joined  # convert unit duration
-    assert '$0.4500' in joined and '工具调用: 2' in joined  # et_agent usage + tools
-    assert '2m 05s' in joined  # et_agent duration
-    assert 'tests/gap_demo_case.f90' in joined and 'deadbeef1234' in joined  # et_commit_gap
-    assert '95/95' in joined and '45.0s' in joined  # tdd_full_regression
+    assert '4m 00s' in joined
+    assert 'b.f90' in joined
+    assert '35.0s' in joined
+    assert '$0.4500' in joined and '工具调用: 2' in joined
+    assert '2m 05s' in joined
+    assert 'tests/gap_demo_case.f90' in joined and 'deadbeef1234' in joined
+    assert '95/95' in joined and '45.0s' in joined
 
-    # English mode: zero leaked CJK except footer l:中文 toggle
-    st_en = watch.WatchState(lang='en', focus='units', unit_cursor=0)
-    for step_idx in range(len(seen_renders)):
-        en_txt = _render_layout_text(snap, st_en)
+    for step_idx, en_txt in enumerate(seen_en):
         stripped = en_txt.replace('l:中文', '')
         cjk = [ch for ch in stripped if '\u4e00' <= ch <= '\u9fff']
         assert not cjk, f'CJK leaked in en units/hover row {step_idx}: {cjk}'
-        watch.apply_watch_key(
-            st_en, 'j',
-            units_total=int(snap['units_total']),
-            tools_total=int(snap['tool_calls_total']),
-        )
 
 
 def test_watch_tools_tab_jk_selection_and_hover_full_detail(tmp_path: Path):
@@ -1872,21 +1730,30 @@ def test_watch_tools_tab_jk_selection_and_hover_full_detail(tmp_path: Path):
             tool_input={'file_path': 'src/lowering/expr.py', 'old_string': 'foo', 'new_string': long_cmd},
         ))
 
-    snap = watch.collect_snapshot(db_path, recent_tools=20)
-    st = watch.WatchState(lang='zh', focus='tools')
-    frame0 = _render_layout_text(snap, st)
-    assert '详细信息 (Hover)' in frame0
-    assert 'src/alforce/lowering.py' in frame0
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press('2')
+            await pilot.pause()
+            tbl = app.query_one('#tools-table', DataTable)
+            assert app.query_one('#hover-pane').region.x >= app.query_one('#main-pane').region.right
+            h0 = _static_text(app, '#hover-content')
+            assert '详细信息 (Hover)' in h0
+            assert 'src/alforce/lowering.py' in h0
 
-    watch.apply_watch_key(st, 'j', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
-    frame1 = _render_layout_text(snap, st)
-    assert st.tool_cursor == 1
-    assert 'scripts_v2/test.py run gap_demo_1' in frame1
+            await pilot.press('j')
+            await pilot.pause()
+            assert tbl.cursor_row == 1
+            assert 'scripts_v2/test.py run gap_demo_1' in _static_text(app, '#hover-content')
 
-    watch.apply_watch_key(st, 'j', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
-    frame2 = _render_layout_text(snap, st)
-    assert st.tool_cursor == 2
-    assert 'src/lowering/expr.py' in frame2
+            await pilot.press('j')
+            await pilot.pause()
+            assert tbl.cursor_row == 2
+            assert 'src/lowering/expr.py' in _static_text(app, '#hover-content')
+            await pilot.press('q')
+
+    asyncio.run(_run())
 
 
 def test_watch_overview_tab_jk_highlights_and_toggles_detail(tmp_path: Path):
@@ -1894,22 +1761,25 @@ def test_watch_overview_tab_jk_highlights_and_toggles_detail(tmp_path: Path):
     with _make_store(tmp_path) as s:
         _populate_store(s)
 
-    snap = watch.collect_snapshot(db_path, recent_units=20, recent_tools=10)
-    st = watch.WatchState(lang='zh', focus='page')
-    frame0 = _render_layout_text(snap, st)
-    assert '详细信息 (Hover)' in frame0
-    top_body_lines = [
-        ln for ln in frame0.splitlines()
-        if '整页总览' in ln and '详细信息 (Hover)' in ln
-    ]
-    assert top_body_lines, 'Hover panel must sit side-by-side to the right of main panel'
-    assert top_body_lines[0].index('详细信息 (Hover)') > top_body_lines[0].index('整页总览')
-    assert st.tree_total_lines > 1
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            main_pane = app.query_one('#main-pane')
+            hover_pane = app.query_one('#hover-pane')
+            assert not hover_pane.has_class('hidden')
+            assert hover_pane.region.x >= main_pane.region.right
+            assert '详细信息 (Hover)' in _static_text(app, '#hover-content')
 
-    watch.apply_watch_key(st, 'j', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
-    assert st.unit_cursor == 1
+            ov = app.query_one('#overview-tree', Tree)
+            n0 = ov.cursor_node
+            await pilot.press('j')
+            await pilot.pause()
+            assert ov.cursor_node is not n0
 
-    watch.apply_watch_key(st, 'i', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
-    assert st.show_detail is False
-    frame_hidden = _render_layout_text(snap, st)
-    assert '详细信息 (Hover)' not in frame_hidden
+            await pilot.press('i')
+            await pilot.pause()
+            assert hover_pane.has_class('hidden')
+            await pilot.press('q')
+
+    asyncio.run(_run())

@@ -8,7 +8,7 @@ Rules enforced:
    ``tempfile``, ``requests``, ``edd.store``, ``edd.state``, ``edd.f2c``,
    ``edd.verify``, ``edd.runner``, ``edd.generic_builder``).
 2. Projection read-only & unidirectional (``edd/projection.py``): must not
-   import ``rich``, ``watch``, ``edd.watch``, or ``orch``; must not contain
+   import ``rich``, ``textual``, ``watch``, ``edd.watch``, or ``orch``; must not contain
    non-docstring SQL write tokens (``INSERT ``, ``UPDATE ``, ``DELETE ``,
    ``CREATE TABLE``, ``DROP TABLE``, ``ALTER TABLE``).
 3. No repo-wide destructive rollback (``orch/*.py``, ``edd/*.py``): must not
@@ -50,6 +50,7 @@ _WORKFLOW_FORBIDDEN_EDD_NAMES = frozenset({
 
 _PROJECTION_FORBIDDEN_IMPORTS = frozenset({
     'rich',
+    'textual',
     'watch',
     'edd.watch',
     'orch',

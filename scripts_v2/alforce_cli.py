@@ -72,7 +72,6 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         db_path=args.db,
         corpus=args.corpus,
         interval=float(args.interval),
-        once=bool(args.once),
         lang=str(getattr(args, 'lang', 'zh')),
     )
 
@@ -275,13 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
                       help='Emit machine-readable JSON snapshot')
     p_st.set_defaults(func=_cmd_status)
 
-    p_wt = sub.add_parser('watch', help='Live read-only Rich dashboard for state.db')
+    p_wt = sub.add_parser('watch', help='Live read-only Textual dashboard for state.db')
     p_wt.add_argument('--db', default=None, help='Path to SQLite state.db')
     p_wt.add_argument('--corpus', default=None, help='Filter stem summary to one corpus')
     p_wt.add_argument('--interval', type=float, default=1.0,
                       help='Refresh interval in seconds (default: 1.0)')
-    p_wt.add_argument('--once', action='store_true',
-                      help='Render a single frame and exit')
     p_wt.add_argument('--lang', choices=('zh', 'en'), default='zh',
                       help='Initial dashboard language (toggle live with l key)')
     p_wt.set_defaults(func=_cmd_watch)

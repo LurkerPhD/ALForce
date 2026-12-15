@@ -51,6 +51,186 @@ def _elapsed_since(ts_str: str, now_dt: datetime) -> float | None:
     return max(0.0, (now_dt - started).total_seconds())
 
 
+def _duration_between(started: str | None, finished: str | None, now_dt: Any = None) -> float | None:
+    """Return elapsed seconds between started and finished (or from started to now_dt)."""
+    if not started:
+        return None
+    if not finished:
+        return _elapsed_since(started, now_dt) if now_dt is not None else None
+    try:
+        from datetime import datetime as _dt
+        s_dt = _dt.fromisoformat(str(started).replace('Z', '+00:00'))
+        f_dt = _dt.fromisoformat(str(finished).replace('Z', '+00:00'))
+        if (s_dt.tzinfo is None) == (f_dt.tzinfo is None):
+            return max(0.0, (f_dt - s_dt).total_seconds())
+    except (TypeError, ValueError):
+        pass
+    if now_dt is not None:
+        s_el = _elapsed_since(started, now_dt)
+        f_el = _elapsed_since(finished, now_dt)
+        if s_el is not None and f_el is not None:
+            return max(0.0, s_el - f_el)
+        return s_el
+    return None
+
+
+def _tool_detail(data: dict[str, Any]) -> dict[str, Any]:
+    """Extract structured tool call details for the hover inspector."""
+    detail: dict[str, Any] = {}
+    tool_input = data.get('tool_input')
+    if isinstance(tool_input, dict):
+        shown: dict[str, str] = {}
+        for key, val in list(tool_input.items())[:8]:
+            text = str(val)
+            shown[str(key)] = text[:300] + ('...' if len(text) > 300 else '')
+        detail['input'] = shown
+    elif tool_input is not None:
+        text = str(tool_input)
+        detail['input'] = text[:400] + ('...' if len(text) > 400 else '')
+    for extra in ('duration_ms', 'status', 'is_error', 'error', 'exit_code'):
+        val = data.get(extra)
+        if val is not None and val != '':
+            if isinstance(val, str):
+                detail[extra] = val[:300] + ('...' if len(val) > 300 else '')
+            else:
+                detail[extra] = val
+    return detail
+
+
+def _parse_usage_record(row: Any) -> dict[str, Any] | None:
+    """Parse one ``agent.usage`` row into normalized token/cost metrics."""
+    report = dict(row)
+    data = _parse_json(report.pop('data_json', '{}'))
+    usage = data.get('usage')
+    if not isinstance(usage, dict):
+        return None
+
+    def number(key: str) -> int | float | None:
+        value = usage.get(key)
+        if type(value) in (int, float) and value >= 0 and math.isfinite(value):
+            return value
+        return None
+
+    report['backend'] = data.get('backend') or None
+    for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
+                'cache_creation_input_tokens', 'total_cost_usd'):
+        report[key] = number(key)
+    ms = number('duration_ms')
+    report['duration_s'] = ms / 1000 if ms is not None else number('duration_seconds')
+    return report
+
+
+def _collect_units_from_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Recursively collect unit dicts from workflow tree entries."""
+    collected: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        unit = entry.get('unit')
+        if isinstance(unit, dict):
+            collected.append(unit)
+        elif 'unit_key' in entry:
+            collected.append(entry)
+        children = entry.get('children')
+        if isinstance(children, list):
+            collected.extend(_collect_units_from_entries(children))
+        workflows = entry.get('workflows')
+        if isinstance(workflows, list):
+            for wf in workflows:
+                if isinstance(wf, dict) and isinstance(wf.get('entries'), list):
+                    collected.extend(_collect_units_from_entries(wf['entries']))
+    return collected
+
+
+def _summarize_units(units: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute aggregated duration, status counts, tool calls, and usage stats."""
+    status_counts: dict[str, int] = {}
+    started_vals: list[str] = []
+    finished_vals: list[str] = []
+    running_units: list[dict[str, Any]] = []
+    unit_durations: list[float] = []
+    total_tool_calls = 0
+    total_cost_usd = 0.0
+    has_cost = False
+    input_tokens = 0
+    output_tokens = 0
+    has_tokens = False
+
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        st_name = str(unit.get('status') or '')
+        if st_name:
+            status_counts[st_name] = status_counts.get(st_name, 0) + 1
+        started = str(unit.get('started') or '')
+        finished = str(unit.get('finished') or '')
+        if started:
+            started_vals.append(started)
+        if finished:
+            finished_vals.append(finished)
+        if st_name == 'running':
+            running_units.append(unit)
+        dur = unit.get('duration_s')
+        if dur is not None:
+            unit_durations.append(float(dur))
+        tc = unit.get('tool_calls_count')
+        if isinstance(tc, int):
+            total_tool_calls += tc
+        usage = unit.get('agent_usage')
+        if isinstance(usage, dict):
+            cost = usage.get('total_cost_usd')
+            if isinstance(cost, (int, float)):
+                total_cost_usd += float(cost)
+                has_cost = True
+            in_tok = usage.get('input_tokens')
+            out_tok = usage.get('output_tokens')
+            if isinstance(in_tok, (int, float)):
+                input_tokens += int(in_tok)
+                has_tokens = True
+            if isinstance(out_tok, (int, float)):
+                output_tokens += int(out_tok)
+                has_tokens = True
+
+    earliest_started = min(started_vals) if started_vals else ''
+    latest_finished = max(finished_vals) if (finished_vals and not running_units) else ''
+    unit_duration_s = round(sum(unit_durations), 3) if unit_durations else None
+
+    wall_duration_s: float | None = None
+    if earliest_started:
+        if running_units:
+            best_span: float | None = None
+            for ru in running_units:
+                ru_dur = ru.get('duration_s')
+                if ru_dur is None:
+                    ru_dur = ru.get('elapsed_s')
+                if ru_dur is None:
+                    continue
+                ru_start = str(ru.get('started') or '')
+                gap = _duration_between(earliest_started, ru_start) if ru_start else 0.0
+                if gap is None:
+                    gap = 0.0
+                span = gap + float(ru_dur)
+                if best_span is None or span > best_span:
+                    best_span = span
+            wall_duration_s = best_span
+        elif latest_finished:
+            wall_duration_s = _duration_between(earliest_started, latest_finished)
+
+    duration_s = round(wall_duration_s, 3) if wall_duration_s is not None else unit_duration_s
+    return {
+        'unit_count': len(units),
+        'status_counts': status_counts,
+        'started': earliest_started,
+        'finished': latest_finished,
+        'duration_s': duration_s,
+        'unit_duration_s': unit_duration_s,
+        'tool_calls_count': total_tool_calls,
+        'total_cost_usd': round(total_cost_usd, 6) if has_cost else None,
+        'input_tokens': input_tokens if has_tokens else None,
+        'output_tokens': output_tokens if has_tokens else None,
+    }
+
+
 def _tool_summary(data: dict[str, Any]) -> str:
     tool_input = data.get('tool_input')
     if tool_input is None:
@@ -130,25 +310,7 @@ def _latest_agent_usage(conn: sqlite3.Connection, corpus: str | None) -> dict[st
     rows = _safe_rows(conn, sql + ' ORDER BY e.id DESC LIMIT 1', params)
     if not rows:
         return None
-    report = dict(rows[0])
-    data = _parse_json(report.pop('data_json'))
-    usage = data.get('usage')
-    if not isinstance(usage, dict):
-        return None
-
-    def number(key: str) -> int | float | None:
-        value = usage.get(key)
-        if type(value) in (int, float) and value >= 0 and math.isfinite(value):
-            return value
-        return None
-
-    report['backend'] = data.get('backend') or None
-    for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
-                'cache_creation_input_tokens', 'total_cost_usd'):
-        report[key] = number(key)
-    ms = number('duration_ms')
-    report['duration_s'] = ms / 1000 if ms is not None else number('duration_seconds')
-    return report
+    return _parse_usage_record(rows[0])
 
 
 def collect_snapshot(
@@ -209,7 +371,9 @@ def collect_snapshot(
         active_units: list[dict[str, Any]] = []
         for r in active_rows:
             d = dict(r)
-            d['elapsed_s'] = _elapsed_since(d['started'], now_dt)
+            elapsed = _elapsed_since(d['started'], now_dt)
+            d['elapsed_s'] = elapsed
+            d['duration_s'] = elapsed
             d['result'] = _parse_json(d.get('result_json'))
             active_units.append(d)
         snap['active_units'] = active_units
@@ -229,8 +393,60 @@ def collect_snapshot(
         recent_units_list: list[dict[str, Any]] = []
         for r in recent_unit_rows:
             d = dict(r)
+            d['duration_s'] = _duration_between(d.get('started'), d.get('finished'), now_dt)
             d['result'] = _parse_json(d.get('result_json'))
             recent_units_list.append(d)
+
+        unit_keys = list({
+            str(u.get('unit_key') or '')
+            for u in (*active_units, *recent_units_list)
+            if u.get('unit_key')
+        })
+        if unit_keys:
+            ph = ','.join('?' for _ in unit_keys)
+            tc_cnt_rows = _safe_rows(
+                conn,
+                f'SELECT unit_key, COUNT(*) AS n FROM events '
+                f'WHERE kind = "agent.tool_call" AND unit_key IN ({ph}) '
+                f'GROUP BY unit_key',
+                unit_keys,
+            )
+            tool_counts = {str(r['unit_key']): int(r['n']) for r in tc_cnt_rows}
+
+            usage_rows = _safe_rows(
+                conn,
+                f'SELECT unit_key, ts, data_json FROM events '
+                f'WHERE kind = "agent.usage" AND unit_key IN ({ph}) '
+                f'ORDER BY id ASC',
+                unit_keys,
+            )
+            usage_by_unit: dict[str, dict[str, Any]] = {}
+            for ur in usage_rows:
+                parsed = _parse_usage_record(ur)
+                if parsed is not None:
+                    usage_by_unit[str(ur['unit_key'])] = parsed
+
+            hb_rows = _safe_rows(
+                conn,
+                f'SELECT unit_key, ts, data_json FROM events '
+                f'WHERE kind = "unit.heartbeat" AND unit_key IN ({ph}) '
+                f'ORDER BY id ASC',
+                unit_keys,
+            )
+            hb_by_unit: dict[str, dict[str, Any]] = {}
+            for hr in hb_rows:
+                hdata = _parse_json(hr['data_json'])
+                hdata['ts'] = hr['ts']
+                hb_by_unit[str(hr['unit_key'])] = hdata
+
+            for u in (*active_units, *recent_units_list):
+                ukey = str(u.get('unit_key') or '')
+                u['tool_calls_count'] = tool_counts.get(ukey, 0)
+                if ukey in usage_by_unit:
+                    u['agent_usage'] = usage_by_unit[ukey]
+                if ukey in hb_by_unit:
+                    u['heartbeat'] = hb_by_unit[ukey]
+
         snap['recent_units'] = recent_units_list
 
         # 2. Stop-requested banner
@@ -325,7 +541,19 @@ def collect_snapshot(
                 'tool_name': str(tdata.get('tool_name', '')),
                 'tool_call_id': str(tdata.get('tool_call_id', '')),
                 'summary': _tool_summary(tdata),
+                'detail': _tool_detail(tdata),
             })
+        if tool_calls:
+            tc_ids = [int(tc['id']) for tc in tool_calls]
+            ph = ','.join('?' for _ in tc_ids)
+            wf_rows = _safe_rows(
+                conn,
+                f'SELECT id, workflow_id FROM events WHERE id IN ({ph})',
+                tc_ids,
+            )
+            wf_by_id = {int(r['id']): str(r['workflow_id'] or '') for r in wf_rows}
+            for tc in tool_calls:
+                tc['workflow_id'] = wf_by_id.get(int(tc['id']), '')
         snap['recent_tool_calls'] = tool_calls
 
         # 5. Latest build progress
@@ -596,7 +824,11 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         'workflow': cnode,
                     })
 
-        return {'workflow_id': wid, 'entries': entries}
+        return {
+            'workflow_id': wid,
+            'entries': entries,
+            'stats': _summarize_units(_collect_units_from_entries(entries)),
+        }
 
     nodes: list[dict[str, Any]] = []
     for wid in sorted(root_wids, key=lambda w: _unit_ts_key(wf_units[w][0])):
@@ -689,13 +921,15 @@ def build_workflow_tree_data(
 
     for cname, seg_units in segments:
         if not cname:
+            wf_nodes = _build_wf_nodes(seg_units)
             result.append({
                 'corpus': '',
                 'is_global': True,
                 'is_reentry': False,
                 'total': None,
                 'stages': [],
-                'workflows': _build_wf_nodes(seg_units),
+                'workflows': wf_nodes,
+                'stats': _summarize_units(seg_units),
             })
             continue
 
@@ -712,23 +946,30 @@ def build_workflow_tree_data(
                 other_units.append(u)
 
         stages: list[dict[str, Any]] = []
+        corpus_units: list[dict[str, Any]] = []
         for stage in STAGE_ORDER:
             s_units = stage_buckets.get(stage)
             if s_units:
+                corpus_units.extend(s_units)
                 stages.append({
                     'stage': stage,
                     'workflows': _build_wf_nodes(s_units),
+                    'stats': _summarize_units(s_units),
                 })
 
         is_reentry = cname in seen_corpora
         seen_corpora.add(cname)
+        other_wfs = _build_wf_nodes(other_units) if other_units else []
+        if other_units:
+            corpus_units.extend(other_units)
         result.append({
             'corpus': cname,
             'is_global': False,
             'is_reentry': is_reentry,
             'total': total,
             'stages': stages,
-            'workflows': _build_wf_nodes(other_units) if other_units else [],
+            'workflows': other_wfs,
+            'stats': _summarize_units(corpus_units),
         })
 
     return result

@@ -592,11 +592,24 @@ class TestWatchTreeScrollingAndBilingual:
         watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
         assert st.focus == 'units'
         watch.apply_watch_key(st, 'j', units_total=20, tools_total=12)
-        assert st.unit_offset == 1
+        assert st.unit_cursor == 1
+        assert st.unit_offset == 0
+        for _ in range(5):
+            watch.apply_watch_key(st, 'j', units_total=20, tools_total=12)
+        assert st.unit_cursor == 6
+        assert st.unit_offset == 2
         watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
         assert st.focus == 'tools'
         watch.apply_watch_key(st, '\x1b[B', units_total=20, tools_total=12)
+        assert st.tool_cursor == 1
+        for _ in range(4):
+            watch.apply_watch_key(st, '\x1b[B', units_total=20, tools_total=12)
+        assert st.tool_cursor == 4
         assert st.tool_offset == 1
+        watch.apply_watch_key(st, 'i', units_total=20, tools_total=12)
+        assert st.show_detail is False
+        watch.apply_watch_key(st, 'i', units_total=20, tools_total=12)
+        assert st.show_detail is True
         watch.apply_watch_key(st, '0', units_total=20, tools_total=12)
         assert st.focus == 'page'
         assert watch.apply_watch_key(st, 'q', units_total=20, tools_total=12) is True
@@ -1710,3 +1723,193 @@ def test_usage_latest_report_is_scoped_by_run_and_corpus(tmp_path):
         text = stream.getvalue()
         for field in (label, '1,234', 'reused', 'claude', '$1.24', '—'):
             assert field in text
+
+
+def _render_layout_text(snap: dict, state: watch.WatchState, *, width: int = 120, height: int = 40) -> str:
+    buf = io.StringIO()
+    cons = Console(file=buf, width=width, height=height, force_terminal=False, color_system=None)
+    cons.print(watch.build_interactive_layout(snap, state=state, width=width, height=height))
+    return buf.getvalue()
+
+
+def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    with _make_store(tmp_path) as s:
+        s.stems.replace_all('demo', {'a.f90': 'PASS', 'b.f90': 'DIFF'})
+        wf_id = 'EDD主流程-demo-1216_010000'
+        s.units.start(
+            'edd:convert:demo:1',
+            workflow_id=wf_id,
+            run_id='r1',
+            corpus='demo',
+            stage='convert',
+            kind='u_convert_candidates',
+            started='2026-12-16 01:00:00',
+        )
+        s.units.finish(
+            'edd:convert:demo:1',
+            status='completed',
+            finished='2026-12-16 01:00:35',
+            result={'n_pass': 8, 'n_total': 10, 'n_fail': 2, 'failed_stems': ['b.f90']},
+        )
+        et_key = 'fix:et_agent:demo:b:1'
+        s.units.start(
+            et_key,
+            workflow_id=wf_id,
+            run_id='r1',
+            corpus='demo',
+            stage='build',
+            kind='et_agent',
+            started='2026-12-16 01:01:00',
+        )
+        s.events.emit(
+            'agent.tool_call',
+            {'backend': 'claude', 'tool_name': 'Read', 'tool_call_id': 'c1', 'tool_input': {'file_path': 'b.f90'}},
+            workflow_id=wf_id, run_id='r1', unit_key=et_key, ts='2026-12-16 01:01:10',
+        )
+        s.events.emit(
+            'agent.tool_call',
+            {'backend': 'claude', 'tool_name': 'Bash', 'tool_call_id': 'c2', 'tool_input': {'command': 'pytest -q'}},
+            workflow_id=wf_id, run_id='r1', unit_key=et_key, ts='2026-12-16 01:01:20',
+        )
+        s.events.emit(
+            'agent.usage',
+            {'backend': 'claude', 'usage': {'input_tokens': 1500, 'output_tokens': 250, 'cache_read_input_tokens': 100, 'total_cost_usd': 0.45}},
+            workflow_id=wf_id, run_id='r1', unit_key=et_key, ts='2026-12-16 01:03:00',
+        )
+        s.events.emit(
+            'unit.heartbeat',
+            {'elapsed_s': 125.0, 'last_tool_call': 'Bash', 'output_lines': 42},
+            workflow_id=wf_id, run_id='r1', unit_key=et_key, ts='2026-12-16 01:02:50',
+        )
+        s.units.finish(
+            et_key,
+            status='completed',
+            finished='2026-12-16 01:03:05',
+            result={'agent': 'claude'},
+        )
+        s.units.start(
+            'fix:commit_gap:demo:b:1',
+            workflow_id=wf_id,
+            run_id='r1',
+            corpus='demo',
+            stage='build',
+            kind='et_commit_gap',
+            started='2026-12-16 01:03:05',
+        )
+        s.units.finish(
+            'fix:commit_gap:demo:b:1',
+            status='completed',
+            git_commit='deadbeef123456',
+            finished='2026-12-16 01:03:15',
+            result={'gap_cases': ['tests/gap_demo_case.f90']},
+        )
+        s.units.start(
+            'tdd:regression:demo:1',
+            workflow_id=wf_id,
+            run_id='r1',
+            corpus='demo',
+            stage='build',
+            kind='tdd_full_regression',
+            started='2026-12-16 01:03:15',
+        )
+        s.units.finish(
+            'tdd:regression:demo:1',
+            status='completed',
+            finished='2026-12-16 01:04:00',
+            result={'n_pass': 95, 'n_total': 95},
+        )
+
+    snap = watch.collect_snapshot(db_path, recent_units=50, recent_tools=20)
+    st = watch.WatchState(lang='zh', focus='units')
+
+    # Step through selectable tree rows and verify hover content changes per event type
+    seen_renders: list[str] = []
+    for _ in range(12):
+        txt = _render_layout_text(snap, st)
+        seen_renders.append(txt)
+        watch.apply_watch_key(
+            st, 'j',
+            units_total=int(snap['units_total']),
+            tools_total=int(snap['tool_calls_total']),
+        )
+
+    joined = '\n---\n'.join(seen_renders)
+    assert '详细信息 (Hover)' in joined
+    assert '4m 00s' in joined  # corpus/workflow duration
+    assert 'b.f90' in joined  # convert failed_stems
+    assert '35.0s' in joined  # convert unit duration
+    assert '$0.4500' in joined and '工具调用: 2' in joined  # et_agent usage + tools
+    assert '2m 05s' in joined  # et_agent duration
+    assert 'tests/gap_demo_case.f90' in joined and 'deadbeef1234' in joined  # et_commit_gap
+    assert '95/95' in joined and '45.0s' in joined  # tdd_full_regression
+
+    # English mode: zero leaked CJK except footer l:中文 toggle
+    st_en = watch.WatchState(lang='en', focus='units', unit_cursor=0)
+    for step_idx in range(len(seen_renders)):
+        en_txt = _render_layout_text(snap, st_en)
+        stripped = en_txt.replace('l:中文', '')
+        cjk = [ch for ch in stripped if '\u4e00' <= ch <= '\u9fff']
+        assert not cjk, f'CJK leaked in en units/hover row {step_idx}: {cjk}'
+        watch.apply_watch_key(
+            st_en, 'j',
+            units_total=int(snap['units_total']),
+            tools_total=int(snap['tool_calls_total']),
+        )
+
+
+def test_watch_tools_tab_jk_selection_and_hover_full_detail(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    long_cmd = 'python3 scripts_v2/test.py run ' + 'gap_very_long_case_name_' * 5
+    with _make_store(tmp_path) as s:
+        sink = _populate_store(s)
+        on_ev = events.make_agent_event_cb(sink)
+        on_ev(StreamEvent(
+            kind='tool_call',
+            backend='claude',
+            tool_name='Edit',
+            tool_call_id='tc_3',
+            tool_input={'file_path': 'src/lowering/expr.py', 'old_string': 'foo', 'new_string': long_cmd},
+        ))
+
+    snap = watch.collect_snapshot(db_path, recent_tools=20)
+    st = watch.WatchState(lang='zh', focus='tools')
+    frame0 = _render_layout_text(snap, st)
+    assert '详细信息 (Hover)' in frame0
+    assert 'src/alforce/lowering.py' in frame0
+
+    watch.apply_watch_key(st, 'j', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
+    frame1 = _render_layout_text(snap, st)
+    assert st.tool_cursor == 1
+    assert 'scripts_v2/test.py run gap_demo_1' in frame1
+
+    watch.apply_watch_key(st, 'j', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
+    frame2 = _render_layout_text(snap, st)
+    assert st.tool_cursor == 2
+    assert 'src/lowering/expr.py' in frame2
+
+
+def test_watch_overview_tab_jk_highlights_and_toggles_detail(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    with _make_store(tmp_path) as s:
+        _populate_store(s)
+
+    snap = watch.collect_snapshot(db_path, recent_units=20, recent_tools=10)
+    st = watch.WatchState(lang='zh', focus='page')
+    frame0 = _render_layout_text(snap, st)
+    assert '详细信息 (Hover)' in frame0
+    top_body_lines = [
+        ln for ln in frame0.splitlines()
+        if '整页总览' in ln and '详细信息 (Hover)' in ln
+    ]
+    assert top_body_lines, 'Hover panel must sit side-by-side to the right of main panel'
+    assert top_body_lines[0].index('详细信息 (Hover)') > top_body_lines[0].index('整页总览')
+    assert st.tree_total_lines > 1
+
+    watch.apply_watch_key(st, 'j', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
+    assert st.unit_cursor == 1
+
+    watch.apply_watch_key(st, 'i', units_total=int(snap['units_total']), tools_total=int(snap['tool_calls_total']))
+    assert st.show_detail is False
+    frame_hidden = _render_layout_text(snap, st)
+    assert '详细信息 (Hover)' not in frame_hidden

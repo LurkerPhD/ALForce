@@ -231,6 +231,7 @@ def _parse_with_unit_kernel(
                 choice_factory=_make_choice,
                 source_file=source_path,
                 slot_sink=_slot_sink,
+                guard_arena=arena,
             )
             if not isinstance(units, tuple):
                 units = tuple(units) if isinstance(units, list) else (units,)
@@ -240,7 +241,47 @@ def _parse_with_unit_kernel(
                 native_type_selector_slots=tuple(type_selector_slots),
                 native_expression_list_slots=tuple(expr_list_slots),
             )
-        top_choice = next((it for it in dag.items if isinstance(it, SourceChoice)), None)
+        def _split_source_choice() -> SourceChoice | None:
+            # The parser's completed branches name, in their leading source
+            # path entry, the arm of the choice that split the parse.  Locate
+            # that own SourceChoice in the DAG; the first SourceChoice in the
+            # file may be an unrelated macro expansion inside one unit.
+            leading = {
+                path[0].arm_id
+                for comp in completed
+                for path in comp.source_paths
+                if path
+            }
+            if not leading:
+                return None
+
+            def arm_ids_of(choice: SourceChoice) -> set[SourceAlternativeID]:
+                ids: set[SourceAlternativeID] = set(
+                    arm.arm_id for arm in choice.alternatives)
+                if choice.alternatives and isinstance(
+                        choice.alternatives[0].arm_id, ArmID):
+                    ids.add(ArmID.implicit_else(
+                        choice.alternatives[0].arm_id.conditional_origin))
+                return ids
+
+            def search(items: tuple[Any, ...]) -> SourceChoice | None:
+                for item in items:
+                    if not isinstance(item, SourceChoice):
+                        continue
+                    if leading <= arm_ids_of(item):
+                        return item
+                    for alt in item.alternatives:
+                        nested = search(alt.items)
+                        if nested is not None:
+                            return nested
+                return None
+
+            return search(dag.items)
+
+        top_choice = _split_source_choice()
+        if top_choice is None:
+            top_choice = next(
+                (it for it in dag.items if isinstance(it, SourceChoice)), None)
         top_key = top_choice.continuation_key if top_choice is not None else ("program-file", source_path)
         top_arm_ids = {arm.arm_id for arm in top_choice.alternatives} if top_choice is not None else set()
         if (top_choice is not None and top_choice.alternatives
@@ -262,7 +303,7 @@ def _parse_with_unit_kernel(
             comp_units = project_guarded_syntax(
                 comp_result, choice_factory=_make_choice, source_file=source_path,
                 slot_sink=_slot_sink, active_guard=comp.active_guard,
-                active_arm_path=comp_arm_path,
+                active_arm_path=comp_arm_path, guard_arena=arena,
             )
             if not isinstance(comp_units, tuple):
                 comp_units = tuple(comp_units) if isinstance(comp_units, list) else (comp_units,)

@@ -519,6 +519,7 @@ class FortranParser(_ExprMixin):
                 source_file=self.source_file,
                 slot_sink=_slot_sink,
                 record_expr_slots=isinstance(cur_input, CanonicalSourceInput),
+                guard_arena=arena,
             )
         except (SyntaxProjectionError, ValueError, TypeError) as exc:
             raise ParseError(str(exc)) from exc

@@ -2323,6 +2323,39 @@ def _normalize_expanded_source_items(
         widths = remaining_physical_widths(sequence, following_width) if has_choice else ()
         entry_defer = (state.defer_statement_flush
                        if isinstance(state, _NormalizationCursor) else False)
+
+        def flush_complete_fixed_state(
+            cur_state: _NormalizationState, start_pos: int,
+        ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+            """Flush complete pending fixed-form lines through any nested fork."""
+            if isinstance(cur_state, _NormalizationCursor):
+                if _pending_fixed_is_complete(
+                    cur_state, sequence, start_pos, following_continues,
+                ):
+                    return _flush_complete_fixed(cur_state)
+                return cur_state, ()
+            flushed_branches: list[_NormalizationBranch] = []
+            flushed_outputs: list[tuple[SourceItem, ...]] = []
+            changed = False
+            for br in cur_state.alternatives:
+                next_br_state, br_out = flush_complete_fixed_state(
+                    br.state, start_pos)
+                if next_br_state is not br.state or br_out:
+                    changed = True
+                flushed_branches.append(
+                    _NormalizationBranch(br.arm_id, br.guard, next_br_state))
+                flushed_outputs.append(br_out)
+            if not changed:
+                return cur_state, ()
+            factored = factor_branch_outputs(
+                tuple(flushed_branches),
+                tuple(flushed_outputs),
+                cur_state.continuation_key,
+                arena.or_(*(br.guard for br in flushed_branches)),
+            )
+            return collapse(
+                cur_state.continuation_key, tuple(flushed_branches)), factored
+
         position = 0
         seq_len = len(sequence)
         while position < seq_len:
@@ -2430,38 +2463,9 @@ def _normalize_expanded_source_items(
                 output.append(item)
                 position += 1
                 continue
-            def _pre_flush_state(
-                cur_state: _NormalizationState,
-            ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
-                if isinstance(cur_state, _NormalizationCursor):
-                    if _pending_fixed_is_complete(
-                        cur_state, sequence, position, following_continues,
-                    ):
-                        return _flush_complete_fixed(cur_state)
-                    return cur_state, ()
-                flushed_branches: list[_NormalizationBranch] = []
-                flushed_outputs: list[tuple[SourceItem, ...]] = []
-                changed = False
-                for br in cur_state.alternatives:
-                    next_br_state, br_out = _pre_flush_state(br.state)
-                    if next_br_state is not br.state or br_out:
-                        changed = True
-                    flushed_branches.append(
-                        _NormalizationBranch(br.arm_id, br.guard, next_br_state))
-                    flushed_outputs.append(br_out)
-                if not changed:
-                    return cur_state, ()
-                factored = factor_branch_outputs(
-                    tuple(flushed_branches),
-                    tuple(flushed_outputs),
-                    cur_state.continuation_key,
-                    arena.or_(*(br.guard for br in flushed_branches)),
-                )
-                return collapse(cur_state.continuation_key, tuple(flushed_branches)), factored
-
             is_partial_choice = arena.implies(arena.true(), item.source_guard) is not Proof.YES
             if is_partial_choice:
-                state, pre_flushed = _pre_flush_state(state)
+                state, pre_flushed = flush_complete_fixed_state(state, position)
                 output.extend(pre_flushed)
             remaining_width = widths[position]
             state, partial_output = factor_partial_boundary(state, remaining_width, item)
@@ -2514,10 +2518,9 @@ def _normalize_expanded_source_items(
                     cast(tuple[_NormalizationInputItem, ...],
                          alternative.items), branch_state, widths[position + 1],
                     after_continues)
-                if is_partial_choice and isinstance(branch_state, _NormalizationCursor) and _pending_fixed_is_complete(
-                    branch_state, sequence, position + 1, following_continues,
-                ):
-                    branch_state, arm_flushed = _flush_complete_fixed(branch_state)
+                if is_partial_choice:
+                    branch_state, arm_flushed = flush_complete_fixed_state(
+                        branch_state, position + 1)
                     branch_items = (*branch_items, *arm_flushed)
                 if (arena.implies(entry_state.guard, item.source_guard) is not Proof.YES
                         and can_factor_choice_boundary(branch_state)):

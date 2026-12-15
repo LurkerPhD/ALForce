@@ -73,14 +73,22 @@ user-invocable: true
   - 阶段出口缺少里程碑事件或看板渲染错位；
 - **处置**：在 `scripts_v2/` 或 `.github/skills/convert/scripts/` 中做最小根因修复 → 补单测 → `ruff check` + `pytest scripts_v2/tests/` 全绿 → 重启 `alforce_cli.py worker`（注意：不要在有活跃 TDD/Fix 时强杀 worker，等当前活跃 unit 完成后重启）。
 
+### D. 空转与低效熔断（强制巡检门禁）
+- 任何工作流在后台运行期间，**必须保持 5–10 分钟主动定时巡检**（`schedule`）；
+- **不能只看“进程活着 / 有心跳”就判正常**。每次巡检必须同时核查**有效产出率与失败模式**：
+  - 连续 ≥ 2 个 `FixWorkflow` 未产出有效 `gap:` 提交，或连续 ≥ 3 次 `outcome='not_passed'`（如 `no gap test files found under tests/`）；
+  - 或除全量回归/大型构建外，连续超过 45 分钟没有任何有效 `gap:` / `fix:` 提交；
+- **命中阈值时的强制动作**：必须读取最近一轮 `edd_log/*.log` 的结论，并对照当前 `pipeline.log` 与 `state.db` 核实真实状态；若 agent 已报告“前提失效 / 文件已转译 / 已无错误”，立即按 **C 类 Harness Bug** 中止空转、修复编排缺陷，禁止继续放任空转。
+
 ---
 
-## 4. 四维持续审计（每轮/每个语料必查）
+## 4. 五维持续审计（每轮/每个语料必查）
 
 1. **修复质量审计**：`git show` 检查 agent 提交的 `gap_*` 用例是否最小化、不放水，`src/` 修改是否对症根因（无特例补丁）。
-2. **工作流与数据库审计**：确认 `state.db` 无长期卡死 `running` unit、无孤儿进程、`units.corpus/stage` 与阶段里程碑 `stage_gate` 完整准确。
-3. **性能门禁审计**：`origin_release` 与 `curr` 必须使用一致的 `-O2/-O3` 编译优化级别，不可拿 `-O0` 对比 `-O2`。
-4. **全量回归门禁**：任何 `src/` 改动都必须经过 4 配置全量回归（`ifort i4/i8`、`gfortran i4/i8`）且 `Todo: open == 0`。
+2. **工作流与数据库审计**：确认 `state.db` 无长期卡死 `running` unit、无孤儿进程、`units.corpus/stage` 与阶段里程碑 `stage_gate` 完整准确；任意新初始化的数据库在首轮全量回归完成后，必须审计确认 `Todo: open == 0`。
+3. **反常指标深挖审计（禁止盲信）**：一旦 `alforce_cli.py status` 出现异常计数或突变（例如清库后 `Todo: open` 突然暴涨至上千、`fix_attempts` 触顶、同一 stem 重复派发），**禁止用“多半会自动恢复”口头糊弄**，必须当场核查对应门禁代码在该状态下是否依然有效。
+4. **性能门禁审计**：`origin_release` 与 `curr` 必须使用一致的 `-O2/-O3` 编译优化级别，不可拿 `-O0` 对比 `-O2`。
+5. **全量回归与编排安全窗口审计**：任何 `src/` 改动都必须经过 4 配置全量回归（`ifort i4/i8`、`gfortran i4/i8`）且 `Todo: open == 0`。任何 `scripts_v2/` 改动必须通过 `check_watch_presentation_only.py`、`check_harness_invariants.py`、`check_type_checking_runtime.py`、`ruff check scripts_v2/` 与 `pytest scripts_v2/tests/`；且**绝不在 `et_agent` / `tdd_agent_fix` 运行期间执行 `git commit` 或重启 worker**（变更 `HEAD` 会直接触发 `git_guard_check` 失败）。
 
 ---
 

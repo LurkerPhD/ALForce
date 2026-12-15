@@ -268,7 +268,75 @@ def _cmd_server_status(args: argparse.Namespace) -> int:
     return 0 if info['reachable'] else 1
 
 
+def _run_worker_preflight(
+    repo_root: Path, db_path: Path | None = None,
+) -> list[str]:
+    """Run fast in-process static invariant and store checks before worker boot."""
+    import importlib
+    import subprocess
+    import sys
+
+    errors: list[str] = []
+    scripts_v2_dir = repo_root / 'scripts_v2'
+    if not scripts_v2_dir.is_dir():
+        scripts_v2_dir = Path(__file__).resolve().parents[1]
+
+    sdir_str = str(scripts_v2_dir)
+    if sdir_str not in sys.path:
+        sys.path.insert(0, sdir_str)
+
+    watch_path = scripts_v2_dir / 'edd' / 'watch.py'
+    if watch_path.is_file():
+        watch_gate = importlib.import_module('util.check_watch_presentation_only')
+        errors.extend(watch_gate.check_file(watch_path))
+
+    if (scripts_v2_dir / 'util' / 'check_harness_invariants.py').is_file():
+        inv_gate = importlib.import_module('util.check_harness_invariants')
+        errors.extend(inv_gate.check_repo(scripts_v2_dir))
+
+    from edd import store as store_mod
+
+    resolved_db = (
+        db_path.resolve()
+        if db_path is not None
+        else store_mod.db_path_for_repo(repo_root)
+    )
+    if resolved_db.is_file():
+        try:
+            with store_mod.Store(resolved_db) as s:
+                for issue in s.check():
+                    errors.append(f'db check: {issue}')
+        except Exception as exc:
+            errors.append(f'db check failed: {exc}')
+
+    if (repo_root / '.git').exists():
+        proc = subprocess.run(
+            ['git', '-C', str(repo_root), 'status', '--porcelain', '--', 'scripts_v2/'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            print(
+                '[WARN] scripts_v2/ has uncommitted edits; commit changes before production runs',
+                file=sys.stderr,
+            )
+
+    return errors
+
+
 def _cmd_worker(args: argparse.Namespace) -> int:
+    if not getattr(args, 'skip_preflight', False):
+        import sys
+
+        root = Path(getattr(args, 'repo_root', None) or Path(__file__).resolve().parents[2]).resolve()
+        db_arg = getattr(args, 'db', None)
+        db_p = Path(db_arg).resolve() if db_arg else None
+        errors = _run_worker_preflight(root, db_p)
+        if errors:
+            for err in errors:
+                print(f'[worker preflight] {err}', file=sys.stderr)
+            return 2
     asyncio.run(
         run_worker(
             address=args.address,
@@ -558,6 +626,8 @@ def register_orch_subcommands(subparsers: Any) -> None:
                        help='ThreadPoolExecutor worker count (default: 8)')
     p_wrk.add_argument('--graceful-timeout', type=float, default=3600.0,
                        help='Graceful shutdown timeout in seconds')
+    p_wrk.add_argument('--skip-preflight', action='store_true',
+                       help='Skip startup invariant & store preflight checks')
     p_wrk.set_defaults(func=_cmd_worker)
 
     # run

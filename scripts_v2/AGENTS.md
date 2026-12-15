@@ -126,6 +126,8 @@ CLI help and update the relevant tests and operating instructions.
 
 ```bash
 python3 scripts_v2/util/check_watch_presentation_only.py
+python3 scripts_v2/util/check_harness_invariants.py
+python3 scripts_v2/util/check_type_checking_runtime.py $(find scripts_v2 -name "*.py" | sort)
 ruff check scripts_v2/
 python3 -m pytest -q scripts_v2/tests/
 ```

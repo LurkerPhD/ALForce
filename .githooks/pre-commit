@@ -184,6 +184,23 @@ if echo "$staged" | grep -q '^scripts_v2/'; then
             exit 1
         fi
     fi
+    if [ -f scripts_v2/util/check_harness_invariants.py ]; then
+        if ! python3 scripts_v2/util/check_harness_invariants.py; then
+            echo "[pre-commit] FAILED: scripts_v2/ violated harness invariant gate."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
+    scripts_v2_py_staged=$(echo "$staged" | grep '^scripts_v2/.*\.py$' || true)
+    if [ -n "$scripts_v2_py_staged" ] && [ -f scripts_v2/util/check_type_checking_runtime.py ]; then
+        echo "[pre-commit] TYPE_CHECKING runtime use: scanning staged scripts_v2/ ..."
+        # shellcheck disable=SC2086
+        if ! python3 scripts_v2/util/check_type_checking_runtime.py $scripts_v2_py_staged; then
+            echo "[pre-commit] FAILED: a TYPE_CHECKING-only name is used at runtime in scripts_v2/."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
     # `env -u GIT_*`: git EXPORTS GIT_INDEX_FILE / GIT_DIR / GIT_WORK_TREE to a
     # hook, pointing at the COMMIT'S OWN scratch index.  Inheriting them made
     # any test that shells out to git write into this repository's real index

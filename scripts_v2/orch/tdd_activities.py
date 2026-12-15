@@ -693,14 +693,32 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
         events.emit_unit_start(sink, unit_key, kind='tdd_full_regression', attempt=1)
         handle.heartbeat({'phase': 'full_regression', 'entry_id': inp.entry_id})
 
-        before_open_ids = {
-            e.id for e in s.todo.list_all() if e.status == 'open'
+        # Track failing configs and fail_type per open entry before full regression
+        # so untested placeholders (open with configs=[] and fail_type='OTHER') or
+        # newly failing configs cannot disguise a regression as "already open",
+        # while pre-existing open(configs=[], fail_type='DIFF') entries stay ignored
+        # if focused regression did not touch them.
+        before_open = {
+            e.id: (set(e.configs), e.fail_type)
+            for e in s.todo.list_all()
+            if e.status == 'open'
         }
         ret = verify.run_full_regression(jobs=inp.jobs, todo_path=dpath)
 
-        # A second-resolution timestamp cannot establish that the queue is unchanged.
-        after_open_ids = {e.id for e in s.todo.list_all() if e.status == 'open'}
-        newly_broken = sorted(after_open_ids - before_open_ids - {inp.entry_id})
+        newly_broken: list[str] = []
+        for e in s.todo.list_all():
+            if e.status != 'open' or e.id == inp.entry_id:
+                continue
+            prev = before_open.get(e.id)
+            if prev is None:
+                newly_broken.append(e.id)
+                continue
+            prev_cfgs, prev_fail_type = prev
+            if set(e.configs) - prev_cfgs:
+                newly_broken.append(e.id)
+            elif not prev_cfgs and prev_fail_type == 'OTHER' and e.fail_type != 'OTHER':
+                newly_broken.append(e.id)
+        newly_broken.sort()
         cur = s.todo.get(inp.entry_id)
         if cur is not None and cur.status == 'done':
             # Only commit_src may close this entry durably.

@@ -1132,3 +1132,96 @@ def test_full_regression_rejects_newly_broken_other_test(tmp_path, monkeypatch):
     assert res.passed is False
     assert res.outcome == 'retry'
     assert 'other_unit_test' in res.reason
+
+
+def test_full_regression_rejects_untested_open_placeholder_and_new_config(
+    tmp_path, monkeypatch,
+):
+    from orch import tdd_activities
+    from edd import verify as verify_mod
+
+    # 1) Fresh DB: untested placeholder open(configs=[]) fails after full regression
+    repo1 = _init_tdd_repo(tmp_path / 'reg_repo1')
+    db1 = tmp_path / 'fresh.db'
+    with Store(db1) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=[]),
+        ], updated='t0')
+
+    def _fake_fresh(*, jobs=16, todo_path=None):
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(
+                    id='other_test', status='open', kind='e2e_single',
+                    configs=['gfortran_i4'], fail_type='FAIL',
+                ),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_fresh)
+    res1 = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo1), db_path=str(db1),
+        src_worktree_hash='s1', tests_worktree_hash='t1',
+    ))
+    assert res1.passed is False
+    assert res1.outcome == 'retry'
+    assert 'other_test' in res1.reason
+
+    # 2) New failing config added to an already-open entry
+    repo2 = _init_tdd_repo(tmp_path / 'reg_repo2')
+    db2 = tmp_path / 'newcfg.db'
+    with Store(db2) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=['ifort_i4']),
+        ], updated='t0')
+
+    def _fake_newcfg(*, jobs=16, todo_path=None):
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(
+                    id='other_test', status='open', kind='e2e_single',
+                    configs=['ifort_i4', 'gfortran_i4'], fail_type='FAIL',
+                ),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_newcfg)
+    res2 = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo2), db_path=str(db2),
+        src_worktree_hash='s2', tests_worktree_hash='t2',
+    ))
+    assert res2.passed is False
+    assert res2.outcome == 'retry'
+    assert 'other_test' in res2.reason
+
+    # 3) Pre-existing failing config unchanged: entry_id passes -> accepted
+    repo3 = _init_tdd_repo(tmp_path / 'reg_repo3')
+    db3 = tmp_path / 'samecfg.db'
+    with Store(db3) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=['ifort_i4']),
+        ], updated='t0')
+
+    def _fake_samecfg(*, jobs=16, todo_path=None):
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=['ifort_i4']),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_samecfg)
+    res3 = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo3), db_path=str(db3),
+        src_worktree_hash='s3', tests_worktree_hash='t3',
+    ))
+    assert res3.passed is True
+    assert res3.outcome == 'next'

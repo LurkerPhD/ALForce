@@ -2021,8 +2021,15 @@ def _normalize_expanded_source_items(
                 lines[-1].text[:-1] + "0\n", free_format=not fixed).tokenize()
             if preview_tokens[:len(significant)] != significant:
                 return ()
-        elif last.kind is not TokenKind.DELIMITER or last.value not in (",", "("):
-            return ()
+        elif (last.kind is not TokenKind.DELIMITER or last.value not in (",", "(")):
+            # Trailing whitespace already separates the prefix's last token
+            # from any arm's first token, so the two lexings cannot merge
+            # across the cut; keep a string or Hollerith body whole.
+            if not (raw and raw[-1] in " \t"):
+                return ()
+            line_text = lines[-1].text.rstrip("\r\n")
+            if _is_inside_string(line_text) or _is_inside_hollerith(line_text):
+                return ()
         # The first list item needs the same independent choice as later
         # items. Keep the prefix pending if an arm could complete "(/" or
         # its leading token is not yet known.

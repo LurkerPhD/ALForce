@@ -2714,7 +2714,7 @@ def _project_value(
                             and current.fields[3].key == "paren_args"))):
                     work.append((current, allow_choice, True,
                                  ("funccall", 1, (current, f0.value.value)), in_expr))
-                    work.append((f1.value, False, False, None, True))
+                    work.append((f1.value, allow_choice, False, None, True))
                     continue
             if sc is SourceSyntaxClass.ASSIGNMENT and 3 <= len(current.fields) <= 6:
                 f0, f1, f2 = current.fields[0], current.fields[1], current.fields[2]
@@ -3389,10 +3389,6 @@ def _project_value(
                     or sc is SourceSyntaxClass.DATASTMT
                 )
                 for _idx, key, child in reversed(pending_items):
-                    is_call_actuals = (
-                        sc in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
-                        and key == "args"
-                        and type(child) is SyntaxActualArgumentSequence)
                     is_assign_lhs_ident = (
                         current.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT)
                         and key == "target"
@@ -3419,14 +3415,11 @@ def _project_value(
                          or (current.syntax_class is SourceSyntaxClass.ALLOCATE
                              and key == "length_selector"))
                         and type(child) is SelectorProductionResult)
-                    # A CALL statement's actuals are statement-level source
-                    # fields: each actual keeps its own expression slot and may
-                    # be a guarded choice. Function-call actuals live inside an
-                    # enclosing expression and stay on the unguarded path.
-                    is_expr_call_actuals = (
-                        is_call_actuals
-                        and current.syntax_class is SourceSyntaxClass.FUNCTIONCALL)
-                    child_allow_choice = not is_expr_call_actuals
+                    # Actual arguments on a CALL statement or a function call
+                    # may be guarded choices: the expression kernel preserves
+                    # a branch inside an actual as a SyntaxChoice and the
+                    # enclosing call keeps the arm provenance.
+                    child_allow_choice = True
                     if key == "value" and complex_value:
                         child_allow_choice = False
                     is_assign_rhs_choice = (
@@ -3435,7 +3428,7 @@ def _project_value(
                         and type(child) is SyntaxChoice)
                     work.append((
                         child, child_allow_choice, False, None,
-                        child_in_expr or is_expr_call_actuals or is_assign_lhs_ident or is_assign_rhs_choice or is_decl_selector or is_iface_pdims,
+                        child_in_expr or is_assign_lhs_ident or is_assign_rhs_choice or is_decl_selector or is_iface_pdims,
                     ))
         else:
             raise TypeError("unregistered syntax value reached AST projection")

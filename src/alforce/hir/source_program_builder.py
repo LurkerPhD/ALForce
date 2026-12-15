@@ -935,9 +935,18 @@ def _native_syntax_values(
                     del results[-count:]
                 actuals_out: list[SourceSyntaxValue] = []
                 for ordinal, (actual, expression) in enumerate(zip(sequence.items, expr_values)):
-                    if not isinstance(expression, SourceChild):
+                    if isinstance(expression, SourceChild):
+                        expression_origin = nodes[expression.node_id].origin
+                    elif isinstance(expression, SourceChoice):
+                        first_child = next(
+                            (item for alt in expression.alternatives
+                             for item in alt.items if isinstance(item, SourceChild)),
+                            None)
+                        if first_child is None:
+                            raise ValueError("guarded actual has no expression source node")
+                        expression_origin = nodes[first_child.node_id].origin
+                    else:
                         raise TypeError("native actual expression must project to a source node")
-                    expression_origin = nodes[expression.node_id].origin
                     if isinstance(actual.keyword, SyntaxNameSyntax):
                         keyword_syntax = name_value(actual.keyword)
                         keyword_origin = keyword_syntax.source_slices[0].token.origin
@@ -946,12 +955,19 @@ def _native_syntax_values(
                     else:
                         kw = NoActualKeyword()
                     if isinstance(actual.by_val, SyntaxTokenValue):
+                        if not isinstance(expression, SourceChild):
+                            raise ValueError("guarded %VAL actual is not supported")
                         introducer = actual.by_val.source_slices[0].token.origin
                         actual_id = NodeID(
                             introducer,
                             ("source-actual", "native", *seq_path, ordinal))
                         actual_val: SourceActualValue = PercentValueActual(
                             expression.node_id, introducer)
+                    elif isinstance(expression, SourceChoice):
+                        actual_id = NodeID(
+                            expression_origin,
+                            ("source-actual", "native", *seq_path, ordinal))
+                        actual_val = GuardedExpressionActual(expression)
                     else:
                         actual_id = NodeID(
                             expression_origin,

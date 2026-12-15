@@ -211,7 +211,11 @@ def git_commit(cwd: Path | str, paths: list[str], message: str,
     args = []
     if author:
         args += ['-c', f'user.name={author}']
-    args += ['commit', '--only', '-m', message, '--', *paths]
+    args += ['commit', '--only', '-m', message]
+    attribution = 'Co-Authored-By: Claude Code <noreply@anthropic.com>'
+    if attribution not in message.splitlines():
+        args += ['--trailer', attribution]
+    args += ['--', *paths]
     r = git(cwd, *args)
     return r.returncode, (r.stdout + r.stderr).strip()
 

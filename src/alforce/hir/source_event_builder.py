@@ -2228,8 +2228,23 @@ def _normalize_expanded_source_items(
                 res = decided
                 break
             if line_chunks:
-                # Physical line spans into a following choice/include boundary.
-                res = True
+                # A physical line split by a guarded choice already fixes its
+                # own column-6 field once six expanded columns precede the
+                # choice; what follows the choice cannot change the marker.
+                prefix = "".join(line_chunks)
+                comment_line = (
+                    bool(prefix.strip())
+                    and prefix[0] in "Cc*!"
+                    and not is_omp_directive(prefix)
+                )
+                if comment_line or _is_cpp_directive(prefix):
+                    res = True
+                    break
+                expanded = _expand_fixed_form_tabs(prefix, fc_mode)
+                if len(expanded) >= 6:
+                    res = expanded[5] not in (" ", "0", "\t")
+                else:
+                    res = True
                 break
         first_fixed_cont_cache[key] = res
         return res

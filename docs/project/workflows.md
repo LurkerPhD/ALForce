@@ -42,6 +42,18 @@ python3 scripts_v2/alforce_cli.py db init                 # 已备份并移走�
 python3 scripts_v2/alforce_cli.py db check                # 领域库一致性校验
 ```
 
+后台运行时，另开终端执行 `python3 scripts_v2/alforce_cli.py schedule <workflow_id> <run_id>`。
+从启动输出复制两个标识。命令立即采样，此后每 300 秒复查，直到指定运行结束或按 Ctrl-C。
+同一运行只允许一个巡检进程。用 `--once` 单次检查。输出同步追加到
+`.alforce/patrol/<run_id>.jsonl`。Temporal 状态按运行查询，活动单元、心跳、
+提交和 Todo 为当前仓库全局快照，包含子流程。连续无产出提醒需结合大型构建、
+全量回归及日志人工核查。巡检不会启停工作流，也不会唤醒聊天会话。
+
+测试发现与失败派发分开记录。新发现但没有实测结果的用例为 `pending`（未验证），
+不参与修复派发。失败项为 `open`，通过项为 `done`，公共黑名单项为 `skip`。
+部分测试仅更新本轮覆盖的结果。全量回归后仍有 `pending` 时禁止放行，
+推进前同时核对 `open=0` 和 `pending=0` 及四配置回归记录。
+
 ### 1.3 细粒度单元检查点与崩溃对账
 
 四条 Workflow（`TddWorkflow` 7 单元、`FixWorkflow` 10 单元 + `TddWorkflow` 子流、

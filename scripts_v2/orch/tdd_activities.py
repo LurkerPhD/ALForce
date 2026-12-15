@@ -721,7 +721,10 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
         ret = verify.run_full_regression(jobs=inp.jobs, todo_path=dpath)
 
         newly_broken: list[str] = []
+        pending: list[str] = []
         for e in s.todo.list_all():
+            if e.status == 'pending':
+                pending.append(e.id)
             if e.status != 'open' or e.id == inp.entry_id:
                 continue
             prev = before_open.get(e.id)
@@ -741,6 +744,8 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
         reason = ''
         if ret is False:
             reason = 'full regression returned False'
+        elif pending:
+            reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
         elif newly_broken:
             reason = f'full regression broke other test(s): {", ".join(newly_broken[:5])}'
         elif cur is None or cur.status != 'done':

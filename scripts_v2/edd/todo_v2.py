@@ -11,6 +11,7 @@ from . import store
 
 class TodoStatus(str, Enum):
     """Lifecycle status stored in the todo table."""
+    PENDING = 'pending'
     OPEN = 'open'
     DONE = 'done'
     SKIP = 'skip'
@@ -188,7 +189,7 @@ def sync_with_results(entries: list[Entry], results: list,
     """Reconcile the full test-status table with the latest run results.
 
     The todo table covers all tests. Every known test has an
-    entry and ``run`` only moves entries between open/done/skip.
+    entry and ``run`` only moves entries between pending/open/done/skip.
 
       - real failure in any config → open; all configs pass → done;
       - blacklisted tests (no real result) → skip;
@@ -221,8 +222,10 @@ def sync_with_results(entries: list[Entry], results: list,
     others = [e for e in entries if e.kind not in MANAGED_KINDS]
 
     new_list: list[Entry] = []
-    seen: set[str] = set()
     now = log.now_str()
+    existing = {e.test or e.id for e in managed}
+    managed.extend(Entry(id=t, kind=kind, created=now)
+                   for t, kind in sorted(known_tests.items()) if t not in existing)
     for e in managed:
         t = e.test or e.id
         if t in outcome:
@@ -248,19 +251,11 @@ def sync_with_results(entries: list[Entry], results: list,
             # another is handled by the `outcome` branch above (open/done
             # per the real result), so it never lands here.
             e.status = 'skip'
+        elif t in known_tests:
+            e.status = 'pending'
         else:
-            continue  # test no longer exists — drop its entry
-        seen.add(t)
+            continue  # No result and no longer discoverable.
         new_list.append(e)
-
-    for t, kind in sorted(known_tests.items()):
-        if t in seen:
-            continue
-        new_list.append(Entry(
-            id=t,
-            status='skip' if t in blacklist_tests else outcome.get(t, 'open'),
-            kind=kind, stem='', test='', fail_type='OTHER', configs=[],
-            log_path='', created=now, retries=0, body=''))
 
     return new_list + others
 
@@ -306,7 +301,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
         e = by_id.get(t)
         if e is None:
             e = Entry(
-                id=t, status='open',
+                id=t, status='pending',
                 kind=known_tests.get(t, 'e2e_single'),
                 stem='', test='', fail_type='OTHER', configs=[],
                 log_path='', created=now, retries=0, body='')
@@ -366,7 +361,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
             continue
         by_id[t] = Entry(
             id=t,
-            status='skip' if t in blacklist_tests else 'open',
+            status='skip' if t in blacklist_tests else 'pending',
             kind=kind, stem='', test='', fail_type='OTHER', configs=[],
             log_path='', created=now, retries=0, body='')
 

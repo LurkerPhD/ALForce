@@ -118,7 +118,7 @@ def test_sync_appends_new_tests_and_drops_removed():
     ids = {e.id: e for e in out}
     assert 'gone' not in ids                    # test removed from repo
     assert ids['fresh'].status == 'done'        # newly discovered, passed
-    assert ids['skipped_new'].status == 'open'  # discovered, never ran
+    assert ids['skipped_new'].status == 'pending'  # discovered, never ran
 
 
 def test_sync_blacklist_skip_and_requirement_untouched():
@@ -206,7 +206,7 @@ def test_incremental_blacklist_and_new_tests():
         {'bl'})
     by_id = {e.id: e for e in out}
     assert by_id['bl'].status == 'skip'     # blacklisted, no result
-    assert by_id['fresh'].status == 'open'  # discovered, never ran
+    assert by_id['fresh'].status == 'pending'  # discovered, never ran
 
 
 def test_incremental_blacklist_real_result_wins():
@@ -245,3 +245,18 @@ def test_incremental_blacklisted_skip_drop_does_not_block():
     assert out[0].fail_type == 'OTHER'
 
 
+
+
+def test_discovery_does_not_dispatch_or_erase_failure_evidence(monkeypatch):
+    from edd.modules import tdd_mods
+    known = {'a': 'unit', 'b': 'unit'}
+    monkeypatch.setattr(tdd_mods.runner, 'discover_tests', lambda: list(known))
+    monkeypatch.setattr(tdd_mods.runner, 'load_blacklist', lambda: {})
+    for sync in (todo_v2.apply_incremental_results, todo_v2.sync_with_results):
+        entries = sync([], [], known, set())
+        assert tdd_mods._dispatchable_open(entries) is None
+        entries = sync([], [_mk('b', 'DIFF', 'i8_ifort')], known, set())
+        entry = tdd_mods._dispatchable_open(entries)
+        assert (entry.id, entry.fail_type, entry.configs) == ('b', 'DIFF', ['i8_ifort'])
+        updated = todo_v2.apply_incremental_results(entries, [_mk('a', 'PASS')], known, set())
+        assert {e.id: e.status for e in updated} == {'a': 'done', 'b': 'open'}

@@ -156,7 +156,7 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
     todo = snapshot.get('todo') or {}
     lines.append(
         f"\nTodo: total={todo.get('total', 0)} open={todo.get('open', 0)}"
-        f" done={todo.get('done', 0)} skip={todo.get('skip', 0)}"
+        f" pending={todo.get('pending', 0)} done={todo.get('done', 0)} skip={todo.get('skip', 0)}"
     )
     for item in (todo.get('open_items') or [])[:5]:
         lines.append(
@@ -1031,35 +1031,43 @@ def _render_tools_renderable(
     return tools_table
 
 
+@dataclass(frozen=True)
+class _StageBar:
+    completed: int
+    total: int
+    color: str
+
+    def __rich_console__(self, console, options):
+        width = options.max_width
+        filled = width * self.completed // self.total if self.total else 0
+        yield Text.assemble(('━' * filled, self.color), ('┄' * (width - filled), 'dim'))
+
+
 def _render_corpus_table(snapshot: dict[str, Any], lang: str) -> Table:
-    corpus_title = '语料与待修汇总' if lang == 'zh' else 'Corpus & Todo Summary'
-    corpus_table = Table(title=corpus_title, expand=True)
-    if lang == 'zh':
-        corpus_table.add_column('范围', style='bold')
-        corpus_table.add_column('总数', justify='right', no_wrap=True)
-        corpus_table.add_column('状态分布')
-    else:
-        corpus_table.add_column('Scope', style='bold')
-        corpus_table.add_column('Total', justify='right', no_wrap=True)
-        corpus_table.add_column('Breakdown')
+    zh = lang == 'zh'
+    table = Table(title='语料汇总' if zh else 'Corpus Summary', expand=True,
+                  show_header=False, box=box.ROUNDED, border_style='dim')
+    table.add_column(style='bold', no_wrap=True)
+    table.add_column(ratio=1)
+    table.add_column(justify='right', no_wrap=True)
+    table.add_column(justify='right', no_wrap=True)
+    labels = (
+        ('convert', 'F2C问题排查进度' if zh else 'F2C translation', 'bright_cyan'),
+        ('build', 'cpp编译问题排查进度' if zh else 'C++ compilation', 'bright_blue'),
+        ('runtime', '运行问题排查进度' if zh else 'Runtime', 'bright_green'),
+    )
     corpora = snapshot.get('corpora') or {}
-    for cname, info in sorted(corpora.items()):
-        parts = ', '.join(f"{k}={v}" for k, v in sorted(info['counts'].items()))
-        corpus_table.add_row(cname, str(info['total']), parts or ('空' if lang == 'zh' else 'empty'))
-    todo = snapshot.get('todo') or {}
-    if lang == 'zh':
-        corpus_table.add_row(
-            '待修队列',
-            str(todo.get('total', 0)),
-            f"待修={todo.get('open', 0)}, 已完成={todo.get('done', 0)}, 跳过={todo.get('skip', 0)}",
-        )
-    else:
-        corpus_table.add_row(
-            'todo',
-            str(todo.get('total', 0)),
-            f"open={todo.get('open', 0)}, done={todo.get('done', 0)}, skip={todo.get('skip', 0)}",
-        )
-    return corpus_table
+    for name, info in sorted(corpora.items()) or [('', {})]:
+        total = info.get('total', 0)
+        if name:
+            table.add_row(Text(name, style='bold bright_white'), '', '', '')
+        for key, label, color in labels:
+            passed = info.get('progress', {}).get(key, 0)
+            bar = _StageBar(passed, total, color)
+            table.add_row(label, bar, f'{passed}/{total}' if total else '—',
+                          f'{passed / total:.1%}' if total else ('暂无数据' if zh else 'No data'))
+        table.add_section()
+    return table
 
 
 def _render_footer(st: WatchState) -> Text:

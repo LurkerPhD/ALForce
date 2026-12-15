@@ -1217,3 +1217,22 @@ def test_full_regression_rejects_untested_open_placeholder_and_new_config(
     ))
     assert res3.passed is True
     assert res3.outcome == 'next'
+
+
+def test_full_regression_rejects_pending(tmp_path, monkeypatch):
+    from orch import tdd_activities
+    from edd import verify as verify_mod
+
+    repo = _init_tdd_repo(tmp_path / 'pending')
+    db = tmp_path / 'pending.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='target', status='done', kind='unit'),
+            todo_v2.Entry(id='untested', status='pending', kind='unit'),
+        ], updated='t0')
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda **kwargs: None)
+    result = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='target', entry_kind='unit', repo_root=str(repo), db_path=str(db),
+        src_worktree_hash='src', tests_worktree_hash='tests',
+    ))
+    assert not result.passed and 'untested' in result.reason

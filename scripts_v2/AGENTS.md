@@ -35,6 +35,7 @@ python3 scripts_v2/alforce_cli.py stop            # graceful stop at next unit b
 python3 scripts_v2/alforce_cli.py abort           # cancel active unit, salvage patch, revert
 python3 scripts_v2/alforce_cli.py status [--json] # one-shot snapshot from state.db
 python3 scripts_v2/alforce_cli.py watch           # live read-only Rich dashboard
+python3 scripts_v2/alforce_cli.py schedule <workflow_id> <run_id> [--once]
 python3 scripts_v2/alforce_cli.py db check
 python3 scripts_v2/alforce_cli.py db init          # new DB only, after an authorized reset
 ```
@@ -104,6 +105,20 @@ CLI help and update the relevant tests and operating instructions.
   and recovery. Derive the default from the owning checkout. Temporary repos
   and test servers must have isolated stores and process lifetimes, including
   cleanup after abrupt test termination.
+- For background production workflows, run one local `schedule` process per
+  top-level Temporal execution. Use both IDs from the CLI. Inspect the latest
+  timestamp and alerts in `.alforce/patrol/<run_id>.jsonl` every five minutes.
+  Confirm new commits, failure patterns and measured progress against logs.
+  A live heartbeat or a Temporal completion alone cannot establish success.
+  Audit the workflow exit and four configurations before advancing. Require
+  both zero open entries and zero pending tests. Discovery without a result
+  produces `pending`, never a dispatchable failure. Only measured results or
+  explicit case registration may change this into a repair request.
+  Scheduling must be read-only, bounded to the selected run, and independent
+  of worker lifetime. Never commit or restart the worker during an agent unit.
+- Keep each unit execution separate. Start with an insert and finish by its
+  execution ID. Use completed rows for idempotency. Standalone TDD has global
+  scope unless given a corpus. Use Claude unless explicitly directed otherwise.
 - Normalize the corpus before building unit keys. Keep workflow decisions
   deterministic. Resolve configuration on the client or in activities.
   Persist parent identifiers, stage and outcome at the source.
@@ -121,7 +136,10 @@ CLI help and update the relevant tests and operating instructions.
   If ownership or HEAD is uncertain, salvage only. Never reset the whole
   checkout. No orphan means no crash rollback.
 - `edd/watch.py` renders data only. Put read-only queries, hierarchy, and
-  status decisions in `edd/projection.py`. Test parent and child control
+  status decisions in `edd/projection.py`. Show separate conversion, C++
+  build and runtime bars per corpus. Exclude the baseline and never count
+  the global todo queue as corpus progress. Invalidate prior build evidence
+  when conversion restarts. Test parent and child control
   signals as well as unrelated workflows. Run the following before commit.
 
 ```bash

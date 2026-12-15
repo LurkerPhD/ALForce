@@ -77,6 +77,14 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    from edd import config, patrol
+    try:
+        return patrol.schedule(config.PROJECT_ROOT, args.workflow_id, args.run_id, args.once)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _cmd_supervise(args: argparse.Namespace) -> int:
     from edd import config, webprogress
     rows = webprogress.discover_supervise_corpora(
@@ -125,6 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt.add_argument('--lang', choices=('zh', 'en'), default='zh',
                       help='Initial dashboard language (toggle live with l key)')
     p_wt.set_defaults(func=_cmd_watch)
+
+    from uuid import UUID
+    p_schedule = sub.add_parser('schedule', help='Audit a local Temporal run every five minutes')
+    p_schedule.add_argument('workflow_id')
+    p_schedule.add_argument('run_id', type=lambda value: str(UUID(value)))
+    p_schedule.add_argument('--once', action='store_true', help='Record one sample and exit')
+    p_schedule.set_defaults(func=_cmd_schedule)
 
     p_sup = sub.add_parser('supervise', help='Emit supervise page corpus discovery & line counts')
     p_sup.add_argument('--db', default=None, help='Path to SQLite state.db')

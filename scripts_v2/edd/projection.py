@@ -76,6 +76,47 @@ def _safe_rows(
         return []
 
 
+def _corpus_progress(conn: sqlite3.Connection, corpus: str,
+                     counts: dict[str, int]) -> dict[str, int]:
+    """Count stems with evidence for each phase, excluding the baseline."""
+    total = sum(counts.values())
+    runtime = counts.get('PASS', 0)
+    built = runtime + sum(counts.get(k, 0) for k in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'))
+    converted = built + counts.get('BUILD_FAIL', 0)
+    # TODO and WIP alone say nothing about conversion. After a completed
+    # scan they are candidates, and after the all-C++ gate they also built.
+    rows = _safe_rows(
+        conn,
+        """SELECT id, status, result_json FROM units WHERE corpus=? AND
+           (kind='u_convert_candidates' OR (kind='stage_gate' AND stage='convert'))
+           ORDER BY id DESC LIMIT 1""", (corpus,),
+    )
+    scan = rows[0] if rows else None
+    scanned = False
+    if scan and scan['status'] == 'completed':
+        result = _parse_json(scan['result_json'])
+        scanned = result.get('ok') is True or (
+            result.get('passed') is True and result.get('n_total') == total)
+    # A later scan invalidates the previous build gate. A running build
+    # preserves the conversion evidence but cannot prove a successful link.
+    rows = _safe_rows(
+        conn,
+        """SELECT status, result_json FROM units WHERE corpus=? AND id>? AND
+           (kind='u_sweep_build_all_cpp' OR (kind='stage_gate' AND stage='build'))
+           ORDER BY id DESC LIMIT 1""", (corpus, scan['id'] if scan else 0),
+    )
+    all_built = False
+    if rows and rows[0]['status'] == 'completed':
+        result = _parse_json(rows[0]['result_json'])
+        all_built = (result.get('passed') is True and result.get('n_total') == total) or (
+            result.get('build_ok') is True and result.get('n_stems') == total)
+    if scanned or all_built:
+        converted += counts.get('TODO', 0) + counts.get('WIP', 0)
+    if all_built:
+        built = converted - counts.get('BUILD_FAIL', 0)
+    return {'convert': converted, 'build': built, 'runtime': runtime}
+
+
 def collect_snapshot(
     db_path: Path | str | None = None,
     *,
@@ -108,7 +149,7 @@ def collect_snapshot(
         'test_progress': {'total': 0, 'counts': {}, 'latest': None},
         'bench_progress': {'total': 0, 'counts': {}, 'latest': None},
         'corpora': {},
-        'todo': {'total': 0, 'open': 0, 'done': 0, 'skip': 0, 'open_items': []},
+        'todo': {'total': 0, 'open': 0, 'pending': 0, 'done': 0, 'skip': 0, 'open_items': []},
     }
 
     conn = _open_readonly(resolved)
@@ -378,6 +419,7 @@ def collect_snapshot(
             corpora[cname] = {
                 'total': sum(scounts.values()),
                 'counts': scounts,
+                'progress': _corpus_progress(conn, cname, scounts),
                 'origin_ok': bool(cr['origin_ok']),
                 'updated': cr['updated'],
                 'latest_bench': latest_bench,
@@ -398,6 +440,7 @@ def collect_snapshot(
         snap['todo'] = {
             'total': sum(tcounts.values()),
             'open': tcounts.get('open', 0),
+            'pending': tcounts.get('pending', 0),
             'done': tcounts.get('done', 0),
             'skip': tcounts.get('skip', 0),
             'open_items': [dict(r) for r in open_rows],
@@ -639,3 +682,33 @@ def build_workflow_tree_data(
         })
 
     return result
+
+
+def patrol_evidence(db_path: Path, run_id: str, since: str) -> dict[str, Any]:
+    """Read the root exit and repository-wide unit outcomes during this run."""
+    conn = _open_readonly(db_path)
+    if conn is None:
+        raise FileNotFoundError(db_path)
+    try:
+        exit_row = conn.execute(
+            "SELECT result_json FROM units WHERE run_id=? AND kind='wf_exit' "
+            "ORDER BY id DESC LIMIT 1", (run_id,),
+        ).fetchone()
+        outcomes = conn.execute(
+            "SELECT outcome FROM units WHERE started>=? AND finished!='' "
+            "AND kind NOT IN ('wf_enter','wf_exit') ORDER BY finished DESC,id DESC LIMIT 3",
+            (since,),
+        ).fetchall()
+        fixes = conn.execute(
+            "SELECT run_id, MAX(id) AS last_id, "
+            "MAX(kind='et_commit_gap' AND git_commit!='') AS has_gap "
+            "FROM units WHERE started>=? AND run_id!='' GROUP BY run_id "
+            "HAVING MAX(kind='fix_begin') ORDER BY last_id DESC LIMIT 3", (since,),
+        ).fetchall()
+        return {
+            'exit': _parse_json(exit_row[0]) if exit_row else None,
+            'outcomes': [row[0] for row in outcomes],
+            'fixes': [dict(row) for row in fixes],
+        }
+    finally:
+        conn.close()

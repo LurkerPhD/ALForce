@@ -1648,3 +1648,39 @@ def test_chronological_segments_lifecycle_and_crashed_render(tmp_path: Path):
     en_txt = buf_en.getvalue()
     assert 'Global' in en_txt and 'proj_a (re-entry)' in en_txt
     assert 'crashed' in en_txt
+
+
+def test_corpus_progress_distinguishes_conversion_build_and_runtime(tmp_path):
+    from edd import projection, store, watch
+    path = tmp_path / 'state.db'
+    with store.Store(path) as db:
+        db.stems.replace_all('sample', {'a': 'PASS', 'b': 'DIFF', 'c': 'BUILD_FAIL',
+                                        'd': 'F2C_FAIL', 'e': 'TODO', store.BASELINE_KEY: 'PASS'})
+        def progress():
+            return projection.collect_snapshot(path)['corpora']['sample']['progress']
+        assert progress() == {'convert': 3, 'build': 2, 'runtime': 1}
+        eid = db.units.start('conversion', corpus='sample', kind='u_convert_candidates')
+        db.units.finish('conversion', exec_id=eid, result={'ok': True})
+        assert progress() == {'convert': 4, 'build': 2, 'runtime': 1}
+        eid = db.units.start('sweep', corpus='sample', kind='u_sweep_build_all_cpp')
+        assert progress() == {'convert': 4, 'build': 2, 'runtime': 1}
+        db.units.finish('sweep', exec_id=eid, result={'build_ok': False, 'n_stems': 5})
+        assert progress() == {'convert': 4, 'build': 2, 'runtime': 1}
+        db.stems.replace_all('sample', {'a': 'PASS', 'b': 'TODO'})
+        eid = db.units.start('build', corpus='sample', stage='build', kind='stage_gate')
+        db.units.finish('build', exec_id=eid, result={'passed': True, 'n_total': 2})
+        assert progress() == {'convert': 2, 'build': 2, 'runtime': 1}
+        db.units.start('next', corpus='sample', kind='u_convert_candidates')
+        assert progress() == {'convert': 1, 'build': 1, 'runtime': 1}
+    for snap in [projection.collect_snapshot(path), {'corpora': {}}]:
+        stream = io.StringIO()
+        Console(file=stream, width=80, color_system=None).print(watch._render_corpus_table(snap, 'zh'))
+        rendered = stream.getvalue()
+        assert '语料汇总' in rendered and '待修' not in rendered
+        assert rendered.count('┄') >= 3
+        if snap['corpora']:
+            assert rendered.count('1/2') == rendered.count('50.0%') == 3
+        else:
+            assert rendered.count('暂无数据') == 3
+        for label in ('F2C问题排查进度', 'cpp编译问题排查进度', '运行问题排查进度'):
+            assert label in rendered

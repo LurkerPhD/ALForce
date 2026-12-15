@@ -72,7 +72,6 @@ from alforce.lowering.bound_array import (
     lower_implied_do,
     type_expr_to_cpp,
 )
-from alforce.type_mapping import literal_to_cpp
 
 from alforce.lowering._expr_call import _lower_func_call_expr
 from alforce.lowering._expr_helpers import (
@@ -329,7 +328,14 @@ def lower_bound_expr(
                         if isinstance(cval, float):
                             return CppLiteral(value=repr(cval), lit_type="REAL")
                         if isinstance(cval, str):
-                            return CppStringLiteral(value=literal_to_cpp("CHARACTER", cval) or '""')
+                            return lower_scalar_const_value(
+                                cval,
+                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
+                                if guard_ctx is not None
+                                else expr_type_in_domain(program, node_id),
+                                real_width,
+                                int_width=int_width,
+                            )
                         if isinstance(cval, complex):
                             return lower_scalar_const_value(
                                 cval, expr_type_in_domain(program, node_id), real_width, int_width=int_width

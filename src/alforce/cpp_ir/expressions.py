@@ -614,6 +614,68 @@ class CppStringLiteral(CppExpression):
             return v[1:-1]
         return v
 
+    def decoded_bytes(self) -> bytes:
+        """Decode C++ escape sequences in ``interior()`` into runtime bytes."""
+        interior = self.interior()
+        out = bytearray()
+        idx = 0
+        n = len(interior)
+        simple_escapes = {
+            "a": 0x07,
+            "b": 0x08,
+            "f": 0x0C,
+            "n": 0x0A,
+            "r": 0x0D,
+            "t": 0x09,
+            "v": 0x0B,
+            "\\": 0x5C,
+            "'": 0x27,
+            '"': 0x22,
+            "?": 0x3F,
+        }
+        while idx < n:
+            ch = interior[idx]
+            if ch != "\\":
+                out.extend(ch.encode("utf-8"))
+                idx += 1
+                continue
+            if idx + 1 >= n:
+                out.append(0x5C)
+                idx += 1
+                continue
+            nxt = interior[idx + 1]
+            if "0" <= nxt <= "7":
+                end = min(idx + 4, n)
+                j = idx + 2
+                while j < end and "0" <= interior[j] <= "7":
+                    j += 1
+                out.append(int(interior[idx + 1 : j], 8) & 0xFF)
+                idx = j
+            elif nxt == "x":
+                j = idx + 2
+                while j < n and interior[j] in "0123456789abcdefABCDEF":
+                    j += 1
+                if j > idx + 2:
+                    out.append(int(interior[idx + 2 : j], 16) & 0xFF)
+                else:
+                    out.append(ord("x"))
+                idx = j
+            elif nxt in simple_escapes:
+                out.append(simple_escapes[nxt])
+                idx += 2
+            else:
+                out.extend(nxt.encode("utf-8"))
+                idx += 2
+        return bytes(out)
+
+    def byte_length(self) -> int:
+        """Return the runtime byte length of this C++ string literal."""
+        return len(self.decoded_bytes())
+
+    def has_embedded_nul(self) -> bool:
+        """Return True iff the runtime byte payload contains a NUL byte."""
+        return b"\x00" in self.decoded_bytes()
+
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         return self.value
 

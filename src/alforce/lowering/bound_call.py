@@ -57,39 +57,6 @@ __all__ = [
 ]
 
 
-def _c_string_literal_byte_len(interior: str) -> int:
-    """Return the runtime byte length of a C++ string literal interior."""
-    total = 0
-    idx = 0
-    n = len(interior)
-    while idx < n:
-        ch = interior[idx]
-        if ch != "\\":
-            total += len(ch.encode("utf-8"))
-            idx += 1
-            continue
-        if idx + 1 >= n:
-            total += 1
-            idx += 1
-            continue
-        nxt = interior[idx + 1]
-        if "0" <= nxt <= "7":
-            end = min(idx + 4, n)
-            idx += 2
-            while idx < end and "0" <= interior[idx] <= "7":
-                idx += 1
-            total += 1
-        elif nxt == "x":
-            idx += 2
-            while idx < n and interior[idx] in "0123456789abcdefABCDEF":
-                idx += 1
-            total += 1
-        else:
-            total += 1
-            idx += 2
-    return total
-
-
 def _abi_call_char_len_matches(
     unwrapped: CppExpression,
     len_expr: CppExpression,
@@ -105,7 +72,7 @@ def _abi_call_char_len_matches(
     if isinstance(unwrapped, CppStringLiteral):
         return (
             isinstance(inner, CppLiteral)
-            and inner.value == str(_c_string_literal_byte_len(unwrapped.interior()))
+            and inner.value == str(unwrapped.byte_length())
         )
     return (
         isinstance(inner, CppFunctionCall)

@@ -118,10 +118,10 @@ def test_without_fix_flag_the_state_is_byte_identical(tmp_path, monkeypatch):
     """No --fix → the module is a no-op: it does not even read the state
     table, so a verification run's bytes cannot move."""
     ctx = _Ctx(tmp_path, TWO_FAIL, fix=False)
-    before = ctx.state_path.read_bytes()
+    before = st.load_state(ctx.state_path)
     assert _run(ctx, monkeypatch) == NEXT
     assert ctx.calls == []
-    assert ctx.state_path.read_bytes() == before
+    assert st.load_state(ctx.state_path) == before
 
 
 def test_f2c_fail_removed_from_trigger_states_disables_the_loop(
@@ -188,10 +188,10 @@ def test_exhausted_attempt_budget_is_not_re_tried(tmp_path, monkeypatch):
 def test_nothing_to_do_when_no_stem_failed_conversion(tmp_path, monkeypatch):
     ctx = _Ctx(tmp_path, {'Source/C.f90': st.STATE_PASS,
                           'Source/D.f90': st.STATE_TODO})
-    before = ctx.state_path.read_bytes()
+    before = st.load_state(ctx.state_path)
     assert _run(ctx, monkeypatch) == NEXT
     assert ctx.calls == []
-    assert ctx.state_path.read_bytes() == before
+    assert st.load_state(ctx.state_path) == before
 
 
 # ── the error text the agent needs ────────────────────────────
@@ -314,3 +314,39 @@ def test_stems_converted_by_earlier_fix_in_same_round_are_skipped(
 
     assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
     assert called == ['src/a.F90']
+
+
+def test_conversion_failed_matches_absolute_log_paths_and_rejects_fallback_stubs(tmp_path):
+    """conversion_failed() must match [FAIL] /abs/path/nf_test/util.F against
+    relative key 'nf_test/util.F', and translated() must reject '// Fallback stub' files."""
+    cand = tmp_path / 'cpp_candidates'
+    (cand / 'nf_test').mkdir(parents=True)
+    (cand / 'other_dir').mkdir(parents=True)
+    (cand / 'nf_test' / 'util.cpp').write_text(
+        '// Fallback stub for unconverted Fortran file: util.F\n',
+        encoding='utf-8',
+    )
+    (cand / 'nf_test' / 'ok.cpp').write_text(
+        '#include "runtime/common.h"\nvoid ok() {}\n',
+        encoding='utf-8',
+    )
+    (cand / 'other_dir' / 'util.cpp').write_text(
+        '#include "runtime/common.h"\nvoid util() {}\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'pipeline.log').write_text(
+        '  [FAIL] /abs/corpus/nf_test/util.F\n',
+        encoding='utf-8',
+    )
+
+    assert f2c_mod.conversion_failed(cand, 'nf_test/util.F') is True
+    assert f2c_mod.conversion_failed(cand, 'other_dir/util.F') is False
+    assert f2c_mod.conversion_failed(cand, 'nf_test/ok.F') is False
+
+    assert f2c_mod.translated(cand, 'nf_test/util.F') is False
+    assert f2c_mod.translated(cand, 'nf_test/ok.F') is True
+    assert f2c_mod.translated(cand, 'other_dir/util.F') is True
+
+    assert f2c_mod.converted(cand, 'nf_test/util.F') is False
+    assert f2c_mod.converted(cand, 'nf_test/ok.F') is True
+    assert f2c_mod.converted(cand, 'other_dir/util.F') is True

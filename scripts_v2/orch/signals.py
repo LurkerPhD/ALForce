@@ -21,6 +21,27 @@ SIGNAL_ABORT = 'abort'
 # Workflow query names
 QUERY_STATUS = 'status'
 
+# Shared Temporal activity names
+ACT_RECONCILE_CRASH = 'u_reconcile_crash'
+
+
+def stage_for_fail_status(fail_status: str = '', *, phase: str = '') -> str:
+    """Map an EDD/Bisect failure status or phase to 'convert' / 'build' / 'runtime'."""
+    ph = (phase or '').lower()
+    fs = (fail_status or '').upper()
+    if ph in ('f2c', 'convert') or fs == 'F2C_FAIL':
+        return 'convert'
+    if ph in ('build', 'sweep_build') or fs == 'BUILD_FAIL':
+        return 'build'
+    if ph in ('runtime', 'bench', 'bisect', 'stem', 'sweep_bench') or fs in (
+        'DIFF',
+        'CRASHED',
+        'TIMEOUT',
+        'RUNTIME_FAIL',
+    ):
+        return 'runtime'
+    return 'build' if (ph or fs) else ''
+
 # Terminal / lifecycle workflow status constants
 RUNNING = 'RUNNING'
 COMPLETED = 'COMPLETED'

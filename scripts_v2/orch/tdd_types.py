@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .signals import WorkflowStatus
+from .signals import ACT_RECONCILE_CRASH, WorkflowStatus  # noqa: F401
 
 # Canonical Temporal activity names (Plan §2.2A)
 ACT_TDD_SELECT_ENTRY = 'u_tdd_select_entry'
@@ -28,7 +28,6 @@ class TddWorkflowInput:
 
     repo_root: str = ''
     db_path: str = ''
-    todo_path: str = ''
     agent: str = ''
     max_iterations: int = 100
     focus_entry_id: str | None = None
@@ -40,6 +39,9 @@ class TddWorkflowInput:
     heartbeat_timeout: float = 300.0
     deterministic_max_attempts: int = 3
     attempt_offset: int = 0
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -61,7 +63,6 @@ class TddWorkflowResult:
 class TddSelectInput:
     repo_root: str
     db_path: str = ''
-    todo_path: str = ''
     focus_entry_id: str | None = None
     iteration: int = 1
     run_key: str = ''
@@ -89,11 +90,13 @@ class TddFixInput:
     attempt: int
     head_before: str = ''
     db_path: str = ''
-    todo_path: str = ''
     agent: str = ''
     dry_run: bool = False
     agent_timeout: float = 7200.0
     heartbeat_interval: float = 15.0
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -120,11 +123,13 @@ class TddRepairInput:
     need_help_src_fixed: bool = False
     report: dict[str, Any] | None = None
     db_path: str = ''
-    todo_path: str = ''
     agent: str = ''
     dry_run: bool = False
     agent_timeout: float = 7200.0
     heartbeat_interval: float = 15.0
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -151,7 +156,9 @@ class TddGitGuardInput:
     need_help_src_fixed: bool = False
     report: dict[str, Any] | None = None
     db_path: str = ''
-    todo_path: str = ''
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -173,8 +180,10 @@ class TddTargetedVerifyInput:
     src_worktree_hash: str
     tests_worktree_hash: str
     db_path: str = ''
-    todo_path: str = ''
     jobs: int = 16
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 # ── Activity 6: u_tdd_full_regression ────────────────────────────────────
@@ -187,8 +196,10 @@ class TddFullRegInput:
     src_worktree_hash: str
     tests_worktree_hash: str
     db_path: str = ''
-    todo_path: str = ''
     jobs: int = 16
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -211,8 +222,10 @@ class TddCommitInput:
     need_help_src_fixed: bool = False
     agent: str = ''
     db_path: str = ''
-    todo_path: str = ''
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
 
 
 @dataclass

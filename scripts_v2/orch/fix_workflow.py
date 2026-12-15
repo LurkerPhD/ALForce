@@ -56,6 +56,7 @@ from .signals import (
     SIGNAL_REQUEST_STOP,
     StopPayload,
     WorkflowStatus,
+    stage_for_fail_status,
 )
 from .wf_ids import child_tdd_workflow_id
 from .tdd_types import TddWorkflowInput, TddWorkflowResult
@@ -218,6 +219,7 @@ class FixWorkflow:
     @workflow.run
     async def run(self, inp: FixWorkflowInput) -> FixWorkflowResult:
         info = workflow.info()
+        eff_stage = inp.stage or stage_for_fail_status(inp.fail_status)
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
         verify_timeout = float(inp.verify_timeout) if inp.verify_timeout > 0 else 3600.0
@@ -246,11 +248,19 @@ class FixWorkflow:
                     fix_round=inp.fix_round,
                     mode=inp.mode,
                     strategy=inp.strategy,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    parent_unit_key=inp.parent_unit_key,
+                    stage=eff_stage,
                 ),
                 FixBeginResult,
                 start_to_close_s=120.0,
                 max_attempts=det_attempts,
             )
+            if begin_res.failure_stale and not begin_res.et_already_committed:
+                return self._finish(
+                    WorkflowStatus.COMPLETED, fix_outcome='stale',
+                    exit_code=0, reason=begin_res.reason,
+                )
             if begin_res.budget_exhausted:
                 return self._finish(
                     WorkflowStatus.COMPLETED,
@@ -258,6 +268,8 @@ class FixWorkflow:
                     exit_code=0,
                     reason=begin_res.reason or 'max_fix_attempts exhausted',
                 )
+
+            eff_corpus = begin_res.corpus or inp.corpus
 
             # Clean-stop boundary #2: after u_fix_begin
             ctrl = self._check_control()
@@ -281,8 +293,7 @@ class FixWorkflow:
                         EtCommitGapInput(
                             repo_root=inp.repo_root,
                             db_path=inp.db_path,
-                            todo_path=inp.todo_path,
-                            corpus=inp.corpus,
+                            corpus=eff_corpus,
                             key=inp.key,
                             stem=inp.stem,
                             fail_status=inp.fail_status,
@@ -290,6 +301,9 @@ class FixWorkflow:
                             fix_round=inp.fix_round,
                             et_tests={},
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            stage=eff_stage,
                         ),
                         EtCommitGapResult,
                         start_to_close_s=300.0,
@@ -320,7 +334,7 @@ class FixWorkflow:
                             config_path=inp.config_path,
                             repo_root=inp.repo_root,
                             db_path=inp.db_path,
-                            corpus=inp.corpus,
+                            corpus=eff_corpus,
                             key=inp.key,
                             stem=inp.stem,
                             baseline=inp.baseline,
@@ -334,6 +348,9 @@ class FixWorkflow:
                             dry_run=inp.dry_run,
                             agent_timeout=agent_timeout,
                             heartbeat_interval=inp.heartbeat_interval,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            stage=eff_stage,
                         ),
                         EtAgentResult,
                         start_to_close_s=agent_timeout + 60.0,
@@ -357,20 +374,30 @@ class FixWorkflow:
                     struct_res = await self._run_act(
                         ACT_ET_VERIFY_STRUCTURE,
                         EtVerifyStructureInput(
+                            fail_status=inp.fail_status,
+                            baseline=inp.baseline,
                             config_path=inp.config_path,
                             repo_root=inp.repo_root,
                             db_path=inp.db_path,
-                            corpus=inp.corpus,
+                            corpus=eff_corpus,
                             key=inp.key,
                             stem=inp.stem,
                             head_before=agent_res.head_before or begin_res.head_before,
                             verify_attempt=verify_attempt,
                             fix_round=inp.fix_round,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            stage=eff_stage,
                         ),
                         EtVerifyStructureResult,
                         start_to_close_s=300.0,
                         max_attempts=det_attempts,
                     )
+                    if struct_res.failure_stale:
+                        return self._finish(
+                            WorkflowStatus.COMPLETED, fix_outcome='stale',
+                            exit_code=0, reason=struct_res.reason,
+                        )
                     if not struct_res.ok:
                         # Clean-stop boundary #3a: after failed verify (cleaned)
                         ctrl = self._check_control()
@@ -384,12 +411,15 @@ class FixWorkflow:
                         EtVerifyFortranSafeInput(
                             repo_root=inp.repo_root,
                             db_path=inp.db_path,
-                            corpus=inp.corpus,
+                            corpus=eff_corpus,
                             key=inp.key,
                             verify_attempt=verify_attempt,
                             fix_round=inp.fix_round,
                             tests_worktree_hash=struct_res.tests_worktree_hash,
                             et_tests=struct_res.et_tests,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            stage=eff_stage,
                         ),
                         EtVerifyResult,
                         start_to_close_s=300.0,
@@ -408,13 +438,16 @@ class FixWorkflow:
                         EtVerifyFailsInput(
                             repo_root=inp.repo_root,
                             db_path=inp.db_path,
-                            corpus=inp.corpus,
+                            corpus=eff_corpus,
                             key=inp.key,
                             verify_attempt=verify_attempt,
                             fix_round=inp.fix_round,
                             tests_worktree_hash=struct_res.tests_worktree_hash,
                             et_tests=struct_res.et_tests,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            stage=eff_stage,
                         ),
                         EtVerifyResult,
                         start_to_close_s=verify_timeout,
@@ -434,8 +467,7 @@ class FixWorkflow:
                         EtCommitGapInput(
                             repo_root=inp.repo_root,
                             db_path=inp.db_path,
-                            todo_path=inp.todo_path,
-                            corpus=inp.corpus,
+                            corpus=eff_corpus,
                             key=inp.key,
                             stem=inp.stem,
                             fail_status=inp.fail_status,
@@ -443,6 +475,9 @@ class FixWorkflow:
                             fix_round=inp.fix_round,
                             et_tests=struct_res.et_tests,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            stage=eff_stage,
                         ),
                         EtCommitGapResult,
                         start_to_close_s=300.0,
@@ -471,12 +506,15 @@ class FixWorkflow:
                         config_path=inp.config_path,
                         repo_root=inp.repo_root,
                         db_path=inp.db_path,
-                        corpus=inp.corpus,
+                        corpus=eff_corpus,
                         key=inp.key,
                         fail_status=inp.fail_status,
                         fix_round=inp.fix_round,
                         mode=inp.mode,
                         strategy=inp.strategy,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        parent_unit_key=inp.parent_unit_key,
+                        stage=eff_stage,
                     ),
                     EtCheckExtractedResult,
                     start_to_close_s=120.0,
@@ -492,7 +530,7 @@ class FixWorkflow:
             # Child Workflow: TddWorkflow (focus_entry_id=et_entry_id)
             child_wf_id = child_tdd_workflow_id(
                 info.workflow_id,
-                corpus=inp.corpus,
+                corpus=eff_corpus,
                 entry_id=et_entry_id,
                 fix_round=inp.fix_round,
             )
@@ -501,7 +539,6 @@ class FixWorkflow:
             tdd_input = TddWorkflowInput(
                 repo_root=inp.repo_root,
                 db_path=inp.db_path,
-                todo_path=inp.todo_path,
                 agent=inp.agent,
                 max_iterations=inp.max_tdd_iterations,
                 focus_entry_id=et_entry_id,
@@ -512,6 +549,9 @@ class FixWorkflow:
                 heartbeat_interval=inp.heartbeat_interval,
                 heartbeat_timeout=hb_timeout,
                 deterministic_max_attempts=det_attempts,
+                parent_workflow_id=info.workflow_id,
+                corpus=eff_corpus,
+                stage=eff_stage,
             )
             child_handle = await workflow.start_child_workflow(
                 'TddWorkflow',
@@ -581,11 +621,13 @@ class FixWorkflow:
                 EtVerifyTddInput(
                     repo_root=inp.repo_root,
                     db_path=inp.db_path,
-                    todo_path=inp.todo_path,
-                    corpus=inp.corpus,
+                    corpus=eff_corpus,
                     key=inp.key,
                     et_entry_id=et_entry_id,
                     fix_round=inp.fix_round,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    parent_unit_key=inp.parent_unit_key,
+                    stage=eff_stage,
                 ),
                 EtVerifyTddResult,
                 start_to_close_s=120.0,
@@ -610,11 +652,14 @@ class FixWorkflow:
                     config_path=inp.config_path,
                     repo_root=inp.repo_root,
                     db_path=inp.db_path,
-                    corpus=inp.corpus,
+                    corpus=eff_corpus,
                     src_before_hash=begin_res.src_before_hash,
                     mode=inp.mode,
                     strategy=inp.strategy,
                     dry_run=inp.dry_run,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    parent_unit_key=inp.parent_unit_key,
+                    stage=eff_stage,
                 ),
                 ReconvertCandidatesResult,
                 start_to_close_s=verify_timeout,
@@ -635,12 +680,15 @@ class FixWorkflow:
                     config_path=inp.config_path,
                     repo_root=inp.repo_root,
                     db_path=inp.db_path,
-                    corpus=inp.corpus,
+                    corpus=eff_corpus,
                     key=inp.key,
                     fail_status=inp.fail_status,
                     fix_round=inp.fix_round,
                     mode=inp.mode,
                     strategy=inp.strategy,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    parent_unit_key=inp.parent_unit_key,
+                    stage=eff_stage,
                 ),
                 FixFinalizeStemResult,
                 start_to_close_s=120.0,

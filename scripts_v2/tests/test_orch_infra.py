@@ -263,7 +263,7 @@ def test_ctx_shim_reconstructs_flow_ctx_and_edd_ctx(tmp_path):
     )
     fctx = CtxShim.from_config(tdd_cfg)
     assert fctx.root == tmp_path.resolve()
-    assert fctx.todo_path == tmp_path.resolve() / 'todo_v2.yml'
+    assert fctx.todo_path == db_path
     assert fctx.args.agent == 'codex'
     assert fctx.args.max_iterations == 7
     assert fctx.entry is not None
@@ -787,10 +787,10 @@ def test_temporal_check3_idempotent_skip_and_server_persistence(tmp_path):
         server_down(repo_root=base, pid_path=pid_file, timeout=10.0)
 
 
-def test_temporal_check4_abort_cancels_kills_group_salvages_and_rolls_back(
+def test_temporal_check4_abort_cancels_kills_group_and_preserves_unowned_changes(
     temporal_server, tmp_path
 ):
-    """Spike Check 4: abort cancels via heartbeat, kills child+grandchild, salvages & rolls back."""
+    """Spike Check 4: abort kills child+grandchild and salvages unowned changes."""
     repo = tmp_path / 'repo'
     _init_git_repo(repo)
     db_path = tmp_path / 'state.db'
@@ -845,11 +845,11 @@ def test_temporal_check4_abort_cancels_kills_group_salvages_and_rolls_back(
     assert _wait_dead(pids['child'], timeout=5.0), f"child {pids['child']} leaked"
     assert _wait_dead(pids['grandchild'], timeout=5.0), f"grandchild {pids['grandchild']} leaked"
 
-    # Dirty diff must be salvaged and tracked.txt rolled back to original.
+    # Unknown unit kinds have no ownership baseline: salvage without discarding edits.
     salvage_files = list((repo / '.alforce' / 'salvage').glob('u1_abort_case-*.patch'))
     assert len(salvage_files) == 1
     assert 'dirty-by-agent' in salvage_files[0].read_text(encoding='utf-8')
-    assert (repo / 'tracked.txt').read_text(encoding='utf-8') == 'original\n'
+    assert (repo / 'tracked.txt').read_text(encoding='utf-8') == 'dirty-by-agent\n'
 
     with Store(db_path) as s:
         row = s.units.get('u1:abort_case')
@@ -934,11 +934,11 @@ def test_temporal_check5_u_reconcile_crash_activity(temporal_server, tmp_path):
         assert summary['salvage_patch']
         assert not pgid_is_alive(orphan_pgid)
 
-        # Salvage patch exists and tracked file rolled back to HEAD.
+        # Legacy orphan has no baseline: salvage the patch and preserve its worktree.
         patch_p = Path(summary['salvage_patch'])
         assert patch_p.is_file()
         assert 'dirty-after-crash' in patch_p.read_text(encoding='utf-8')
-        assert (repo / 'tracked.txt').read_text(encoding='utf-8') == 'committed-work\n'
+        assert (repo / 'tracked.txt').read_text(encoding='utf-8') == 'dirty-after-crash\n'
 
         # DB reflects both the aborted orphan unit and backfilled committed unit.
         with Store(db_path) as s:
@@ -959,3 +959,25 @@ def test_temporal_check5_u_reconcile_crash_activity(temporal_server, tmp_path):
         if orphan.poll() is None:
             orphan.kill()
             orphan.wait(timeout=2.0)
+
+
+def test_reconcile_crash_derives_db_path_from_repo_root(tmp_path, monkeypatch):
+    """reconcile_crash(tmp_repo, db_path=None) must isolate to tmp_repo/.alforce/state.db."""
+    from edd import store as store_mod
+
+    repo = tmp_path / 'isolated_repo'
+    repo.mkdir()
+    _init_git_repo(repo)
+    opened: list[Path] = []
+    orig_store = store_mod.Store
+
+    def spy_store(path=None):
+        opened.append(Path(path).resolve() if path is not None else store_mod.default_db_path())
+        return orig_store(path)
+
+    monkeypatch.setattr(store_mod, 'Store', spy_store)
+    reconcile_crash(repo, None, dry_run=True)
+
+    expected = (repo / '.alforce' / 'state.db').resolve()
+    assert opened == [expected]
+    assert expected != store_mod.default_db_path()

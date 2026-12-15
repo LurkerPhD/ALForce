@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from edd.config import fix_attempt_budget
+
 from .client import (
     connect_client,
     list_running_workflows,
@@ -54,6 +56,11 @@ def _resolve_workflow_name(args: argparse.Namespace) -> str:
     return str(args.workflow)
 
 
+def _resolve_cli_corpus(corpus: str, config_path: str) -> str:
+    from edd.store import resolve_corpus
+    return resolve_corpus(corpus, config_path, fallback='')
+
+
 def _build_tdd_input(args: argparse.Namespace) -> TddWorkflowInput:
     repo_root = (
         str(Path(args.repo_root).resolve())
@@ -78,6 +85,8 @@ def _build_tdd_input(args: argparse.Namespace) -> TddWorkflowInput:
         jobs=int(getattr(args, 'jobs', 16)),
         verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
         agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
+        corpus=_resolve_cli_corpus(getattr(args, 'corpus', '') or '', ''),
+        stage=getattr(args, 'stage', '') or '',
     )
 
 
@@ -102,11 +111,12 @@ def _build_fix_input(args: argparse.Namespace) -> FixWorkflowInput:
     max_tdd = getattr(args, 'max_iterations', None)
     if max_tdd is None:
         max_tdd = getattr(args, 'max_iter', 100)
+    corpus = _resolve_cli_corpus(getattr(args, 'corpus', '') or '', config_path)
     return FixWorkflowInput(
         config_path=config_path,
         repo_root=repo_root,
         db_path=db_path,
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=corpus,
         key=key,
         stem=stem,
         baseline=bool(getattr(args, 'baseline', False)),
@@ -117,7 +127,7 @@ def _build_fix_input(args: argparse.Namespace) -> FixWorkflowInput:
         mode=getattr(args, 'mode', 'debug'),
         strategy=getattr(args, 'strategy', 'overwrite'),
         max_verify_retries=int(getattr(args, 'max_verify_retries', 3)),
-        max_fix_attempts=int(getattr(args, 'max_fix_attempts', 3)),
+        max_fix_attempts=fix_attempt_budget(getattr(args, 'max_fix_attempts', None)),
         max_tdd_iterations=int(max_tdd),
         fix_round=int(getattr(args, 'fix_round', 1)),
         dry_run=bool(getattr(args, 'dry_run', False)),
@@ -149,11 +159,12 @@ def _build_edd_input(
     max_tdd = getattr(args, 'max_iterations', None)
     if max_tdd is None:
         max_tdd = getattr(args, 'max_iter', 100)
+    corpus = _resolve_cli_corpus(getattr(args, 'corpus', '') or '', config_path)
     return EddWorkflowInput(
         config_path=config_path,
         repo_root=repo_root,
         db_path=db_path,
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=corpus,
         action=action,
         mode=getattr(args, 'mode', 'debug'),
         agent=getattr(args, 'agent', '') or '',
@@ -166,7 +177,7 @@ def _build_edd_input(
         sweep_benchmark=bool(getattr(args, 'sweep_benchmark', False)),
         jobs=int(getattr(args, 'jobs', 16)),
         max_verify_retries=int(getattr(args, 'max_verify_retries', 3)),
-        max_fix_attempts=int(getattr(args, 'max_fix_attempts', 3)),
+        max_fix_attempts=fix_attempt_budget(getattr(args, 'max_fix_attempts', None)),
         max_tdd_iterations=int(max_tdd),
         verify_timeout=float(getattr(args, 'verify_timeout', 3600.0)),
         agent_timeout=float(getattr(args, 'agent_timeout', 7200.0)),
@@ -202,7 +213,7 @@ def _build_wf_config(args: argparse.Namespace) -> WorkflowConfig:
         config_path=str(Path(args.config).resolve()) if args.config else '',
         repo_root=str(Path(args.repo_root).resolve()) if getattr(args, 'repo_root', None) else '',
         db_path=str(Path(args.db).resolve()) if getattr(args, 'db', None) else '',
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=_resolve_cli_corpus(getattr(args, 'corpus', '') or '', ''),
         mode=getattr(args, 'mode', 'debug'),
         strategy=getattr(args, 'strategy', 'overwrite'),
         agent=getattr(args, 'agent', '') or '',
@@ -315,6 +326,70 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     return asyncio.run(_async_start(args, is_resume=True))
 
 
+def _record_control_signal(
+    db_path: Path | None,
+    wf_id: str,
+    *,
+    action: str,
+    reason: str = '',
+) -> None:
+    """Persist stop/abort control signal as a ``stop.requested`` event and unit."""
+    try:
+        from alcorpora.verify import log
+        from edd import events, store
+    except ImportError:
+        return
+    resolved = db_path.resolve() if db_path is not None else store.default_db_path()
+    if not resolved.is_file():
+        return
+    unit_key = f'control:{action}:{wf_id}:{int(time.time() * 1000)}'
+    ts = log.now_str()
+    try:
+        with store.Store(resolved) as s:
+            row = s.conn.execute(
+                'SELECT corpus, stage, parent_workflow_id, parent_unit_key '
+                'FROM units WHERE workflow_id = ? '
+                'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, rowid DESC LIMIT 1',
+                (wf_id,),
+            ).fetchone()
+            corpus = str(row['corpus'] or '') if row is not None else ''
+            stage = str(row['stage'] or '') if row is not None else ''
+            pwid = str(row['parent_workflow_id'] or '') if row is not None else ''
+            puk = str(row['parent_unit_key'] or '') if row is not None else ''
+            if not corpus:
+                inf_corpus, inf_stage = s.units.latest_unfinished_corpus()
+                corpus = inf_corpus
+                if not stage:
+                    stage = inf_stage
+            sink = events.EventSink(store=s, workflow_id=wf_id, unit_key=unit_key)
+            events.emit_stop_requested(
+                sink, reason=reason, target=wf_id, extra={'action': action},
+            )
+            s.units.start(
+                unit_key,
+                workflow_id=wf_id,
+                parent_workflow_id=pwid,
+                parent_unit_key=puk,
+                corpus=corpus,
+                stage=stage,
+                kind='control_signal',
+                started=ts,
+            )
+            s.units.finish(
+                unit_key,
+                status='completed',
+                outcome='ok',
+                result={'action': action, 'reason': reason, 'target': wf_id},
+                parent_workflow_id=pwid,
+                parent_unit_key=puk,
+                corpus=corpus,
+                stage=stage,
+                finished=ts,
+            )
+    except Exception:
+        pass
+
+
 async def _async_signal(args: argparse.Namespace, *, abort: bool) -> int:
     client = await connect_client(args.address, namespace=args.namespace)
     targets: list[str] = []
@@ -339,12 +414,16 @@ async def _async_signal(args: argparse.Namespace, *, abort: bool) -> int:
         print('No running workflows found.', file=sys.stderr)
         return 1
 
+    raw_db = getattr(args, 'db', None)
+    db_path = Path(raw_db).resolve() if raw_db else None
     for wf_id in targets:
         if abort:
             await signal_abort(client, wf_id, reason=args.reason)
+            _record_control_signal(db_path, wf_id, action='abort', reason=args.reason)
             print(f'Sent abort to {wf_id}')
         else:
             await signal_stop(client, wf_id, reason=args.reason)
+            _record_control_signal(db_path, wf_id, action='stop', reason=args.reason)
             print(f'Sent request_stop to {wf_id}')
     return 0
 
@@ -382,6 +461,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='SQLite state.db path')
     parser.add_argument('--corpus', default='',
                         help='Explicit corpus name')
+    parser.add_argument('--stage', default='',
+                        help='Explicit stage name (convert | build | runtime) for standalone runs')
     parser.add_argument('--mode', default='debug',
                         help='Build mode (default: debug)')
     parser.add_argument('--strategy', default='overwrite',
@@ -431,8 +512,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Fix round index for idempotency keys (Fix)')
     parser.add_argument('--max-verify-retries', type=int, default=3,
                         help='Maximum extract_loop verify retries (Fix)')
-    parser.add_argument('--max-fix-attempts', type=int, default=3,
-                        help='Maximum outer fix attempts per stem (Fix)')
+    parser.add_argument('--max-fix-attempts', type=int, default=None,
+                        help='Maximum outer fix attempts per stem (default from edd.max_fix_attempts)')
     from .bisect_workflow import register_bisect_cli
     register_bisect_cli(parser)
     parser.add_argument('--wf-lang', choices=('zh', 'en'), default=None,
@@ -492,6 +573,7 @@ def register_orch_subcommands(subparsers: Any) -> None:
     # stop
     p_stop = subparsers.add_parser('stop', help='Cooperatively pause a workflow at unit boundary')
     _add_conn_args(p_stop)
+    p_stop.add_argument('--db', default=None, help='SQLite state.db path')
     p_stop.add_argument('workflow_id', nargs='?', default=None, help='Workflow ID')
     p_stop.add_argument('--reason', default='', help='Optional stop reason')
     p_stop.add_argument('--all', action='store_true', help='Stop all running workflows')
@@ -500,6 +582,7 @@ def register_orch_subcommands(subparsers: Any) -> None:
     # abort
     p_abort = subparsers.add_parser('abort', help='Abort a workflow and cancel its active unit')
     _add_conn_args(p_abort)
+    p_abort.add_argument('--db', default=None, help='SQLite state.db path')
     p_abort.add_argument('workflow_id', nargs='?', default=None, help='Workflow ID')
     p_abort.add_argument('--reason', default='', help='Optional abort reason')
     p_abort.add_argument('--all', action='store_true', help='Abort all running workflows')

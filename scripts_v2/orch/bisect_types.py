@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .signals import WorkflowStatus
+from .signals import ACT_RECONCILE_CRASH, WorkflowStatus  # noqa: F401
 
 # Canonical Temporal activity names (Plan §2.2D)
-ACT_RECONCILE_CRASH = 'u_reconcile_crash'
 ACT_BISECT_ENSURE_ORIGIN = 'u_bisect_ensure_origin'
 ACT_BISECT_PREPARE = 'u_bisect_prepare'
 ACT_BISECT_ALL_CPP_PROBE_BUILD = 'u_bisect_all_cpp_probe_build'

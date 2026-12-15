@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -37,6 +36,7 @@ from typing import Any
 
 import pytest
 from temporalio import activity, workflow
+from temporalio.common import RetryPolicy
 from temporalio.worker import Worker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -51,8 +51,6 @@ from edd.store import Store  # noqa: E402
 from orch.cli import _build_edd_input, _resolve_workflow_name, build_parser  # noqa: E402
 from orch.client import (  # noqa: E402
     connect_client,
-    server_down,
-    server_up,
     signal_stop,
     start_workflow,
 )
@@ -259,6 +257,7 @@ class _StubFixWorkflow:
             inp,
             result_type=FixWorkflowResult,
             start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=1),
         )
         if self._aborted:
             return FixWorkflowResult(
@@ -288,24 +287,10 @@ def temporal_server():
     port = _free_port()
     ui_port = _free_port()
     address = f'127.0.0.1:{port}'
-    pid_path = base / 'temporal.pid.json'
-    db_path = base / 'temporal.db'
-    log_path = base / 'temporal.log'
+    from temporal_test_server import temporal_test_server
 
-    server_up(
-        repo_root=base,
-        db_path=db_path,
-        address=address,
-        ui_port=ui_port,
-        pid_path=pid_path,
-        log_path=log_path,
-        wait_timeout=25.0,
-    )
-    try:
+    with temporal_test_server(base, address, ui_port):
         yield address
-    finally:
-        server_down(repo_root=base, pid_path=pid_path, timeout=10.0)
-        shutil.rmtree(base, ignore_errors=True)
 
 
 async def _run_edd_wf(
@@ -553,7 +538,6 @@ def test_edd_workflow_phase1_f2c_fail_repair_and_fatal_gate(
             stems_now = s.stems.get_all(inp.corpus)
             stems_now[inp.key] = st.STATE_TODO
             s.stems.replace_all(inp.corpus, stems_now)
-            s.export_f2c_state(inp.corpus, target_dir / st.STATE_FILE)
         return FixWorkflowResult(
             status=WorkflowStatus.COMPLETED.value,
             fix_outcome='done',
@@ -624,7 +608,6 @@ def test_phase2_sweep_in_memory_overlay_never_mutates_store_stems(
     with Store(db_path) as s:
         s.corpus.ensure('demo', target_dir=str(target_dir))
         s.stems.replace_all('demo', initial_stems)
-        s.export_f2c_state('demo', target_dir / st.STATE_FILE)
 
     observed_during_build: dict[str, Any] = {}
 
@@ -707,7 +690,6 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
     with Store(db_path) as s:
         s.corpus.ensure('demo', target_dir=str(target_dir))
         s.stems.replace_all('demo', {'sub/a.f': st.STATE_WIP, 'sub/b.f': st.STATE_TODO})
-        s.export_f2c_state('demo', target_dir / st.STATE_FILE)
 
     wf_id = f'edd-stop-mid-{os.getpid()}'
 
@@ -748,7 +730,6 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
     with Store(db2) as s:
         s.corpus.ensure('demo2', target_dir=str(target2))
         s.stems.replace_all('demo2', {'sub/a.f': st.STATE_WIP})
-        s.export_f2c_state('demo2', target2 / st.STATE_FILE)
 
     builder2 = _FakeBuilder()
     monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder2)
@@ -791,7 +772,6 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
     with Store(db3) as s:
         s.corpus.ensure('demo3', target_dir=str(target3))
         s.stems.replace_all('demo3', {'sub/a.f': st.STATE_WIP})
-        s.export_f2c_state('demo3', target3 / st.STATE_FILE)
 
     fix_entered = threading.Event()
     allow_fix_finish = threading.Event()
@@ -967,3 +947,144 @@ def test_worker_cli_and_edd_loop_temporal_wiring(tmp_path, monkeypatch):
             corpus='demo',
         )
         assert edd_loop.run_edd_workflow(ns) == expected_code
+
+
+@pytest.mark.parametrize('outcome', ['done', 'stale'])
+def test_edd_workflow_f2c_loop_rescans_immediately_after_reconvert(
+    temporal_server, tmp_path, monkeypatch, outcome
+):
+    """When fixing the first F2C_FAIL stem triggers reconvert and clears the rest,
+    EddWorkflow must break out and re-scan instead of looping on stale pending."""
+    stems = ['sub/a.f', 'sub/b.f', 'sub/c.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    builder = _FakeBuilder()
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+
+    convert_calls = 0
+
+    def fake_ensure_current(ctx, reset=False):
+        nonlocal convert_calls
+        convert_calls += 1
+        if convert_calls > 1:
+            return False
+        # First conversion leaves all 3 in F2C_FAIL; subsequent reconvert clears b & c.
+        with Store(db_path) as s:
+            _materialize_cpp_candidates(ctx.target_dir, stems, exclude=set(stems))
+            (ctx.target_dir / 'pipeline.log').write_text(
+                ''.join(
+                    f'[FAIL] {Path(k).with_suffix(".cpp")} — generator error: synthetic\n'
+                    for k in stems
+                ),
+                encoding='utf-8',
+            )
+            s.stems.replace_all(
+                'demo', {k: st.STATE_F2C_FAIL for k in stems},
+            )
+        return True
+
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_ensure_current)
+    monkeypatch.setattr(
+        bench,
+        'run_benchmark_suite',
+        lambda *a, **k: ('PASS: 1\nFAIL: 0\n', True),
+    )
+
+    fixed_keys: list[str] = []
+
+    def _on_fix(inp: FixWorkflowInput) -> FixWorkflowResult:
+        fixed_keys.append(inp.key)
+        _materialize_cpp_candidates(repo / 'build_demo', stems)
+        (repo / 'build_demo' / 'pipeline.log').write_text('', encoding='utf-8')
+        if outcome == 'done':
+            with Store(db_path) as s:
+                s.stems.replace_all('demo', {k: st.STATE_TODO for k in stems})
+        return FixWorkflowResult(
+            status=WorkflowStatus.COMPLETED.value,
+            fix_outcome=outcome,
+            reconverted=outcome == 'done',
+            exit_code=0,
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], '_FIX_HOOK_HANDLER', _on_fix)
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+        fix=True,
+        keep_going=True,
+    )
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=f'edd-rescan-{os.getpid()}',
+            task_queue=f'tq-edd-rescan-{os.getpid()}',
+            workflows=[EddWorkflow, _StubFixWorkflow],
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.exit_code == 0
+    assert fixed_keys == ['sub/a.f']
+
+
+
+@pytest.mark.parametrize('kill_during_startup', [False, True])
+def test_temporal_server_stops_when_owner_is_killed(tmp_path, kill_during_startup):
+    """A killed pytest process cannot run fixture finalizers."""
+    import select
+    import time
+
+    from orch.client import is_port_open, server_down
+
+    base = tmp_path / 'killed-owner-server'
+    address = f'127.0.0.1:{_free_port()}'
+    ui_port = _free_port()
+    owner_code = '''
+import sys
+import threading
+from pathlib import Path
+from temporal_test_server import temporal_test_server
+with temporal_test_server(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])):
+    print('ready', flush=True)
+    threading.Event().wait()
+'''
+    env = dict(os.environ)
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parent)
+    owner = subprocess.Popen(
+        [sys.executable, '-c', owner_code, str(base), address, str(ui_port)],
+        stdout=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        assert owner.stdout is not None
+        if kill_during_startup:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not (base / 'temporal.pid.json').exists():
+                time.sleep(0.01)
+            assert (base / 'temporal.pid.json').exists(), 'server startup timed out'
+        else:
+            assert select.select([owner.stdout], [], [], 30)[0], 'owner startup timed out'
+            assert owner.stdout.readline().strip() == 'ready'
+            assert is_port_open(address)
+        owner.kill()
+        owner.wait(timeout=5)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and base.exists():
+            time.sleep(0.1)
+        assert not is_port_open(address), 'orphan Temporal server remains reachable'
+        assert not base.exists(), 'guardian did not finish cleanup'
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=5)
+        if owner.stdout:
+            owner.stdout.close()
+        # Bound cleanup even when the regression assertion fails.
+        server_down(repo_root=base, pid_path=base / 'temporal.pid.json', timeout=10)

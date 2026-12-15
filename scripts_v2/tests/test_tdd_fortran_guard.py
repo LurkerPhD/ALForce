@@ -31,7 +31,7 @@ def _entry(entry_id, fail_type):
 
 
 def _ctx(tmp_path, fake_args, entries):
-    tp = tmp_path / 'todo_v2.md'
+    tp = tmp_path / '.alforce/state.db'
     todo_v2.write(tp, entries)
     return FlowCtx(args=fake_args, root=tmp_path, todo_path=tp)
 

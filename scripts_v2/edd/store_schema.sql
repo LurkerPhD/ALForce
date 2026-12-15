@@ -1,4 +1,4 @@
--- ALForce SQLite domain store schema (v1).
+-- ALForce SQLite domain store schema (v3).
 -- Single global database at <repo>/.alforce/state.db (WAL mode, foreign_keys=ON).
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS todo (
     created      TEXT NOT NULL DEFAULT '',
     retries      INTEGER NOT NULL DEFAULT 0,
     body         TEXT NOT NULL DEFAULT '',
+    corpus       TEXT NOT NULL DEFAULT '',
+    stage        TEXT NOT NULL DEFAULT '',
     updated      TEXT NOT NULL DEFAULT ''
 );
 
@@ -47,22 +49,30 @@ CREATE INDEX IF NOT EXISTS idx_todo_status
     ON todo (status, id);
 
 CREATE TABLE IF NOT EXISTS units (
-    unit_key      TEXT PRIMARY KEY,
-    workflow_id   TEXT NOT NULL DEFAULT '',
-    run_id        TEXT NOT NULL DEFAULT '',
-    kind          TEXT NOT NULL DEFAULT '',
-    status        TEXT NOT NULL DEFAULT '',
-    attempt       INTEGER NOT NULL DEFAULT 0,
-    result_json   TEXT NOT NULL DEFAULT '{}',
-    git_commit    TEXT NOT NULL DEFAULT '',
-    agent_pgid    INTEGER,
-    agent_started TEXT NOT NULL DEFAULT '',
-    started       TEXT NOT NULL DEFAULT '',
-    finished      TEXT NOT NULL DEFAULT ''
+    unit_key           TEXT PRIMARY KEY,
+    workflow_id        TEXT NOT NULL DEFAULT '',
+    run_id             TEXT NOT NULL DEFAULT '',
+    parent_workflow_id TEXT NOT NULL DEFAULT '',
+    parent_unit_key    TEXT NOT NULL DEFAULT '',
+    corpus             TEXT NOT NULL DEFAULT '',
+    stage              TEXT NOT NULL DEFAULT '',
+    kind               TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL DEFAULT '',
+    outcome            TEXT NOT NULL DEFAULT '',
+    attempt            INTEGER NOT NULL DEFAULT 0,
+    result_json        TEXT NOT NULL DEFAULT '{}',
+    git_commit         TEXT NOT NULL DEFAULT '',
+    agent_pgid         INTEGER,
+    agent_started      TEXT NOT NULL DEFAULT '',
+    started            TEXT NOT NULL DEFAULT '',
+    finished           TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_units_workflow
     ON units (workflow_id, run_id);
+
+CREATE INDEX IF NOT EXISTS idx_units_corpus_stage
+    ON units (corpus, stage, started);
 
 CREATE INDEX IF NOT EXISTS idx_units_status
     ON units (status);

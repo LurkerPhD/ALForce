@@ -65,6 +65,7 @@ from .signals import (
     SIGNAL_REQUEST_STOP,
     StopPayload,
     WorkflowStatus,
+    stage_for_fail_status,
 )
 from .wf_ids import child_fix_workflow_id
 
@@ -566,6 +567,8 @@ class BisectWorkflow:
                         heartbeat_interval=inp.heartbeat_interval,
                         heartbeat_timeout=hb_timeout,
                         deterministic_max_attempts=det_attempts,
+                        parent_workflow_id=info.workflow_id,
+                        stage=stage_for_fail_status(cls_res.fail_status, phase='bisect'),
                     )
                     child_handle = await workflow.start_child_workflow(
                         'FixWorkflow',
@@ -752,6 +755,8 @@ def register_bisect_cli(parser: argparse.ArgumentParser) -> None:
 def build_bisect_input(args: argparse.Namespace) -> BisectWorkflowInput:
     """Build a :class:`BisectWorkflowInput` from parsed CLI arguments."""
     from pathlib import Path
+    from edd.config import fix_attempt_budget
+    from edd.store import resolve_corpus
 
     config_path = (
         str(Path(args.config).resolve())
@@ -786,7 +791,7 @@ def build_bisect_input(args: argparse.Namespace) -> BisectWorkflowInput:
         config_path=config_path,
         repo_root=repo_root,
         db_path=db_path,
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=resolve_corpus(getattr(args, 'corpus', '') or '', config_path, fallback=''),
         mode=getattr(args, 'mode', 'release') or 'release',
         agent=getattr(args, 'agent', '') or '',
         fix=bool(getattr(args, 'fix', False)),
@@ -794,6 +799,7 @@ def build_bisect_input(args: argparse.Namespace) -> BisectWorkflowInput:
         all_cpp=bool(getattr(args, 'all_cpp', False)),
         target=target_list,
         batch_size=int(batch_size),
+        max_fix_attempts=fix_attempt_budget(getattr(args, 'max_fix_attempts', None)),
         max_batches=int(getattr(args, 'max_batches', 0) or 0),
         dry_run=bool(getattr(args, 'dry_run', False)),
         jobs=int(getattr(args, 'jobs', 16) or 16),

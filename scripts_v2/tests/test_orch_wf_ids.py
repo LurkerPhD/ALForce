@@ -87,15 +87,16 @@ def test_child_and_grandchild_inherit_language_and_avoid_snowball():
         continue_count=0,
     )
     assert zh_fix == "EDD↳提取-netcdf_fortran-转换失败-pres_temp_4D_rd-第1轮-153512"
-    zh_fix_c2 = child_fix_workflow_id(
+    zh_fix_c58 = child_fix_workflow_id(
         zh_parent,
         corpus="build_netcdf_fortran",
         phase="f2c",
         stem_or_key="examples/F77/pres_temp_4D_rd.F",
-        fix_round=1,
-        continue_count=2,
+        fix_round=2,
+        continue_count=58,
     )
-    assert zh_fix_c2 == "EDD↳提取-netcdf_fortran-转换失败-pres_temp_4D_rd-第1轮-第2次-153512"
+    assert zh_fix_c58 == "EDD↳提取-netcdf_fortran-转换失败-pres_temp_4D_rd-第2轮-153512"
+    assert "第58次" not in zh_fix_c58
     zh_tdd = child_tdd_workflow_id(
         zh_fix,
         corpus="build_netcdf_fortran",

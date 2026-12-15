@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import count, runner
+from . import count, runner, store
 from .config import PROJECT_ROOT
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
@@ -203,13 +203,13 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
 
 
 def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) -> None:
-    """Run the FULL suite on all 4 configs and reconcile todo_v2.yml.
+    """Run the FULL suite on all 4 configs and reconcile the todo table.
 
     This is deliberately a side-effect-only step: it runs every test, then
     lets ``sync_todo_v2_from_results`` move entries between open/done per the
     actual outcome — PASS on all configs → done, any failing config → stays
     open.  No pass/fail judgement is made here; the caller reads the entry's
-    post-sync status from todo_v2.yml to decide whether the fix is accepted.
+    post-sync status from the todo table to decide whether the fix is accepted.
     A fix that failed simply stays open and is picked up again on the next
     loop.
     """
@@ -220,7 +220,7 @@ def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) 
 
 
 def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
-    """Reconcile todo_v2.yml with the latest full-suite results.
+    """Reconcile the todo table with the latest full-suite results.
 
     Entries that PASS on every config move to done; entries with any
     failing config stay open; blacklisted tests are marked skip.  Called
@@ -231,13 +231,8 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     ``test.py run`` uses the incremental sync instead.
     """
     from . import todo_v2
-    todo_path = todo_path or (PROJECT_ROOT / 'todo_v2.yml')
-    try:
-        entries = todo_v2.parse(todo_path)
-    except todo_v2.TodoFormatError:
-        log.action("todo_v2.yml unparseable — skipping sync",
-                   action=Action.WARN)
-        return
+    todo_path = todo_path or store.db_path_for_repo(PROJECT_ROOT)
+    entries = todo_v2.parse(todo_path)
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
     # Only the common group marks a test unfixable on EVERY config — a
     # test blacklisted on one compiler but genuinely failing on another is
@@ -246,12 +241,12 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     entries = todo_v2.sync_with_results(entries, results, known, bl_common)
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
-    log.action(f"todo_v2.yml synced — {n_open} open entries",
+    log.action(f"Todo table synced — {n_open} open entries",
                action=Action.INFO)
 
 
 def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
-    """Merge a partial run's results into todo_v2.yml (per-config progress).
+    """Merge a partial run's results into the todo table (per-config progress).
 
     Called after every ``test.py run`` (single config or partial set).  A
     PASS removes that config from the entry's remaining ``configs``; when
@@ -260,17 +255,12 @@ def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
     advances each test until the last config PASS flips it to done.
     """
     from . import todo_v2
-    todo_path = todo_path or (PROJECT_ROOT / 'todo_v2.yml')
-    try:
-        entries = todo_v2.parse(todo_path)
-    except todo_v2.TodoFormatError:
-        log.action("todo_v2.yml unparseable — skipping incremental sync",
-                   action=Action.WARN)
-        return
+    todo_path = todo_path or store.db_path_for_repo(PROJECT_ROOT)
+    entries = todo_v2.parse(todo_path)
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
     bl_common = (runner.load_blacklist() or {}).get('common', set())
     entries = todo_v2.apply_incremental_results(entries, results, known, bl_common)
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
-    log.action(f"todo_v2.yml incremental sync — {n_open} open entries",
+    log.action(f"Incremental todo sync — {n_open} open entries",
                action=Action.INFO)

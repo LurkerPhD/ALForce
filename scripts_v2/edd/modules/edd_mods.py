@@ -336,18 +336,7 @@ def edd_f2c_failures_are_fatal(ctx) -> str:
     failed = sorted(k for k, v in state.items() if v == st.STATE_F2C_FAIL)
     if not failed:
         return NEXT
-    errors = f2c_mod.parse_pipeline_errors(
-        f2c_mod.pipeline_log_path(ctx.cpp_candidates))
-    log.action(f"{len(failed)} stem(s) the conversion could not translate "
-               f"({st.color_status(st.STATE_F2C_FAIL)}) — stopping before the "
-               f"build, which can only fail on a missing translation unit:",
-               action=Action.ERROR)
-    for key in failed[:20]:
-        reason = errors.get(f2c_mod.failure_key(key), '') or '(no reason '
-        log.action(f"  {key}: {reason.strip().splitlines()[0][:160]}",
-                   action=Action.ERROR)
-    if len(failed) > 20:
-        log.action(f"  ... and {len(failed) - 20} more", action=Action.ERROR)
+    log_conversion_failures(ctx.cpp_candidates, failed)
     # Restore the marks: the load would erase them, and a later run must
     # still see what this one could not convert.
     live = st.load_state(ctx.state_path)
@@ -356,6 +345,22 @@ def edd_f2c_failures_are_fatal(ctx) -> str:
     ctx.stem_status = live
     ctx.save()
     return ABORT
+
+
+def log_conversion_failures(cpp_candidates: Path, failed: list[str]) -> None:
+    """Report an existing failure snapshot without changing the stem table."""
+    errors = f2c_mod.parse_pipeline_errors(
+        f2c_mod.pipeline_log_path(cpp_candidates))
+    log.action(f"{len(failed)} stem(s) the conversion could not translate "
+               f"({st.color_status(st.STATE_F2C_FAIL)}) — stopping before the "
+               f"build, which can only fail on a missing translation unit:",
+               action=Action.ERROR)
+    for key in failed[:20]:
+        reason = errors.get(f2c_mod.failure_key(key), '') or '(no reason)'
+        log.action(f"  {key}: {reason.strip().splitlines()[0][:160]}",
+                   action=Action.ERROR)
+    if len(failed) > 20:
+        log.action(f"  ... and {len(failed) - 20} more", action=Action.ERROR)
 
 
 @register

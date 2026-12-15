@@ -27,7 +27,7 @@ def _run_et_commit(tmp_project, monkeypatch):
     monkeypatch.setattr(et.gap_mod, 'archive_et_reports',
                         lambda *a, **k: [])
     ctx = FlowCtx(args=fake_args(), root=tmp_project,
-                  todo_path=tmp_project / 'todo_v2.yml')
+                  todo_path=tmp_project / '.alforce/state.db')
     ctx.et_tests = {'e2e_single': {'gap_foo':
                                    'tests/e2e_single/gap_foo.f'}}
     ctx.stem = 'mis/foo'
@@ -42,7 +42,7 @@ class fake_args:
 
 def test_registers_when_id_absent(tmp_project, monkeypatch):
     ctx = _run_et_commit(tmp_project, monkeypatch)
-    entries = todo_v2.parse(tmp_project / 'todo_v2.yml')
+    entries = todo_v2.parse(tmp_project / '.alforce/state.db')
     assert [e.id for e in entries] == ['gap_foo']
     assert entries[0].status == 'open'
     assert entries[0].fail_type == 'DIFF'
@@ -53,11 +53,11 @@ def test_overwrites_existing_done_entry(tmp_project, monkeypatch):
     """An existing done entry for the same test is the SAME file — the
     new extraction overwrites it (reopens with fresh failure state),
     never creating a suffixed second record."""
-    todo_v2.write(tmp_project / 'todo_v2.yml', [todo_v2.Entry(
+    todo_v2.write(tmp_project / '.alforce/state.db', [todo_v2.Entry(
         id='gap_foo', status='done', kind='e2e_single',
         fail_type='OTHER')])
     ctx = _run_et_commit(tmp_project, monkeypatch)
-    entries = todo_v2.parse(tmp_project / 'todo_v2.yml')
+    entries = todo_v2.parse(tmp_project / '.alforce/state.db')
     assert [e.id for e in entries] == ['gap_foo']     # no gap_foo_2
     assert entries[0].status == 'open'                # reopened
     assert entries[0].fail_type == 'DIFF'             # fresh failure

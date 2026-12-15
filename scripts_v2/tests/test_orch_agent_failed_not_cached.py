@@ -58,11 +58,12 @@ def test_et_agent_failure_not_cached_as_completed(tmp_path: Path, monkeypatch):
     assert res1.agent_failed is True
     assert res1.ok is False
 
-    unit_key = "fix:et_agent:build_dummy:src/foo.f90:1:1"
+    unit_key = "fix:et_agent:dummy:src/foo.f90:1:1"
     with store_mod.Store(db_path) as s:
         row = s.units.get(unit_key)
     assert row is not None
     assert row["status"] == "failed"
+    assert row["corpus"] == "dummy"
 
     res2 = fix_activities.u_et_agent(inp)
     assert calls["n"] == 2

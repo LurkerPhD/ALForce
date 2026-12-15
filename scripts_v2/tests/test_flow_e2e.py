@@ -74,7 +74,7 @@ def _ctx(root: Path):
 
 
 def _state(root: Path) -> dict[str, str]:
-    return json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    return dict(st.load_state(root / "f2c_state.json"))
 
 
 def test_probe_records_full_converted_set_for_first_batch(tmp_path,
@@ -331,7 +331,7 @@ def test_full_cpp_sweep_repairs_bad_stems_with_dummy_fix(tmp_path, monkeypatch):
     )
     assert sweep.main() == 0
 
-    state = json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    state = _state(root)
     assert all(v == "PASS" for v in state.values())
     assert (root / sweep.BACKUP_SUFFIX).exists()
 
@@ -361,7 +361,7 @@ def test_edd_loop_advances_dependency_ready_stem_first(tmp_path, monkeypatch):
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
     assert sig == EXIT
 
-    state = json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    state = _state(root)
     passed = {k for k, v in state.items() if v == st.STATE_PASS}
     assert len(passed) == 1
     producers = {
@@ -389,7 +389,7 @@ def test_edd_loop_allcpp_green_baseline_exits_all_pass(tmp_path, monkeypatch):
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
     assert sig == EXIT
 
-    state = json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    state = _state(root)
     passed = {k for k, v in state.items() if v == st.STATE_PASS}
     # allcpp on a clean dummy (every stem converts + benchmarks correctly)
     # must leave the whole project PASS — the full-C++ regression is green.

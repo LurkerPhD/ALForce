@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import pytest
 import json
 import sys
 import time
@@ -288,7 +289,7 @@ class TestStatusAndWatch:
         assert 'u_tdd_fix:e1:1' in out_text
         assert '[7/10]' in out_text
         assert 'Bash' in out_text
-        assert 'build_demo' in out_text
+        assert 'demo' in out_text
         assert 'gap_demo_1' in out_text
 
         rc_json = alforce_cli.main([
@@ -306,7 +307,7 @@ class TestStatusAndWatch:
         assert [t['tool_name'] for t in payload['recent_tool_calls']] == ['Read', 'Bash']
         assert payload['test_progress']['counts']['PASS'] == 1
         assert payload['bench_progress']['counts']['PASS'] == 1
-        assert payload['corpora']['build_demo']['total'] == 4
+        assert payload['corpora']['demo']['total'] == 4
         assert payload['todo']['open'] == 1
         assert payload['todo']['done'] == 1
 
@@ -329,7 +330,7 @@ class TestStatusAndWatch:
         assert 'u_tdd_fix:e1:1' in rendered
         assert '[7/10]' in rendered
         assert 'Bash' in rendered
-        assert 'build_demo' in rendered
+        assert 'demo' in rendered
 
     def test_cli_watch_once_and_missing_db(self, tmp_path: Path, capsys):
         missing = tmp_path / 'does_not_exist.db'
@@ -503,6 +504,8 @@ class TestWatchTreeScrollingAndBilingual:
             s.units.start(
                 'edd:convert:demo',
                 workflow_id='EDD主流程-demo-续跑-1214_154500',
+                corpus='demo',
+                stage='convert',
                 kind='convert',
                 started='2026-12-14 15:45:01',
             )
@@ -510,14 +513,26 @@ class TestWatchTreeScrollingAndBilingual:
             s.units.start(
                 'fix:et_agent:demo:a.f90:1:1',
                 workflow_id='EDD↳提取-demo-转换失败-a-第1轮-154500',
+                parent_workflow_id='EDD主流程-demo-续跑-1214_154500',
+                corpus='demo',
+                stage='convert',
                 kind='et_agent',
                 started='2026-12-14 15:45:11',
             )
             s.units.start(
                 'tdd:fix:gap_a:1',
                 workflow_id='EDD↳提取↳TDD-demo-gap_a-第1轮-154500',
+                parent_workflow_id='EDD↳提取-demo-转换失败-a-第1轮-154500',
+                corpus='demo',
+                stage='convert',
                 kind='tdd_fix',
                 started='2026-12-14 15:45:12',
+            )
+            s.units.start(
+                'tdd:fix:global_item:1',
+                workflow_id='TDD主流程-清空待修队列-1214_155350',
+                kind='tdd_fix',
+                started='2026-12-14 15:53:50',
             )
 
         snap = watch.collect_snapshot(db_path, recent_units=20)
@@ -527,33 +542,920 @@ class TestWatchTreeScrollingAndBilingual:
         Console(file=buf_zh, width=140, force_terminal=False).print(watch.build_dashboard(snap, state=st))
         out_zh = buf_zh.getvalue()
         assert '工作流执行树' in out_zh
+        assert 'demo' in out_zh
+        assert '① 转译阶段' in out_zh
+        assert '全局待修队列' in out_zh
         assert 'EDD主流程-demo-续跑-1214_154500' in out_zh
         assert 'EDD↳提取-demo-转换失败-a-第1轮-154500' in out_zh
         assert 'EDD↳提取↳TDD-demo-gap_a-第1轮-154500' in out_zh
+        assert 'TDD主流程-清空待修队列-1214_155350' in out_zh
+        assert '运行中' in out_zh
+        assert '已完成' in out_zh
+        assert 'l:English' in out_zh
+        for leaked_en in ('Workflow Tree', 'Live Progress', 'Heartbeat:', 'Scope', 'Breakdown', 'Focus:'):
+            assert leaked_en not in out_zh, leaked_en
 
-        # Toggle language live with 'l'
-        assert watch.apply_watch_key(st, 'l', units_total=3, tools_total=0) is False
+        # Toggle language live with 'l' -> only 'l:中文' toggle hint may contain CJK
+        assert watch.apply_watch_key(st, 'l', units_total=4, tools_total=0) is False
         assert st.lang == 'en'
         buf_en = io.StringIO()
         Console(file=buf_en, width=140, force_terminal=False).print(watch.build_dashboard(snap, state=st))
         out_en = buf_en.getvalue()
+        assert 'l:中文' in out_en
+        import re
+        out_en_body = out_en.replace('l:中文', '')
+        assert not re.search(r'[\u4e00-\u9fff]', out_en_body), f'CJK leaked in English mode: {out_en}'
         assert 'Workflow Tree' in out_en
+        assert 'demo' in out_en
+        assert '1. F2C Convert' in out_en
+        assert 'Global TDD Queue' in out_en
         assert 'EDD-demo-resume-1214_154500' in out_en
-        assert 'EDD-Fix-demo-convert-a-第1轮-154500' in out_en
-        assert 'EDD-Fix-TDD-demo-gap_a-第1轮-154500' in out_en
+        assert 'EDD-Fix-demo-convert-a-try1-154500' in out_en
+        assert 'EDD-Fix-TDD-demo-gap_a-try1-154500' in out_en
+        assert 'TDD-drain-queue-1214_155350' in out_en
 
     def test_apply_watch_key_scrolling_and_quit(self):
-        st = watch.WatchState(lang='zh', focus='units', unit_limit=5, tool_limit=5)
+        st = watch.WatchState(lang='zh', focus='page', page_total_lines=50, viewport_height=10, unit_limit=5, tool_limit=5)
+        # Whole-page scrolling first
         assert watch.apply_watch_key(st, 'j', units_total=20, tools_total=12) is False
-        assert st.unit_offset == 1
+        assert st.page_offset == 1
         watch.apply_watch_key(st, 'd', units_total=20, tools_total=12)
-        assert st.unit_offset == 3
+        assert st.page_offset == 6
         watch.apply_watch_key(st, 'G', units_total=20, tools_total=12)
-        assert st.unit_offset == 15
+        assert st.page_offset == 40
         watch.apply_watch_key(st, 'g', units_total=20, tools_total=12)
-        assert st.unit_offset == 0
+        assert st.page_offset == 0
+
+        # Tab cycles page -> units -> tools -> page
+        watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
+        assert st.focus == 'units'
+        watch.apply_watch_key(st, 'j', units_total=20, tools_total=12)
+        assert st.unit_offset == 1
         watch.apply_watch_key(st, '\t', units_total=20, tools_total=12)
         assert st.focus == 'tools'
         watch.apply_watch_key(st, '\x1b[B', units_total=20, tools_total=12)
         assert st.tool_offset == 1
+        watch.apply_watch_key(st, '0', units_total=20, tools_total=12)
+        assert st.focus == 'page'
         assert watch.apply_watch_key(st, 'q', units_total=20, tools_total=12) is True
+
+    def test_watch_real_pty_shortcuts_l_and_q(self, tmp_path: Path):
+        import os
+        import pty
+        import select
+        import subprocess
+
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            _populate_store(s)
+
+        master_fd, slave_fd = pty.openpty()
+        env = dict(os.environ)
+        env['TERM'] = 'xterm-256color'
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parents[1] / 'alforce_cli.py'),
+                'watch',
+                '--db',
+                str(db_path),
+                '--interval',
+                '0.2',
+            ],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+
+        chunks: list[bytes] = []
+
+        def _drain(wait_s: float) -> bytes:
+            end = time.monotonic() + wait_s
+            out = bytearray()
+            while time.monotonic() < end:
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r:
+                    if out:
+                        break
+                    continue
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                out.extend(data)
+            chunks.append(bytes(out))
+            return bytes(out)
+
+        try:
+            # Wait for initial Chinese dashboard frame with pinned footer tab bar
+            seen_zh = False
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                chunk = _drain(0.25).decode('utf-8', errors='ignore')
+                if '0:整页' in chunk and '整页总览' in chunk:
+                    seen_zh = True
+                    break
+            assert seen_zh, f'initial ZH frame + footer not seen: {b"".join(chunks).decode("utf-8", errors="ignore")[-600:]}'
+
+            # Switch to sub-page 1 (工作流树), then 2 (工具历史), then toggle 'l' to EN
+            os.write(master_fd, b'1')
+            _drain(0.2)
+            os.write(master_fd, b'l')
+            seen_en = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                chunk = _drain(0.2).decode('utf-8', errors='ignore')
+                if 'Workflow Tree' in chunk and '0:Overview' in chunk:
+                    seen_en = True
+                    break
+            assert seen_en, f'live EN frame after pressing 1 + l not seen: {b"".join(chunks).decode("utf-8", errors="ignore")[-600:]}'
+
+            # Press 'q' to quit cleanly
+            os.write(master_fd, b'q')
+            rc = proc.wait(timeout=5)
+            assert rc == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            os.close(master_fd)
+
+    def test_workflow_tree_scroll_keeps_corpus_order_stable(self, tmp_path: Path):
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            for i in range(4):
+                s.units.start(
+                    f'edd:step_new_{i}:build_netcdf_fortran',
+                    workflow_id='EDD主流程-netcdf_fortran-续跑-1214_160747',
+                    corpus='netcdf_fortran',
+                    stage='convert',
+                    kind='convert',
+                    started=f'2026-12-14 16:07:{47 + i:02d}',
+                )
+                s.units.finish(
+                    f'edd:step_new_{i}:build_netcdf_fortran',
+                    status='completed',
+                    finished=f'2026-12-14 16:07:{47 + i:02d}',
+                )
+            for i in range(3):
+                s.units.start(
+                    f'tdd:fix:global_q_{i}:1',
+                    workflow_id='TDD主流程-清空待修队列-1214_155350',
+                    kind='tdd_fix',
+                    started=f'2026-12-14 15:53:{50 + i:02d}',
+                )
+                s.units.finish(
+                    f'tdd:fix:global_q_{i}:1',
+                    status='completed',
+                    finished=f'2026-12-14 15:53:{50 + i:02d}',
+                )
+            for i in range(3):
+                s.units.start(
+                    f'fix:et_agent:build_netcdf_fortran:f_{i}.F:1:1',
+                    workflow_id='EDD↳提取-netcdf_fortran-转换失败-f-第1轮-154647',
+                    corpus='netcdf_fortran',
+                    stage='convert',
+                    kind='et_agent',
+                    started=f'2026-12-14 15:46:{47 + i:02d}',
+                )
+                s.units.finish(
+                    f'fix:et_agent:build_netcdf_fortran:f_{i}.F:1:1',
+                    status='completed',
+                    finished=f'2026-12-14 15:46:{47 + i:02d}',
+                )
+
+        snap = watch.collect_snapshot(db_path, recent_units=2000, unit_offset=0)
+        st = watch.WatchState(lang='zh', focus='units')
+
+        def _render_frame() -> str:
+            buf = io.StringIO()
+            Console(file=buf, width=100, height=16, force_terminal=False).print(
+                watch.build_interactive_layout(snap, state=st, width=100, height=16)
+            )
+            return buf.getvalue()
+
+        frames: list[str] = [_render_frame()]
+        assert st.tree_total_lines > st.viewport_height
+        max_offset = st.tree_total_lines - st.viewport_height
+
+        seen_global = False
+        for _ in range(st.tree_total_lines):
+            if st.unit_offset >= max_offset:
+                break
+            watch.apply_watch_key(
+                st,
+                'j',
+                units_total=snap['units_total'],
+                tools_total=0,
+                viewport_height=st.viewport_height,
+            )
+            out = _render_frame()
+            frames.append(out)
+            if 'netcdf_fortran' in out and '全局待修队列' in out:
+                assert out.index('netcdf_fortran') < out.index('全局待修队列')
+            if '全局待修队列' in out:
+                seen_global = True
+            elif seen_global:
+                assert 'netcdf_fortran' not in out
+
+        assert st.unit_offset == max_offset
+        assert seen_global
+        assert len(frames) > 1
+
+    def test_interactive_layout_renders_scrollbar_moving_with_scroll(self, tmp_path: Path):
+        top_bar = watch._build_scrollbar_text(0, 10, 100, 10).plain.splitlines()
+        bot_bar = watch._build_scrollbar_text(90, 10, 100, 10).plain.splitlines()
+        assert '█' in top_bar[0] and '░' in top_bar[-1]
+        assert '░' in bot_bar[0] and '█' in bot_bar[-1]
+
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            for i in range(18):
+                s.units.start(
+                    f'edd:step_{i:02d}:build_demo',
+                    workflow_id='EDD主流程-demo-续跑-1214_160000',
+                    kind='convert',
+                    started=f'2026-12-14 16:00:{i:02d}',
+                )
+                s.units.finish(
+                    f'edd:step_{i:02d}:build_demo',
+                    status='completed',
+                    finished=f'2026-12-14 16:00:{i:02d}',
+                )
+
+        snap = watch.collect_snapshot(db_path, recent_units=200, unit_offset=0)
+        st_top = watch.WatchState(lang='zh', focus='units', unit_offset=0)
+        buf_top = io.StringIO()
+        Console(file=buf_top, width=100, height=20, force_terminal=False).print(
+            watch.build_interactive_layout(snap, state=st_top, width=100, height=20)
+        )
+        top_lines = buf_top.getvalue().splitlines()
+        assert len(top_lines) == 20
+
+        st_bot = watch.WatchState(
+            lang='zh',
+            focus='units',
+            unit_offset=max(0, st_top.tree_total_lines - st_top.viewport_height),
+        )
+        buf_bot = io.StringIO()
+        Console(file=buf_bot, width=100, height=20, force_terminal=False).print(
+            watch.build_interactive_layout(snap, state=st_bot, width=100, height=20)
+        )
+        bot_lines = buf_bot.getvalue().splitlines()
+        assert len(bot_lines) == 20
+
+        top_thumb_idx = next(idx for idx, line in enumerate(top_lines) if '█' in line)
+        bot_thumb_idx = next(idx for idx, line in enumerate(bot_lines) if '█' in line)
+        assert any('░' in line for line in top_lines)
+        assert bot_thumb_idx > top_thumb_idx
+
+    def test_category_color_styles_and_ansi_distinction(self):
+        wf_styles = {watch._wf_layer_style(lvl) for lvl in (0, 1, 2, 3)}
+        assert len(wf_styles) == 4
+
+        unit_styles = {
+            watch._unit_category_style('tdd:fix:gap_a:1', 'tdd_agent_fix'),
+            watch._unit_category_style('fix:et_agent:demo:a.f90:1:1', 'et_agent'),
+            watch._unit_category_style('tdd:commit:gap_a:1', 'tdd_commit_src'),
+            watch._unit_category_style('tdd:fullreg:gap_a:h', 'tdd_full_regression'),
+            watch._unit_category_style('tdd:targeted:gap_a:h', 'tdd_targeted_verify'),
+            watch._unit_category_style('edd:convert:demo', 'u_convert_candidates'),
+            watch._unit_category_style('edd:sweep_build:demo:h:1', 'u_sweep_build_all_cpp'),
+            watch._unit_category_style('tdd:gitguard:gap_a:1:h', 'tdd_git_guard'),
+        }
+        assert len(unit_styles) == 8
+
+        assert watch._unit_category_meta('edd:baseline_build:demo:h:0', 'u_baseline_build', 'en') == (
+            'Build',
+            'bright_blue',
+        )
+        assert watch._unit_category_meta('edd:baseline_bench:demo:h', 'u_baseline_bench_apply', 'en') == (
+            'Verify',
+            'bright_yellow',
+        )
+        assert watch._unit_category_meta('bisect:final_probe:demo:h', 'u_bisect_final_probe', 'en') == (
+            'Verify',
+            'bright_yellow',
+        )
+
+        st_styles = {
+            watch._status_style('running', is_active=True),
+            watch._status_style('completed', is_active=False),
+            watch._status_style('failed', is_active=False),
+            watch._status_style('aborted', is_active=False),
+        }
+        assert len(st_styles) == 4
+
+        tool_styles = {
+            watch._tool_name_style('command_execution'),
+            watch._tool_name_style('read_file'),
+            watch._tool_name_style('file_change'),
+            watch._tool_name_style('call_mcp_tool'),
+            watch._tool_name_style('manage_task'),
+        }
+        assert len(tool_styles) == 5
+
+        units = [
+            {
+                'unit_key': 'edd:convert:demo',
+                'workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'convert',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:10',
+            },
+            {
+                'unit_key': 'fix:et_agent:demo:a.f90:1:1',
+                'workflow_id': 'EDD↳提取-demo-转换失败-a-第1轮-154500',
+                'parent_workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'et_agent',
+                'status': 'failed',
+                'finished': '2026-12-14 15:45:15',
+            },
+            {
+                'unit_key': 'tdd:fix:gap_a:1',
+                'workflow_id': 'EDD↳提取↳TDD-demo-gap_a-第1轮-154500',
+                'parent_workflow_id': 'EDD↳提取-demo-转换失败-a-第1轮-154500',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'tdd_fix',
+                'status': 'running',
+                'elapsed_s': 12.0,
+            },
+        ]
+        tree_zh = watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_a:1'}, lang='zh')
+        tree_en = watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_a:1'}, lang='en')
+
+        buf_plain = io.StringIO()
+        Console(file=buf_plain, width=140, force_terminal=False).print(tree_zh)
+        plain = buf_plain.getvalue()
+        assert '[F2C转译]' in plain
+        assert '[Agent提取]' in plain
+        assert '[Agent修复]' in plain
+
+        buf_en = io.StringIO()
+        Console(file=buf_en, width=140, force_terminal=False).print(tree_en)
+        plain_en = buf_en.getvalue()
+        import re
+        assert not re.search(r'[\u4e00-\u9fff]', plain_en), plain_en
+        assert '[Convert]' in plain_en
+        assert '[Agent-Extract]' in plain_en
+        assert '[Agent-Fix]' in plain_en
+
+        buf_ansi = io.StringIO()
+        Console(
+            file=buf_ansi,
+            width=140,
+            force_terminal=True,
+            color_system='256',
+            no_color=False,  # Explicitly test ANSI output even on NO_COLOR hosts.
+        ).print(tree_zh)
+        ansi = buf_ansi.getvalue()
+        assert '\x1b[' in ansi
+        assert '38;5;' in ansi
+
+    def test_format_unit_key_display_strips_long_hashes(self):
+        h64a = 'a' * 64
+        h64b = 'b' * 64
+        h40 = 'c' * 40
+        h16 = '49ccd9006725642c'
+        assert (
+            watch._format_unit_key_display(f'tdd:fullreg:test_gap_bindc:{h64a}:{h64b}')
+            == 'tdd:fullreg:test_gap_bindc'
+        )
+        assert (
+            watch._format_unit_key_display(f'tdd:gitguard:test_gap_bindc:1:{h64a}')
+            == 'tdd:gitguard:test_gap_bindc:1'
+        )
+        assert (
+            watch._format_unit_key_display(f'edd:sweep_build:build_netcdf_fortran:{h40}:1')
+            == 'edd:sweep_build:build_netcdf_fortran:1'
+        )
+        assert (
+            watch._format_unit_key_display(f'edd:stem_bench:build_netcdf_fortran:fortran/m.F90:{h16}')
+            == 'edd:stem_bench:build_netcdf_fortran:fortran/m.F90'
+        )
+
+    def test_workflow_tree_groups_corpus_into_three_stages(self):
+        units = [
+            {
+                'unit_key': 'edd:convert:build_demo',
+                'workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'u_convert_candidates',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:01',
+            },
+            {
+                'unit_key': 'fix:et_agent:build_demo:a.f90:1:1',
+                'workflow_id': 'EDD↳提取-demo-转换失败-a-第1轮-154500',
+                'parent_workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'et_agent',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:02',
+            },
+            {
+                'unit_key': 'tdd:fix:gap_c:1',
+                'workflow_id': 'EDD↳提取↳TDD-demo-gap_c-第1轮-154500',
+                'parent_workflow_id': 'EDD↳提取-demo-转换失败-a-第1轮-154500',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'tdd_agent_fix',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:03',
+            },
+            {
+                'unit_key': 'edd:sweep_build:build_demo:1',
+                'workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'u_sweep_build_all_cpp',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:04',
+            },
+            {
+                'unit_key': 'fix:et_agent:build_demo:b.f90:1:1',
+                'workflow_id': 'EDD↳提取-demo-编译失败-b-第1轮-154500',
+                'parent_workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'et_agent',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:05',
+            },
+            {
+                'unit_key': 'tdd:fix:gap_b:1',
+                'workflow_id': 'EDD↳提取↳TDD-demo-gap_b-第1轮-154500',
+                'parent_workflow_id': 'EDD↳提取-demo-编译失败-b-第1轮-154500',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'tdd_agent_fix',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:06',
+            },
+            {
+                'unit_key': 'edd:stem_bench:build_demo:c.f90',
+                'workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'runtime',
+                'kind': 'u_stem_bench_classify',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:07',
+            },
+            {
+                'unit_key': 'fix:et_agent:build_demo:c.f90:1:1',
+                'workflow_id': 'EDD↳提取-demo-运行失败-c-第1轮-154500',
+                'parent_workflow_id': 'EDD主流程-demo-续跑-1214_154500',
+                'corpus': 'demo',
+                'stage': 'runtime',
+                'kind': 'et_agent',
+                'status': 'completed',
+                'finished': '2026-12-14 15:45:08',
+            },
+            {
+                'unit_key': 'tdd:fix:gap_r:1',
+                'workflow_id': 'EDD↳提取↳TDD-demo-gap_r-第1轮-154500',
+                'parent_workflow_id': 'EDD↳提取-demo-运行失败-c-第1轮-154500',
+                'corpus': 'demo',
+                'stage': 'runtime',
+                'kind': 'tdd_agent_fix',
+                'status': 'running',
+                'elapsed_s': 5.0,
+            },
+        ]
+
+        buf_zh = io.StringIO()
+        Console(file=buf_zh, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_r:1'}, lang='zh')
+        )
+        out_zh = buf_zh.getvalue()
+        i_conv = out_zh.index('① 转译阶段')
+        i_build = out_zh.index('② 编译阶段')
+        i_run = out_zh.index('③ 运行验证阶段')
+        assert i_conv < i_build < i_run
+        assert i_conv < out_zh.index('gap_c') < i_build
+        assert i_build < out_zh.index('gap_b') < i_run
+        assert i_run < out_zh.index('gap_r')
+
+        buf_en = io.StringIO()
+        Console(file=buf_en, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys={'tdd:fix:gap_r:1'}, lang='en')
+        )
+        out_en = buf_en.getvalue()
+        import re
+        assert not re.search(r'[\u4e00-\u9fff]', out_en), out_en
+        assert (
+            out_en.index('1. F2C Convert')
+            < out_en.index('2. C++ Build')
+            < out_en.index('3. Runtime Test')
+        )
+
+    def test_workflow_tree_uses_explicit_db_parent_and_stage_even_with_same_anchor(self, tmp_path: Path):
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            # Both FixWorkflows and both TddWorkflows share the EXACT same anchor '-154500'
+            s.units.start(
+                'fix:et_agent:build_demo:a.f90:1:1',
+                workflow_id='EDD↳提取-demo-转换失败-a-第1轮-154500',
+                parent_workflow_id='EDD主流程-demo-续跑-1214_154500',
+                corpus='demo',
+                stage='convert',
+                kind='et_agent',
+                started='2026-12-14 15:45:01',
+            )
+            s.units.start(
+                'tdd:fix:gap_conv:1',
+                workflow_id='EDD↳提取↳TDD-demo-gap_conv-第1轮-154500',
+                parent_workflow_id='EDD↳提取-demo-转换失败-a-第1轮-154500',
+                corpus='demo',
+                stage='convert',
+                kind='tdd_agent_fix',
+                started='2026-12-14 15:45:02',
+            )
+            s.units.start(
+                'fix:et_agent:build_demo:b.f90:1:1',
+                workflow_id='EDD↳提取-demo-编译失败-b-第1轮-154500',
+                parent_workflow_id='EDD主流程-demo-续跑-1214_154500',
+                corpus='demo',
+                stage='build',
+                kind='et_agent',
+                started='2026-12-14 15:45:03',
+            )
+            s.units.start(
+                'tdd:fix:gap_bld:1',
+                workflow_id='EDD↳提取↳TDD-demo-gap_bld-第1轮-154500',
+                parent_workflow_id='EDD↳提取-demo-编译失败-b-第1轮-154500',
+                corpus='demo',
+                stage='build',
+                kind='tdd_agent_fix',
+                started='2026-12-14 15:45:04',
+            )
+
+        snap = watch.collect_snapshot(db_path, recent_units=20)
+        merged, active = watch._merge_tree_units(snap, include_active=True)
+        buf = io.StringIO()
+        Console(file=buf, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(merged, active_keys=active, lang='zh')
+        )
+        out = buf.getvalue()
+        i_conv = out.index('① 转译阶段')
+        i_build = out.index('② 编译阶段')
+        assert i_conv < out.index('EDD↳提取↳TDD-demo-gap_conv-第1轮-154500') < i_build
+        assert i_build < out.index('EDD↳提取↳TDD-demo-gap_bld-第1轮-154500')
+
+    def test_workflow_tree_renders_rounds_and_steps_in_chronological_order(self):
+        # Input arrives in reverse-chronological DB order (newest first)
+        units = [
+            {
+                'unit_key': 'tdd:commit:gap_x:1',
+                'workflow_id': 'TDD主流程-清空待修队列-1214_150000',
+                'kind': 'tdd_commit_src',
+                'status': 'completed',
+                'started': '2026-12-14 15:02:00',
+                'finished': '2026-12-14 15:02:01',
+            },
+            {
+                'unit_key': 'tdd:fix:gap_x:1',
+                'workflow_id': 'TDD主流程-清空待修队列-1214_150000',
+                'kind': 'tdd_agent_fix',
+                'status': 'completed',
+                'started': '2026-12-14 15:00:00',
+                'finished': '2026-12-14 15:01:00',
+            },
+            {
+                'unit_key': 'fix:et_agent:build_demo:b.f90:2:1',
+                'workflow_id': 'EDD↳提取-demo-编译失败-b-第2轮-160000',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'et_agent',
+                'status': 'completed',
+                'started': '2026-12-14 16:05:00',
+                'finished': '2026-12-14 16:06:00',
+            },
+            {
+                'unit_key': 'fix:et_agent:build_demo:b.f90:1:1',
+                'workflow_id': 'EDD↳提取-demo-编译失败-b-第1轮-160000',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'et_agent',
+                'status': 'completed',
+                'started': '2026-12-14 16:00:00',
+                'finished': '2026-12-14 16:01:00',
+            },
+        ]
+        buf = io.StringIO()
+        Console(file=buf, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys=set(), lang='zh')
+        )
+        out = buf.getvalue()
+        assert out.index('第1轮') < out.index('第2轮')
+        assert out.index('修改 src/ 修复 gap_x') < out.index('提交 src/ 修复 gap_x')
+
+    def test_workflow_tree_nests_fix_under_triggering_attempt_unit(self, tmp_path: Path):
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            s.units.start(
+                'edd:convert:build_demo:abc',
+                workflow_id='EDD主流程-demo-1214_150000',
+                corpus='demo',
+                stage='convert',
+                kind='u_convert_candidates',
+                started='2026-12-14 15:00:00',
+            )
+            s.units.finish('edd:convert:build_demo:abc', status='completed', finished='2026-12-14 15:00:10')
+            s.units.start(
+                'fix:et_agent:build_demo:a.f90:1:1',
+                workflow_id='EDD↳提取-demo-转换失败-a-第1轮-150000',
+                parent_workflow_id='EDD主流程-demo-1214_150000',
+                parent_unit_key='edd:convert:build_demo:abc',
+                corpus='demo',
+                stage='convert',
+                kind='et_agent',
+                started='2026-12-14 15:00:11',
+            )
+            s.units.start(
+                'tdd:fix:gap_a:1',
+                workflow_id='EDD↳提取↳TDD-demo-gap_a-第1轮-150000',
+                parent_workflow_id='EDD↳提取-demo-转换失败-a-第1轮-150000',
+                corpus='demo',
+                stage='convert',
+                kind='tdd_agent_fix',
+                started='2026-12-14 15:00:12',
+            )
+
+        snap = watch.collect_snapshot(db_path, recent_units=20)
+        merged, active = watch._merge_tree_units(snap, include_active=True)
+        buf = io.StringIO()
+        Console(file=buf, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(merged, active_keys=active, lang='zh')
+        )
+        out = buf.getvalue()
+        lines = out.splitlines()
+        conv_line = next(line for line in lines if '全量转译候选文件' in line)
+        fix_line = next(line for line in lines if 'EDD↳提取-demo-转换失败-a-第1轮-150000' in line)
+        tdd_line = next(line for line in lines if 'EDD↳提取↳TDD-demo-gap_a-第1轮-150000' in line)
+        # Child FixWorkflow is strictly more indented than its triggering convert unit,
+        # and TddWorkflow is strictly more indented than FixWorkflow.
+        assert fix_line.index('EDD') > conv_line.index('[F2C转译]')
+        assert tdd_line.index('EDD') > fix_line.index('EDD')
+
+    def test_workflow_tree_interleaves_tdd_chronologically_and_marks_unpassed(self):
+        units = [
+            {
+                'unit_key': 'edd:sweep_build:build_demo:h:1',
+                'workflow_id': 'EDD主流程-demo-1214_150000',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'u_sweep_build_all_cpp',
+                'status': 'completed',
+                'outcome': 'not_passed',
+                'result': {'build_ok': False},
+                'started': '2026-12-14 15:00:00',
+                'finished': '2026-12-14 15:00:05',
+            },
+            {
+                'unit_key': 'fix:et_commit:build_demo:baseline/baseline:1',
+                'workflow_id': 'EDD↳提取-demo-编译失败-baseline-第1轮-150000',
+                'parent_workflow_id': 'EDD主流程-demo-1214_150000',
+                'parent_unit_key': 'edd:sweep_build:build_demo:h:1',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'et_commit_gap',
+                'status': 'completed',
+                'started': '2026-12-14 15:00:10',
+                'finished': '2026-12-14 15:00:11',
+            },
+            {
+                'unit_key': 'tdd:fix:gap_z:1',
+                'workflow_id': 'EDD↳提取↳TDD-demo-gap_z-第1轮-150000',
+                'parent_workflow_id': 'EDD↳提取-demo-编译失败-baseline-第1轮-150000',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'tdd_agent_fix',
+                'status': 'completed',
+                'started': '2026-12-14 15:00:12',
+                'finished': '2026-12-14 15:01:00',
+            },
+            {
+                'unit_key': 'fix:et_verify_tdd:build_demo:baseline/baseline:1:gap_z',
+                'workflow_id': 'EDD↳提取-demo-编译失败-baseline-第1轮-150000',
+                'parent_workflow_id': 'EDD主流程-demo-1214_150000',
+                'parent_unit_key': 'edd:sweep_build:build_demo:h:1',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'et_verify_tdd',
+                'status': 'completed',
+                'started': '2026-12-14 15:01:01',
+                'finished': '2026-12-14 15:01:02',
+            },
+        ]
+        buf_zh = io.StringIO()
+        Console(file=buf_zh, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys=set(), lang='zh')
+        )
+        out_zh = buf_zh.getvalue()
+        assert '未通过' in out_zh
+        assert out_zh.index('提交 gap 用例') < out_zh.index('EDD↳提取↳TDD') < out_zh.index('确认 TDD 已关闭')
+
+        buf_en = io.StringIO()
+        Console(file=buf_en, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys=set(), lang='en')
+        )
+        out_en = buf_en.getvalue()
+        assert 'not passed' in out_en
+
+    def test_stage_gate_milestones_render_in_zh_and_en(self):
+        units = [
+            {
+                'unit_key': 'edd:stage_pass:demo:convert',
+                'workflow_id': 'EDD主流程-demo-1215_010000',
+                'corpus': 'demo',
+                'stage': 'convert',
+                'kind': 'stage_gate',
+                'status': 'completed',
+                'result': {'passed': True, 'stage': 'convert', 'n_pass': 85, 'n_total': 85},
+                'started': '2026-12-15 01:00:01',
+                'finished': '2026-12-15 01:00:01',
+            },
+            {
+                'unit_key': 'edd:stage_pass:demo:build',
+                'workflow_id': 'EDD主流程-demo-1215_010000',
+                'corpus': 'demo',
+                'stage': 'build',
+                'kind': 'stage_gate',
+                'status': 'completed',
+                'result': {'passed': True, 'stage': 'build', 'n_pass': 85, 'n_total': 85},
+                'started': '2026-12-15 01:00:02',
+                'finished': '2026-12-15 01:00:02',
+            },
+            {
+                'unit_key': 'edd:stage_pass:demo:runtime',
+                'workflow_id': 'EDD主流程-demo-1215_010000',
+                'corpus': 'demo',
+                'stage': 'runtime',
+                'kind': 'stage_gate',
+                'status': 'completed',
+                'result': {'passed': True, 'stage': 'runtime', 'n_pass': 85, 'n_total': 85},
+                'started': '2026-12-15 01:00:03',
+                'finished': '2026-12-15 01:00:03',
+            },
+        ]
+        buf_zh = io.StringIO()
+        Console(file=buf_zh, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys=set(), lang='zh')
+        )
+        out_zh = buf_zh.getvalue()
+        assert out_zh.count('[阶段通过]') == 3
+        assert '✓ 转译阶段全部通过 (85/85)' in out_zh
+        assert '✓ 全 C++ 编译全部通过 (85/85)' in out_zh
+        assert '✓ 运行验证全部通过 (85/85 PASS)' in out_zh
+
+        buf_en = io.StringIO()
+        Console(file=buf_en, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(units, active_keys=set(), lang='en')
+        )
+        out_en = buf_en.getvalue()
+        assert out_en.count('[Stage Pass]') == 3
+        assert '✓ Convert stage passed (85/85)' in out_en
+        assert '✓ All-C++ build stage passed (85/85)' in out_en
+        assert '✓ Runtime verification passed (85/85 PASS)' in out_en
+
+    def test_projection_and_watch_layer_separation(self):
+        from edd import projection
+        from util import check_watch_presentation_only
+
+        proj_src = Path(projection.__file__).read_text(encoding='utf-8')
+        assert 'rich' not in proj_src
+        assert check_watch_presentation_only.check_file(Path(watch.__file__)) == []
+
+        # Negative checks: AST gate deterministically catches DB/JSON/structural leaks.
+        for bad_src in (
+            'import sqlite3\n',
+            'import json\n',
+            'from . import store\n',
+            "def f(u): return u.get('result_json')\n",
+            "def f(u): return u.get('parent_workflow_id')\n",
+            "def f(c): return c.startswith('build_')\n",
+            "Q = 'SELECT * FROM units'\n",
+            'def _is_unit_business_failed(): pass\n',
+        ):
+            assert check_watch_presentation_only.check_source(bad_src), bad_src
+
+        tree_data = projection.build_workflow_tree_data(
+            [
+                {
+                    'unit_key': 'edd:convert:demo',
+                    'workflow_id': 'EDD主流程-demo-1215_000000',
+                    'corpus': 'demo',
+                    'stage': 'convert',
+                    'status': 'completed',
+                    'outcome': 'ok',
+                    'started': '2026-12-15 00:00:01',
+                }
+            ],
+            active_keys=set(),
+            corpora={'demo': {'total': 5}},
+        )
+        assert len(tree_data) == 1
+        assert tree_data[0]['corpus'] == 'demo'
+        assert tree_data[0]['total'] == 5
+        assert tree_data[0]['stages'][0]['stage'] == 'convert'
+
+    def test_control_signal_recorded_and_rendered(self, tmp_path: Path):
+        from orch.cli import _record_control_signal
+
+        db_path = tmp_path / 'state.db'
+        with store.Store(db_path) as s:
+            s.stems.set_status('demo', 'a.f90', 'TODO')
+            s.units.start(
+                'edd:convert:demo',
+                workflow_id='EDD主流程-demo-1215_020000',
+                corpus='demo',
+                stage='convert',
+                kind='u_convert_candidates',
+                started='2026-12-15 02:00:01',
+            )
+
+        _record_control_signal(
+            db_path, 'EDD主流程-demo-1215_020000', action='stop', reason='manual pause',
+        )
+        _record_control_signal(
+            db_path, 'EDD主流程-demo-1215_020000', action='abort', reason='hang',
+        )
+
+        snap = watch.collect_snapshot(db_path, recent_units=20)
+        assert snap['stop_requested'] is not None
+        assert snap['stop_requested']['reason'] == 'hang'
+
+        buf_zh = io.StringIO()
+        Console(file=buf_zh, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='zh')
+        )
+        out_zh = buf_zh.getvalue()
+        assert '[控制指令]' in out_zh
+        assert '发送暂停指令 (manual pause)' in out_zh
+        assert '发送中止指令 (hang)' in out_zh
+
+        buf_en = io.StringIO()
+        Console(file=buf_en, width=140, force_terminal=False).print(
+            watch._build_workflow_tree(snap['recent_units'], active_keys=set(), lang='en')
+        )
+        out_en = buf_en.getvalue()
+        assert '[Control]' in out_en
+        assert 'Send stop signal (manual pause)' in out_en
+        assert 'Send abort signal (hang)' in out_en
+
+        # Once the targeted workflow records an aborted unit, stop_requested clears.
+        with store.Store(db_path) as s:
+            s.units.finish(
+                'edd:convert:demo',
+                status='aborted',
+                finished='2099-01-01 00:00:00',
+            )
+        snap_after = watch.collect_snapshot(db_path, recent_units=20)
+        assert snap_after['stop_requested'] is None
+
+
+@pytest.mark.parametrize('parent,finished,cleared', [
+    ('edd-parent', '2099-01-01 00:00:00', True),
+    ('other-parent', '2099-01-01 00:00:00', False),
+    ('edd-parent', '2000-01-01 00:00:00', False),
+])
+def test_stop_banner_tracks_target_child_abort(tmp_path, parent, finished, cleared):
+    from orch.cli import _record_control_signal
+
+    db_path = tmp_path / 'state.db'
+    with store.Store(db_path) as s:
+        s.units.start('child-unit', workflow_id='fix-child', parent_workflow_id=parent)
+    _record_control_signal(db_path, 'edd-parent', action='abort', reason='test')
+    with store.Store(db_path) as s:
+        s.units.finish('child-unit', status='aborted', finished=finished)
+    assert (watch.collect_snapshot(db_path)['stop_requested'] is None) is cleared
+
+
+def test_stop_banner_ignores_unrelated_finish(tmp_path):
+    from orch.cli import _record_control_signal
+
+    db = tmp_path / 'state.db'
+    with store.Store(db) as s:
+        s.units.start('child', workflow_id='fix', parent_workflow_id='edd')
+    _record_control_signal(db, 'edd', action='stop')
+    with store.Store(db) as s:
+        events.emit_unit_finish(events.EventSink(store=s, workflow_id='other'), 'x', status='aborted')
+        assert watch.collect_snapshot(db)['stop_requested'] is not None
+        events.emit_unit_finish(events.EventSink(store=s, workflow_id='fix'), 'child', status='paused')
+        for n in range(6):
+            events.emit_unit_finish(events.EventSink(store=s, workflow_id='other'), str(n))
+        assert watch.collect_snapshot(db)['stop_requested'] is None

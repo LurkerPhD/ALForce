@@ -31,7 +31,6 @@ class FixWorkflowInput:
     config_path: str = ''
     repo_root: str = ''
     db_path: str = ''
-    todo_path: str = ''
     corpus: str = ''
     key: str = ''
     stem: str = ''
@@ -53,6 +52,9 @@ class FixWorkflowInput:
     heartbeat_interval: float = 15.0
     heartbeat_timeout: float = 300.0
     deterministic_max_attempts: int = 3
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -60,7 +62,7 @@ class FixWorkflowResult:
     """JSON-serializable terminal result returned by :class:`FixWorkflow`."""
 
     status: str = WorkflowStatus.COMPLETED.value
-    fix_outcome: str = 'done'  # 'done' | 'retry' | 'giveup' | 'agent_failed' | 'paused' | 'aborted'
+    fix_outcome: str = 'done'  # 'done' | 'stale' | 'retry' | 'giveup' | 'agent_failed' | 'paused' | 'aborted'
     et_entry_id: str = ''
     reconverted: bool = False
     reason: str = ''
@@ -84,10 +86,14 @@ class FixBeginInput:
     fix_round: int = 1
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
 class FixBeginResult:
+    failure_stale: bool = False
     budget_exhausted: bool = False
     fix_attempt: int = 0
     src_before_hash: str = ''
@@ -98,6 +104,7 @@ class FixBeginResult:
     et_entry_id: str = ''
     reason: str = ''
     skipped: bool = False
+    corpus: str = ''
 
 
 # ── Activity 2: u_et_agent ───────────────────────────────────────────────
@@ -121,6 +128,9 @@ class EtAgentInput:
     dry_run: bool = False
     agent_timeout: float = 7200.0
     heartbeat_interval: float = 15.0
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -136,6 +146,8 @@ class EtAgentResult:
 
 @dataclass
 class EtVerifyStructureInput:
+    fail_status: str = ''
+    baseline: bool = False
     config_path: str = ''
     repo_root: str = ''
     db_path: str = ''
@@ -145,10 +157,14 @@ class EtVerifyStructureInput:
     head_before: str = ''
     verify_attempt: int = 1
     fix_round: int = 1
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
 class EtVerifyStructureResult:
+    failure_stale: bool = False
     ok: bool = False
     test_names: list[str] = field(default_factory=list)
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -169,6 +185,9 @@ class EtVerifyFortranSafeInput:
     fix_round: int = 1
     tests_worktree_hash: str = ''
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 # ── Activity 5: u_et_verify_fails ────────────────────────────────────────
@@ -184,6 +203,9 @@ class EtVerifyFailsInput:
     tests_worktree_hash: str = ''
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -199,7 +221,6 @@ class EtVerifyResult:
 class EtCommitGapInput:
     repo_root: str = ''
     db_path: str = ''
-    todo_path: str = ''
     corpus: str = ''
     key: str = ''
     stem: str = ''
@@ -208,6 +229,9 @@ class EtCommitGapInput:
     fix_round: int = 1
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -233,6 +257,9 @@ class EtCheckExtractedInput:
     fix_round: int = 1
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -249,11 +276,13 @@ class EtCheckExtractedResult:
 class EtVerifyTddInput:
     repo_root: str = ''
     db_path: str = ''
-    todo_path: str = ''
     corpus: str = ''
     key: str = ''
     et_entry_id: str = ''
     fix_round: int = 1
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -276,6 +305,9 @@ class ReconvertCandidatesInput:
     mode: str = 'debug'
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass
@@ -299,6 +331,9 @@ class FixFinalizeStemInput:
     fix_round: int = 1
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    stage: str = ''
 
 
 @dataclass

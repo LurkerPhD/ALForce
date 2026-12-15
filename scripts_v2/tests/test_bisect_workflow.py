@@ -162,7 +162,6 @@ def _init_bisect_repo(
             {k: initial_state for k in stems},
             target_dir=str(target_dir),
         )
-        s.export_f2c_state('demo', target_dir / 'f2c_state.json')
 
     (repo / '.gitignore').write_text(
         'build_*/\n.alforce/\ncorpus_src/\ndemo_corpus.json\n',
@@ -363,9 +362,8 @@ def temporal_server():
 
 # ── Test 1: Store.bisect persistence round-trip & schema upgrade ─────────
 
-def test_store_bisect_roundtrip_and_ckpt_export(tmp_path):
+def test_store_bisect_roundtrip(tmp_path):
     db_path = tmp_path / 'state.db'
-    ckpt_path = tmp_path / 'bisect_ckpt.json'
 
     original = {
         'clean': {'src/a.f90', 'src/b.f90'},
@@ -391,7 +389,7 @@ def test_store_bisect_roundtrip_and_ckpt_export(tmp_path):
 
     with Store(db_path) as s:
         assert s.bisect.load('demo') is None
-        s.bisect.save('demo', original, ckpt_path=ckpt_path, updated='2026-12-12 12:00:00')
+        s.bisect.save('demo', original, updated='2026-12-12 12:00:00')
 
         loaded = s.bisect.load('demo')
         assert loaded is not None
@@ -410,15 +408,6 @@ def test_store_bisect_roundtrip_and_ckpt_export(tmp_path):
         assert loaded['bisect_log_seq'] == 7
         assert loaded['all_cpp_probe_passed'] is True
         assert loaded['updated'] == '2026-12-12 12:00:00'
-
-        # Verify atomic bisect_ckpt.json export
-        assert ckpt_path.is_file()
-        exported = json.loads(ckpt_path.read_text(encoding='utf-8'))
-        assert exported['clean'] == ['src/a.f90', 'src/b.f90']
-        assert exported['suspect'] == ['src/c.f90', 'src/d.f90']
-        assert exported['bad'] == ['src/e.f90']
-        assert exported['log_seq'] == 7
-        assert exported['cur_converted'] == ['src/a.f90', 'src/c.f90']
 
         # Verify cur_converted=None round-trips as None (not empty set)
         s.bisect.save('demo', {**original, 'cur_converted': None})

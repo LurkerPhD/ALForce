@@ -4,7 +4,7 @@
 Force every stem to C++ (all PASS), build the whole tree, and repair
 compile errors one root cause at a time.  Each build failure is triaged
 by the error-to-test baseline agent (extracts a minimal gap test, commits
-it, then tdd_loop clears todo_v2.yml), after which the sweep rebuilds.
+it, then tdd_loop processes open todo entries), after which the sweep rebuilds.
 Loops until the pure-C++ build succeeds.  There is NO iteration budget
 unless the caller passes one (the standalone CLI's ``--max-iterations``);
 a round that leaves the build failing with the SAME error signature as the
@@ -45,7 +45,6 @@ Usage:
 
 import argparse
 import hashlib
-import shutil
 import sys
 from pathlib import Path
 
@@ -138,7 +137,7 @@ def _clean_previous_round(ctx) -> None:
         conversion's own error record.
 
     Never touched: the corpus sources, ``cpp_candidates/``, ``build_curr/``,
-    ``f2c_state.json`` itself, ``todo_v2.yml`` — those are the chain's own
+    the stem and todo tables — those are the chain's own
     state, not this flow's residue.
     """
     backup = ctx.target_dir / BACKUP_SUFFIX
@@ -150,22 +149,56 @@ def _clean_previous_round(ctx) -> None:
         round_log.unlink()
 
 
+_GENERIC_LINKER_WRAPPERS = (
+    'collect2: error: ld returned',
+    'clang: error: linker command failed',
+)
+_LINKER_DETAIL_MARKERS = (
+    'undefined reference to ',
+    'multiple definition of ',
+    'undefined symbol:',
+    'duplicate symbol',
+    'cannot find -l',
+)
+
+
+def _extract_diagnostic_lines(output: str) -> list[str]:
+    """Return deduplicated sorted compiler and linker diagnostic lines.
+
+    Excludes bare generic linker wrapper lines (e.g. ``collect2: error: ld returned``)
+    so distinct link errors with missing/changed symbol names never collide on
+    the wrapper line alone.
+    """
+    specific: set[str] = set()
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if any(w in line for w in _GENERIC_LINKER_WRAPPERS):
+            continue
+        if (': error:' in line
+                or ': fatal error:' in line
+                or any(m in line for m in _LINKER_DETAIL_MARKERS)):
+            specific.add(line)
+    return sorted(specific)
+
+
 def _failure_signature(output: str, fail_status: str) -> tuple[str, str]:
     """One round's build failure, fingerprinted by the build's own output.
 
     The no-progress guard compares this to the previous round's, so "the fix
-    changed nothing" is answered by what the compiler said — not by counting
-    rounds.  The ``: error:`` lines are the fingerprint when there are any
-    (they name file, line and cause); a failure that reports none (a CMake
-    configure error, a link error) falls back to a digest of the whole
-    output, so it still fingerprints by its text instead of comparing equal
-    to every other error-less failure.
+    changed nothing" is answered by what the compiler/linker said — not by
+    counting rounds. Specific compiler error lines and linker symbol lines are
+    used when present; bare generic wrappers (``collect2: error: ld returned``)
+    without specific symbol lines fall back to a full-output digest so distinct
+    link failures never collide.
     """
-    lines = frozenset(line.strip() for line in output.splitlines()
-                      if ': error:' in line)
+    lines = _extract_diagnostic_lines(output)
     if lines:
-        return fail_status, '\n'.join(sorted(lines))
-    return fail_status, hashlib.sha1(output.encode()).hexdigest()
+        return fail_status, '\n'.join(lines)
+    return fail_status, hashlib.sha1(
+        output.encode('utf-8', errors='replace'),
+    ).hexdigest()
 
 
 def _restore_state(ctx) -> bool:
@@ -184,8 +217,8 @@ def _restore_state(ctx) -> bool:
     backup = ctx.target_dir / BACKUP_SUFFIX
     if not backup.exists():
         return False
-    shutil.copy2(backup, ctx.state_path)
-    log.action(f"restored {ctx.state_path.name} from {backup.name} "
+    st.save_state(ctx.state_path, st.load_state(backup))
+    log.action(f"restored stem state from {backup.name} "
                f"(pre-sweep conversion state)", action=Action.INFO)
     return True
 

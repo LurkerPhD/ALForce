@@ -17,7 +17,7 @@ Resolves conflicts C1, C2, C3, and C9 from ``docs/ignore/ctx-migration-table.md`
    passes Fortran reference; cleans up on failure.
 6. ``u_et_commit_gap``: commits gap test(s) with ``ALForce-Unit: <unit_key>``
    trailer + single ``Store.tx()`` registering ``todo`` entry + marking
-   ``units`` completed + atomic ``todo_v2.yml`` export. Handles crash
+   ``units`` completed. Handles crash
    backfill from ``u_reconcile_crash`` without duplicating commits.
 7. ``u_et_check_extracted``: on ``extract_loop`` exhaustion, cleans up
    leftover gap files, lands ``_landing_status`` in ``Store``, returns
@@ -57,11 +57,14 @@ from git_utils import (
 from edd import agent as agent_mod
 from edd import config as edd_config
 from edd import events
+from edd import f2c as f2c_mod
+from edd.decision import _remove_stem_objects
 from edd import fix as fix_mod
 from edd import gap as gap_mod
 from edd import reconcile as reconcile_mod
 from edd import state as st
 from edd import store as store_mod
+from edd.store import resolve_corpus as _resolve_corpus
 from edd import todo_v2
 from edd import verify as verify_mod
 from edd.gitguard import corpus_guard_paths, git_status_all, verify as gverify
@@ -118,28 +121,10 @@ _FORTRAN_EXTS = ('.f', '.f90')
 def _resolve_paths(
     repo_root: str,
     db_path: str = '',
-    todo_path: str = '',
-) -> tuple[Path, Path, Path]:
+) -> tuple[Path, Path]:
     root = Path(repo_root).resolve() if repo_root else edd_config.PROJECT_ROOT
-    tpath = Path(todo_path).resolve() if todo_path else (root / 'todo_v2.yml')
-    dpath = Path(db_path).resolve() if db_path else store_mod.db_path_for_artifact(tpath)
-    return root, dpath, tpath
-
-
-def _resolve_corpus(corpus: str, config_path: str) -> str:
-    if corpus:
-        return corpus
-    if config_path:
-        p = Path(config_path)
-        try:
-            raw = json.loads(p.read_text(encoding='utf-8'))
-            tdir = raw.get('target_dir')
-            if tdir:
-                return store_mod.corpus_name_for_state_path(Path(tdir) / 'f2c_state.json')
-        except (OSError, json.JSONDecodeError, TypeError):
-            pass
-        return p.stem
-    return 'default'
+    dpath = Path(db_path).resolve() if db_path else store_mod.db_path_for_repo(root)
+    return root, dpath
 
 
 def _safe_git_head(root: Path) -> str:
@@ -318,23 +303,26 @@ def _extract_et_tests_from_commit(
     return et_tests
 
 
-def _export_f2c_state_if_applicable(
-    s: store_mod.Store,
-    corpus: str,
-    config_path: str,
-) -> None:
-    """Atomically export ``f2c_state.json`` if the corpus target dir is known."""
-    target_dir: Path | None = None
-    if config_path:
-        cfg = _load_cfg_safe(config_path)
-        if cfg and cfg.get('target_dir'):
-            target_dir = Path(cfg['target_dir'])
-    if target_dir is None:
-        c_row = s.corpus.get(corpus)
-        if c_row and c_row.get('target_dir'):
-            target_dir = Path(c_row['target_dir'])
-    if target_dir is not None and target_dir.exists():
-        s.export_f2c_state(corpus, target_dir / 'f2c_state.json')
+def _stale_failure_reason(
+    store: store_mod.Store, corpus: str, key: str, fail_status: str,
+    baseline: bool, config_path: str,
+) -> str:
+    """Recheck conversion evidence; other stages require their own build/run gate.
+
+    Store status alone cannot invalidate a failure: sweep and bisect failures
+    may exist only in the caller's in-memory overlay. A non-stub conversion
+    product is the same evidence used by the pending-conversion scan.
+    """
+    if baseline or key == st.BASELINE_KEY or fail_status != st.STATE_F2C_FAIL:
+        return ''
+    row = store.stems.get(corpus, key)
+    cfg = _load_cfg_safe(config_path)
+    if not cfg or not cfg.get('target_dir'):
+        return ''
+    if not f2c_mod.converted(Path(cfg['target_dir']) / 'cpp_candidates', key):
+        return ''
+    status = str(row['status']) if row else 'unrecorded'
+    return f'conversion already present for {key} (current stored status: {status}); rescan required'
 
 
 # ── Activity 1: u_fix_begin ──────────────────────────────────────────────
@@ -342,7 +330,7 @@ def _export_f2c_state_if_applicable(
 @activity.defn(name=ACT_FIX_BEGIN)
 def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
     """Once-per-fix-cycle entry unit (outside ``extract_loop``, resolves C2/C3)."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, inp.config_path)
     unit_key = f'fix:begin:{corpus}:{inp.key}:{inp.fix_round}'
     commit_unit_key = f'fix:et_commit:{corpus}:{inp.key}:{inp.fix_round}'
@@ -353,11 +341,23 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
         events.emit_unit_start(sink, unit_key, kind='fix_begin', attempt=1)
 
         n_attempts = s.stems.get_fix_attempt(corpus, inp.key)
+        stale_reason = _stale_failure_reason(
+            s, corpus, inp.key, inp.fail_status, inp.baseline, inp.config_path,
+        )
+        if stale_reason:
+            out = asdict(FixBeginResult(
+                failure_stale=True, fix_attempt=n_attempts,
+                reason=stale_reason, corpus=corpus,
+            ))
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
         if n_attempts >= inp.max_fix_attempts:
             res = FixBeginResult(
                 budget_exhausted=True,
                 fix_attempt=n_attempts,
                 reason=f'auto-fix gave up after {inp.max_fix_attempts} attempts',
+                corpus=corpus,
             )
             out = asdict(res)
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -382,24 +382,43 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
             head_before=head_before,
             fail_summary=fail_summary,
             src_file=src_file,
+            corpus=corpus,
         )
         out = asdict(res)
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
+    # A stale request consumed no attempt. Re-evaluate it if the same round
+    # is resumed after another conversion, while preserving charged attempts.
+    with store_mod.Store(dpath) as s:
+        prior = s.units.get(unit_key)
+        retry_stale = bool(prior and (prior.get('result') or {}).get('failure_stale'))
+
     unit_res = run_unit(
         unit_key,
         _body,
         kind='fix_begin',
+        skip_if_completed=not retry_stale,
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
 
     # Dynamically check whether u_et_commit_gap is already completed in Store
     # (from a prior paused run or from u_reconcile_crash trailer backfill).
     with store_mod.Store(dpath) as s:
+        if unit_res.skipped:
+            reason = _stale_failure_reason(
+                s, corpus, inp.key, inp.fail_status, inp.baseline, inp.config_path,
+            )
+            if reason:
+                data.update(failure_stale=True, reason=reason)
         commit_row = s.units.get(commit_unit_key)
         if commit_row is not None and commit_row.get('status') == UnitStatus.COMPLETED.value:
             data['et_already_committed'] = True
@@ -414,7 +433,7 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
 @activity.defn(name=ACT_ET_AGENT)
 def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
     """Run error-to-test extraction agent with explicit ``verify_attempt`` (C3)."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, inp.config_path)
     unit_key = f'fix:et_agent:{corpus}:{inp.key}:{inp.fix_round}:{inp.verify_attempt}'
 
@@ -502,9 +521,14 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
         kind='et_agent',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return EtAgentResult(**{k: v for k, v in data.items() if k in EtAgentResult.__dataclass_fields__})
 
 
@@ -513,7 +537,7 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
 @activity.defn(name=ACT_ET_VERIFY_STRUCTURE)
 def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResult:
     """Run ``et_verify_a`` (explicit ``head_before`` — C1) + collect + structure check."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, inp.config_path)
     unit_key = f'fix:et_struct:{corpus}:{inp.key}:{inp.fix_round}:{inp.verify_attempt}'
 
@@ -617,7 +641,13 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
         if not et_tests:
             log.action('No gap test files found under tests/', action=Action.WARN)
             _cleanup_untracked_tests(root, changed)
-            out = asdict(EtVerifyStructureResult(ok=False, reason='no gap test files found under tests/'))
+            stale_reason = _stale_failure_reason(
+                s, corpus, inp.key, inp.fail_status, inp.baseline, inp.config_path,
+            )
+            out = asdict(EtVerifyStructureResult(
+                ok=False, failure_stale=bool(stale_reason),
+                reason=stale_reason or 'no gap test files found under tests/',
+            ))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
 
@@ -661,9 +691,14 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
         kind='et_verify_structure',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return EtVerifyStructureResult(
         **{k: v for k, v in data.items() if k in EtVerifyStructureResult.__dataclass_fields__}
     )
@@ -674,7 +709,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
 @activity.defn(name=ACT_ET_VERIFY_FORTRAN_SAFE)
 def u_et_verify_fortran_safe(inp: EtVerifyFortranSafeInput) -> EtVerifyResult:
     """Reject ``/*`` byte sequences that break ``gfortran -cpp`` preprocessing."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, '')
     unit_key = (
         f'fix:et_fsafe:{corpus}:{inp.key}:{inp.fix_round}:'
@@ -715,9 +750,14 @@ def u_et_verify_fortran_safe(inp: EtVerifyFortranSafeInput) -> EtVerifyResult:
         kind='et_verify_fortran_safe',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return EtVerifyResult(**{k: v for k, v in data.items() if k in EtVerifyResult.__dataclass_fields__})
 
 
@@ -726,7 +766,7 @@ def u_et_verify_fortran_safe(inp: EtVerifyFortranSafeInput) -> EtVerifyResult:
 @activity.defn(name=ACT_ET_VERIFY_FAILS)
 def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
     """Confirm the gap test reproduces the bug on alforce (and passes Fortran)."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, '')
     unit_key = (
         f'fix:et_fails:{corpus}:{inp.key}:{inp.fix_round}:'
@@ -787,9 +827,14 @@ def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
         kind='et_verify_fails',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return EtVerifyResult(**{k: v for k, v in data.items() if k in EtVerifyResult.__dataclass_fields__})
 
 
@@ -804,7 +849,7 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
     git trailer, skips ``git commit`` and recovers ``et_entry_id`` + registers
     the ``todo`` entry atomically in ``Store``.
     """
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, '')
     unit_key = f'fix:et_commit:{corpus}:{inp.key}:{inp.fix_round}'
 
@@ -849,15 +894,19 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                             fail_type=inp.fail_status or 'OTHER',
                             configs=[],
                             created=log.now_str(),
+                            corpus=corpus,
+                            stage=inp.stage or '',
                         ))
                     s.units.finish(
                         unit_key,
                         status=UnitStatus.COMPLETED.value,
                         result=asdict(res),
                         git_commit=prev_commit,
+                        corpus=corpus,
+                        stage=inp.stage,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        parent_unit_key=inp.parent_unit_key,
                     )
-                if tpath.parent.exists():
-                    s.export_todo(tpath)
                 gap_mod.archive_et_reports(root, entry_id)
                 return res
 
@@ -868,6 +917,10 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
             run_id=run_id,
             kind='et_commit_gap',
             attempt=attempt_no,
+            corpus=corpus,
+            stage=inp.stage,
+            parent_workflow_id=inp.parent_workflow_id,
+            parent_unit_key=inp.parent_unit_key,
         )
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='et_commit_gap', attempt=attempt_no)
@@ -879,7 +932,15 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                     et_done=False,
                     reason='no gap tests supplied to u_et_commit_gap',
                 )
-                s.units.finish(unit_key, status=UnitStatus.FAILED.value, result=asdict(res))
+                s.units.finish(
+                    unit_key,
+                    status=UnitStatus.FAILED.value,
+                    result=asdict(res),
+                    corpus=corpus,
+                    stage=inp.stage,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    parent_unit_key=inp.parent_unit_key,
+                )
                 events.emit_unit_finish(sink, unit_key, status='failed', result=asdict(res))
                 return res
 
@@ -902,7 +963,15 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                         et_done=False,
                         reason=f'git commit failed (rc={rc}): {out_msg[-200:]}',
                     )
-                    s.units.finish(unit_key, status=UnitStatus.FAILED.value, result=asdict(res))
+                    s.units.finish(
+                        unit_key,
+                        status=UnitStatus.FAILED.value,
+                        result=asdict(res),
+                        corpus=corpus,
+                        stage=inp.stage,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        parent_unit_key=inp.parent_unit_key,
+                    )
                     events.emit_unit_finish(sink, unit_key, status='failed', result=asdict(res))
                     return res
                 commit_sha = _safe_git_head(root)
@@ -928,16 +997,19 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                     fail_type=inp.fail_status or 'OTHER',
                     configs=[],
                     created=log.now_str(),
+                    corpus=corpus,
+                    stage=inp.stage or '',
                 ))
                 s.units.finish(
                     unit_key,
                     status=UnitStatus.COMPLETED.value,
                     result=asdict(res),
                     git_commit=commit_sha,
+                    corpus=corpus,
+                    stage=inp.stage,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    parent_unit_key=inp.parent_unit_key,
                 )
-
-            if tpath.parent.exists():
-                s.export_todo(tpath)
 
             gap_mod.archive_et_reports(root, entry_id)
             log.action(f'registered todo entry {entry_id} ({first_fmt})', action=Action.INFO)
@@ -954,6 +1026,10 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 unit_key,
                 status=UnitStatus.FAILED.value,
                 result={'error': str(exc)},
+                corpus=corpus,
+                stage=inp.stage,
+                parent_workflow_id=inp.parent_workflow_id,
+                parent_unit_key=inp.parent_unit_key,
             )
             events.emit_unit_finish(
                 sink,
@@ -969,7 +1045,7 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
 @activity.defn(name=ACT_ET_CHECK_EXTRACTED)
 def u_et_check_extracted(inp: EtCheckExtractedInput) -> EtCheckExtractedResult:
     """Extraction exhausted: clean up, land ``_landing_status`` in Store, return ``giveup``."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, inp.config_path)
     unit_key = f'fix:et_exhausted:{corpus}:{inp.key}:{inp.fix_round}'
 
@@ -994,7 +1070,6 @@ def u_et_check_extracted(inp: EtCheckExtractedInput) -> EtCheckExtractedResult:
             )
         elif inp.key and inp.key != st.BASELINE_KEY:
             s.stems.set_status(corpus, inp.key, status)
-            _export_f2c_state_if_applicable(s, corpus, inp.config_path)
             log.action(
                 f'error-to-test extraction failed — stem stays {st.color_status(status)}',
                 action=Action.FAIL,
@@ -1015,9 +1090,14 @@ def u_et_check_extracted(inp: EtCheckExtractedInput) -> EtCheckExtractedResult:
         kind='et_check_extracted',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return EtCheckExtractedResult(
         **{k: v for k, v in data.items() if k in EtCheckExtractedResult.__dataclass_fields__}
     )
@@ -1028,7 +1108,7 @@ def u_et_check_extracted(inp: EtCheckExtractedInput) -> EtCheckExtractedResult:
 @activity.defn(name=ACT_ET_VERIFY_TDD)
 def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
     """Verify ``tests/`` clean and ``et_entry_id`` marked ``done`` in ``Store``."""
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, '')
     unit_key = f'fix:et_verify_tdd:{corpus}:{inp.key}:{inp.fix_round}:{inp.et_entry_id}'
 
@@ -1060,12 +1140,6 @@ def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
                 return out
 
         entry = s.todo.get(inp.et_entry_id)
-        if entry is None and tpath.is_file():
-            try:
-                parsed = todo_v2.parse_file(tpath)
-                entry = next((e for e in parsed if e.id == inp.et_entry_id), None)
-            except todo_v2.TodoFormatError:
-                entry = None
 
         done = entry is not None and entry.status == 'done'
         if not done:
@@ -1088,9 +1162,14 @@ def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
         kind='et_verify_tdd',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return EtVerifyTddResult(
         **{k: v for k, v in data.items() if k in EtVerifyTddResult.__dataclass_fields__}
     )
@@ -1101,7 +1180,7 @@ def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
 @activity.defn(name=ACT_RECONVERT_CANDIDATES)
 def u_reconvert_candidates(inp: ReconvertCandidatesInput) -> ReconvertCandidatesResult:
     """Reconvert ``cpp_candidates`` if ``src_tree_hash`` changed or ``_pipeline_done`` missing."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, inp.config_path)
     src_after_hash = src_tree_hash(root, 'src') if (root / '.git').exists() else ''
     unit_key = f'fix:reconvert:{corpus}:{src_after_hash}'
@@ -1210,9 +1289,15 @@ def u_reconvert_candidates(inp: ReconvertCandidatesInput) -> ReconvertCandidates
         kind='reconvert_candidates',
         db_path=dpath,
         repo_root=root,
+        rollback_on_cancel=False,  # writes only untracked build_<corpus>/cpp_candidates/
+        corpus=corpus,
+        stage=inp.stage or 'convert',
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return ReconvertCandidatesResult(
         **{k: v for k, v in data.items() if k in ReconvertCandidatesResult.__dataclass_fields__}
     )
@@ -1223,7 +1308,7 @@ def u_reconvert_candidates(inp: ReconvertCandidatesInput) -> ReconvertCandidates
 @activity.defn(name=ACT_FIX_FINALIZE_STEM)
 def u_fix_finalize_stem(inp: FixFinalizeStemInput) -> FixFinalizeStemResult:
     """Land stem state via ``_landing_status`` (never WIP on ``F2C_FAIL``)."""
-    root, dpath, _tpath = _resolve_paths(inp.repo_root, inp.db_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     corpus = _resolve_corpus(inp.corpus, inp.config_path)
     unit_key = f'fix:finalize:{corpus}:{inp.key}:{inp.fix_round}'
 
@@ -1233,13 +1318,10 @@ def u_fix_finalize_stem(inp: FixFinalizeStemInput) -> FixFinalizeStemResult:
         events.emit_unit_start(sink, unit_key, kind='fix_finalize_stem', attempt=1)
 
         # Remove stale .o in build_curr when config_path is present
-        if inp.config_path and '/' in inp.key:
+        if inp.config_path and inp.key and inp.key != st.BASELINE_KEY:
             cfg = _load_cfg_safe(inp.config_path)
             if cfg and cfg.get('target_dir'):
-                subdir, fname = inp.key.split('/', 1)
-                stem_name = Path(fname).stem
-                obj_path = Path(cfg['target_dir']) / 'curr' / subdir / f'{stem_name}.o'
-                obj_path.unlink(missing_ok=True)
+                _remove_stem_objects(Path(cfg['target_dir']) / 'curr', inp.key)
 
         status = _landing_status_for(inp.fail_status)
         if status is None:
@@ -1249,7 +1331,6 @@ def u_fix_finalize_stem(inp: FixFinalizeStemInput) -> FixFinalizeStemResult:
             )
         elif inp.key and inp.key != st.BASELINE_KEY:
             s.stems.set_status(corpus, inp.key, status)
-            _export_f2c_state_if_applicable(s, corpus, inp.config_path)
             log.action(f'Stem {inp.key} kept as WIP for re-verification', action=Action.OK)
 
         out = asdict(FixFinalizeStemResult(
@@ -1265,9 +1346,14 @@ def u_fix_finalize_stem(inp: FixFinalizeStemInput) -> FixFinalizeStemResult:
         kind='fix_finalize_stem',
         db_path=dpath,
         repo_root=root,
+        corpus=corpus,
+        stage=inp.stage,
+        parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.parent_unit_key,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    data.setdefault('corpus', corpus)
     return FixFinalizeStemResult(
         **{k: v for k, v in data.items() if k in FixFinalizeStemResult.__dataclass_fields__}
     )

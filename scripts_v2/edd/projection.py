@@ -1,0 +1,582 @@
+"""Read-only SQLite data projection for ``state.db``.
+
+Pure data layer (stdlib + :mod:`edd.store` only — zero Rich/UI imports, zero
+presentation strings or colors).  Produces structured snapshots and workflow
+trees consumed by ``watch.py``, CLI status, and web exporters.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import store
+
+_TS_FMT = '%Y-%m-%d %H:%M:%S'
+STAGE_ORDER = ('convert', 'build', 'runtime')
+
+
+def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file():
+        return None
+    uri = f'file:{db_path.resolve()}?mode=ro'
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA busy_timeout = 5000')
+    conn.execute('PRAGMA query_only = ON')
+    return conn
+
+
+def _parse_json(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {'value': parsed}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _elapsed_since(ts_str: str, now_dt: datetime) -> float | None:
+    if not ts_str:
+        return None
+    try:
+        started = datetime.strptime(ts_str, _TS_FMT)
+    except ValueError:
+        return None
+    return max(0.0, (now_dt - started).total_seconds())
+
+
+def _tool_summary(data: dict[str, Any]) -> str:
+    tool_input = data.get('tool_input')
+    if tool_input is None:
+        return ''
+    if isinstance(tool_input, dict):
+        for key in ('command', 'file_path', 'path', 'pattern', 'query'):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val:
+                return val[:80] + ('...' if len(val) > 80 else '')
+        text = json.dumps(tool_input, ensure_ascii=False)
+        return text[:80] + ('...' if len(text) > 80 else '')
+    text = str(tool_input)
+    return text[:80] + ('...' if len(text) > 80 else '')
+
+
+def _safe_rows(
+    conn: sqlite3.Connection,
+    sql: str,
+    params: tuple[Any, ...] = (),
+) -> list[sqlite3.Row]:
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def collect_snapshot(
+    db_path: Path | str | None = None,
+    *,
+    corpus: str | None = None,
+    recent_tools: int = 10,
+    recent_units: int = 10,
+    unit_offset: int = 0,
+    tool_offset: int = 0,
+) -> dict[str, Any]:
+    """Collect a read-only observability snapshot from ``state.db``."""
+    resolved = (
+        Path(db_path).expanduser().resolve()
+        if db_path is not None else store.default_db_path()
+    )
+    now_dt = datetime.now()
+    collected_at = now_dt.strftime(_TS_FMT)
+
+    empty: dict[str, Any] = {
+        'db_path': str(resolved),
+        'db_exists': False,
+        'collected_at': collected_at,
+        'active_units': [],
+        'recent_units': [],
+        'units_total': 0,
+        'stop_requested': None,
+        'latest_heartbeat': None,
+        'recent_tool_calls': [],
+        'tool_calls_total': 0,
+        'build_progress': None,
+        'test_progress': {'total': 0, 'counts': {}, 'latest': None},
+        'bench_progress': {'total': 0, 'counts': {}, 'latest': None},
+        'corpora': {},
+        'todo': {'total': 0, 'open': 0, 'done': 0, 'skip': 0, 'open_items': []},
+    }
+
+    conn = _open_readonly(resolved)
+    if conn is None:
+        return empty
+
+    try:
+        snap = dict(empty)
+        snap['db_exists'] = True
+
+        unit_cols = {
+            str(r['name']) for r in _safe_rows(conn, 'PRAGMA table_info(units)')
+        }
+        outcome_col = 'outcome' if 'outcome' in unit_cols else "'' AS outcome"
+
+        # 1. Active & recent units
+        active_rows = _safe_rows(
+            conn,
+            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            f'parent_unit_key, corpus, stage, kind, status, {outcome_col}, '
+            'attempt, result_json, git_commit, agent_pgid, agent_started, '
+            'started, finished '
+            'FROM units WHERE status = "running" ORDER BY started ASC, unit_key ASC',
+        )
+        active_units: list[dict[str, Any]] = []
+        for r in active_rows:
+            d = dict(r)
+            d['elapsed_s'] = _elapsed_since(d['started'], now_dt)
+            d['result'] = _parse_json(d.get('result_json'))
+            active_units.append(d)
+        snap['active_units'] = active_units
+
+        u_cnt = _safe_rows(conn, 'SELECT COUNT(*) AS n FROM units')
+        snap['units_total'] = int(u_cnt[0]['n']) if u_cnt else 0
+
+        recent_unit_rows = _safe_rows(
+            conn,
+            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            f'parent_unit_key, corpus, stage, kind, status, {outcome_col}, '
+            'attempt, result_json, git_commit, started, finished '
+            'FROM units ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, '
+            'rowid DESC LIMIT ? OFFSET ?',
+            (int(recent_units), max(0, int(unit_offset))),
+        )
+        recent_units_list: list[dict[str, Any]] = []
+        for r in recent_unit_rows:
+            d = dict(r)
+            d['result'] = _parse_json(d.get('result_json'))
+            recent_units_list.append(d)
+        snap['recent_units'] = recent_units_list
+
+        # 2. Stop-requested banner
+        stop_rows = _safe_rows(
+            conn,
+            'SELECT id, ts, run_id, workflow_id, unit_key, data_json '
+            'FROM events WHERE kind = "stop.requested" ORDER BY id DESC LIMIT 1',
+        )
+        if stop_rows:
+            sr = stop_rows[0]
+            stop_id = int(sr['id'])
+            sdata = _parse_json(sr['data_json'])
+            target_wf = str(sdata.get('target') or sr['workflow_id'] or '')
+            settled = _safe_rows(
+                conn,
+                'SELECT e.data_json FROM events e '
+                'LEFT JOIN units u ON u.unit_key = e.unit_key AND u.workflow_id = e.workflow_id '
+                'WHERE e.kind = "unit.finish" AND e.id > ? '
+                'AND (? = "" OR e.workflow_id = ? OR u.parent_workflow_id = ?)',
+                (stop_id, target_wf, target_wf, target_wf),
+            )
+            already_stopped = any(
+                _parse_json(row['data_json']).get('status') in ('paused', 'aborted')
+                for row in settled
+            )
+            if not already_stopped and target_wf:
+                aborted_wf = _safe_rows(
+                    conn,
+                    'SELECT 1 FROM units '
+                    'WHERE (workflow_id = ? OR parent_workflow_id = ?) '
+                    'AND status = "aborted" '
+                    '  AND COALESCE(NULLIF(finished, ""), started) >= ? '
+                    'LIMIT 1',
+                    (target_wf, target_wf, sr['ts']),
+                )
+                already_stopped = bool(aborted_wf)
+            if not already_stopped:
+                snap['stop_requested'] = {
+                    'id': stop_id,
+                    'ts': sr['ts'],
+                    'run_id': sr['run_id'],
+                    'workflow_id': sr['workflow_id'],
+                    'unit_key': sr['unit_key'],
+                    'reason': str(sdata.get('reason', '')),
+                    'target': str(sdata.get('target', '')),
+                }
+
+        # 3. Latest heartbeat
+        hb_rows = _safe_rows(
+            conn,
+            'SELECT id, ts, run_id, workflow_id, unit_key, span, data_json '
+            'FROM events WHERE kind = "unit.heartbeat" ORDER BY id DESC LIMIT 1',
+        )
+        if hb_rows:
+            hr = hb_rows[0]
+            hdata = _parse_json(hr['data_json'])
+            snap['latest_heartbeat'] = {
+                'id': int(hr['id']),
+                'ts': hr['ts'],
+                'unit_key': hr['unit_key'],
+                'elapsed_s': hdata.get('elapsed_s'),
+                'last_tool_call': hdata.get('last_tool_call'),
+                'output_lines': hdata.get('output_lines', 0),
+                'output_bytes': hdata.get('output_bytes', 0),
+            }
+
+        # 4. Paginated agent tool calls
+        tc_cnt = _safe_rows(
+            conn,
+            'SELECT COUNT(*) AS n FROM events WHERE kind = "agent.tool_call"',
+        )
+        snap['tool_calls_total'] = int(tc_cnt[0]['n']) if tc_cnt else 0
+
+        tc_rows = _safe_rows(
+            conn,
+            'SELECT id, ts, run_id, workflow_id, unit_key, data_json '
+            'FROM events WHERE kind = "agent.tool_call" ORDER BY id DESC LIMIT ? OFFSET ?',
+            (int(recent_tools), max(0, int(tool_offset))),
+        )
+        tool_calls: list[dict[str, Any]] = []
+        for tr in reversed(tc_rows):
+            tdata = _parse_json(tr['data_json'])
+            tool_calls.append({
+                'id': int(tr['id']),
+                'ts': tr['ts'],
+                'unit_key': tr['unit_key'],
+                'backend': str(tdata.get('backend', '')),
+                'tool_name': str(tdata.get('tool_name', '')),
+                'tool_call_id': str(tdata.get('tool_call_id', '')),
+                'summary': _tool_summary(tdata),
+            })
+        snap['recent_tool_calls'] = tool_calls
+
+        # 5. Latest build progress
+        bp_rows = _safe_rows(
+            conn,
+            'SELECT id, ts, run_id, workflow_id, unit_key, data_json '
+            'FROM events WHERE kind = "build.progress" ORDER BY id DESC LIMIT 1',
+        )
+        if bp_rows:
+            br = bp_rows[0]
+            bdata = _parse_json(br['data_json'])
+            cur = int(bdata.get('current', 0))
+            tot = int(bdata.get('total', 0))
+            snap['build_progress'] = {
+                'id': int(br['id']),
+                'ts': br['ts'],
+                'unit_key': br['unit_key'],
+                'current': cur,
+                'total': tot,
+                'pct': round((100.0 * cur / tot), 1) if tot > 0 else 0.0,
+                'line': str(bdata.get('line', '')),
+                'label': str(bdata.get('label', '')),
+            }
+
+        # 6. Test & bench progress
+        test_rows = _safe_rows(
+            conn,
+            'SELECT id, ts, run_id, unit_key, data_json '
+            'FROM events WHERE kind = "test.result" ORDER BY id DESC LIMIT 5000',
+        )
+        if test_rows:
+            latest_tr = test_rows[0]
+            latest_run = latest_tr['run_id']
+            counts: dict[str, int] = {}
+            total_tests = 0
+            for tr in test_rows:
+                if latest_run and tr['run_id'] != latest_run:
+                    continue
+                st_val = str(_parse_json(tr['data_json']).get('status', 'UNKNOWN'))
+                counts[st_val] = counts.get(st_val, 0) + 1
+                total_tests += 1
+            ldata = _parse_json(latest_tr['data_json'])
+            snap['test_progress'] = {
+                'total': total_tests,
+                'counts': counts,
+                'latest': {
+                    'id': int(latest_tr['id']),
+                    'ts': latest_tr['ts'],
+                    'test': str(ldata.get('test', '')),
+                    'config': str(ldata.get('config', '')),
+                    'status': str(ldata.get('status', '')),
+                    'elapsed_s': ldata.get('elapsed_s', 0.0),
+                },
+            }
+
+        bench_rows = _safe_rows(
+            conn,
+            'SELECT id, ts, run_id, unit_key, data_json '
+            'FROM events WHERE kind = "bench.case" ORDER BY id DESC LIMIT 5000',
+        )
+        if bench_rows:
+            latest_br = bench_rows[0]
+            latest_run = latest_br['run_id']
+            bcounts: dict[str, int] = {}
+            total_bench = 0
+            for br in bench_rows:
+                if latest_run and br['run_id'] != latest_run:
+                    continue
+                st_val = str(_parse_json(br['data_json']).get('status', 'UNKNOWN'))
+                bcounts[st_val] = bcounts.get(st_val, 0) + 1
+                total_bench += 1
+            lbdata = _parse_json(latest_br['data_json'])
+            snap['bench_progress'] = {
+                'total': total_bench,
+                'counts': bcounts,
+                'latest': {
+                    'id': int(latest_br['id']),
+                    'ts': latest_br['ts'],
+                    'case_id': str(lbdata.get('case_id', '')),
+                    'status': str(lbdata.get('status', '')),
+                    'elapsed_s': lbdata.get('elapsed_s', 0.0),
+                    'corpus': str(lbdata.get('corpus', '')),
+                    'stem': str(lbdata.get('stem', '')),
+                },
+            }
+
+        # 7. Corpus stem status summaries (canonical corpus keys only)
+        if corpus:
+            canon_filter = store.canonical_corpus_name(corpus)
+            corpus_rows = _safe_rows(
+                conn,
+                'SELECT name, target_dir, origin_ok, updated '
+                'FROM corpus WHERE name = ?',
+                (canon_filter,),
+            )
+        else:
+            corpus_rows = _safe_rows(
+                conn,
+                'SELECT name, target_dir, origin_ok, updated '
+                'FROM corpus ORDER BY name',
+            )
+        corpora: dict[str, Any] = {}
+        for cr in corpus_rows:
+            cname = cr['name']
+            s_rows = _safe_rows(
+                conn,
+                'SELECT status, COUNT(*) AS n FROM stems '
+                'WHERE corpus = ? AND status != "" AND stem != ? '
+                'GROUP BY status',
+                (cname, store.BASELINE_KEY),
+            )
+            scounts = {str(r['status']): int(r['n']) for r in s_rows}
+            br_rows = _safe_rows(
+                conn,
+                'SELECT stage, side, ok, passed, total, cpu_seconds, '
+                'case_sum_seconds, wall_seconds, origin_cpu_seconds, ratio, '
+                'git_commit, ts '
+                'FROM bench_runs WHERE corpus = ? AND side != "fortran" '
+                'ORDER BY id DESC LIMIT 1',
+                (cname,),
+            )
+            latest_bench = dict(br_rows[0]) if br_rows else None
+            corpora[cname] = {
+                'total': sum(scounts.values()),
+                'counts': scounts,
+                'origin_ok': bool(cr['origin_ok']),
+                'updated': cr['updated'],
+                'latest_bench': latest_bench,
+            }
+        snap['corpora'] = corpora
+
+        # 8. Todo summary
+        todo_counts_rows = _safe_rows(
+            conn,
+            'SELECT status, COUNT(*) AS n FROM todo GROUP BY status',
+        )
+        tcounts = {str(r['status']): int(r['n']) for r in todo_counts_rows}
+        open_rows = _safe_rows(
+            conn,
+            'SELECT id, kind, stem, test, fail_type, retries '
+            'FROM todo WHERE status = "open" ORDER BY id LIMIT 10',
+        )
+        snap['todo'] = {
+            'total': sum(tcounts.values()),
+            'open': tcounts.get('open', 0),
+            'done': tcounts.get('done', 0),
+            'skip': tcounts.get('skip', 0),
+            'open_items': [dict(r) for r in open_rows],
+        }
+
+        return snap
+    finally:
+        conn.close()
+
+
+def format_snapshot_json(snapshot: dict[str, Any]) -> str:
+    """Serialize *snapshot* as indented JSON."""
+    return json.dumps(snapshot, indent=2) + '\n'
+
+
+def _unit_ts_key(u: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(u.get('started') or u.get('finished') or ''),
+        str(u.get('finished') or ''),
+        str(u.get('unit_key') or ''),
+    )
+
+
+def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build nested workflow/unit nodes strictly from DB parent columns."""
+    wf_units: dict[str, list[dict[str, Any]]] = {}
+    parent_by_wid: dict[str, str] = {}
+    parent_unit_by_wid: dict[str, str] = {}
+    unit_to_wf: dict[str, str] = {}
+
+    for u in items:
+        wid = str(u.get('workflow_id') or '-')
+        ukey = str(u.get('unit_key') or '')
+        wf_units.setdefault(wid, []).append(u)
+        if ukey and ukey not in unit_to_wf:
+            unit_to_wf[ukey] = wid
+        pwid = str(u.get('parent_workflow_id') or '').strip()
+        if pwid and pwid != wid and wid not in parent_by_wid:
+            parent_by_wid[wid] = pwid
+        puk = str(u.get('parent_unit_key') or '').strip()
+        if puk and wid not in parent_unit_by_wid:
+            parent_unit_by_wid[wid] = puk
+
+    for w_items in wf_units.values():
+        w_items.sort(key=_unit_ts_key)
+
+    children_by_parent_wf: dict[str, list[str]] = {}
+    children_by_unit: dict[str, list[str]] = {}
+    root_wids: list[str] = []
+    for wid in wf_units:
+        puk = parent_unit_by_wid.get(wid)
+        owner_wid = unit_to_wf.get(puk) if puk else None
+        if puk and owner_wid and owner_wid in wf_units and owner_wid != wid:
+            children_by_unit.setdefault(puk, []).append(wid)
+            continue
+        pwid = parent_by_wid.get(wid)
+        if pwid and pwid in wf_units and pwid != wid:
+            children_by_parent_wf.setdefault(pwid, []).append(wid)
+            continue
+        root_wids.append(wid)
+
+    visited: set[str] = set()
+
+    def _build_node(wid: str) -> dict[str, Any] | None:
+        if wid in visited:
+            return None
+        visited.add(wid)
+
+        timeline: list[tuple[tuple[str, str, str], int, str, Any]] = []
+        for u in wf_units.get(wid, ()):
+            timeline.append((_unit_ts_key(u), 0, 'unit', u))
+        for cwid in children_by_parent_wf.get(wid, ()):
+            c_items = wf_units.get(cwid)
+            if c_items:
+                timeline.append((_unit_ts_key(c_items[0]), 1, 'child_wf', cwid))
+        timeline.sort(key=lambda item: (item[0], item[1]))
+
+        entries: list[dict[str, Any]] = []
+        for _, _, item_kind, payload in timeline:
+            if item_kind == 'unit':
+                u = payload
+                unit_children: list[dict[str, Any]] = []
+                for cwid in sorted(
+                    children_by_unit.get(str(u.get('unit_key') or ''), ()),
+                    key=lambda cw: _unit_ts_key(wf_units[cw][0]),
+                ):
+                    cnode = _build_node(cwid)
+                    if cnode is not None:
+                        unit_children.append(cnode)
+                entries.append({
+                    'type': 'unit',
+                    'unit': u,
+                    'children': unit_children,
+                })
+            else:
+                cnode = _build_node(str(payload))
+                if cnode is not None:
+                    entries.append({
+                        'type': 'workflow',
+                        'workflow': cnode,
+                    })
+
+        return {'workflow_id': wid, 'entries': entries}
+
+    nodes: list[dict[str, Any]] = []
+    for wid in sorted(root_wids, key=lambda w: _unit_ts_key(wf_units[w][0])):
+        node = _build_node(wid)
+        if node is not None:
+            nodes.append(node)
+    return nodes
+
+
+def build_workflow_tree_data(
+    units: list[dict[str, Any]],
+    *,
+    active_keys: set[str],
+    corpora: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Group *units* strictly by DB ``corpus`` -> ``stage`` -> workflow tree."""
+    if not units:
+        return []
+
+    corpus_buckets: dict[str, list[dict[str, Any]]] = {}
+    for u in units:
+        cname = str(u.get('corpus') or '').strip()
+        corpus_buckets.setdefault(cname, []).append(u)
+
+    def _bucket_latest_ts(items: list[dict[str, Any]]) -> str:
+        return max(
+            (str(u.get('finished') or u.get('started') or '') for u in items),
+            default='',
+        )
+
+    ordered_buckets = sorted(corpus_buckets.items(), key=lambda kv: kv[0])
+    ordered_buckets.sort(key=lambda kv: _bucket_latest_ts(kv[1]), reverse=True)
+    ordered_buckets.sort(
+        key=lambda kv: (
+            0 if any(u.get('unit_key') in active_keys for u in kv[1]) else 1,
+            0 if kv[0] != '' else 1,
+        )
+    )
+
+    corpora_map = corpora or {}
+    result: list[dict[str, Any]] = []
+
+    for cname, c_units in ordered_buckets:
+        if not cname:
+            result.append({
+                'corpus': '',
+                'is_global': True,
+                'total': None,
+                'stages': [],
+                'workflows': _build_wf_nodes(c_units),
+            })
+            continue
+
+        c_info = corpora_map.get(cname)
+        total = c_info.get('total') if isinstance(c_info, dict) else None
+
+        stage_buckets: dict[str, list[dict[str, Any]]] = {}
+        other_units: list[dict[str, Any]] = []
+        for u in c_units:
+            stage = str(u.get('stage') or '').strip()
+            if stage in STAGE_ORDER:
+                stage_buckets.setdefault(stage, []).append(u)
+            else:
+                other_units.append(u)
+
+        stages: list[dict[str, Any]] = []
+        for stage in STAGE_ORDER:
+            s_units = stage_buckets.get(stage)
+            if s_units:
+                stages.append({
+                    'stage': stage,
+                    'workflows': _build_wf_nodes(s_units),
+                })
+
+        result.append({
+            'corpus': cname,
+            'is_global': False,
+            'total': total,
+            'stages': stages,
+            'workflows': _build_wf_nodes(other_units) if other_units else [],
+        })
+
+    return result

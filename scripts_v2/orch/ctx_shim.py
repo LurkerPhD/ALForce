@@ -170,18 +170,17 @@ class CtxShim:
         # TDD / FlowCtx mode (no corpus config_path)
         if not wf_cfg.config_path:
             root = Path(wf_cfg.repo_root).resolve() if wf_cfg.repo_root else edd_config.PROJECT_ROOT
-            todo_path = root / 'todo_v2.yml'
+            todo_path = Path(wf_cfg.db_path) if wf_cfg.db_path else edd_store.db_path_for_repo(root)
             ctx = edd_mod.FlowCtx(
                 args=args,
                 root=root,
                 todo_path=todo_path,
             )
             if wf_cfg.entry_id:
-                db_p = Path(wf_cfg.db_path) if wf_cfg.db_path else edd_store.db_path_for_artifact(todo_path)
                 if store_inst is not None:
                     ctx.entry = store_inst.todo.get(wf_cfg.entry_id)
-                elif db_p.exists():
-                    with edd_store.Store(db_p) as s:
+                elif todo_path.exists():
+                    with edd_store.Store(todo_path) as s:
                         ctx.entry = s.todo.get(wf_cfg.entry_id)
             return ctx
 

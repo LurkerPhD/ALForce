@@ -2,7 +2,7 @@
 
 The agent is treated as a constrained worker: a fixed task book, a fixed
 output contract (report.json), and script-side post-checks.  All git
-operations and todo_v2.yml mutations are done by the script, never by the
+operations and todo table updates are done by the script, never by the
 agent.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 from git_utils import git_config_user_name, git_head, git_commit
 
 from . import report as report_mod
-from . import todo_v2
+from . import store, todo_v2
 from .config import PROJECT_ROOT, root_config_path
 from .gitguard import git_status_all
 from alcorpora.verify import log
@@ -193,9 +193,9 @@ def commit_entry(args) -> int:
     root = PROJECT_ROOT
     entry_id = args.commit
     try:
-        entries = todo_v2.parse(root / 'todo_v2.yml')
+        entries = todo_v2.parse(store.db_path_for_repo(root))
     except todo_v2.TodoFormatError as e:
-        log.action(f"todo_v2.yml format: {e}", action=Action.ERROR)
+        log.action(f"Invalid todo entry: {e}", action=Action.ERROR)
         return 2
     entry = next((e for e in entries if e.id == entry_id), None)
     if entry is None:

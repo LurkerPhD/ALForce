@@ -66,7 +66,7 @@ def test_reopened_done_entry_stays_done_until_fail():
 
 
 def test_done_entry_failure_reopens():
-    """A FAIL on a done entry re-opens it.  todo_v2.yml is the source of
+    """A FAIL on a done entry re-opens it.  .alforce/state.db is the source of
     truth for current results: a regression of a previously-fixed stem
     (the test now DIFFs again) must surface in the table so the TDD loop
     re-dispatches it.  The historical 'done stays done' rule suppressed
@@ -144,7 +144,7 @@ def test_suffixed_baseline_entry_removed_when_test_deleted():
 
 def test_roundtrip_via_write_parse(tmp_path):
     """The incremental result survives a write/parse round-trip."""
-    p = tmp_path / 'todo.yml'
+    p = tmp_path / '.alforce/state.db'
     entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open',
                              fail_type='DIFF',
                              configs=['i4_gfortran', 'i8_gfortran', 'i4_ifort', 'i8_ifort'])]

@@ -2,7 +2,7 @@
 
 `test.py run` and the edd/tdd verification gates both write the SAME three
 things — `build_test_v2_*` (a purge deletes them, a build writes them),
-`tests/cache/0_fingerprints.yaml` and `todo_v2.yml` (both rewritten at the end
+`tests/cache/0_fingerprints.yaml` and the todo table (both rewritten at the end
 of a run).  Two writers at once corrupt all three: the purge half-deletes a
 tree another run is building (measured: a `build_test_v2_i4_ifort` left with no
 build.ninja turned ~1700 tests into false BUILD_FAILs), and the last

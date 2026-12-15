@@ -13,7 +13,7 @@ def test_load_missing_file(tmp_path):
 
 
 def test_load_normalizes_fail_and_filters_baseline(tmp_path):
-    p = tmp_path / 'f2c_state.json'
+    p = tmp_path / 'custom_state.json'
     p.write_text(json.dumps({'stem_status': {
         'a.f': 'PASS', 'b.f': 'FAIL',  # legacy FAIL → BUILD_FAIL
         'c.f': 'DIFF', 'baseline/baseline': 'FAIL',
@@ -25,9 +25,8 @@ def test_load_normalizes_fail_and_filters_baseline(tmp_path):
 def test_save_roundtrip(tmp_path):
     p = tmp_path / 'f2c_state.json'
     st.save_state(p, {'a.f': 'PASS'})
-    data = json.loads(p.read_text())
-    assert data['stem_status'] == {'a.f': 'PASS'}
-    assert 'updated' in data
+    assert not p.exists()
+    assert st.load_state(p) == {'a.f': 'PASS'}
 
 
 def test_reset_all():

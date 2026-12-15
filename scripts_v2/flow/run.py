@@ -7,7 +7,7 @@ driver only reproduces what the original runner shows and writes:
   * the per-config run (4 configs: ifort/gfortran x i4/i8),
   * the status classification (PASS / DIFF / F2C_FAIL / CPP_FAIL / FORTRAN_FAIL),
   * the screen summary  — count.test_summary (shared with the original),
-  * the todo_v2.yml read/write — verify.sync_todo_v2_from_results (shared).
+  * the todo table read/write — verify.sync_todo_v2_from_results (shared).
 
 Nothing here computes staleness: that is entirely Ninja's job.
 """

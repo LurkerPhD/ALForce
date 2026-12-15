@@ -5,16 +5,11 @@ Single global database at ``<repo>/.alforce/state.db`` (overridable via
 with ``busy_timeout = 30000`` and ``foreign_keys = ON``.  Every mutating
 operation executes inside a short ``BEGIN IMMEDIATE`` transaction so concurrent
 processes serialize cleanly without ``SQLITE_BUSY`` upgrade failures.
-
-Read-only views (``todo_v2.yml`` and ``<target>/f2c_state.json``) are exported
-atomically via temp-file + ``os.replace`` in the exact format existing tools
-expect.
 """
 
 import atexit
 import json
 import os
-import re
 import sqlite3
 import tempfile
 import threading
@@ -26,29 +21,29 @@ from typing import Any
 from alcorpora.verify import log
 from . import config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 DB_ENV_VAR = 'ALFORCE_DB_PATH'
 DEFAULT_TODO_GENERATOR = 'scripts_v2/test.py run'
 BASELINE_KEY = 'baseline/baseline'
 
 _SCHEMA_PATH = Path(__file__).resolve().parent / 'store_schema.sql'
-_TODO_UPDATED_RE = re.compile(r'^#\s*updated:\s*(.+?)\s*$')
-_TODO_GENERATOR_RE = re.compile(r'^#\s*generator:\s*(.+?)\s*$')
-_LEGACY_STATE_ALIAS = {'FAIL': 'BUILD_FAIL'}
 
 # Process-local store cache keyed by (pid, resolved_db_path).
 _STORE_CACHE: dict[tuple[int, int, Path], 'Store'] = {}
 _STORE_CACHE_LOCK = threading.Lock()
-# Last atomic export signature keyed by resolved artifact path: (mtime_ns, size).
-_EXPORT_SIGS: dict[Path, tuple[int, int]] = {}
 
 
 def default_db_path() -> Path:
     """Resolve the default SQLite database path at call time."""
+    return db_path_for_repo(config.PROJECT_ROOT)
+
+
+def db_path_for_repo(root: Path) -> Path:
+    """Use the specified checkout, including when it is a temporary repository."""
     env = os.environ.get(DB_ENV_VAR, '').strip()
     if env:
         return Path(env).expanduser().resolve()
-    return (config.PROJECT_ROOT / '.alforce' / 'state.db').resolve()
+    return (root / '.alforce' / 'state.db').resolve()
 
 
 def db_path_for_artifact(artifact_path: Path) -> Path:
@@ -68,7 +63,17 @@ def db_path_for_artifact(artifact_path: Path) -> Path:
         resolved.relative_to(root)
         return (root / '.alforce' / 'state.db').resolve()
     except ValueError:
-        return (resolved.parent / '.alforce' / 'state.db').resolve()
+        sibling = (resolved.parent / '.alforce' / 'state.db').resolve()
+        parent_db = (resolved.parent.parent / '.alforce' / 'state.db').resolve()
+        if not sibling.is_file() and parent_db.is_file():
+            return parent_db
+        return sibling
+
+
+def canonical_corpus_name(corpus: str) -> str:
+    """Return canonical corpus name with whitespace and leading ``build_`` stripped."""
+    name = str(corpus or '').strip()
+    return name[6:] if name.startswith('build_') else name
 
 
 def corpus_name_for_state_path(state_path: Path) -> str:
@@ -76,8 +81,24 @@ def corpus_name_for_state_path(state_path: Path) -> str:
     target = state_path.resolve().parent
     root = config.PROJECT_ROOT.resolve()
     if target.parent == root:
-        return target.name
+        return canonical_corpus_name(target.name)
     return str(target)
+
+
+def resolve_corpus(corpus: str, config_path: str, *, fallback: str = 'default') -> str:
+    """Resolve one corpus name before constructing any unit or Store key."""
+    name = canonical_corpus_name(corpus)
+    if name or not config_path:
+        return name or fallback
+    path = Path(config_path)
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    target = raw.get('target_dir') if isinstance(raw, dict) else None
+    if isinstance(target, str) and target:
+        return corpus_name_for_state_path(Path(target) / 'f2c_state.json')
+    return canonical_corpus_name(path.stem) or fallback
 
 
 def atomic_write_text(path: Path, text: str,
@@ -105,44 +126,7 @@ def atomic_write_text(path: Path, text: str,
             pass
         raise
     st_info = path.stat()
-    sig = (st_info.st_mtime_ns, st_info.st_size)
-    _EXPORT_SIGS[path.resolve()] = sig
-    return sig
-
-
-def file_matches_last_export(path: Path) -> bool:
-    """Return True iff *path* still has the exact (mtime_ns, size) we wrote."""
-    resolved = path.resolve()
-    expected = _EXPORT_SIGS.get(resolved)
-    if expected is None or not path.exists():
-        return False
-    try:
-        st_info = path.stat()
-    except OSError:
-        return False
-    return (st_info.st_mtime_ns, st_info.st_size) == expected
-
-
-def _parse_todo_header(path: Path) -> tuple[str, str]:
-    """Extract ``(updated, generator)`` from ``todo_v2.yml`` header comments."""
-    updated = ''
-    generator = ''
-    try:
-        with path.open('r', encoding='utf-8') as fh:
-            for _ in range(10):
-                line = fh.readline()
-                if not line or not line.startswith('#'):
-                    break
-                m_upd = _TODO_UPDATED_RE.match(line)
-                if m_upd:
-                    updated = m_upd.group(1)
-                    continue
-                m_gen = _TODO_GENERATOR_RE.match(line)
-                if m_gen:
-                    generator = m_gen.group(1)
-    except OSError:
-        pass
-    return updated, generator
+    return (st_info.st_mtime_ns, st_info.st_size)
 
 
 class _MetaRepo:
@@ -177,6 +161,7 @@ class _CorpusRepo:
 
     def ensure(self, name: str, *, target_dir: str = '',
                updated: str = '') -> None:
+        cname = canonical_corpus_name(name)
         with self._s.tx():
             self._s.conn.execute(
                 'INSERT INTO corpus(name, target_dir, updated) '
@@ -186,14 +171,15 @@ class _CorpusRepo:
                 'THEN excluded.target_dir ELSE corpus.target_dir END, '
                 'updated = CASE WHEN excluded.updated != "" '
                 'THEN excluded.updated ELSE corpus.updated END',
-                (name, target_dir, updated),
+                (cname, target_dir, updated),
             )
 
     def get(self, name: str) -> dict[str, Any] | None:
+        cname = canonical_corpus_name(name)
         row = self._s.conn.execute(
             'SELECT name, target_dir, origin_fingerprint, origin_ok, updated '
             'FROM corpus WHERE name = ?',
-            (name,),
+            (cname,),
         ).fetchone()
         if row is None:
             return None
@@ -215,6 +201,7 @@ class _CorpusRepo:
 
     def set_origin(self, name: str, fingerprint: str, ok: bool, *,
                    updated: str | None = None) -> None:
+        cname = canonical_corpus_name(name)
         ts = log.now_str() if updated is None else updated
         with self._s.tx():
             self._s.conn.execute(
@@ -224,20 +211,22 @@ class _CorpusRepo:
                 'origin_fingerprint = excluded.origin_fingerprint, '
                 'origin_ok = excluded.origin_ok, '
                 'updated = excluded.updated',
-                (name, fingerprint, int(bool(ok)), ts),
+                (cname, fingerprint, int(bool(ok)), ts),
             )
 
     def set_updated(self, name: str, updated: str) -> None:
+        cname = canonical_corpus_name(name)
         with self._s.tx():
             self._s.conn.execute(
                 'INSERT INTO corpus(name, updated) VALUES (?, ?) '
                 'ON CONFLICT(name) DO UPDATE SET updated = excluded.updated',
-                (name, updated),
+                (cname, updated),
             )
 
     def delete(self, name: str) -> None:
+        cname = canonical_corpus_name(name)
         with self._s.tx():
-            self._s.conn.execute('DELETE FROM corpus WHERE name = ?', (name,))
+            self._s.conn.execute('DELETE FROM corpus WHERE name = ?', (cname,))
 
 
 class _StemsRepo:
@@ -246,73 +235,77 @@ class _StemsRepo:
 
     def get_all(self, corpus: str) -> dict[str, str]:
         """Return ``{stem: status}`` in stored order, excluding virtual keys."""
+        cname = canonical_corpus_name(corpus)
         rows = self._s.conn.execute(
             'SELECT stem, status FROM stems '
             'WHERE corpus = ? AND status != "" AND stem != ? '
             'ORDER BY sort_order, stem',
-            (corpus, BASELINE_KEY),
+            (cname, BASELINE_KEY),
         ).fetchall()
         return {row['stem']: row['status'] for row in rows}
 
     def get(self, corpus: str, stem: str) -> dict[str, Any] | None:
+        cname = canonical_corpus_name(corpus)
         row = self._s.conn.execute(
             'SELECT corpus, stem, status, fix_attempts, sort_order, updated '
             'FROM stems WHERE corpus = ? AND stem = ?',
-            (corpus, stem),
+            (cname, stem),
         ).fetchone()
         return dict(row) if row is not None else None
 
     def set_status(self, corpus: str, stem: str, status: str, *,
                    updated: str | None = None) -> None:
+        cname = canonical_corpus_name(corpus)
         ts = log.now_str() if updated is None else updated
         val = getattr(status, 'value', str(status))
         with self._s.tx():
-            self._s.corpus.ensure(corpus, updated=ts)
+            self._s.corpus.ensure(cname, updated=ts)
             existing = self._s.conn.execute(
                 'SELECT sort_order FROM stems WHERE corpus = ? AND stem = ?',
-                (corpus, stem),
+                (cname, stem),
             ).fetchone()
             if existing is not None:
                 self._s.conn.execute(
                     'UPDATE stems SET status = ?, updated = ? '
                     'WHERE corpus = ? AND stem = ?',
-                    (val, ts, corpus, stem),
+                    (val, ts, cname, stem),
                 )
             else:
                 max_row = self._s.conn.execute(
                     'SELECT COALESCE(MAX(sort_order), -1) AS m '
                     'FROM stems WHERE corpus = ?',
-                    (corpus,),
+                    (cname,),
                 ).fetchone()
                 next_order = int(max_row['m']) + 1
                 self._s.conn.execute(
                     'INSERT INTO stems(corpus, stem, status, fix_attempts, '
                     'sort_order, updated) VALUES (?, ?, ?, 0, ?, ?)',
-                    (corpus, stem, val, next_order, ts),
+                    (cname, stem, val, next_order, ts),
                 )
-            self._s.corpus.set_updated(corpus, ts)
+            self._s.corpus.set_updated(cname, ts)
 
     def replace_all(self, corpus: str, stem_status: dict[str, str], *,
                     updated: str | None = None,
                     target_dir: str = '',
                     preserve_fix_attempts: bool = True) -> None:
         """Atomically replace a corpus's stem status table, preserving key order."""
+        cname = canonical_corpus_name(corpus)
         ts = log.now_str() if updated is None else updated
         with self._s.tx():
-            self._s.corpus.ensure(corpus, target_dir=target_dir, updated=ts)
+            self._s.corpus.ensure(cname, target_dir=target_dir, updated=ts)
             prev_attempts: dict[str, int] = {}
             if preserve_fix_attempts:
                 rows = self._s.conn.execute(
                     'SELECT stem, fix_attempts FROM stems '
                     'WHERE corpus = ? AND fix_attempts > 0',
-                    (corpus,),
+                    (cname,),
                 ).fetchall()
                 prev_attempts = {r['stem']: int(r['fix_attempts']) for r in rows}
 
             # Keep virtual baseline fix_attempts row intact if present.
             self._s.conn.execute(
                 'DELETE FROM stems WHERE corpus = ? AND stem != ?',
-                (corpus, BASELINE_KEY),
+                (cname, BASELINE_KEY),
             )
             params = []
             for idx, (stem, status) in enumerate(stem_status.items()):
@@ -320,44 +313,47 @@ class _StemsRepo:
                     continue
                 val = getattr(status, 'value', str(status))
                 attempts = prev_attempts.get(stem, 0)
-                params.append((corpus, stem, val, attempts, idx, ts))
+                params.append((cname, stem, val, attempts, idx, ts))
             if params:
                 self._s.conn.executemany(
                     'INSERT INTO stems(corpus, stem, status, fix_attempts, '
                     'sort_order, updated) VALUES (?, ?, ?, ?, ?, ?)',
                     params,
                 )
-            self._s.corpus.set_updated(corpus, ts)
+            self._s.corpus.set_updated(cname, ts)
 
     def get_fix_attempts(self, corpus: str) -> dict[str, int]:
+        cname = canonical_corpus_name(corpus)
         rows = self._s.conn.execute(
             'SELECT stem, fix_attempts FROM stems '
             'WHERE corpus = ? AND fix_attempts > 0',
-            (corpus,),
+            (cname,),
         ).fetchall()
         return {row['stem']: int(row['fix_attempts']) for row in rows}
 
     def get_fix_attempt(self, corpus: str, stem: str) -> int:
+        cname = canonical_corpus_name(corpus)
         row = self._s.conn.execute(
             'SELECT fix_attempts FROM stems WHERE corpus = ? AND stem = ?',
-            (corpus, stem),
+            (cname, stem),
         ).fetchone()
         return int(row['fix_attempts']) if row is not None else 0
 
     def set_fix_attempt(self, corpus: str, stem: str, attempts: int) -> None:
+        cname = canonical_corpus_name(corpus)
         ts = log.now_str()
         val = int(attempts)
         with self._s.tx():
-            self._s.corpus.ensure(corpus)
+            self._s.corpus.ensure(cname)
             existing = self._s.conn.execute(
                 'SELECT 1 FROM stems WHERE corpus = ? AND stem = ?',
-                (corpus, stem),
+                (cname, stem),
             ).fetchone()
             if existing is not None:
                 self._s.conn.execute(
                     'UPDATE stems SET fix_attempts = ?, updated = ? '
                     'WHERE corpus = ? AND stem = ?',
-                    (val, ts, corpus, stem),
+                    (val, ts, cname, stem),
                 )
             else:
                 # Virtual or not-yet-saved stem: status="" keeps it out of
@@ -365,21 +361,23 @@ class _StemsRepo:
                 self._s.conn.execute(
                     'INSERT INTO stems(corpus, stem, status, fix_attempts, '
                     'sort_order, updated) VALUES (?, ?, "", ?, -1, ?)',
-                    (corpus, stem, val, ts),
+                    (cname, stem, val, ts),
                 )
 
     def bump_fix_attempt(self, corpus: str, stem: str) -> int:
+        cname = canonical_corpus_name(corpus)
         with self._s.tx():
-            cur = self.get_fix_attempt(corpus, stem)
+            cur = self.get_fix_attempt(cname, stem)
             nxt = cur + 1
-            self.set_fix_attempt(corpus, stem, nxt)
+            self.set_fix_attempt(cname, stem, nxt)
             return nxt
 
     def reset_fix_attempts(self, corpus: str) -> None:
+        cname = canonical_corpus_name(corpus)
         with self._s.tx():
             self._s.conn.execute(
                 'UPDATE stems SET fix_attempts = 0 WHERE corpus = ?',
-                (corpus,),
+                (cname,),
             )
 
 
@@ -402,6 +400,8 @@ class _TodoRepo:
             created=row['created'],
             retries=int(row['retries']),
             body=row['body'],
+            corpus=str(row['corpus'] or ''),
+            stage=str(row['stage'] or ''),
         )
 
     @staticmethod
@@ -420,13 +420,15 @@ class _TodoRepo:
             entry.created,
             int(entry.retries),
             entry.body,
+            canonical_corpus_name(getattr(entry, 'corpus', '') or ''),
+            getattr(entry, 'stage', '') or '',
             updated,
         )
 
     def list_all(self) -> list[Any]:
         rows = self._s.conn.execute(
             'SELECT id, status, kind, stem, test, fail_type, configs_json, '
-            'log_path, created, retries, body FROM todo '
+            'log_path, created, retries, body, corpus, stage FROM todo '
             'ORDER BY CASE status '
             '  WHEN "open" THEN 0 '
             '  WHEN "done" THEN 1 '
@@ -438,7 +440,7 @@ class _TodoRepo:
     def get(self, entry_id: str) -> Any | None:
         row = self._s.conn.execute(
             'SELECT id, status, kind, stem, test, fail_type, configs_json, '
-            'log_path, created, retries, body FROM todo WHERE id = ?',
+            'log_path, created, retries, body, corpus, stage FROM todo WHERE id = ?',
             (entry_id,),
         ).fetchone()
         return self._row_to_entry(row) if row is not None else None
@@ -446,7 +448,7 @@ class _TodoRepo:
     def next_open(self) -> Any | None:
         row = self._s.conn.execute(
             'SELECT id, status, kind, stem, test, fail_type, configs_json, '
-            'log_path, created, retries, body FROM todo '
+            'log_path, created, retries, body, corpus, stage FROM todo '
             'WHERE status = "open" ORDER BY id LIMIT 1',
         ).fetchone()
         return self._row_to_entry(row) if row is not None else None
@@ -456,8 +458,8 @@ class _TodoRepo:
         with self._s.tx():
             self._s.conn.execute(
                 'INSERT INTO todo(id, status, kind, stem, test, fail_type, '
-                'configs_json, log_path, created, retries, body, updated) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                'configs_json, log_path, created, retries, body, corpus, stage, updated) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
                 'ON CONFLICT(id) DO UPDATE SET '
                 'status = excluded.status, kind = excluded.kind, '
                 'stem = excluded.stem, test = excluded.test, '
@@ -465,6 +467,8 @@ class _TodoRepo:
                 'configs_json = excluded.configs_json, '
                 'log_path = excluded.log_path, created = excluded.created, '
                 'retries = excluded.retries, body = excluded.body, '
+                'corpus = CASE WHEN excluded.corpus != "" THEN excluded.corpus ELSE todo.corpus END, '
+                'stage = CASE WHEN excluded.stage != "" THEN excluded.stage ELSE todo.stage END, '
                 'updated = excluded.updated',
                 self._entry_params(entry, ts),
             )
@@ -476,7 +480,7 @@ class _TodoRepo:
             cur = self._s.conn.execute(
                 'INSERT OR IGNORE INTO todo(id, status, kind, stem, test, '
                 'fail_type, configs_json, log_path, created, retries, body, '
-                'updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'corpus, stage, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 self._entry_params(entry, ts),
             )
             added = cur.rowcount > 0
@@ -492,8 +496,8 @@ class _TodoRepo:
             if entries:
                 self._s.conn.executemany(
                     'INSERT INTO todo(id, status, kind, stem, test, fail_type, '
-                    'configs_json, log_path, created, retries, body, updated) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'configs_json, log_path, created, retries, body, corpus, stage, updated) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     [self._entry_params(e, ts) for e in entries],
                 )
             self._s.meta.set('todo_updated', ts)
@@ -550,6 +554,22 @@ class _TodoRepo:
             return False
 
 
+def derive_unit_outcome(status: str, result: dict[str, Any] | None) -> str:
+    """Derive explicit semantic outcome from unit terminal *status* and *result*."""
+    if status == 'completed':
+        data = result or {}
+        for key in ('build_ok', 'bench_ok', 'passed', 'ok'):
+            if data.get(key) is False:
+                return 'not_passed'
+        stem_res = str(data.get('stem_result') or '').upper()
+        if stem_res in ('BUILD_FAIL', 'DIFF', 'CRASHED', 'TIMEOUT', 'F2C_FAIL'):
+            return 'not_passed'
+        return 'ok'
+    if status in ('failed', 'aborted'):
+        return status
+    return ''
+
+
 class _UnitsRepo:
     def __init__(self, store: 'Store'):
         self._s = store
@@ -562,7 +582,8 @@ class _UnitsRepo:
 
     def get(self, unit_key: str) -> dict[str, Any] | None:
         row = self._s.conn.execute(
-            'SELECT unit_key, workflow_id, run_id, kind, status, attempt, '
+            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
             'result_json, git_commit, agent_pgid, agent_started, started, '
             'finished FROM units WHERE unit_key = ?',
             (unit_key,),
@@ -573,14 +594,16 @@ class _UnitsRepo:
                          run_id: str | None = None) -> list[dict[str, Any]]:
         if run_id is None:
             rows = self._s.conn.execute(
-                'SELECT unit_key, workflow_id, run_id, kind, status, attempt, '
+                'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+                'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
                 'result_json, git_commit, agent_pgid, agent_started, started, '
                 'finished FROM units WHERE workflow_id = ? ORDER BY started',
                 (workflow_id,),
             ).fetchall()
         else:
             rows = self._s.conn.execute(
-                'SELECT unit_key, workflow_id, run_id, kind, status, attempt, '
+                'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+                'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
                 'result_json, git_commit, agent_pgid, agent_started, started, '
                 'finished FROM units WHERE workflow_id = ? AND run_id = ? '
                 'ORDER BY started',
@@ -589,47 +612,77 @@ class _UnitsRepo:
         return [self._row_to_dict(r) for r in rows]
 
     def start(self, unit_key: str, *, workflow_id: str = '', run_id: str = '',
+              parent_workflow_id: str = '', parent_unit_key: str = '',
+              corpus: str = '', stage: str = '',
               kind: str = '', attempt: int = 1,
               agent_pgid: int | None = None, agent_started: str = '',
               started: str | None = None) -> None:
         ts = log.now_str() if started is None else started
+        norm_corpus = canonical_corpus_name(corpus)
         with self._s.tx():
             self._s.conn.execute(
-                'INSERT INTO units(unit_key, workflow_id, run_id, kind, '
-                'status, attempt, result_json, git_commit, agent_pgid, '
+                'INSERT INTO units(unit_key, workflow_id, run_id, '
+                'parent_workflow_id, parent_unit_key, corpus, stage, kind, '
+                'status, outcome, attempt, result_json, git_commit, agent_pgid, '
                 'agent_started, started, finished) '
-                'VALUES (?, ?, ?, ?, "running", ?, "{}", "", ?, ?, ?, "") '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, "running", "", ?, "{}", "", ?, ?, ?, "") '
                 'ON CONFLICT(unit_key) DO UPDATE SET '
                 'workflow_id = excluded.workflow_id, '
                 'run_id = excluded.run_id, '
+                'parent_workflow_id = CASE WHEN excluded.parent_workflow_id != "" '
+                'THEN excluded.parent_workflow_id ELSE units.parent_workflow_id END, '
+                'parent_unit_key = CASE WHEN excluded.parent_unit_key != "" '
+                'THEN excluded.parent_unit_key ELSE units.parent_unit_key END, '
+                'corpus = CASE WHEN excluded.corpus != "" '
+                'THEN excluded.corpus ELSE units.corpus END, '
+                'stage = CASE WHEN excluded.stage != "" '
+                'THEN excluded.stage ELSE units.stage END, '
                 'kind = excluded.kind, '
                 'status = "running", '
+                'outcome = "", '
                 'attempt = excluded.attempt, '
                 'agent_pgid = excluded.agent_pgid, '
                 'agent_started = excluded.agent_started, '
                 'started = excluded.started, '
                 'finished = ""',
-                (unit_key, workflow_id, run_id, kind, int(attempt),
+                (unit_key, workflow_id, run_id, parent_workflow_id,
+                 parent_unit_key, norm_corpus, stage, kind, int(attempt),
                  agent_pgid, agent_started, ts),
             )
 
     def finish(self, unit_key: str, *, status: str = 'completed',
+               outcome: str = '',
                result: dict[str, Any] | None = None,
-               git_commit: str = '', finished: str | None = None) -> None:
+               git_commit: str = '', finished: str | None = None,
+               parent_workflow_id: str = '', parent_unit_key: str = '',
+               corpus: str = '', stage: str = '') -> None:
         ts = log.now_str() if finished is None else finished
         res_json = json.dumps(result if result is not None else {})
+        norm_corpus = canonical_corpus_name(corpus)
+        eff_outcome = outcome or derive_unit_outcome(status, result)
         with self._s.tx():
             self._s.conn.execute(
-                'INSERT INTO units(unit_key, status, result_json, git_commit, '
-                'agent_pgid, finished) VALUES (?, ?, ?, ?, NULL, ?) '
+                'INSERT INTO units(unit_key, parent_workflow_id, parent_unit_key, '
+                'corpus, stage, status, outcome, result_json, git_commit, agent_pgid, finished) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) '
                 'ON CONFLICT(unit_key) DO UPDATE SET '
+                'parent_workflow_id = CASE WHEN excluded.parent_workflow_id != "" '
+                'THEN excluded.parent_workflow_id ELSE units.parent_workflow_id END, '
+                'parent_unit_key = CASE WHEN excluded.parent_unit_key != "" '
+                'THEN excluded.parent_unit_key ELSE units.parent_unit_key END, '
+                'corpus = CASE WHEN excluded.corpus != "" '
+                'THEN excluded.corpus ELSE units.corpus END, '
+                'stage = CASE WHEN excluded.stage != "" '
+                'THEN excluded.stage ELSE units.stage END, '
                 'status = excluded.status, '
+                'outcome = excluded.outcome, '
                 'result_json = excluded.result_json, '
                 'git_commit = CASE WHEN excluded.git_commit != "" '
                 'THEN excluded.git_commit ELSE units.git_commit END, '
                 'agent_pgid = NULL, '
                 'finished = excluded.finished',
-                (unit_key, status, res_json, git_commit, ts),
+                (unit_key, parent_workflow_id, parent_unit_key, norm_corpus, stage,
+                 status, eff_outcome, res_json, git_commit, ts),
             )
 
     def set_agent_pgid(self, unit_key: str, pgid: int | None,
@@ -644,11 +697,64 @@ class _UnitsRepo:
 
     def running_with_pgid(self) -> list[dict[str, Any]]:
         rows = self._s.conn.execute(
-            'SELECT unit_key, workflow_id, run_id, kind, status, attempt, '
+            'SELECT unit_key, workflow_id, run_id, parent_workflow_id, '
+            'parent_unit_key, corpus, stage, kind, status, outcome, attempt, '
             'result_json, git_commit, agent_pgid, agent_started, started, '
             'finished FROM units WHERE agent_pgid IS NOT NULL',
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
+
+    def _is_corpus_finished(self, corpus: str) -> bool:
+        gate = self._s.conn.execute(
+            'SELECT 1 FROM units WHERE unit_key = ? AND status = "completed" LIMIT 1',
+            (f'edd:stage_pass:{corpus}:runtime',),
+        ).fetchone()
+        if gate is not None:
+            return True
+        row = self._s.conn.execute(
+            'SELECT COUNT(*) AS total, '
+            'SUM(CASE WHEN status != "PASS" THEN 1 ELSE 0 END) AS non_pass '
+            'FROM stems WHERE corpus = ? AND status != "" AND stem != ?',
+            (corpus, BASELINE_KEY),
+        ).fetchone()
+        if row is not None and int(row['total'] or 0) > 0 and int(row['non_pass'] or 0) == 0:
+            return True
+        return False
+
+    def latest_unfinished_corpus(self) -> tuple[str, str]:
+        """Return ``(corpus, stage)`` of the most recent unfinished corpus, or ``('', '')``."""
+        rows = self._s.conn.execute(
+            'SELECT corpus, stage FROM units WHERE corpus != "" '
+            'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, rowid DESC',
+        ).fetchall()
+        seen: dict[str, str] = {}
+        order: list[str] = []
+        for r in rows:
+            cname = canonical_corpus_name(str(r['corpus']))
+            if not cname:
+                continue
+            if cname not in seen:
+                seen[cname] = str(r['stage'] or '')
+                order.append(cname)
+            elif not seen[cname] and r['stage']:
+                seen[cname] = str(r['stage'])
+        for cname in order:
+            if not self._is_corpus_finished(cname):
+                return cname, seen[cname]
+
+        corpus_rows = self._s.conn.execute(
+            'SELECT name FROM corpus ORDER BY updated DESC, name',
+        ).fetchall()
+        for cr in corpus_rows:
+            cname = canonical_corpus_name(str(cr['name']))
+            if cname and not self._is_corpus_finished(cname):
+                has_stems = self._s.conn.execute(
+                    'SELECT 1 FROM stems WHERE corpus = ? AND status != "" AND stem != ? LIMIT 1',
+                    (cname, BASELINE_KEY),
+                ).fetchone()
+                if has_stems is not None:
+                    return cname, ''
+        return '', ''
 
 
 class _EventsRepo:
@@ -708,12 +814,13 @@ class _BisectRepo:
 
     def load(self, corpus: str) -> dict[str, Any] | None:
         """Load persisted bisect state for *corpus*, or ``None`` if absent."""
+        cname = canonical_corpus_name(corpus)
         row = self._s.conn.execute(
             'SELECT corpus, clean_json, suspect_json, bad_json, pending_json, '
             'batch_queue_json, layer_queue_json, timeout_retried_json, '
             'cur_converted_json, bisect_log_seq, all_cpp_probe_passed, updated '
             'FROM bisect_state WHERE corpus = ?',
-            (corpus,),
+            (cname,),
         ).fetchone()
         if row is None:
             return None
@@ -769,10 +876,9 @@ class _BisectRepo:
         corpus: str,
         state_dict: dict[str, Any],
         *,
-        ckpt_path: Path | str | None = None,
         updated: str | None = None,
     ) -> None:
-        """Persist bisect state atomically and optionally export read-only ``bisect_ckpt.json``."""
+        """Persist bisect state atomically into ``bisect_state``."""
         ts = log.now_str() if updated is None else updated
         clean_list = sorted(state_dict.get('clean') or ())
         suspect_list = list(state_dict.get('suspect') or ())
@@ -802,6 +908,7 @@ class _BisectRepo:
         log_seq = int(state_dict.get('bisect_log_seq', 0))
         all_cpp_passed = int(bool(state_dict.get('all_cpp_probe_passed', False)))
 
+        cname = canonical_corpus_name(corpus)
         with self._s.tx():
             self._s.conn.execute(
                 'INSERT INTO bisect_state('
@@ -822,7 +929,7 @@ class _BisectRepo:
                 'all_cpp_probe_passed = excluded.all_cpp_probe_passed, '
                 'updated = excluded.updated',
                 (
-                    corpus,
+                    cname,
                     json.dumps(clean_list),
                     json.dumps(suspect_list),
                     json.dumps(bad_list),
@@ -837,23 +944,12 @@ class _BisectRepo:
                 ),
             )
 
-        if ckpt_path is not None:
-            ckpt_obj = {
-                'clean': clean_list,
-                'suspect': sorted(suspect_list),
-                'bad': bad_list,
-                'log_seq': log_seq,
-                'pending': sorted(pending_list),
-                'cur_converted': sorted(cur_conv) if cur_conv is not None else [],
-                'updated': ts,
-            }
-            atomic_write_text(Path(ckpt_path), json.dumps(ckpt_obj, indent=2))
-
     def delete(self, corpus: str) -> bool:
         """Delete persisted bisect state for *corpus*."""
+        cname = canonical_corpus_name(corpus)
         with self._s.tx():
             cur = self._s.conn.execute(
-                'DELETE FROM bisect_state WHERE corpus = ?', (corpus,),
+                'DELETE FROM bisect_state WHERE corpus = ?', (cname,),
             )
             return cur.rowcount > 0
 
@@ -880,6 +976,7 @@ class _BenchRunsRepo:
         stage: str | None = None,
         side: str | None = None,
     ) -> dict[str, Any] | None:
+        cname = canonical_corpus_name(corpus)
         row = self._s.conn.execute(
             'SELECT id, ts, corpus, stage, side, git_commit, workflow_id, '
             'run_id, unit_key, n_cpp_stems, n_total_stems, passed, failed, '
@@ -890,7 +987,7 @@ class _BenchRunsRepo:
             '  AND (? IS NULL OR stage = ?) '
             '  AND (? IS NULL OR side = ?) '
             'ORDER BY id DESC LIMIT 1',
-            (corpus, stage, stage, side, side),
+            (cname, stage, stage, side, side),
         ).fetchone()
         if row is None:
             return None
@@ -923,9 +1020,10 @@ class _BenchRunsRepo:
         cases: dict[str, float] | None = None,
         ts: str | None = None,
     ) -> int:
+        cname = canonical_corpus_name(corpus)
         stamp = ts or log.now_str()
         if origin_cpu_seconds is None and side != 'fortran':
-            orig = self.latest(corpus, stage='origin', side='fortran')
+            orig = self.latest(cname, stage='origin', side='fortran')
             origin_cpu_seconds = self._effective_seconds(orig)
         if ratio is None and origin_cpu_seconds and origin_cpu_seconds > 0.0:
             cur_s = (
@@ -950,7 +1048,7 @@ class _BenchRunsRepo:
                 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     stamp,
-                    corpus,
+                    cname,
                     stage,
                     side,
                     git_commit,
@@ -982,6 +1080,7 @@ class _BenchRunsRepo:
         git_commit: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        cname = canonical_corpus_name(corpus) if corpus is not None else None
         rows = self._s.conn.execute(
             'SELECT id, ts, corpus, stage, side, git_commit, workflow_id, '
             'run_id, unit_key, n_cpp_stems, n_total_stems, passed, failed, '
@@ -994,7 +1093,7 @@ class _BenchRunsRepo:
             '  AND (? IS NULL OR git_commit = ?) '
             'ORDER BY id DESC LIMIT ?',
             (
-                corpus, corpus,
+                cname, cname,
                 stage, stage,
                 side, side,
                 git_commit, git_commit,
@@ -1008,6 +1107,86 @@ class _BenchRunsRepo:
             d['cases'] = json.loads(d['cases_json']) if d['cases_json'] else {}
             out.append(d)
         return out
+
+
+def _migrate_canonical_corpus(conn: sqlite3.Connection) -> None:
+    """Merge ``build_<name>`` rows in corpus/stems/bench_runs/bisect_state into ``<name>``."""
+    legacy_rows = conn.execute(
+        'SELECT name, target_dir, origin_fingerprint, origin_ok, updated '
+        "FROM corpus WHERE name GLOB 'build_*'",
+    ).fetchall()
+    for row in legacy_rows:
+        old_name = str(row['name'])
+        canon = canonical_corpus_name(old_name)
+        if not canon or canon == old_name:
+            continue
+        existing = conn.execute(
+            'SELECT target_dir, origin_fingerprint, origin_ok, updated '
+            'FROM corpus WHERE name = ?',
+            (canon,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                'INSERT INTO corpus(name, target_dir, origin_fingerprint, origin_ok, updated) '
+                'VALUES (?, ?, ?, ?, ?)',
+                (
+                    canon,
+                    row['target_dir'],
+                    row['origin_fingerprint'],
+                    row['origin_ok'],
+                    row['updated'],
+                ),
+            )
+        else:
+            tdir = existing['target_dir'] or row['target_dir']
+            fp = existing['origin_fingerprint'] or row['origin_fingerprint']
+            ok = int(bool(existing['origin_ok']) or bool(row['origin_ok']))
+            upd = max(str(existing['updated'] or ''), str(row['updated'] or ''))
+            conn.execute(
+                'UPDATE corpus SET target_dir = ?, origin_fingerprint = ?, '
+                'origin_ok = ?, updated = ? WHERE name = ?',
+                (tdir, fp, ok, upd, canon),
+            )
+        conn.execute(
+            'INSERT OR IGNORE INTO stems(corpus, stem, status, fix_attempts, sort_order, updated) '
+            'SELECT ?, stem, status, fix_attempts, sort_order, updated '
+            'FROM stems WHERE corpus = ?',
+            (canon, old_name),
+        )
+        conn.execute('DELETE FROM stems WHERE corpus = ?', (old_name,))
+        conn.execute('DELETE FROM corpus WHERE name = ?', (old_name,))
+
+    conn.execute(
+        'UPDATE bench_runs SET corpus = substr(corpus, 7) '
+        "WHERE corpus GLOB 'build_*'",
+    )
+    bisect_rows = conn.execute(
+        "SELECT corpus FROM bisect_state WHERE corpus GLOB 'build_*'",
+    ).fetchall()
+    for row in bisect_rows:
+        old_name = str(row['corpus'])
+        canon = canonical_corpus_name(old_name)
+        if not canon or canon == old_name:
+            continue
+        exists = conn.execute(
+            'SELECT 1 FROM bisect_state WHERE corpus = ?', (canon,),
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                'UPDATE bisect_state SET corpus = ? WHERE corpus = ?',
+                (canon, old_name),
+            )
+        else:
+            conn.execute('DELETE FROM bisect_state WHERE corpus = ?', (old_name,))
+
+    conn.execute(
+        'UPDATE units SET corpus = substr(corpus, 7) '
+        "WHERE corpus GLOB 'build_*'",
+    )
+    conn.execute(
+        'UPDATE todo SET corpus = substr(corpus, 7) '
+        "WHERE corpus GLOB 'build_*'",
+    )
 
 
 class Store:
@@ -1047,49 +1226,50 @@ class Store:
             try:
                 conn.execute('PRAGMA journal_mode = WAL')
                 conn.execute('PRAGMA synchronous = NORMAL')
-                # Fast path: skip DDL when all expected tables already exist.
-                row = conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'meta'",
+                has_meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
                 ).fetchone()
-                bisect_row = conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'bisect_state'",
+                version = has_meta and conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()
-                bench_row = conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'bench_runs'",
-                ).fetchone()
-                if row is None or bisect_row is None or bench_row is None:
+                if not version or int(version[0]) < SCHEMA_VERSION:
                     conn.execute('BEGIN IMMEDIATE')
                     try:
-                        for stmt in _split_sql(schema_sql):
-                            conn.execute(stmt)
-                        conn.execute(
-                            'INSERT OR IGNORE INTO meta(key, value) '
-                            'VALUES ("schema_version", ?)',
-                            (str(SCHEMA_VERSION),),
-                        )
+                        # A second opener may have migrated while we waited for the lock.
+                        statements = _split_sql(schema_sql)
+                        for stmt in statements:
+                            if stmt.startswith('CREATE TABLE'):
+                                conn.execute(stmt)
+                        current = conn.execute(
+                            "SELECT value FROM meta WHERE key='schema_version'"
+                        ).fetchone()
+                        if not current or int(current[0]) < SCHEMA_VERSION:
+                            # Columns must exist before indexes or corpus normalization.
+                            for table, columns in (
+                                ('units', ('parent_workflow_id', 'parent_unit_key',
+                                           'corpus', 'stage', 'outcome')),
+                                ('todo', ('corpus', 'stage')),
+                            ):
+                                existing = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
+                                for col in columns:
+                                    if col not in existing:
+                                        conn.execute(
+                                            f'ALTER TABLE {table} ADD COLUMN {col} '
+                                            "TEXT NOT NULL DEFAULT ''"
+                                        )
+                            for stmt in statements:
+                                if not stmt.startswith('CREATE TABLE'):
+                                    conn.execute(stmt)
+                            _migrate_canonical_corpus(conn)
+                            conn.execute(
+                                'INSERT INTO meta(key, value) VALUES ("schema_version", ?) '
+                                'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+                                (str(SCHEMA_VERSION),),
+                            )
                         conn.execute('COMMIT')
                     except BaseException:
                         conn.execute('ROLLBACK')
                         raise
-                else:
-                    ver = conn.execute(
-                        'SELECT value FROM meta WHERE key = "schema_version"',
-                    ).fetchone()
-                    if ver is None:
-                        conn.execute('BEGIN IMMEDIATE')
-                        try:
-                            conn.execute(
-                                'INSERT OR IGNORE INTO meta(key, value) '
-                                'VALUES ("schema_version", ?)',
-                                (str(SCHEMA_VERSION),),
-                            )
-                            conn.execute('COMMIT')
-                        except BaseException:
-                            conn.execute('ROLLBACK')
-                            raise
                 break
             except sqlite3.OperationalError as exc:
                 if 'locked' not in str(exc).lower() or time.monotonic() >= deadline:
@@ -1137,74 +1317,9 @@ class Store:
             finally:
                 self._tx_depth -= 1
 
-    # ── Import / Export / Check ───────────────────────────────
-    def import_f2c_state(self, state_path: Path,
-                         corpus: str | None = None) -> dict[str, str]:
-        """Import an existing ``f2c_state.json`` into the store."""
-        raw_obj = json.loads(state_path.read_text(encoding='utf-8'))
-        raw_stems = raw_obj.get('stem_status', {})
-        updated = str(raw_obj.get('updated', ''))
-        normalized: dict[str, str] = {}
-        for k, v in raw_stems.items():
-            if k == BASELINE_KEY:
-                continue
-            normalized[k] = _LEGACY_STATE_ALIAS.get(v, v)
-        name = corpus or corpus_name_for_state_path(state_path)
-        self.stems.replace_all(
-            name, normalized,
-            updated=updated,
-            target_dir=str(state_path.resolve().parent),
-            preserve_fix_attempts=True,
-        )
-        return normalized
-
-    def format_f2c_state(self, corpus: str) -> str:
-        """Render ``f2c_state.json`` text from the store."""
-        stem_status = self.stems.get_all(corpus)
-        c_row = self.corpus.get(corpus)
-        updated = (c_row['updated'] if c_row and c_row['updated']
-                   else log.now_str())
-        payload = {
-            'stem_status': stem_status,
-            'updated': updated,
-        }
-        return json.dumps(payload, indent=2) + '\n'
-
-    def export_f2c_state(self, corpus: str, state_path: Path) -> None:
-        """Atomically export a corpus's ``f2c_state.json``."""
-        text = self.format_f2c_state(corpus)
-        atomic_write_text(state_path, text)
-
-    def import_todo(self, todo_path: Path) -> int:
-        """Import an existing ``todo_v2.yml`` into the store."""
-        from . import todo_v2
-        entries = todo_v2.parse_file(todo_path)
-        updated, generator = _parse_todo_header(todo_path)
-        self.todo.replace_all(
-            entries,
-            updated=updated or log.now_str(),
-            generator=generator or DEFAULT_TODO_GENERATOR,
-        )
-        return len(entries)
-
-    def format_todo(self) -> str:
-        """Render ``todo_v2.yml`` text from the store."""
-        from . import todo_v2
-        entries = self.todo.list_all()
-        updated = self.meta.get('todo_updated') or log.now_str()
-        generator = self.meta.get('todo_generator') or DEFAULT_TODO_GENERATOR
-        return todo_v2.format_entries(
-            entries, updated=updated, generator=generator,
-        )
-
-    def export_todo(self, todo_path: Path) -> None:
-        """Atomically export ``todo_v2.yml``."""
-        text = self.format_todo()
-        atomic_write_text(todo_path, text)
-
-    def check(self, *, todo_path: Path | None = None,
-              state_paths: dict[str, Path] | None = None) -> list[str]:
-        """Run integrity and export-consistency checks. Returns issue list."""
+    # ── Integrity Check ──────────────────────────────────────
+    def check(self) -> list[str]:
+        """Run SQLite integrity, foreign-key, and schema-version checks."""
         issues: list[str] = []
 
         # 1. SQLite integrity check.
@@ -1222,58 +1337,6 @@ class Store:
         if ver != SCHEMA_VERSION:
             issues.append(f'schema_version mismatch: db={ver}, expected={SCHEMA_VERSION}')
 
-        # 4. Compare todo_v2.yml export if requested and present.
-        if todo_path is not None and todo_path.exists():
-            from . import todo_v2
-            try:
-                disk_entries = todo_v2.parse_file(todo_path)
-            except todo_v2.TodoFormatError as exc:
-                issues.append(f'todo_v2.yml parse error: {exc}')
-            else:
-                db_entries = self.todo.list_all()
-                disk_dicts = [todo_v2._to_dict(e) for e in _sort_entries(disk_entries)]
-                db_dicts = [todo_v2._to_dict(e) for e in _sort_entries(db_entries)]
-                disk_status = [(e.id, getattr(e.status, 'value', str(e.status)))
-                               for e in _sort_entries(disk_entries)]
-                db_status = [(e.id, getattr(e.status, 'value', str(e.status)))
-                             for e in _sort_entries(db_entries)]
-                if disk_dicts != db_dicts or disk_status != db_status:
-                    issues.append(
-                        f'todo_v2.yml drift: disk={len(disk_entries)} entries, '
-                        f'db={len(db_entries)} entries',
-                    )
-
-        # 5. Compare f2c_state.json files against DB corpora.
-        checked_corpora: dict[str, Path] = {}
-        if state_paths:
-            checked_corpora.update(state_paths)
-        else:
-            for c in self.corpus.list_all():
-                if c['target_dir']:
-                    cand = Path(c['target_dir']) / 'f2c_state.json'
-                    if cand.exists():
-                        checked_corpora[c['name']] = cand
-        for name, spath in sorted(checked_corpora.items()):
-            if not spath.exists():
-                issues.append(f'corpus {name}: state file missing: {spath}')
-                continue
-            try:
-                raw = json.loads(spath.read_text(encoding='utf-8'))
-            except (OSError, json.JSONDecodeError) as exc:
-                issues.append(f'corpus {name}: invalid JSON in {spath}: {exc}')
-                continue
-            disk_stems = {
-                k: _LEGACY_STATE_ALIAS.get(v, v)
-                for k, v in raw.get('stem_status', {}).items()
-                if k != BASELINE_KEY
-            }
-            db_stems = self.stems.get_all(name)
-            if list(disk_stems.items()) != list(db_stems.items()):
-                issues.append(
-                    f'corpus {name}: f2c_state.json drift '
-                    f'(disk={len(disk_stems)} stems, db={len(db_stems)} stems)',
-                )
-
         return issues
 
 
@@ -1282,14 +1345,6 @@ def _split_sql(sql: str) -> list[str]:
     lines = [ln for ln in sql.splitlines() if not ln.lstrip().startswith('--')]
     joined = '\n'.join(lines)
     return [stmt.strip() for stmt in joined.split(';') if stmt.strip()]
-
-
-def _sort_entries(entries: list[Any]) -> list[Any]:
-    rank = {'open': 0, 'done': 1, 'skip': 2}
-    return sorted(
-        entries,
-        key=lambda e: (rank.get(getattr(e.status, 'value', str(e.status)), 9), e.id),
-    )
 
 
 def get_store(db_path: Path | str | None = None) -> Store:

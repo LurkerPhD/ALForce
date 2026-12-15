@@ -132,6 +132,24 @@ def _pipeline_failed(cpp_candidates: Path) -> Optional[set]:
 _PIPELINE_FAILED_CACHE: dict = {}
 
 
+def _is_fallback_stub(cpp_path: Path) -> bool:
+    """Return True if *cpp_path* is a fallback stub emitted after parse failure."""
+    try:
+        with cpp_path.open('r', encoding='utf-8', errors='replace') as fh:
+            first_line = fh.readline(128)
+        return first_line.startswith('// Fallback stub')
+    except OSError:
+        return False
+
+
+def _stem_in_failures(failed: set[str], stem: str) -> bool:
+    """Match *stem* against *failed* (either exact key or absolute path suffix)."""
+    if stem in failed:
+        return True
+    suffix = f'/{stem}'
+    return any(f.endswith(suffix) for f in failed)
+
+
 def translated(cpp_candidates: Path, key: str) -> bool:
     """Whether *key*'s stem has a conversion product ON DISK right now.
 
@@ -154,7 +172,8 @@ def translated(cpp_candidates: Path, key: str) -> bool:
     4847, both after a conversion that had written every `.cpp`.
     """
     sub, name = key.rsplit('/', 1) if '/' in key else ('', key)
-    return (cpp_candidates / sub / f'{Path(name).stem}.cpp').exists()
+    cpp_path = cpp_candidates / sub / f'{Path(name).stem}.cpp'
+    return cpp_path.exists() and not _is_fallback_stub(cpp_path)
 
 
 def conversion_failed(cpp_candidates: Path, key: str) -> bool:
@@ -183,7 +202,7 @@ def conversion_failed(cpp_candidates: Path, key: str) -> bool:
     """
     stem = Path(key).with_suffix('').as_posix()
     failed = _pipeline_failed(cpp_candidates)
-    return failed is not None and stem in failed
+    return failed is not None and _stem_in_failures(failed, stem)
 
 
 def converted(cpp_candidates: Path, key: str) -> bool:
@@ -269,16 +288,13 @@ def run(ctx, reset: bool = False, force: bool = False,
                action=Action.INFO)
 
     # Generate state
-    existing = None
-    if not reset and state_path.exists():
-        log.action(f"Reading {state_path}", action=Action.INFO)
-        existing = json.loads(state_path.read_text())
-        n_pass = sum(1 for v in existing.get('stem_status', {}).values()
-                     if v == st.STATE_PASS)
-        n_wip = sum(1 for v in existing.get('stem_status', {}).values()
-                    if v == st.STATE_WIP)
+    existing_status = None if reset else st.load_state(state_path)
+    if existing_status:
+        n_pass = sum(1 for v in existing_status.values() if v == st.STATE_PASS)
+        n_wip = sum(1 for v in existing_status.values() if v == st.STATE_WIP)
         log.action(f"Merging with existing state ({n_pass} PASS, {n_wip} WIP)",
                    action=Action.INFO)
+    existing = {'stem_status': existing_status} if existing_status else None
 
     state = convert_project.generate_state(all_sources, stem_to_subdir, existing)
     n_todo = sum(1 for v in state['stem_status'].values() if v == st.STATE_TODO)
@@ -286,8 +302,8 @@ def run(ctx, reset: bool = False, force: bool = False,
     n_other = len(state['stem_status']) - n_todo - n_pass
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2) + '\n')
-    log.action(f"Written {state_path} ({n_todo} TODO, {n_pass} PASS, "
+    st.save_state(state_path, {k: st._coerce(v) for k, v in state['stem_status'].items()})
+    log.action(f"Saved stem state ({n_todo} TODO, {n_pass} PASS, "
                f"{n_other} other)", action=Action.INFO)
 
     # Target filter
@@ -353,9 +369,8 @@ def run(ctx, reset: bool = False, force: bool = False,
     placed = convert_project.placement_dirs(all_sources,
                                            cfg.get('tree_roots'))
     n_fail = 0
-    if state_path.exists():
-        state = json.loads(state_path.read_text())
-        status = state.get('stem_status', {})
+    status = st.load_state(state_path)
+    if status:
         for src in all_sources:
             # The STATE key is `stem_key`'s -- one spelling shared with the
             # dependency index and the bisect flow -- while the ARTIFACT is
@@ -370,8 +385,7 @@ def run(ctx, reset: bool = False, force: bool = False,
             else:
                 status[key] = st.STATE_F2C_FAIL
                 n_fail += 1
-        state['updated'] = log.now_str()
-        state_path.write_text(json.dumps(state, indent=2) + '\n')
+        st.save_state(state_path, status)
         log.action(f"Conversion judgment: {len(all_sources) - n_fail} "
                    f"stem(s) have a .cpp → TODO, {n_fail} produced none → "
                    f"{st.color_status(st.STATE_F2C_FAIL)}",
@@ -381,11 +395,12 @@ def run(ctx, reset: bool = False, force: bool = False,
     categorize = []
     for src in sources:
         sub = placed.get(src, stem_to_subdir[src])
-        if convert_project.stem_key(src, stem_to_subdir).rsplit(
-                '.', 1)[0] in pipeline_failed:
+        stem_no_ext = convert_project.stem_key(src, stem_to_subdir).rsplit('.', 1)[0]
+        if _stem_in_failures(pipeline_failed, stem_no_ext):
             categorize.append(src)
             continue
-        if not (cpp_candidates / sub / (src.stem + '.cpp')).exists():
+        cpp_path = cpp_candidates / sub / (src.stem + '.cpp')
+        if not cpp_path.exists() or _is_fallback_stub(cpp_path):
             categorize.append(src)
 
     if not targets:

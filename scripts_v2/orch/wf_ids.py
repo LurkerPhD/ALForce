@@ -23,17 +23,23 @@ _ACTION_ZH = {
 
 _PHASE_ZH = {
     'f2c': '转换失败',
+    'convert': '转换失败',
     'sweep': '编译失败',
+    'build': '编译失败',
     'baseline': '基线失败',
     'stem': '运行失败',
+    'runtime': '运行失败',
     'bisect': '二分定位',
 }
 
 _PHASE_EN = {
     'f2c': 'convert',
+    'convert': 'convert',
     'sweep': 'build',
+    'build': 'build',
     'baseline': 'baseline',
     'stem': 'runtime',
+    'runtime': 'runtime',
     'bisect': 'bisect',
 }
 
@@ -172,13 +178,11 @@ def child_fix_workflow_id(
     if lng == 'zh':
         ph = _PHASE_ZH.get(phase, _sanitize(phase))
         rnd = f'第{fix_round}轮'
-        cyc = f'第{continue_count}次' if continue_count > 0 else ''
-        return _join_parts(['EDD↳提取', corp, ph, st, rnd, cyc, anchor])
+        return _join_parts(['EDD↳提取', corp, ph, st, rnd, anchor])
 
     ph = _PHASE_EN.get(phase, _sanitize(phase))
     rnd = f'try{fix_round}'
-    cyc = f'c{continue_count}' if continue_count > 0 else ''
-    return _join_parts(['EDD-Fix', corp, ph, st, rnd, cyc, anchor])
+    return _join_parts(['EDD-Fix', corp, ph, st, rnd, anchor])
 
 
 def child_tdd_workflow_id(

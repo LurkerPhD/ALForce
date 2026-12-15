@@ -26,6 +26,8 @@ Usage:
 
 from __future__ import annotations
 
+import os
+import signal
 import sys
 import shutil
 import subprocess
@@ -39,7 +41,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 for _p in (str(PROJECT_ROOT / "src"), str(PROJECT_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-from alforce.compile_commands import parse_compile_commands  # noqa: E402
 from alforce.output_layout import stem_key  # noqa: E402
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
@@ -236,45 +237,103 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
 # Pipeline
 # ═══════════════════════════════════════════════════════════════
 
-def _stream_subprocess(cmd: list[str], logf, timeout: int | None) -> int:
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Terminate *proc* and its entire process group (SIGTERM → SIGKILL)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.wait()
+        return
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        proc.poll()  # Reap the leader before checking the entire group.
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=5.0)
+
+
+def _stream_subprocess(
+    cmd: list[str],
+    logf,
+    timeout: int | None,
+    *,
+    cancel_check=None,
+    heartbeat_cb=None,
+    poll_interval: float = 1.0,
+) -> int:
     """Run *cmd*, streaming stdout+stderr to *logf* in real time
     (no capture-then-flush).  Returns the exit code.  The pipeline's raw
     output goes ONLY to *logf* — the console stays clean and consistent
     with edd_loop.log (edd_loop's own prints are the only thing on screen)."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    if cancel_check is None or heartbeat_cb is None:
+        try:
+            from temporalio import activity as _temporal_activity
+            if _temporal_activity.in_activity():
+                if cancel_check is None:
+                    cancel_check = _temporal_activity.is_cancelled
+                if heartbeat_cb is None:
+                    def _default_hb() -> None:
+                        _temporal_activity.heartbeat({'phase': 'run_pipeline'})
+                    heartbeat_cb = _default_hb
+        except Exception:
+            pass
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
 
     def _drain():
+        if proc.stdout is None:
+            return
         for line in proc.stdout:
             logf.write(line)
             logf.flush()
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
+    started = time.monotonic()
+    last_hb = started
     try:
-        if timeout is None:
-            proc.wait()
-        else:
+        while True:
             try:
-                proc.wait(timeout=timeout)
+                wait = poll_interval
+                if timeout is not None:
+                    wait = min(wait, max(0.0, started + timeout - time.monotonic()))
+                proc.wait(timeout=wait)
+                break
             except subprocess.TimeoutExpired:
-                proc.kill()
-                t.join(timeout=5)
-                logf.write(f"# TIMEOUT after {timeout}s — killed\n")
-                logf.flush()
-                print(f"    {_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
-                return -1
+                now = time.monotonic()
+                if timeout is not None and (now - started) >= timeout:
+                    _kill_process_group(proc)
+                    t.join(timeout=5)
+                    logf.write(f"# TIMEOUT after {timeout}s — killed\n")
+                    logf.flush()
+                    print(f"    {_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
+                    return -1
+                if cancel_check is not None and cancel_check():
+                    logf.write("# CANCELLED — terminating process group\n")
+                    logf.flush()
+                    raise RuntimeError("pipeline subprocess cancelled")
+                if heartbeat_cb is not None and (now - last_hb) >= 15.0:
+                    heartbeat_cb()
+                    last_hb = now
     except BaseException:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        _kill_process_group(proc)
         t.join(timeout=2)
         raise
-    t.join()
+    t.join(timeout=5)
     return proc.returncode
 
 

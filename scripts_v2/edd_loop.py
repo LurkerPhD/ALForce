@@ -46,6 +46,7 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         signal_stop,
         start_workflow,
     )
+    from edd.store import resolve_corpus
     from orch.edd_types import EddWorkflowInput
     from orch.edd_workflow import EddWorkflow
     from orch.signals import (
@@ -88,7 +89,8 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         config_path=str(Path(cfg_path).resolve()),
         repo_root=repo_root,
         db_path=db_path,
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=resolve_corpus(getattr(args, 'corpus', '') or '', str(cfg_path)),
+        max_fix_attempts=config.fix_attempt_budget(),
         action=args.start,
         mode=args.mode,
         agent=args.agent or '',

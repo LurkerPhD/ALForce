@@ -87,6 +87,7 @@ from .signals import (
     SIGNAL_REQUEST_STOP,
     StopPayload,
     WorkflowStatus,
+    stage_for_fail_status,
 )
 from .wf_ids import child_fix_workflow_id
 
@@ -222,12 +223,14 @@ class EddWorkflow:
         log_path: str,
         fix_round: int,
         max_fix_attempts: int,
+        parent_unit_key: str = '',
     ) -> FixWorkflowResult:
         info = workflow.info()
+        eff_stage = stage_for_fail_status(fail_status, phase=phase)
         child_wf_id = child_fix_workflow_id(
             info.workflow_id,
             corpus=corpus,
-            phase=phase,
+            phase=eff_stage or phase,
             stem_or_key=stem or key,
             fix_round=fix_round,
             continue_count=inp.continue_count,
@@ -238,7 +241,6 @@ class EddWorkflow:
             config_path=inp.config_path,
             repo_root=inp.repo_root,
             db_path=inp.db_path,
-            todo_path=inp.todo_path,
             corpus=corpus,
             key=key,
             stem=stem,
@@ -260,6 +262,9 @@ class EddWorkflow:
             heartbeat_interval=inp.heartbeat_interval,
             heartbeat_timeout=inp.heartbeat_timeout,
             deterministic_max_attempts=inp.deterministic_max_attempts,
+            parent_workflow_id=info.workflow_id,
+            parent_unit_key=parent_unit_key,
+            stage=eff_stage,
         )
         child_handle = await workflow.start_child_workflow(
             'FixWorkflow',
@@ -363,7 +368,6 @@ class EddWorkflow:
             config_path=inp.config_path,
             repo_root=inp.repo_root,
             db_path=inp.db_path,
-            todo_path=inp.todo_path,
             corpus=corpus,
             action='resume',
             mode=inp.mode,
@@ -428,6 +432,7 @@ class EddWorkflow:
         fix_round_by_key: dict[str, int] = dict(inp.fix_round_by_key)
 
         try:
+            conv_unit_key = ''
             # ── Fresh start: crash reconcile + Setup + Phase ① + Phase ② + Load state
             if not inp.setup_done:
                 ctrl = self._check_control()
@@ -559,6 +564,7 @@ class EddWorkflow:
                         exit_code=1,
                         reason=conv_res.reason or 'convert_candidates failed',
                     )
+                conv_unit_key = conv_res.unit_key
                 ctrl = self._check_control()
                 if ctrl is not None:
                     return ctrl
@@ -566,6 +572,7 @@ class EddWorkflow:
                 # ── Phase ①: F2C_FAIL repair (when --fix) ────────────────
                 if inp.fix:
                     prev_pending_keys: set[str] | None = None
+                    prev_made_progress = False
                     while True:
                         ctrl = self._check_control()
                         if ctrl is not None:
@@ -590,10 +597,15 @@ class EddWorkflow:
                         if not scan_res.enabled or not scan_res.pending:
                             break
                         cur_keys = {item.key for item in scan_res.pending}
-                        if prev_pending_keys is not None and cur_keys == prev_pending_keys:
+                        if (
+                            prev_pending_keys is not None
+                            and cur_keys == prev_pending_keys
+                            and not prev_made_progress
+                        ):
                             break
                         prev_pending_keys = cur_keys
 
+                        made_progress = False
                         for item in scan_res.pending:
                             ctrl = self._check_control()
                             if ctrl is not None:
@@ -612,10 +624,18 @@ class EddWorkflow:
                                 log_path=item.log_path,
                                 fix_round=rnd,
                                 max_fix_attempts=inp.max_fix_attempts,
+                                parent_unit_key=conv_unit_key,
                             )
                             term = self._check_fix_child_terminal(fix_res)
                             if term is not None:
                                 return term
+                            if fix_res.fix_outcome == 'stale':
+                                # Rescan without treating an unchanged queue as progress.
+                                break
+                            if fix_res.reconverted or fix_res.fix_outcome == 'done':
+                                made_progress = True
+                                break
+                        prev_made_progress = made_progress
 
                 ctrl = self._check_control()
                 if ctrl is not None:
@@ -709,11 +729,13 @@ class EddWorkflow:
                             sweep_fail_details = sbench_res.fail_details
                             sweep_sig = sbench_res.failure_sig
                             sweep_log_path = sbench_res.log_path or sb_res.log_path
+                            sweep_parent_unit_key = sbench_res.unit_key
                         else:
                             sweep_fail_status = sb_res.fail_status or 'BUILD_FAIL'
                             sweep_fail_details = sb_res.fail_details
                             sweep_sig = sb_res.failure_sig
                             sweep_log_path = sb_res.log_path
+                            sweep_parent_unit_key = sb_res.unit_key
 
                         if sweep_sig and sweep_sig == prev_sweep_sig:
                             break
@@ -735,6 +757,7 @@ class EddWorkflow:
                             log_path=sweep_log_path,
                             fix_round=sweep_round,
                             max_fix_attempts=max(inp.max_fix_attempts, sweep_round + 1),
+                            parent_unit_key=sweep_parent_unit_key,
                         )
                         term = self._check_fix_child_terminal(fix_res)
                         if term is not None:
@@ -908,30 +931,38 @@ class EddWorkflow:
             if ctrl is not None:
                 return ctrl
 
-            # Unit 14: u_stem_bench_classify
-            bench_res = await self._run_act(
-                ACT_STEM_BENCH_CLASSIFY,
-                StemBenchClassifyInput(
-                    config_path=inp.config_path,
-                    repo_root=inp.repo_root,
-                    db_path=inp.db_path,
-                    corpus=corpus,
-                    key=sel_res.key,
-                    stem=sel_res.stem,
-                    candidate_fp=sel_res.candidate_fp,
-                    fix_round=stem_fix_round,
-                    build_ok=build_res.build_ok,
+            # Unit 14: u_stem_bench_classify (only run runtime verification if build succeeded)
+            if build_res.build_ok:
+                bench_res = await self._run_act(
+                    ACT_STEM_BENCH_CLASSIFY,
+                    StemBenchClassifyInput(
+                        config_path=inp.config_path,
+                        repo_root=inp.repo_root,
+                        db_path=inp.db_path,
+                        corpus=corpus,
+                        key=sel_res.key,
+                        stem=sel_res.stem,
+                        candidate_fp=sel_res.candidate_fp,
+                        fix_round=stem_fix_round,
+                        build_ok=build_res.build_ok,
+                        log_path=build_res.log_path,
+                        mode=inp.mode,
+                        strategy=inp.strategy,
+                        bench_timeout=bench_timeout,
+                        dry_run=inp.dry_run,
+                    ),
+                    StemBenchClassifyResult,
+                    start_to_close_s=bench_timeout + 60.0,
+                    heartbeat_timeout_s=hb_timeout,
+                    max_attempts=det_attempts,
+                )
+            else:
+                bench_res = StemBenchClassifyResult(
+                    stem_result='BUILD_FAIL',
+                    fail_details=build_res.fail_details,
                     log_path=build_res.log_path,
-                    mode=inp.mode,
-                    strategy=inp.strategy,
-                    bench_timeout=bench_timeout,
-                    dry_run=inp.dry_run,
-                ),
-                StemBenchClassifyResult,
-                start_to_close_s=bench_timeout + 60.0,
-                heartbeat_timeout_s=hb_timeout,
-                max_attempts=det_attempts,
-            )
+                    bench_elapsed=0.0,
+                )
             self._n_processed += 1
 
             ctrl = self._check_control()
@@ -1010,6 +1041,7 @@ class EddWorkflow:
                         log_path=rec_res.log_path,
                         fix_round=rnd,
                         max_fix_attempts=inp.max_fix_attempts,
+                        parent_unit_key=(build_res.unit_key if not build_res.build_ok else bench_res.unit_key),
                     )
                     term = self._check_fix_child_terminal(fix_res)
                     if term is not None:

@@ -89,7 +89,7 @@ def git_status_all(root: Path, *, source_prefix: str = '',
     Top-level keys: ``modified / untracked / deleted / staged / all``.
     ``by_type`` → each key pre-categorized via :func:`categorize_paths`.
     """
-    gs = git_status(root)
+    gs = git_status(root, ['.', ':!.pi'])
     gs['by_type'] = {
         'modified': categorize_paths(gs['modified'], source_prefix=source_prefix,
                                      build_prefix=build_prefix),

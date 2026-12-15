@@ -14,7 +14,7 @@ from edd import todo_v2  # noqa: E402
 
 @pytest.fixture
 def todo_path(tmp_path):
-    return tmp_path / 'todo_v2.md'
+    return tmp_path / '.alforce/state.db'
 
 
 def _sample_entries():
@@ -69,31 +69,6 @@ def test_mark_reopen(todo_path):
     by_id = {e.id: e for e in todo_v2.parse(todo_path)}
     assert by_id['gap_bbb'].status == 'open'
     assert todo_v2.next_open(todo_v2.parse(todo_path)).id == 'gap_aaa'
-
-
-def test_format_error_no_yaml_block(todo_path):
-    todo_path.write_text('### x\n\nno yaml here\n', encoding='utf-8')
-    with pytest.raises(todo_v2.TodoFormatError):
-        todo_v2.parse(todo_path)
-
-
-def test_format_error_unclosed_yaml(todo_path):
-    todo_path.write_text("### x\n\n```yaml\nid: x\n", encoding='utf-8')
-    with pytest.raises(todo_v2.TodoFormatError):
-        todo_v2.parse(todo_path)
-
-
-def test_format_error_missing_field(todo_path):
-    todo_path.write_text("### x\n\n```yaml\nid: x\n```\n", encoding='utf-8')
-    with pytest.raises(todo_v2.TodoFormatError):
-        todo_v2.parse(todo_path)
-
-
-def test_format_error_id_mismatch(todo_path):
-    todo_path.write_text("### x\n\n```yaml\nid: y\nstatus: open\nkind: test_case\n```\n",
-                         encoding='utf-8')
-    with pytest.raises(todo_v2.TodoFormatError):
-        todo_v2.parse(todo_path)
 
 
 def test_requirement_entries_preserved():
@@ -167,71 +142,6 @@ def test_sync_skip_respects_real_result():
     assert out[0].status == 'done'
 
 
-def test_write_sections_collapsible_and_stats_header(tmp_path):
-    """The table is written as top-level LIST sections (- open: [...])
-    so editors show fold arrows on each section; the header line shows
-    counts at a glance."""
-    entries = [todo_v2.Entry(id='a', status='open', kind='e2e_single'),
-               todo_v2.Entry(id='b', status='done', kind='e2e_single'),
-               todo_v2.Entry(id='c', status='skip', kind='custom')]
-    p = tmp_path / 't.yml'
-    todo_v2.write(p, entries)
-    text = p.read_text()
-    # header line carries the three counts (values are the semantics,
-    # not the double-space column layout)
-    first = text.splitlines()[0]
-    assert 'open: 1' in first and 'done: 1' in first and 'skip: 1' in first
-    data = __import__('yaml').safe_load(text)
-    assert isinstance(data, list)          # list items → fold arrows
-    assert list(data[0].keys()) == ['open']
-    assert [e['id'] for e in data[0]['open']] == ['a']
-    assert [e['id'] for e in data[1]['done']] == ['b']
-    assert [e['id'] for e in data[2]['skip']] == ['c']
-    # round-trip
-    assert [e.id for e in todo_v2.parse(p)] == ['a', 'b', 'c']
-
-
-def test_parse_sections_with_missing_section(tmp_path):
-    # dict layout, no per-entry status — the section is the status
-    p = tmp_path / 't.yml'
-    p.write_text("open:\n  - id: a\n    kind: e2e_single\n")
-    assert [e.id for e in todo_v2.parse(p)] == ['a']
-
-
-def test_parse_rejects_redundant_status_field(tmp_path):
-    """The section is the status; a per-entry ``status`` field is a
-    format error (old files must be regenerated, not migrated)."""
-    p = tmp_path / 't.yml'
-    p.write_text("open:\n  - id: a\n    status: open\n    kind: e2e_single\n")
-    with pytest.raises(todo_v2.TodoFormatError):
-        todo_v2.parse(p)
-
-
-def test_parse_rejects_legacy_entries_layout(tmp_path):
-    """The old single ``entries:`` list is no longer accepted — the file
-    is always written in sectioned form, so no migration is needed."""
-    p = tmp_path / 't.yml'
-    p.write_text("entries:\n  - id: a\n    status: open\n    kind: e2e_single\n")
-    with pytest.raises(todo_v2.TodoFormatError):
-        todo_v2.parse(p)
-
-
-def test_status_from_section_authority(tmp_path):
-    """The section is the status authority: entries carry no per-entry
-    ``status`` field, and parse infers it from the section (open/done/skip)."""
-    p = tmp_path / 't.yml'
-    todo_v2.write(p, [
-        todo_v2.Entry(id='a', kind='e2e_single', status='open'),
-        todo_v2.Entry(id='b', kind='e2e_single', status='done'),
-        todo_v2.Entry(id='c', kind='e2e_single', status='skip'),
-    ])
-    # serialized file has no per-entry status lines
-    assert 'status:' not in p.read_text()
-    parsed = {e.id: e for e in todo_v2.parse(p)}
-    assert (parsed['a'].status, parsed['b'].status, parsed['c'].status) \
-        == ('open', 'done', 'skip')
-
-
 # ── apply_incremental_results (per-config progress) ───────────
 def test_incremental_pass_shrinks_configs_and_done_on_empty():
     entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open',
@@ -261,7 +171,7 @@ def test_incremental_fail_keeps_config_and_reopens():
     assert out[0].status == 'open'
     assert out[0].fail_type == 'DIFF'
     assert out[0].configs == ['i8_ifort']
-    # A DONE entry failing DOES reopen: todo_v2.yml is the source of truth
+    # A DONE entry failing DOES reopen: .alforce/state.db is the source of truth
     # for current results, so a regression of a previously-fixed stem must
     # surface in the table and be re-dispatched (the historical 'done stays
     # done' rule suppressed regressions forever; the death loop it guarded

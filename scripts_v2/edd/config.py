@@ -40,7 +40,7 @@ class Tuning:
     """Effective EDD tuning values; falls back to defaults per key."""
     retry_reset_states: tuple[str, ...] = RETRY_RESET_STATES_DEFAULT
     fix_trigger_states: tuple[str, ...] = FIX_TRIGGER_STATES_DEFAULT
-    max_fix_attempts: int = 2
+    max_fix_attempts: int = 3
     max_verify_retries: int = 3
 
     @classmethod
@@ -65,6 +65,15 @@ class Tuning:
             if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 setattr(t, attr, v)
         return t
+
+
+def fix_attempt_budget(override: int | None = None) -> int:
+    """Resolve once on the client so Temporal replay never reads local config."""
+    if override is None:
+        return Tuning.load().max_fix_attempts
+    if override < 1:
+        raise ValueError('--max-fix-attempts must be positive')
+    return override
 
 
 def root_config_path(root: Path = PROJECT_ROOT) -> Path:

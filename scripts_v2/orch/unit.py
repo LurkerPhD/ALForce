@@ -14,6 +14,7 @@ Implements Plan §1.2, §2, and §4.3:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import contextvars
@@ -164,6 +165,7 @@ def find_commits_with_unit_trailer(
     repo_root: str | Path,
     *,
     max_count: int = 500,
+    history_base: str = '',
 ) -> list[tuple[str, str]]:
     """Scan git history in *repo_root* for ``ALForce-Unit: <unit_key>`` trailers.
 
@@ -179,6 +181,7 @@ def find_commits_with_unit_trailer(
             'log',
             f'-n{int(max_count)}',
             '--format=%H%x1f%B%x1e',
+            *([f'{history_base}..HEAD'] if history_base else []),
         ],
         capture_output=True,
         text=True,
@@ -253,14 +256,49 @@ def _safe_filename_part(unit_key: str) -> str:
     return cleaned or 'unit'
 
 
-def _git_is_dirty(repo_root: Path) -> bool:
-    proc = subprocess.run(
-        ['git', '-C', str(repo_root), 'status', '--porcelain', '--', '.', ':!.alforce'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+_ROLLBACK_SCOPES = {
+    'et_agent': 'tests',
+    'tdd_agent_fix': 'src',
+    'tdd_repair_test': 'tests',
+}
+
+
+def _baseline_path(root: Path, unit_key: str) -> Path:
+    digest = hashlib.sha256(unit_key.encode()).hexdigest()
+    return root / '.alforce' / 'rollback' / f'{digest}.json'
+
+
+def _git(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ['git', '-C', str(root), *args], capture_output=True, check=True,
+    ).stdout
+
+
+def _dirty_paths(root: Path, scope: str) -> set[bytes]:
+    # The index may differ from HEAD even when the working file matches HEAD.
+    args = ('--no-renames', '--name-only', '-z', 'HEAD', '--', scope)
+    paths = set(_git(root, 'diff', *args).split(b'\0'))
+    paths.update(_git(root, 'diff', '--cached', *args).split(b'\0'))
+    return paths
+
+
+def _capture_rollback_baseline(root: Path, unit_key: str, kind: str) -> None:
+    """Persist only paths clean at entry; dirty and new files are never owned."""
+    path = _baseline_path(root, unit_key)
+    scope = _ROLLBACK_SCOPES.get(kind)
+    baseline: dict[str, Any] = {'head': '', 'paths': [], 'scope': scope or ''}
+    if scope:
+        try:
+            head = _git(root, 'rev-parse', 'HEAD').decode().strip()
+            tracked = set(_git(root, 'ls-files', '-z', '--', scope).split(b'\0'))
+            dirty = _dirty_paths(root, scope)
+            baseline.update(head=head, paths=[os.fsdecode(p) for p in sorted(tracked - dirty) if p])
+        except subprocess.CalledProcessError:
+            pass  # No trustworthy baseline means salvage only.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(baseline), encoding='utf-8')
+    temp.replace(path)
 
 
 def salvage_and_rollback(
@@ -271,64 +309,45 @@ def salvage_and_rollback(
     rollback: bool = True,
     dry_run: bool = False,
 ) -> Path | None:
-    """Save dirty working-tree changes to ``.alforce/salvage/<unit_key>-<ts>.patch``.
+    """Salvage binary diffs; restore only initially clean, owned tracked paths.
 
-    If *rollback* is True and *dry_run* is False, restores tracked files cleanly
-    via ``git reset --mixed HEAD`` and ``git checkout -- .``.
-    Returns the salvage patch path if the tree was dirty, otherwise ``None``.
+    Missing baselines and changed HEADs are salvage-only. New/untracked files
+    remain on disk. Never reset the whole index or touch unrelated paths.
     """
     root = Path(repo_root)
     if not (root / '.git').exists():
         return None
-    if not _git_is_dirty(root):
+    exclusions = ('--', '.', ':!.alforce', ':!.pi')
+    try:
+        status = _git(root, 'status', '--porcelain', *exclusions)
+        if not status.strip():
+            return None
+        # Preserve both layers separately, including binary blobs and modes.
+        staged = _git(root, 'diff', '--binary', '--cached', *exclusions)
+        unstaged = _git(root, 'diff', '--binary', *exclusions)
+    except subprocess.CalledProcessError:
         return None
-
-    # Capture tracked diff (staged + unstaged against HEAD if HEAD exists).
-    diff_proc = subprocess.run(
-        ['git', '-C', str(root), 'diff', 'HEAD'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ''
-    if not diff_text:
-        diff_proc = subprocess.run(
-            ['git', '-C', str(root), 'diff'],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ''
-
-    status_proc = subprocess.run(
-        ['git', '-C', str(root), 'status', '--porcelain', '--', '.', ':!.alforce'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    status_text = status_proc.stdout if status_proc.returncode == 0 else ''
-
-    out_dir = Path(salvage_dir) if salvage_dir else (root / '.alforce' / 'salvage')
-    ts = time.strftime('%Y%m%d-%H%M%S')
-    patch_path = out_dir / f'{_safe_filename_part(unit_key)}-{ts}.patch'
-
-    if not dry_run:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        content = diff_text
-        if not content.strip():
-            content = f'# git status --porcelain ({unit_key})\n{status_text}'
-        patch_path.write_text(content, encoding='utf-8')
-        if rollback:
-            subprocess.run(
-                ['git', '-C', str(root), 'reset', '--mixed', '-q', 'HEAD'],
-                capture_output=True,
-                check=False,
-            )
-            subprocess.run(
-                ['git', '-C', str(root), 'checkout', '--', '.'],
-                capture_output=True,
-                check=False,
-            )
+    out_dir = Path(salvage_dir) if salvage_dir else root / '.alforce' / 'salvage'
+    patch_path = out_dir / f'{_safe_filename_part(unit_key)}-{time.time_ns()}.patch'
+    if dry_run:
+        return patch_path
+    out_dir.mkdir(parents=True, exist_ok=True)
+    patch_path.write_bytes(staged + unstaged or b'# git status\n' + status)
+    if rollback:
+        try:
+            baseline = json.loads(_baseline_path(root, unit_key).read_text())
+            head = _git(root, 'rev-parse', 'HEAD').decode().strip()
+            scope = baseline.get('scope')
+            paths = baseline['paths']
+            if head == baseline['head'] and scope in _ROLLBACK_SCOPES.values():
+                dirty = _dirty_paths(root, scope)
+                owned = [p for p in paths if p.startswith(scope + '/')
+                         and '..' not in Path(p).parts and os.fsencode(p) in dirty]
+                if owned:
+                    _git(root, '--literal-pathspecs', 'restore', '--source=' + head,
+                         '--staged', '--worktree', '--', *owned)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+            pass  # Preserve edits if provenance cannot be established.
     return patch_path
 
 
@@ -507,6 +526,11 @@ def run_unit(
     rollback_on_cancel: bool = True,
     grace_s: float = 10.0,
     heartbeat_interval_s: float = 15.0,
+    skip_if_completed: bool = True,
+    corpus: str = '',
+    stage: str = '',
+    parent_workflow_id: str = '',
+    parent_unit_key: str = '',
 ) -> UnitResult:
     """Execute *fn* as an idempotent, crash-safe checkpointed unit.
 
@@ -523,21 +547,28 @@ def run_unit(
     sdir = Path(salvage_dir) if salvage_dir is not None else None
 
     with _open_store(db_path) as store:
-        existing = store.units.get(unit_key)
-        if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
-            return UnitResult(
-                unit_key=unit_key,
-                status=UnitStatus.COMPLETED.value,
-                data=dict(existing.get('result') or {}),
-                git_commit=str(existing.get('git_commit') or ''),
-                skipped=True,
-            )
+        if skip_if_completed:
+            existing = store.units.get(unit_key)
+            if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+                return UnitResult(
+                    unit_key=unit_key,
+                    status=UnitStatus.COMPLETED.value,
+                    data=dict(existing.get('result') or {}),
+                    git_commit=str(existing.get('git_commit') or ''),
+                    skipped=True,
+                )
 
         wf_id, run_id, attempt = _activity_meta()
+        if rroot is not None:
+            _capture_rollback_baseline(rroot, unit_key, kind if rollback_on_cancel else '')
         store.units.start(
             unit_key,
             workflow_id=wf_id,
             run_id=run_id,
+            parent_workflow_id=parent_workflow_id,
+            parent_unit_key=parent_unit_key,
+            corpus=corpus,
+            stage=stage,
             kind=kind,
             attempt=attempt,
         )
@@ -668,15 +699,22 @@ def reconcile_crash(
       1. Kill any still-alive orphan process groups recorded in ``units``
          (``status='running'`` or ``agent_pgid IS NOT NULL``) whose ``unit_key``
          is not in *active_unit_keys*, and mark those rows ``aborted``.
-      2. If *repo_root* has dirty tracked changes, salvage them to
-         ``.alforce/salvage/<unit_key>-<ts>.patch`` and rollback tracked files
-         (skipped when *dry_run* is True).
+      2. Only for orphan units, salvage dirty changes. Restore initially clean
+         tracked paths from a persisted ownership baseline when HEAD matches
+         and no active units share the worktree. Otherwise preserve all edits
+         (no writes when *dry_run* is True).
       3. Scan ``git log`` for ``ALForce-Unit: <unit_key>`` trailers; backfill
          any unit missing from ``state.db`` or not yet marked ``completed``.
     """
     root = Path(repo_root).resolve()
     active = set(active_unit_keys)
     sdir = Path(salvage_dir) if salvage_dir else (root / '.alforce' / 'salvage')
+    if not db_path:
+        try:
+            from edd import store as store_mod
+        except ImportError:
+            from scripts_v2.edd import store as store_mod  # type: ignore[no-redef]
+        db_path = store_mod.db_path_for_repo(root)
 
     killed_pgids: list[int] = []
     aborted_units: list[str] = []
@@ -707,21 +745,19 @@ def reconcile_crash(
                 )
             aborted_units.append(ukey)
 
-        # 2. Dirty working tree -> salvage patch + rollback
-        salvage_label = aborted_units[0] if aborted_units else 'crash'
-        patch = salvage_and_rollback(
-            root,
-            salvage_label,
-            salvage_dir=sdir,
-            rollback=True,
-            dry_run=dry_run,
-        )
-        if patch is not None:
-            salvage_patch = str(patch)
+        # No orphan means no worktree recovery. Active units may share paths;
+        # in that case preserve the tree and salvage only.
+        for salvage_label in aborted_units:
+            patch = salvage_and_rollback(
+                root, salvage_label, salvage_dir=sdir,
+                rollback=not active, dry_run=dry_run,
+            )
+            if patch is not None:
+                salvage_patch = str(patch)
 
         # 3. Backfill units committed to git with ALForce-Unit trailer
         for commit_hash, ukey in find_commits_with_unit_trailer(
-            root, max_count=max_git_commits
+            root, max_count=max_git_commits, history_base=store.meta.get('history_base')
         ):
             existing = store.units.get(ukey)
             if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:

@@ -23,6 +23,7 @@ from .signals import (
     WorkflowStatus,
 )
 from .tdd_types import (
+    ACT_RECONCILE_CRASH,
     ACT_TDD_AGENT_FIX,
     ACT_TDD_COMMIT_SRC,
     ACT_TDD_FULL_REGRESSION,
@@ -177,6 +178,26 @@ class TddWorkflow:
         hb_timeout = float(inp.heartbeat_timeout) if inp.heartbeat_timeout > 0 else 300.0
 
         try:
+            ctrl = self._check_control()
+            if ctrl is not None:
+                return ctrl
+
+            if info.parent is None and inp.repo_root:
+                await self._run_act(
+                    ACT_RECONCILE_CRASH,
+                    {
+                        'repo_root': inp.repo_root,
+                        'db_path': inp.db_path,
+                        'dry_run': inp.dry_run,
+                    },
+                    dict,
+                    start_to_close_s=120.0,
+                    max_attempts=det_attempts,
+                )
+                ctrl = self._check_control()
+                if ctrl is not None:
+                    return ctrl
+
             for iteration in range(1, max(1, int(inp.max_iterations)) + 1):
                 # Clean-stop boundary #1: before u_tdd_select_entry
                 ctrl = self._check_control()
@@ -191,7 +212,6 @@ class TddWorkflow:
                     TddSelectInput(
                         repo_root=inp.repo_root,
                         db_path=inp.db_path,
-                        todo_path=inp.todo_path,
                         focus_entry_id=inp.focus_entry_id,
                         iteration=iteration,
                         run_key=run_key,
@@ -232,11 +252,13 @@ class TddWorkflow:
                         attempt=attempt,
                         head_before=sel.head_before,
                         db_path=inp.db_path,
-                        todo_path=inp.todo_path,
                         agent=inp.agent,
                         dry_run=inp.dry_run,
                         agent_timeout=agent_timeout,
                         heartbeat_interval=inp.heartbeat_interval,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        corpus=inp.corpus,
+                        stage=inp.stage,
                     ),
                     TddFixResult,
                     start_to_close_s=agent_timeout + 60.0,
@@ -277,11 +299,13 @@ class TddWorkflow:
                             need_help_src_fixed=need_help_src_fixed,
                             report=fix_res.report,
                             db_path=inp.db_path,
-                            todo_path=inp.todo_path,
                             agent=inp.agent,
                             dry_run=inp.dry_run,
                             agent_timeout=agent_timeout,
                             heartbeat_interval=inp.heartbeat_interval,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            corpus=inp.corpus,
+                            stage=inp.stage,
                         ),
                         TddRepairResult,
                         start_to_close_s=agent_timeout + 60.0,
@@ -322,7 +346,9 @@ class TddWorkflow:
                         need_help_src_fixed=need_help_src_fixed,
                         report=fix_res.report,
                         db_path=inp.db_path,
-                        todo_path=inp.todo_path,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        corpus=inp.corpus,
+                        stage=inp.stage,
                     ),
                     TddGitGuardResult,
                     start_to_close_s=120.0,
@@ -358,8 +384,10 @@ class TddWorkflow:
                         src_worktree_hash=src_wh,
                         tests_worktree_hash=tests_wh,
                         db_path=inp.db_path,
-                        todo_path=inp.todo_path,
                         jobs=inp.jobs,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        corpus=inp.corpus,
+                        stage=inp.stage,
                     ),
                     TddVerifyResult,
                     start_to_close_s=verify_timeout,
@@ -383,8 +411,10 @@ class TddWorkflow:
                         src_worktree_hash=src_wh,
                         tests_worktree_hash=tests_wh,
                         db_path=inp.db_path,
-                        todo_path=inp.todo_path,
                         jobs=inp.jobs,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        corpus=inp.corpus,
+                        stage=inp.stage,
                     ),
                     TddVerifyResult,
                     start_to_close_s=verify_timeout,
@@ -410,8 +440,10 @@ class TddWorkflow:
                         need_help_src_fixed=need_help_src_fixed,
                         agent=inp.agent,
                         db_path=inp.db_path,
-                        todo_path=inp.todo_path,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        corpus=inp.corpus,
+                        stage=inp.stage,
                     ),
                     TddCommitResult,
                     start_to_close_s=300.0,

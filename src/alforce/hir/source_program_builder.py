@@ -2628,8 +2628,14 @@ def build_source_program(
                         match_arm_guards)
                     if proof_arena.satisfiable(effective_guard) is not Proof.NO
                 }
+                # A source arm impossible under the inherited guard may still
+                # appear as a matching syntax alternative (both effective
+                # guards are false); that inert pair consumes the arm without
+                # hiding any live alternative. Only the live source arms must
+                # all be matched by the syntax projection.
                 if (len(matched_alternatives) != len(item.alternatives)
-                        or used_source_alternatives != active_indices):
+                        or not active_indices.issubset(
+                            used_source_alternatives)):
                     continue
                 matches.append((
                     representative, matched_alternatives, tuple(group),
@@ -3719,10 +3725,12 @@ def _validate_field_choice_provenance(
         canonical = macro_arms.get(invocation_key)
         if canonical is None:
             raise ValueError("field-value macro choice has no independent invocation evidence")
+        # Every canonical arm stays in the projected choice; an arm that the
+        # inherited guard makes impossible keeps its source identity with a
+        # false effective guard instead of being dropped.
         macro_expected = {
             arm_id: arena.and_(guard, inherited_guard)
             for arm_id, guard in canonical.items()
-            if arena.satisfiable(arena.and_(guard, inherited_guard)) is not Proof.NO
         }
         if arm_ids != tuple(macro_expected):
             raise ValueError("field-value macro arms differ from canonical epoch bindings")

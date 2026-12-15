@@ -1597,6 +1597,15 @@ class StatementKernel:
         if isinstance(raw_obs, CanonicalTokenChoice):
             if frame.pending_result is not None:
                 return _stmt_result(frame.pending_result)
+            if (frame.phase is SimpleStatementPhase.WAIT_LEAF_END
+                    and frame.leaf_kind == "INCLUDE"
+                    and item.last_token is not None
+                    and item.last_token.kind is TokenKind.EOL):
+                # A line-oriented leaf statement whose terminating EOL was
+                # already consumed is complete; the next line's guarded
+                # choice belongs to the enclosing body, not this statement.
+                return ReturnValueEffect(StatementProductionResult(
+                    StatementResultKind.NO_STATEMENT, SyntaxAbsent()))
             if frame.phase is SimpleStatementPhase.WAIT_ASSIGN_RHS and item.last_return is None:
                 ident = machine.child_identity_at_cursor(
                     item, ProductionID.PARSE_EXPRESSION, CallSiteID.ASSIGN_RHS)

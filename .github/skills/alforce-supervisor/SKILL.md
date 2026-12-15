@@ -10,6 +10,14 @@ user-invocable: true
 
 ---
 
+## 0. 跨模型交接（只移交监督职责）
+
+- 交班时在 `docs/ignore/` 保存交接说明，记录截至时间、用户授权与暂停状态、主流程两个 ID、未决告警、已发出的操作及回执、工作树归属、待验证事项和下一检查点。把路径明确交给接班人。不要保存凭据或依赖聊天历史。
+- 交接双方都在仓库根通过 MCP（`http://127.0.0.1:7234/mcp` 的 `get_health`、`get_workflow_status`、`get_alerts`、`get_incident_evidence`）配合 `python3 scripts_v2/alforce_cli.py server status` 获取当前只读状态与 `daemons` 脱离审计。查询失败表示未知，不能当作空闲。结合 `watch --once`、日志及 Git 复核，快照只代表采样时刻。
+- 交班方停止发出控制命令。接班方先只读核查，用户指定的接班人确认接管后独占监督操作。只有一个控制方，存在冲突时先核实归属。这个约定依靠交接双方遵守，未实现跨客户端写锁。
+- 切换模型不改变底层 agent。不要因交班而启停、重放、重启、清库、修改 HEAD 或重启后台栈。`monitor` 与 `streamable-http` MCP（默认 `http://127.0.0.1:7234/mcp`）独立常驻运行，仅在确认某个守护进程已退出且无冲突时用 `server up` 拉起缺失服务。操作回执缺失时先对账，再决定是否补做。
+- 接班人复核从交班时间至当前的所有告警、实际产出及在途动作，尤其是交接期间已经结束或切换的子流程。工作流终态以 Temporal 结果、业务退出码、回归及数据库共同判定。
+
 ## 1. 铁律与红线（绝对遵守）
 
 1. **严禁直接开发转译器或手写测试用例**：
@@ -35,15 +43,20 @@ user-invocable: true
 
 ## 2. 权威生产栈与常用命令
 
-- **Temporal Server**：`127.0.0.1:7233`（DB `.alforce/temporal.db`）
-- **Temporal Worker**：守护进程 `python3 scripts_v2/alforce_cli.py worker`（每次改动 `scripts_v2/` 或 `.github/skills/convert/scripts/` 后必须重启）
+- **统一后台服务栈**：`python3 scripts_v2/alforce_cli.py server up|down|status` 统一管理 4 个脱离会话的常驻服务：
+  1. **Temporal Server**：`127.0.0.1:7233`（DB `.alforce/temporal.db`）
+  2. **Temporal Worker**：`alforce_cli.py worker --daemon`（PID 锁 `.alforce/worker.pid`；每次改动 `scripts_v2/` 或 `.github/skills/convert/scripts/` 后必须在无活跃 agent 的安全窗口重启）
+  3. **Monitor Daemon**：`alforce_cli.py monitor --daemon`（每 30s 检查心跳与守护进程、每 300s 检查有效产出与失败模式，写入去重告警至 `state.db` 的 `alerts` 表）
+  4. **Supervisor MCP Server**：`alforce_cli.py mcp --daemon`（基于 `streamable-http`，默认监听 `http://127.0.0.1:7234/mcp`），唯一消费者为 Supervisor Agent，暴露 11 个工具：`get_health`、`get_alerts`、`get_workflow_status`、`get_agent_trace`、`get_agent_usage`、`get_productivity`、`get_incident_evidence`、`ack_alert`、`resolve_alert`、`stop_workflow`、`abort_workflow`
 - **核心 CLI**（[alforce_cli.py](file:///home/lurker/deepf2c/scripts_v2/alforce_cli.py)）：
+  - `python3 scripts_v2/alforce_cli.py server status` — 一次检查 temporal / worker / monitor / mcp 四服务运行与脱离状态
   - `python3 scripts_v2/alforce_cli.py status` — 查看活跃 unit、最近工具调用、语料进度与 `todo` 队列
   - `python3 scripts_v2/alforce_cli.py db check` — 校验 SQLite 完整性、外键与 schema 版本
   - `python3 scripts_v2/alforce_cli.py supervise --discover` — 从 `state.db`（历史语料兜底 `progress_graph.json`）输出监工页数据源
-  - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --agent claude --keep-going --wait`
-  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> --agent claude --wait`
-  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent claude --wait`
+  - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --agent claude --keep-going`
+  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> --agent claude`
+  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent claude`
+  - 说明：标准派发不带 `--wait`（拿到输出的 `workflow_id` / `run_id` 即返回），避免将 CLI 客户端长连接挂在某个 LLM 宿主进程树下；后台由 `monitor --daemon` 自动巡检所有运行中工作流
   - `python3 scripts_v2/alforce_cli.py stop [<wf_id>|--all]` / `abort [<wf_id>|--all]`
 
 ---
@@ -75,8 +88,8 @@ user-invocable: true
 - **处置**：在 `scripts_v2/` 或 `.github/skills/convert/scripts/` 中做最小根因修复 → 补单测 → `ruff check` + `pytest scripts_v2/tests/` 全绿 → 重启 `alforce_cli.py worker`（注意：不要在有活跃 TDD/Fix 时强杀 worker，等当前活跃 unit 完成后重启）。
 
 ### D. 空转与低效熔断（强制巡检门禁）
-- 后台工作流启动后，用启动输出中的两个 ID 执行 `python3 scripts_v2/alforce_cli.py schedule <workflow_id> <run_id>`。该进程立即检查，每轮结束后自动安排下一次，间隔 5 分钟，指定运行终止后退出。
-- 每轮核对 `.alforce/patrol/<run_id>.jsonl` 的最新时间、告警和产出。记录中断时检查进程和 stderr，确认仍在运行后补挂。日志不会唤醒聊天会话，监督者仍须主动审计。Temporal 完成后核对业务退出码、回归和队列。
+- 确保 `alforce_cli.py monitor --daemon` 正在运行（已并入 `server up`）。该确定性进程每 30 秒检查心跳与守护进程、每 300 秒检查产出与失败模式，将去重告警写入 `.alforce/state.db` 的 `alerts` 表，不消耗 LLM Token。
+- Supervisor 通过 MCP（`get_health` / `get_alerts` / `get_productivity` / `get_incident_evidence` / `ack_alert` / `resolve_alert`）拉取告警并复核；Monitor 与 MCP 均不主动唤醒或拉起新的 LLM 会话。Temporal 完成后核对业务退出码、回归和队列。
 - **不能只看“进程活着 / 有心跳”就判正常**。每次巡检必须同时核查**有效产出率与失败模式**：
   - 连续 ≥ 2 个 `FixWorkflow` 未产出有效 `gap:` 提交，或连续 ≥ 3 次 `outcome='not_passed'`（如 `no gap test files found under tests/`）；
   - 或除全量回归/大型构建外，连续超过 45 分钟没有任何有效 `gap:` / `fix:` 提交；

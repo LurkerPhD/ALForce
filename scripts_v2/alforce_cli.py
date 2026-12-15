@@ -77,10 +77,162 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     )
 
 
-def _cmd_schedule(args: argparse.Namespace) -> int:
-    from edd import config, patrol
+def _cmd_monitor(args: argparse.Namespace) -> int:
+    from contextlib import nullcontext
+    from edd import config, monitor
+    from orch import daemon
+
+    root = Path(args.repo_root).resolve() if args.repo_root else config.PROJECT_ROOT
+    db_p = Path(args.db).resolve() if args.db else None
+    alforce_dir = root / '.alforce'
+    pid_arg = getattr(args, 'pid_file', None)
+    pid_p = Path(pid_arg).resolve() if pid_arg else (alforce_dir / 'monitor.pid')
+    log_arg = getattr(args, 'log_file', None)
+    log_p = Path(log_arg).resolve() if log_arg else (alforce_dir / 'monitor.log')
+
+    if getattr(args, 'daemon', False):
+        child_cmd = [
+            sys.executable,
+            '-u',
+            str(Path(__file__).resolve()),
+            'monitor',
+            '--interval',
+            str(args.interval),
+            '--productivity-interval',
+            str(args.productivity_interval),
+            '--address',
+            str(args.address),
+            '--mcp-host',
+            str(args.mcp_host),
+            '--mcp-port',
+            str(args.mcp_port),
+            '--repo-root',
+            str(root),
+            '--pid-file',
+            str(pid_p),
+        ]
+        if db_p is not None:
+            child_cmd.extend(['--db', str(db_p)])
+        if args.once:
+            child_cmd.append('--once')
+        try:
+            pid, log_str = daemon.spawn_detached(
+                child_cmd,
+                cwd=root,
+                log_path=log_p,
+                pid_path=pid_p,
+            )
+        except RuntimeError as exc:
+            print(f'[monitor daemon] {exc}', file=sys.stderr)
+            return 2
+        print(f'Started monitor: pid={pid} log={log_str} pid_file={pid_p}')
+        return 0
+
     try:
-        return patrol.schedule(config.PROJECT_ROOT, args.workflow_id, args.run_id, args.once)
+        lock_cm = daemon.acquire_pid_lock(pid_p) if pid_arg else nullcontext()
+        with lock_cm:
+            return monitor.run_monitor(
+                root,
+                db_path=db_p,
+                address=args.address,
+                interval_s=float(args.interval),
+                productivity_interval_s=float(args.productivity_interval),
+                once=bool(args.once),
+                mcp_host=args.mcp_host,
+                mcp_port=int(args.mcp_port),
+            )
+    except RuntimeError as exc:
+        print(f'[monitor] {exc}', file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    import time
+    from contextlib import nullcontext
+    from edd import config, mcp_server
+    from orch import client as orch_client, daemon
+
+    root = Path(args.repo_root).resolve() if args.repo_root else config.PROJECT_ROOT
+    db_p = Path(args.db).resolve() if args.db else None
+    alforce_dir = root / '.alforce'
+    pid_arg = getattr(args, 'pid_file', None)
+    pid_p = Path(pid_arg).resolve() if pid_arg else (alforce_dir / 'mcp.pid')
+    log_arg = getattr(args, 'log_file', None)
+    log_p = Path(log_arg).resolve() if log_arg else (alforce_dir / 'mcp.log')
+
+    if getattr(args, 'daemon', False):
+        endpoint = f'{args.host}:{int(args.port)}'
+        child_cmd = [
+            sys.executable,
+            '-u',
+            str(Path(__file__).resolve()),
+            'mcp',
+            '--host',
+            str(args.host),
+            '--port',
+            str(args.port),
+            '--path',
+            str(args.path),
+            '--address',
+            str(args.address),
+            '--repo-root',
+            str(root),
+            '--pid-file',
+            str(pid_p),
+        ]
+        if db_p is not None:
+            child_cmd.extend(['--db', str(db_p)])
+        try:
+            pid, log_str = daemon.spawn_detached(
+                child_cmd,
+                cwd=root,
+                log_path=log_p,
+                pid_path=pid_p,
+                startup_wait_s=0.5,
+            )
+        except RuntimeError as exc:
+            print(f'[mcp daemon] {exc}', file=sys.stderr)
+            return 2
+
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            if not daemon.pid_is_alive(pid):
+                print(f'[mcp daemon] exited early (see {log_str})', file=sys.stderr)
+                return 2
+            if orch_client.is_port_open(endpoint, timeout=0.2):
+                ready = True
+                break
+            time.sleep(0.1)
+        if not ready:
+            daemon.stop_pid_file(pid_p, timeout=2.0)
+            print(
+                f'[mcp daemon] failed to listen on {endpoint} within 5s (see {log_str})',
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f'Started mcp: pid={pid} '
+            f'url=http://{endpoint}{args.path} log={log_str} pid_file={pid_p}'
+        )
+        return 0
+
+    try:
+        lock_cm = daemon.acquire_pid_lock(pid_p) if pid_arg else nullcontext()
+        with lock_cm:
+            return mcp_server.run_mcp_server(
+                root=root,
+                db_path=db_p,
+                address=args.address,
+                host=args.host,
+                port=int(args.port),
+                path=args.path,
+            )
+    except RuntimeError as exc:
+        print(f'[mcp] {exc}', file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         return 130
 
@@ -134,12 +286,41 @@ def build_parser() -> argparse.ArgumentParser:
                       help='Initial dashboard language (toggle live with l key)')
     p_wt.set_defaults(func=_cmd_watch)
 
-    from uuid import UUID
-    p_schedule = sub.add_parser('schedule', help='Audit a local Temporal run every five minutes')
-    p_schedule.add_argument('workflow_id')
-    p_schedule.add_argument('run_id', type=lambda value: str(UUID(value)))
-    p_schedule.add_argument('--once', action='store_true', help='Record one sample and exit')
-    p_schedule.set_defaults(func=_cmd_schedule)
+    from edd import supervisor_api
+    from orch.signals import DEFAULT_ADDRESS
+
+    p_mon = sub.add_parser('monitor', help='Deterministic monitor daemon writing alerts to state.db')
+    p_mon.add_argument('--interval', type=float, default=30.0,
+                       help='Sweep interval in seconds (default: 30.0)')
+    p_mon.add_argument('--productivity-interval', type=float, default=300.0,
+                       help='Productivity check interval in seconds (default: 300.0)')
+    p_mon.add_argument('--once', action='store_true', help='Run one inspection sweep and exit')
+    p_mon.add_argument('--daemon', action='store_true',
+                       help='Detach monitor into its own session/cgroup')
+    p_mon.add_argument('--address', default=DEFAULT_ADDRESS, help='Temporal server address')
+    p_mon.add_argument('--mcp-host', default=supervisor_api.DEFAULT_MCP_HOST)
+    p_mon.add_argument('--mcp-port', type=int, default=supervisor_api.DEFAULT_MCP_PORT)
+    p_mon.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_mon.add_argument('--repo-root', default=None, help='Repository root')
+    p_mon.add_argument('--log-file', default=None, help='Daemon log file')
+    p_mon.add_argument('--pid-file', default=None, help='PID lock file')
+    p_mon.set_defaults(func=_cmd_monitor)
+
+    p_mcp = sub.add_parser('mcp', help='Run Supervisor MCP server (streamable-http)')
+    p_mcp.add_argument('--host', default=supervisor_api.DEFAULT_MCP_HOST,
+                       help='HTTP bind host (default: 127.0.0.1)')
+    p_mcp.add_argument('--port', type=int, default=supervisor_api.DEFAULT_MCP_PORT,
+                       help='HTTP bind port (default: 7234)')
+    p_mcp.add_argument('--path', default=supervisor_api.DEFAULT_MCP_PATH,
+                       help='HTTP endpoint path (default: /mcp)')
+    p_mcp.add_argument('--daemon', action='store_true',
+                       help='Detach MCP server into its own session/cgroup')
+    p_mcp.add_argument('--address', default=DEFAULT_ADDRESS, help='Temporal server address')
+    p_mcp.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_mcp.add_argument('--repo-root', default=None, help='Repository root')
+    p_mcp.add_argument('--log-file', default=None, help='Daemon log file')
+    p_mcp.add_argument('--pid-file', default=None, help='PID lock file')
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     p_sup = sub.add_parser('supervise', help='Emit supervise page corpus discovery & line counts')
     p_sup.add_argument('--db', default=None, help='Path to SQLite state.db')

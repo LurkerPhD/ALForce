@@ -1684,3 +1684,29 @@ def test_corpus_progress_distinguishes_conversion_build_and_runtime(tmp_path):
             assert rendered.count('暂无数据') == 3
         for label in ('F2C问题排查进度', 'cpp编译问题排查进度', '运行问题排查进度'):
             assert label in rendered
+
+
+def test_usage_latest_report_is_scoped_by_run_and_corpus(tmp_path):
+    path = tmp_path / 'state.db'
+    with _make_store(tmp_path) as db:
+        assert watch.collect_snapshot(path)['latest_agent_usage'] is None
+        for run, corpus, count in [('r1', 'alpha', 1234), ('r2', 'beta', 55)]:
+            db.units.start('reused', workflow_id='wf', run_id=run, kind='et_agent', corpus=corpus)
+            db.events.emit('agent.usage', {'backend': 'claude', 'usage': {
+                'input_tokens': count, 'output_tokens': 15, 'cache_read_input_tokens': 0,
+                'duration_ms': 62000, 'total_cost_usd': 1.237,
+            }}, workflow_id='wf', run_id=run, unit_key='reused', ts='2026-12-15 12:00:00')
+    assert watch.collect_snapshot(path)['latest_agent_usage']['run_id'] == 'r2'
+    assert watch.collect_snapshot(path, corpus='other')['latest_agent_usage'] is None
+    snap = watch.collect_snapshot(path, corpus='alpha')
+    usage = snap['latest_agent_usage']
+    assert usage['input_tokens'] == 1234 and usage['duration_s'] == 62
+    assert usage['cache_creation_input_tokens'] is None
+    assert usage['cache_read_input_tokens'] == 0
+    assert '1,234' in watch.render_status_text(snap)
+    for lang, label in [('zh', '最近上报'), ('en', 'Latest usage')]:
+        stream = io.StringIO()
+        Console(file=stream, width=95, color_system=None).print(watch._render_progress_panel(snap, lang))
+        text = stream.getvalue()
+        for field in (label, '1,234', 'reused', 'claude', '$1.24', '—'):
+            assert field in text

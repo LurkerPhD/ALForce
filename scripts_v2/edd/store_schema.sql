@@ -1,4 +1,4 @@
--- ALForce SQLite domain store schema (v3).
+-- ALForce SQLite domain store schema (v5).
 -- Single global database at <repo>/.alforce/state.db (WAL mode, foreign_keys=ON).
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -145,3 +145,29 @@ CREATE INDEX IF NOT EXISTS idx_bench_runs_corpus_id
 
 CREATE INDEX IF NOT EXISTS idx_bench_runs_commit
     ON bench_runs (git_commit, corpus);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key     TEXT NOT NULL,
+    severity       TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    corpus         TEXT NOT NULL DEFAULT '',
+    workflow_id    TEXT NOT NULL DEFAULT '',
+    run_id         TEXT NOT NULL DEFAULT '',
+    unit_key       TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'open',
+    summary        TEXT NOT NULL DEFAULT '',
+    evidence_json  TEXT NOT NULL DEFAULT '{}',
+    occurrences    INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    acked_at       TEXT NOT NULL DEFAULT '',
+    resolved_at    TEXT NOT NULL DEFAULT '',
+    resolution     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_status
+    ON alerts (status, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_active
+    ON alerts (dedupe_key, status);

@@ -21,7 +21,7 @@ from typing import Any
 from alcorpora.verify import log
 from . import config
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DB_ENV_VAR = 'ALFORCE_DB_PATH'
 DEFAULT_TODO_GENERATOR = 'scripts_v2/test.py run'
 BASELINE_KEY = 'baseline/baseline'
@@ -1081,132 +1081,209 @@ class _BenchRunsRepo:
         return out
 
 
-def _migrate_canonical_corpus(conn: sqlite3.Connection) -> None:
-    """Merge ``build_<name>`` rows in corpus/stems/bench_runs/bisect_state into ``<name>``."""
-    legacy_rows = conn.execute(
-        'SELECT name, target_dir, origin_fingerprint, origin_ok, updated '
-        "FROM corpus WHERE name GLOB 'build_*'",
-    ).fetchall()
-    for row in legacy_rows:
-        old_name = str(row['name'])
-        canon = canonical_corpus_name(old_name)
-        if not canon or canon == old_name:
-            continue
-        existing = conn.execute(
-            'SELECT target_dir, origin_fingerprint, origin_ok, updated '
-            'FROM corpus WHERE name = ?',
-            (canon,),
+class _AlertsRepo:
+    def __init__(self, store: 'Store'):
+        self._s = store
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_ev = d.pop('evidence_json', '{}')
+        try:
+            parsed = json.loads(raw_ev) if raw_ev else {}
+            d['evidence'] = parsed if isinstance(parsed, dict) else {'value': parsed}
+        except json.JSONDecodeError:
+            d['evidence'] = {}
+        return d
+
+    def get(self, alert_id: int) -> dict[str, Any] | None:
+        row = self._s.conn.execute(
+            'SELECT * FROM alerts WHERE id = ?',
+            (int(alert_id),),
         ).fetchone()
-        if existing is None:
-            conn.execute(
-                'INSERT INTO corpus(name, target_dir, origin_fingerprint, origin_ok, updated) '
-                'VALUES (?, ?, ?, ?, ?)',
+        return self._row_to_dict(row) if row is not None else None
+
+    def upsert_open(
+        self,
+        *,
+        dedupe_key: str,
+        severity: str,
+        kind: str,
+        summary: str,
+        corpus: str = '',
+        workflow_id: str = '',
+        run_id: str = '',
+        unit_key: str = '',
+        evidence: dict[str, Any] | None = None,
+        ts: str | None = None,
+    ) -> dict[str, Any]:
+        stamp = ts or log.now_str()
+        cname = canonical_corpus_name(corpus) if corpus else ''
+        ev_str = json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)
+        with self._s.tx():
+            existing = self._s.conn.execute(
+                "SELECT id FROM alerts WHERE dedupe_key = ? AND status IN ('open', 'acked') "
+                'ORDER BY id DESC LIMIT 1',
+                (dedupe_key,),
+            ).fetchone()
+            if existing is not None:
+                aid = int(existing['id'])
+                self._s.conn.execute(
+                    'UPDATE alerts SET severity = ?, kind = ?, corpus = ?, workflow_id = ?, '
+                    'run_id = ?, unit_key = ?, summary = ?, evidence_json = ?, '
+                    'occurrences = occurrences + 1, updated_at = ? WHERE id = ?',
+                    (
+                        severity, kind, cname, workflow_id, run_id,
+                        unit_key, summary, ev_str, stamp, aid,
+                    ),
+                )
+                row = self._s.conn.execute(
+                    'SELECT * FROM alerts WHERE id = ?', (aid,),
+                ).fetchone()
+                out = self._row_to_dict(row)
+                out['is_new'] = False
+                return out
+
+            cur = self._s.conn.execute(
+                'INSERT INTO alerts ('
+                'dedupe_key, severity, kind, corpus, workflow_id, run_id, unit_key, '
+                'status, summary, evidence_json, occurrences, created_at, updated_at'
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?)",
                 (
-                    canon,
-                    row['target_dir'],
-                    row['origin_fingerprint'],
-                    row['origin_ok'],
-                    row['updated'],
+                    dedupe_key, severity, kind, cname, workflow_id, run_id,
+                    unit_key, summary, ev_str, stamp, stamp,
                 ),
             )
-        else:
-            tdir = existing['target_dir'] or row['target_dir']
-            fp = existing['origin_fingerprint'] or row['origin_fingerprint']
-            ok = int(bool(existing['origin_ok']) or bool(row['origin_ok']))
-            upd = max(str(existing['updated'] or ''), str(row['updated'] or ''))
-            conn.execute(
-                'UPDATE corpus SET target_dir = ?, origin_fingerprint = ?, '
-                'origin_ok = ?, updated = ? WHERE name = ?',
-                (tdir, fp, ok, upd, canon),
+            aid = int(cur.lastrowid or 0)
+            row = self._s.conn.execute(
+                'SELECT * FROM alerts WHERE id = ?', (aid,),
+            ).fetchone()
+            out = self._row_to_dict(row)
+            out['is_new'] = True
+            return out
+
+    def resolve_absent_kinds(
+        self,
+        active_keys: set[str],
+        *,
+        auto_resolve_kinds: set[str] | frozenset[str],
+        resolution: str = 'condition cleared',
+        ts: str | None = None,
+    ) -> int:
+        if not auto_resolve_kinds:
+            return 0
+        stamp = ts or log.now_str()
+        resolved_count = 0
+        with self._s.tx():
+            rows = self._s.conn.execute(
+                "SELECT id, dedupe_key, kind FROM alerts WHERE status IN ('open', 'acked')"
+            ).fetchall()
+            for r in rows:
+                if str(r['kind']) in auto_resolve_kinds and str(r['dedupe_key']) not in active_keys:
+                    self._s.conn.execute(
+                        "UPDATE alerts SET status = 'resolved', resolved_at = ?, "
+                        'updated_at = ?, resolution = ? WHERE id = ?',
+                        (stamp, stamp, resolution, int(r['id'])),
+                    )
+                    resolved_count += 1
+        return resolved_count
+
+    def list(
+        self,
+        *,
+        status: str | None = None,
+        severity: str | None = None,
+        corpus: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status == 'active':
+            clauses.append("status IN ('open', 'acked')")
+        elif status is not None and status != 'all':
+            clauses.append('status = ?')
+            params.append(status)
+        if severity is not None:
+            clauses.append('severity = ?')
+            params.append(severity)
+        if corpus is not None:
+            clauses.append('corpus = ?')
+            params.append(canonical_corpus_name(corpus))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+        params.append(int(limit))
+        rows = self._s.conn.execute(
+            f'SELECT * FROM alerts {where_sql} ORDER BY id DESC LIMIT ?',
+            params,
+        ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def ack(
+        self,
+        alert_id: int,
+        *,
+        note: str = '',
+        ts: str | None = None,
+    ) -> dict[str, Any] | None:
+        stamp = ts or log.now_str()
+        with self._s.tx():
+            row = self._s.conn.execute(
+                'SELECT * FROM alerts WHERE id = ?',
+                (int(alert_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            if row['status'] == 'resolved':
+                return self._row_to_dict(row)
+            d = self._row_to_dict(row)
+            ev = dict(d['evidence'])
+            if note:
+                ev['ack_note'] = note
+            acked_at = str(row['acked_at'] or '') or stamp
+            self._s.conn.execute(
+                "UPDATE alerts SET status = 'acked', acked_at = ?, updated_at = ?, "
+                'evidence_json = ? WHERE id = ?',
+                (
+                    acked_at,
+                    stamp,
+                    json.dumps(ev, ensure_ascii=False, sort_keys=True),
+                    int(alert_id),
+                ),
             )
-        conn.execute(
-            'INSERT OR IGNORE INTO stems(corpus, stem, status, fix_attempts, sort_order, updated) '
-            'SELECT ?, stem, status, fix_attempts, sort_order, updated '
-            'FROM stems WHERE corpus = ?',
-            (canon, old_name),
-        )
-        conn.execute('DELETE FROM stems WHERE corpus = ?', (old_name,))
-        conn.execute('DELETE FROM corpus WHERE name = ?', (old_name,))
+            updated = self._s.conn.execute(
+                'SELECT * FROM alerts WHERE id = ?',
+                (int(alert_id),),
+            ).fetchone()
+            return self._row_to_dict(updated) if updated is not None else None
 
-    conn.execute(
-        'UPDATE bench_runs SET corpus = substr(corpus, 7) '
-        "WHERE corpus GLOB 'build_*'",
-    )
-    bisect_rows = conn.execute(
-        "SELECT corpus FROM bisect_state WHERE corpus GLOB 'build_*'",
-    ).fetchall()
-    for row in bisect_rows:
-        old_name = str(row['corpus'])
-        canon = canonical_corpus_name(old_name)
-        if not canon or canon == old_name:
-            continue
-        exists = conn.execute(
-            'SELECT 1 FROM bisect_state WHERE corpus = ?', (canon,),
-        ).fetchone()
-        if exists is None:
-            conn.execute(
-                'UPDATE bisect_state SET corpus = ? WHERE corpus = ?',
-                (canon, old_name),
+    def resolve(
+        self,
+        alert_id: int,
+        *,
+        resolution: str = '',
+        ts: str | None = None,
+    ) -> dict[str, Any] | None:
+        stamp = ts or log.now_str()
+        with self._s.tx():
+            row = self._s.conn.execute(
+                'SELECT * FROM alerts WHERE id = ?',
+                (int(alert_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            if row['status'] == 'resolved' and not resolution:
+                return self._row_to_dict(row)
+            eff_res = resolution or str(row['resolution'] or '')
+            resolved_at = str(row['resolved_at'] or '') or stamp
+            self._s.conn.execute(
+                "UPDATE alerts SET status = 'resolved', resolved_at = ?, "
+                'updated_at = ?, resolution = ? WHERE id = ?',
+                (resolved_at, stamp, eff_res, int(alert_id)),
             )
-        else:
-            conn.execute('DELETE FROM bisect_state WHERE corpus = ?', (old_name,))
-
-    conn.execute(
-        'UPDATE units SET corpus = substr(corpus, 7) '
-        "WHERE corpus GLOB 'build_*'",
-    )
-    conn.execute(
-        'UPDATE todo SET corpus = substr(corpus, 7) '
-        "WHERE corpus GLOB 'build_*'",
-    )
-
-
-def _rebuild_units_v4(conn: sqlite3.Connection) -> None:
-    """Rebuild legacy ``units(unit_key PK)`` into append-only ``units(id PK, ...)``."""
-    cols = {r[1] for r in conn.execute('PRAGMA table_info(units)')}
-    if 'id' in cols:
-        return
-    conn.execute('DROP INDEX IF EXISTS idx_units_workflow')
-    conn.execute('DROP INDEX IF EXISTS idx_units_corpus_stage')
-    conn.execute('DROP INDEX IF EXISTS idx_units_status')
-    conn.execute(
-        'CREATE TABLE units_v4 ('
-        'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        'unit_key TEXT NOT NULL, '
-        "workflow_id TEXT NOT NULL DEFAULT '', "
-        "run_id TEXT NOT NULL DEFAULT '', "
-        "parent_workflow_id TEXT NOT NULL DEFAULT '', "
-        "parent_unit_key TEXT NOT NULL DEFAULT '', "
-        "corpus TEXT NOT NULL DEFAULT '', "
-        "stage TEXT NOT NULL DEFAULT '', "
-        "kind TEXT NOT NULL DEFAULT '', "
-        "status TEXT NOT NULL DEFAULT '', "
-        "outcome TEXT NOT NULL DEFAULT '', "
-        'attempt INTEGER NOT NULL DEFAULT 0, '
-        "result_json TEXT NOT NULL DEFAULT '{}', "
-        "git_commit TEXT NOT NULL DEFAULT '', "
-        'agent_pgid INTEGER, '
-        "agent_started TEXT NOT NULL DEFAULT '', "
-        "started TEXT NOT NULL DEFAULT '', "
-        "finished TEXT NOT NULL DEFAULT ''"
-        ')'
-    )
-    conn.execute(
-        'INSERT INTO units_v4 ('
-        'unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key, '
-        'corpus, stage, kind, status, outcome, attempt, result_json, '
-        'git_commit, agent_pgid, agent_started, started, finished'
-        ') SELECT '
-        "unit_key, COALESCE(workflow_id, ''), COALESCE(run_id, ''), "
-        "COALESCE(parent_workflow_id, ''), COALESCE(parent_unit_key, ''), "
-        "COALESCE(corpus, ''), COALESCE(stage, ''), COALESCE(kind, ''), "
-        "COALESCE(status, ''), COALESCE(outcome, ''), COALESCE(attempt, 0), "
-        "COALESCE(result_json, '{}'), COALESCE(git_commit, ''), agent_pgid, "
-        "COALESCE(agent_started, ''), COALESCE(started, ''), COALESCE(finished, '') "
-        'FROM units ORDER BY rowid ASC'
-    )
-    conn.execute('DROP TABLE units')
-    conn.execute('ALTER TABLE units_v4 RENAME TO units')
+            updated = self._s.conn.execute(
+                'SELECT * FROM alerts WHERE id = ?',
+                (int(alert_id),),
+            ).fetchone()
+            return self._row_to_dict(updated) if updated is not None else None
 
 
 class Store:
@@ -1227,6 +1304,7 @@ class Store:
         self.events = _EventsRepo(self)
         self.bisect = _BisectRepo(self)
         self.bench_runs = _BenchRunsRepo(self)
+        self.alerts = _AlertsRepo(self)
 
     def _connect_and_init(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -1255,33 +1333,15 @@ class Store:
                 if not version or int(version[0]) < SCHEMA_VERSION:
                     conn.execute('BEGIN IMMEDIATE')
                     try:
-                        # A second opener may have migrated while we waited for the lock.
-                        statements = _split_sql(schema_sql)
-                        for stmt in statements:
-                            if stmt.startswith('CREATE TABLE'):
-                                conn.execute(stmt)
+                        # A second opener may have initialized while we waited for the lock.
                         current = conn.execute(
                             "SELECT value FROM meta WHERE key='schema_version'"
-                        ).fetchone()
+                        ).fetchone() if conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                        ).fetchone() else None
                         if not current or int(current[0]) < SCHEMA_VERSION:
-                            # Columns must exist before indexes or corpus normalization.
-                            for table, columns in (
-                                ('units', ('parent_workflow_id', 'parent_unit_key',
-                                           'corpus', 'stage', 'outcome')),
-                                ('todo', ('corpus', 'stage')),
-                            ):
-                                existing = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
-                                for col in columns:
-                                    if col not in existing:
-                                        conn.execute(
-                                            f'ALTER TABLE {table} ADD COLUMN {col} '
-                                            "TEXT NOT NULL DEFAULT ''"
-                                        )
-                            _rebuild_units_v4(conn)
-                            for stmt in statements:
-                                if not stmt.startswith('CREATE TABLE'):
-                                    conn.execute(stmt)
-                            _migrate_canonical_corpus(conn)
+                            for stmt in _split_sql(schema_sql):
+                                conn.execute(stmt)
                             conn.execute(
                                 'INSERT INTO meta(key, value) VALUES ("schema_version", ?) '
                                 'ON CONFLICT(key) DO UPDATE SET value = excluded.value',

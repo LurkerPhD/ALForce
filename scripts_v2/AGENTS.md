@@ -27,15 +27,16 @@ python3 ALCorpora/bench.py plan <benchmark-dir>   # check the acceptance plan
 python3 ALCorpora/bench.py cases <benchmark-dir>  # list discovered case IDs
 
 # Temporal orchestration & domain-store CLI (scripts_v2/alforce_cli.py)
-python3 scripts_v2/alforce_cli.py server up|down|status
-python3 scripts_v2/alforce_cli.py worker
+python3 scripts_v2/alforce_cli.py server up|down|status   # temporal + worker + monitor + mcp stack
+python3 scripts_v2/alforce_cli.py worker [--daemon]
+python3 scripts_v2/alforce_cli.py monitor [--daemon|--once]
+python3 scripts_v2/alforce_cli.py mcp [--daemon]
 python3 scripts_v2/alforce_cli.py run <edd|tdd|fix|bisect> -c <config>.json
 python3 scripts_v2/alforce_cli.py resume <edd|tdd|fix|bisect> -c <config>.json
 python3 scripts_v2/alforce_cli.py stop            # graceful stop at next unit boundary (exit 76)
 python3 scripts_v2/alforce_cli.py abort           # cancel active unit, salvage patch, revert
 python3 scripts_v2/alforce_cli.py status [--json] # one-shot snapshot from state.db
 python3 scripts_v2/alforce_cli.py watch           # live read-only Rich dashboard
-python3 scripts_v2/alforce_cli.py schedule <workflow_id> <run_id> [--once]
 python3 scripts_v2/alforce_cli.py db check
 python3 scripts_v2/alforce_cli.py db init          # new DB only, after an authorized reset
 ```
@@ -107,17 +108,21 @@ CLI help and update the relevant tests and operating instructions.
   and recovery. Derive the default from the owning checkout. Temporary repos
   and test servers must have isolated stores and process lifetimes, including
   cleanup after abrupt test termination.
-- For background production workflows, run one local `schedule` process per
-  top-level Temporal execution. Use both IDs from the CLI. Inspect the latest
-  timestamp and alerts in `.alforce/patrol/<run_id>.jsonl` every five minutes.
-  Confirm new commits, failure patterns and measured progress against logs.
-  A live heartbeat or a Temporal completion alone cannot establish success.
-  Audit the workflow exit and four configurations before advancing. Require
-  both zero open entries and zero pending tests. Discovery without a result
-  produces `pending`, never a dispatchable failure. Only measured results or
-  explicit case registration may change this into a repair request.
-  Scheduling must be read-only, bounded to the selected run, and independent
-  of worker lifetime. Never commit or restart the worker during an agent unit.
+- For background production workflows, keep the 4-service stack running via
+  `server up` (`temporal`, `worker --daemon`, `monitor --daemon`, and
+  `mcp --daemon` on `http://127.0.0.1:7234/mcp`).
+  The monitor persists deduplicated `alerts` in `state.db`, and the Supervisor
+  consumes them through MCP (`get_health`, `get_alerts`, `get_workflow_status`,
+  `get_agent_trace`, `get_agent_usage`, `get_productivity`,
+  `get_incident_evidence`, `ack_alert`, `resolve_alert`, `stop_workflow`,
+  `abort_workflow`). Confirm new commits, failure patterns and measured progress
+  against logs. A live heartbeat or a Temporal completion alone cannot establish
+  success. Audit the workflow exit and four configurations before advancing.
+  Require both zero open entries and zero pending tests. Discovery without a
+  result produces `pending`, never a dispatchable failure. Only measured results
+  or explicit case registration may change this into a repair request. Monitor
+  inspection must be detached and independent of worker or agent client
+  lifetimes. Never commit or restart the worker during an agent unit.
 - Keep each unit execution separate. Start with an insert and finish by its
   execution ID. Use completed rows for idempotency. Standalone TDD has global
   scope unless given a corpus. Use Claude unless explicitly directed otherwise.
@@ -141,7 +146,10 @@ CLI help and update the relevant tests and operating instructions.
   status decisions in `edd/projection.py`. Show separate conversion, C++
   build and runtime bars per corpus. Exclude the baseline and never count
   the global todo queue as corpus progress. Invalidate prior build evidence
-  when conversion restarts. Test parent and child control
+  when conversion restarts. Show the latest agent usage report with its
+  timestamp and unit key. Claude reports at the end of a call. Do not treat
+  it as live usage or add cumulative snapshots. Preserve missing values and
+  distinguish them from zero. Use `status --json` field `latest_agent_usage`. Test parent and child control
   signals as well as unrelated workflows. Run the following before commit.
 
 ```bash

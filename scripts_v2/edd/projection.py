@@ -8,6 +8,7 @@ trees consumed by ``watch.py``, CLI status, and web exporters.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -117,6 +118,39 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
     return {'convert': converted, 'build': built, 'runtime': runtime}
 
 
+def _latest_agent_usage(conn: sqlite3.Connection, corpus: str | None) -> dict[str, Any] | None:
+    """Project one usage event without adding overlapping provider summaries."""
+    sql = """SELECT e.id, e.ts, e.workflow_id, e.run_id, e.unit_key, e.data_json
+             FROM events e WHERE e.kind='agent.usage'"""
+    params = ()
+    if corpus:
+        sql += """ AND EXISTS (SELECT 1 FROM units u WHERE u.workflow_id=e.workflow_id
+                  AND u.run_id=e.run_id AND u.unit_key=e.unit_key AND u.corpus=?)"""
+        params = (store.canonical_corpus_name(corpus),)
+    rows = _safe_rows(conn, sql + ' ORDER BY e.id DESC LIMIT 1', params)
+    if not rows:
+        return None
+    report = dict(rows[0])
+    data = _parse_json(report.pop('data_json'))
+    usage = data.get('usage')
+    if not isinstance(usage, dict):
+        return None
+
+    def number(key: str) -> int | float | None:
+        value = usage.get(key)
+        if type(value) in (int, float) and value >= 0 and math.isfinite(value):
+            return value
+        return None
+
+    report['backend'] = data.get('backend') or None
+    for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
+                'cache_creation_input_tokens', 'total_cost_usd'):
+        report[key] = number(key)
+    ms = number('duration_ms')
+    report['duration_s'] = ms / 1000 if ms is not None else number('duration_seconds')
+    return report
+
+
 def collect_snapshot(
     db_path: Path | str | None = None,
     *,
@@ -143,6 +177,7 @@ def collect_snapshot(
         'units_total': 0,
         'stop_requested': None,
         'latest_heartbeat': None,
+        'latest_agent_usage': None,
         'recent_tool_calls': [],
         'tool_calls_total': 0,
         'build_progress': None,
@@ -150,6 +185,7 @@ def collect_snapshot(
         'bench_progress': {'total': 0, 'counts': {}, 'latest': None},
         'corpora': {},
         'todo': {'total': 0, 'open': 0, 'pending': 0, 'done': 0, 'skip': 0, 'open_items': []},
+        'alerts': {'open': 0, 'acked': 0, 'resolved': 0, 'recent': []},
     }
 
     conn = _open_readonly(resolved)
@@ -159,20 +195,16 @@ def collect_snapshot(
     try:
         snap = dict(empty)
         snap['db_exists'] = True
-
-        unit_cols = {
-            str(r['name']) for r in _safe_rows(conn, 'PRAGMA table_info(units)')
-        }
-        outcome_col = 'outcome' if 'outcome' in unit_cols else "'' AS outcome"
+        snap['latest_agent_usage'] = _latest_agent_usage(conn, corpus)
 
         # 1. Active & recent units
         active_rows = _safe_rows(
             conn,
-            'SELECT rowid AS id, unit_key, workflow_id, run_id, parent_workflow_id, '
-            f'parent_unit_key, corpus, stage, kind, status, {outcome_col}, '
+            'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
+            'parent_unit_key, corpus, stage, kind, status, outcome, '
             'attempt, result_json, git_commit, agent_pgid, agent_started, '
             'started, finished '
-            'FROM units WHERE status = "running" ORDER BY started ASC, rowid ASC',
+            'FROM units WHERE status = "running" ORDER BY started ASC, id ASC',
         )
         active_units: list[dict[str, Any]] = []
         for r in active_rows:
@@ -187,11 +219,11 @@ def collect_snapshot(
 
         recent_unit_rows = _safe_rows(
             conn,
-            'SELECT rowid AS id, unit_key, workflow_id, run_id, parent_workflow_id, '
-            f'parent_unit_key, corpus, stage, kind, status, {outcome_col}, '
+            'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
+            'parent_unit_key, corpus, stage, kind, status, outcome, '
             'attempt, result_json, git_commit, started, finished '
             'FROM units ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, '
-            'rowid DESC LIMIT ? OFFSET ?',
+            'id DESC LIMIT ? OFFSET ?',
             (int(recent_units), max(0, int(unit_offset))),
         )
         recent_units_list: list[dict[str, Any]] = []
@@ -446,6 +478,26 @@ def collect_snapshot(
             'open_items': [dict(r) for r in open_rows],
         }
 
+        # 9. Alerts summary
+        alert_count_rows = _safe_rows(
+            conn,
+            'SELECT status, COUNT(*) AS n FROM alerts GROUP BY status',
+        )
+        acounts = {str(r['status']): int(r['n']) for r in alert_count_rows}
+        recent_alert_rows = _safe_rows(
+            conn,
+            'SELECT id, dedupe_key, severity, kind, corpus, workflow_id, status, '
+            'summary, occurrences, updated_at '
+            'FROM alerts WHERE status IN ("open", "acked") '
+            'ORDER BY id DESC LIMIT 5',
+        )
+        snap['alerts'] = {
+            'open': acounts.get('open', 0),
+            'acked': acounts.get('acked', 0),
+            'resolved': acounts.get('resolved', 0),
+            'recent': [dict(r) for r in recent_alert_rows],
+        }
+
         return snap
     finally:
         conn.close()
@@ -458,8 +510,6 @@ def format_snapshot_json(snapshot: dict[str, Any]) -> str:
 
 def _unit_ts_key(u: dict[str, Any]) -> tuple[str, int, str]:
     uid = u.get('id')
-    if uid is None:
-        uid = u.get('rowid')
     return (
         str(u.get('started') or u.get('finished') or ''),
         int(uid) if uid is not None else 0,
@@ -684,7 +734,7 @@ def build_workflow_tree_data(
     return result
 
 
-def patrol_evidence(db_path: Path, run_id: str, since: str) -> dict[str, Any]:
+def workflow_evidence(db_path: Path, run_id: str, since: str) -> dict[str, Any]:
     """Read the root exit and repository-wide unit outcomes during this run."""
     conn = _open_readonly(db_path)
     if conn is None:

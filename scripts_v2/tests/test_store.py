@@ -411,91 +411,29 @@ def test_units_outcome_persisted_on_finish(tmp_path):
         assert s.units.get('u:abort')['outcome'] == 'aborted'
 
 
-def test_canonical_corpus_and_v1_to_v3_migration(tmp_path):
-    import sqlite3
-    db_path = tmp_path / 'migrate.db'
-    schema_sql = Path(store._SCHEMA_PATH).read_text(encoding='utf-8')
-    # Create a v1-like DB with build_demo + an empty demo ghost row.
-    v1_sql = schema_sql.replace('    outcome            TEXT NOT NULL DEFAULT \'\',\n', '')
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(v1_sql)
-    conn.execute('INSERT INTO meta(key, value) VALUES ("schema_version", "1")')
-    conn.execute(
-        'INSERT INTO corpus(name, target_dir, origin_fingerprint, origin_ok, updated) '
-        'VALUES ("build_demo", "/tmp/build_demo", "fp1", 1, "2026-12-14 00:00:00")'
-    )
-    conn.execute(
-        'INSERT INTO corpus(name, target_dir, origin_fingerprint, origin_ok, updated) '
-        'VALUES ("demo", "", "", 0, "")'
-    )
-    conn.execute(
-        'INSERT INTO stems(corpus, stem, status, fix_attempts, sort_order, updated) '
-        'VALUES ("build_demo", "a.f90", "PASS", 2, 0, "2026-12-14 00:00:00")'
-    )
-    conn.execute(
-        'INSERT INTO bench_runs(ts, corpus, stage, side, ok) '
-        'VALUES ("2026-12-14 00:00:00", "build_demo", "allcpp", "cpp", 1)'
-    )
-    conn.execute(
-        'INSERT INTO bisect_state(corpus, updated) VALUES ("build_demo", "2026-12-14 00:00:00")'
-    )
-    conn.execute(
-        'INSERT INTO units(unit_key, workflow_id, corpus, stage, status, started) '
-        'VALUES ("u:old", "wf", "build_demo", "convert", "completed", "2026-12-14 00:00:00")'
-    )
-    conn.execute(
-        'INSERT INTO todo(id, status, kind, corpus, stage) '
-        'VALUES ("gap_old", "done", "unit", "build_demo", "convert")'
-    )
-    conn.commit()
-    conn.close()
-
+def test_canonical_corpus_normalization_on_write(tmp_path):
+    db_path = tmp_path / 'state.db'
     with store.Store(db_path) as s:
-        assert s.meta.schema_version() == 4
-        corpora = [r['name'] for r in s.corpus.list_all()]
-        assert corpora == ['demo']
+        assert s.meta.schema_version() == store.SCHEMA_VERSION
+        s.corpus.ensure('build_demo', target_dir='/tmp/build_demo')
+        s.stems.set_status('build_demo', 'a.f90', 'PASS')
+        s.stems.set_fix_attempt('build_demo', 'a.f90', 2)
+        s.bench_runs.record('build_demo', 'allcpp', 'cpp', ok=True)
+        s.bisect.save('build_demo', {'clean': {'a.f90'}, 'suspect': [], 'bad': set()})
+        s.units.start('u:old', workflow_id='wf', corpus='build_demo', stage='convert')
+        s.todo.upsert(todo_v2.Entry(id='gap_old', status='done', kind='unit', corpus='build_demo', stage='convert'))
+
+        assert [r['name'] for r in s.corpus.list_all()] == ['demo']
         c = s.corpus.get('build_demo')
         assert c is not None
         assert c['name'] == 'demo'
         assert c['target_dir'] == '/tmp/build_demo'
-        assert c['origin_ok'] is True
         assert s.stems.get_all('build_demo') == {'a.f90': 'PASS'}
         assert s.stems.get_fix_attempt('demo', 'a.f90') == 2
         assert s.bench_runs.latest('demo')['corpus'] == 'demo'
         assert s.bisect.load('demo') is not None
         assert s.units.get('u:old')['corpus'] == 'demo'
         assert s.todo.get('gap_old').corpus == 'demo'
-
-
-def test_v1_missing_corpus_columns_migrates_before_queries(tmp_path):
-    import sqlite3
-
-    path = tmp_path / 'v1.db'
-    with sqlite3.connect(path) as conn:
-        conn.executescript("""
-            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO meta VALUES ('schema_version','1');
-            CREATE TABLE units (
-                unit_key TEXT PRIMARY KEY, workflow_id TEXT, run_id TEXT,
-                kind TEXT, status TEXT, attempt INTEGER, result_json TEXT,
-                git_commit TEXT, agent_pgid INTEGER, agent_started TEXT,
-                started TEXT, finished TEXT
-            );
-            CREATE TABLE todo (
-                id TEXT PRIMARY KEY, status TEXT, kind TEXT, stem TEXT, test TEXT,
-                fail_type TEXT, configs_json TEXT, log_path TEXT, created TEXT,
-                retries INTEGER, body TEXT, updated TEXT
-            );
-            INSERT INTO units(unit_key, status) VALUES ('old', 'completed');
-            INSERT INTO todo(id, status, kind) VALUES ('old', 'done', 'unit');
-        """)
-    conn.close()
-    with store.Store(path) as db:
-        assert db.check() == []
-        assert tuple(db.conn.execute(
-            'SELECT status, corpus, stage, outcome FROM units'
-        ).fetchone()) == ('completed', '', '', '')
-        assert tuple(db.conn.execute('SELECT status, corpus FROM todo').fetchone()) == ('done', '')
 
 
 def test_corpus_prefix_is_literal(tmp_path):

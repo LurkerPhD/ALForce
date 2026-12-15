@@ -45,6 +45,26 @@ def _fmt_duration(seconds: float | None) -> str:
     return f'{seconds:.1f}s'
 
 
+def _usage_text(report: dict[str, Any], lang: str) -> str:
+    def tokens(key: str) -> str:
+        value = report.get(key)
+        return f'{value:,}' if value is not None else '—'
+
+    cost = report.get('total_cost_usd')
+    amount = f'${cost:.2f}' if cost is not None else '—'
+    elapsed = _fmt_duration(report.get('duration_s'))
+    source = f"{report['ts']}  {report.get('backend') or '—'}  {elapsed}"
+    inputs, outputs = tokens('input_tokens'), tokens('output_tokens')
+    read, write = tokens('cache_read_input_tokens'), tokens('cache_creation_input_tokens')
+    if lang == 'zh':
+        header = f"最近上报  {source}  估算费用 {amount}"
+        counts = f"Token  输入 {inputs}  输出 {outputs}  缓存读 {read}  缓存写 {write}"
+    else:
+        header = f"Latest usage  {source}  Est. cost {amount}"
+        counts = f"Tokens  In {inputs}  Out {outputs}  Cache read {read}  Write {write}"
+    return f"{header}\n{report['unit_key'] or '—'}\n{counts}"
+
+
 def render_status_text(snapshot: dict[str, Any]) -> str:
     """Format a concise plain-text one-shot status summary."""
     lines: list[str] = [
@@ -98,6 +118,9 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
             f" last_tool={tool} lines={hb.get('output_lines', 0)}"
             f" bytes={hb.get('output_bytes', 0)}"
         )
+
+    if usage := snapshot.get('latest_agent_usage'):
+        lines.append('\n' + _usage_text(usage, 'en'))
 
     bp = snapshot.get('build_progress')
     if bp:
@@ -844,6 +867,9 @@ def _render_progress_panel(snapshot: dict[str, Any], lang: str) -> Panel:
     else:
         prog_lines.append('心跳: ' if lang == 'zh' else 'Heartbeat: ', style='bold')
         prog_lines.append('(无)\n' if lang == 'zh' else '(none)\n', style='dim')
+
+    if usage := snapshot.get('latest_agent_usage'):
+        prog_lines.append(_usage_text(usage, lang) + '\n', style='cyan')
 
     bp = snapshot.get('build_progress')
     if bp:

@@ -13,13 +13,17 @@ import json
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from edd.config import fix_attempt_budget
 
+from . import daemon
+
 from .client import (
     connect_client,
+    is_port_open,
     list_running_workflows,
     server_down,
     server_status,
@@ -226,46 +230,279 @@ def _build_wf_config(args: argparse.Namespace) -> WorkflowConfig:
     )
 
 
+def _resolve_stack_root(args: argparse.Namespace) -> Path:
+    raw = getattr(args, 'repo_root', None)
+    return Path(raw).resolve() if raw else Path(__file__).resolve().parents[2]
+
+
+def _wait_mcp_ready(host: str, port: int, pid: int, timeout: float = 5.0) -> bool:
+    endpoint = f'{host}:{int(port)}'
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not daemon.pid_is_alive(pid):
+            return False
+        if is_port_open(endpoint, timeout=0.2):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def _cmd_server_up(args: argparse.Namespace) -> int:
-    info = server_up(
-        repo_root=args.repo_root,
+    from edd import supervisor_api
+
+    root = _resolve_stack_root(args)
+    t_info = server_up(
+        repo_root=root,
         db_path=args.db_filename,
         address=args.address,
         ui_port=args.ui_port,
         temporal_bin=args.temporal_bin,
         wait_timeout=args.wait_timeout,
     )
-    if args.json:
-        print(json.dumps(info, indent=2))
+
+    db_arg = getattr(args, 'db', None)
+    db_p = Path(db_arg).resolve() if db_arg else None
+    mcp_host = str(getattr(args, 'mcp_host', supervisor_api.DEFAULT_MCP_HOST))
+    mcp_port = int(getattr(args, 'mcp_port', supervisor_api.DEFAULT_MCP_PORT))
+    mcp_path = str(getattr(args, 'mcp_path', supervisor_api.DEFAULT_MCP_PATH))
+    cli_entry = root / 'scripts_v2' / 'alforce_cli.py'
+
+    daemons_before = daemon.inspect_daemons(repo_root=root)
+
+    # 1. Worker
+    worker_pid_file = root / '.alforce' / 'worker.pid'
+    worker_log_file = root / '.alforce' / 'worker.log'
+    existing_workers = daemons_before.get('worker') or []
+    live_worker_pid = daemon.read_live_pid(worker_pid_file)
+    if existing_workers or live_worker_pid is not None:
+        worker_info = {
+            'already_running': True,
+            'pids': [p['pid'] for p in existing_workers] or ([live_worker_pid] if live_worker_pid else []),
+            'log_path': str(worker_log_file),
+            'pid_file': str(worker_pid_file),
+        }
     else:
-        state = 'already running' if info.get('already_running') else 'started'
-        print(
-            f"Temporal dev server {state}: address={info['address']} "
-            f"ui=http://127.0.0.1:{info['ui_port']} db={info['db_path']}"
+        if not getattr(args, 'skip_preflight', False):
+            errors = _run_worker_preflight(root, db_p)
+            if errors:
+                for err in errors:
+                    print(f'[worker preflight] {err}', file=sys.stderr)
+                return 2
+        w_cmd = [
+            sys.executable, '-u', str(cli_entry), 'worker',
+            '--address', str(args.address),
+            '--namespace', str(args.namespace),
+            '--task-queue', str(args.task_queue),
+            '--pid-file', str(worker_pid_file),
+            '--repo-root', str(root),
+            '--skip-preflight',
+        ]
+        if db_p is not None:
+            w_cmd.extend(['--db', str(db_p)])
+        w_pid, w_log = daemon.spawn_detached(
+            w_cmd, cwd=root, log_path=worker_log_file, pid_path=worker_pid_file,
         )
+        worker_info = {
+            'already_running': False,
+            'pids': [w_pid],
+            'log_path': w_log,
+            'pid_file': str(worker_pid_file),
+        }
+
+    # 2. Monitor
+    mon_pid_file = root / '.alforce' / 'monitor.pid'
+    mon_log_file = root / '.alforce' / 'monitor.log'
+    existing_monitors = daemons_before.get('monitor') or []
+    live_mon_pid = daemon.read_live_pid(mon_pid_file)
+    if existing_monitors or live_mon_pid is not None:
+        mon_info = {
+            'already_running': True,
+            'pids': [p['pid'] for p in existing_monitors] or ([live_mon_pid] if live_mon_pid else []),
+            'log_path': str(mon_log_file),
+            'pid_file': str(mon_pid_file),
+        }
+    else:
+        m_cmd = [
+            sys.executable, '-u', str(cli_entry), 'monitor',
+            '--address', str(args.address),
+            '--mcp-host', mcp_host,
+            '--mcp-port', str(mcp_port),
+            '--repo-root', str(root),
+            '--pid-file', str(mon_pid_file),
+        ]
+        if db_p is not None:
+            m_cmd.extend(['--db', str(db_p)])
+        m_pid, m_log = daemon.spawn_detached(
+            m_cmd, cwd=root, log_path=mon_log_file, pid_path=mon_pid_file,
+        )
+        mon_info = {
+            'already_running': False,
+            'pids': [m_pid],
+            'log_path': m_log,
+            'pid_file': str(mon_pid_file),
+        }
+
+    # 3. MCP (streamable-http)
+    mcp_pid_file = root / '.alforce' / 'mcp.pid'
+    mcp_log_file = root / '.alforce' / 'mcp.log'
+    existing_mcps = daemons_before.get('mcp') or []
+    live_mcp_pid = daemon.read_live_pid(mcp_pid_file)
+    mcp_endpoint = f'{mcp_host}:{mcp_port}'
+    mcp_url = f'http://{mcp_endpoint}{mcp_path}'
+    if existing_mcps or live_mcp_pid is not None or is_port_open(mcp_endpoint, timeout=0.2):
+        mcp_info = {
+            'already_running': True,
+            'pids': [p['pid'] for p in existing_mcps] or ([live_mcp_pid] if live_mcp_pid else []),
+            'url': mcp_url,
+            'reachable': is_port_open(mcp_endpoint, timeout=0.3),
+            'log_path': str(mcp_log_file),
+            'pid_file': str(mcp_pid_file),
+        }
+    else:
+        c_cmd = [
+            sys.executable, '-u', str(cli_entry), 'mcp',
+            '--host', mcp_host,
+            '--port', str(mcp_port),
+            '--path', mcp_path,
+            '--address', str(args.address),
+            '--repo-root', str(root),
+            '--pid-file', str(mcp_pid_file),
+        ]
+        if db_p is not None:
+            c_cmd.extend(['--db', str(db_p)])
+        c_pid, c_log = daemon.spawn_detached(
+            c_cmd, cwd=root, log_path=mcp_log_file, pid_path=mcp_pid_file,
+            startup_wait_s=0.5,
+        )
+        if not _wait_mcp_ready(mcp_host, mcp_port, c_pid, timeout=5.0):
+            daemon.stop_pid_file(mcp_pid_file, timeout=2.0)
+            print(f'[mcp daemon] failed to listen on {mcp_endpoint} (see {c_log})', file=sys.stderr)
+            return 2
+        mcp_info = {
+            'already_running': False,
+            'pids': [c_pid],
+            'url': mcp_url,
+            'reachable': True,
+            'log_path': c_log,
+            'pid_file': str(mcp_pid_file),
+        }
+
+    result = {
+        'temporal': t_info,
+        'worker': worker_info,
+        'monitor': mon_info,
+        'mcp': mcp_info,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        for role, info_map in (
+            ('temporal', t_info),
+            ('worker', worker_info),
+            ('monitor', mon_info),
+            ('mcp', mcp_info),
+        ):
+            st = 'already running' if info_map.get('already_running') else 'started'
+            extra = (
+                f"address={t_info['address']}"
+                if role == 'temporal'
+                else f"pids={info_map.get('pids')}"
+            )
+            if role == 'mcp':
+                extra += f" url={mcp_url}"
+            print(f'{role}: {st} ({extra})')
     return 0
 
 
+async def _running_workflow_ids(address: str, namespace: str, task_queue: str) -> list[str]:
+    client = await connect_client(address, namespace=namespace)
+    return await list_running_workflows(client, task_queue=task_queue)
+
+
 def _cmd_server_down(args: argparse.Namespace) -> int:
-    stopped = server_down(repo_root=args.repo_root, timeout=args.timeout)
+    root = _resolve_stack_root(args)
+    force = bool(getattr(args, 'force', False))
+    address = str(getattr(args, 'address', DEFAULT_ADDRESS))
+    namespace = str(getattr(args, 'namespace', DEFAULT_NAMESPACE))
+    task_queue = str(getattr(args, 'task_queue', DEFAULT_TASK_QUEUE))
+
+    if not force:
+        t_cur = server_status(repo_root=root, address=address)
+        if t_cur.get('reachable'):
+            try:
+                running = asyncio.run(_running_workflow_ids(address, namespace, task_queue))
+            except Exception:
+                running = []
+            if running:
+                print(
+                    f'Refusing server down while workflow(s) are running: {", ".join(running)}. '
+                    'Stop workflows first or pass --force.',
+                    file=sys.stderr,
+                )
+                return 2
+
+    stopped = {
+        'mcp': daemon.stop_pid_file(root / '.alforce' / 'mcp.pid', timeout=args.timeout),
+        'monitor': daemon.stop_pid_file(root / '.alforce' / 'monitor.pid', timeout=args.timeout),
+        'worker': daemon.stop_pid_file(root / '.alforce' / 'worker.pid', timeout=args.timeout),
+        'temporal': server_down(repo_root=root, timeout=args.timeout),
+    }
+
     if args.json:
-        print(json.dumps({'stopped': stopped}))
+        print(json.dumps({'stopped': stopped}, indent=2))
     else:
-        print('Temporal dev server stopped.' if stopped else 'Temporal dev server was not running.')
+        for role in ('mcp', 'monitor', 'worker', 'temporal'):
+            label = 'stopped' if stopped[role] else 'not running'
+            print(f'{role}: {label}')
     return 0
 
 
 def _cmd_server_status(args: argparse.Namespace) -> int:
-    info = server_status(repo_root=args.repo_root, address=args.address)
+    from edd import supervisor_api
+
+    root = _resolve_stack_root(args)
+    t_info = server_status(repo_root=root, address=args.address)
+    mcp_host = str(getattr(args, 'mcp_host', supervisor_api.DEFAULT_MCP_HOST))
+    mcp_port = int(getattr(args, 'mcp_port', supervisor_api.DEFAULT_MCP_PORT))
+    mcp_path = str(getattr(args, 'mcp_path', supervisor_api.DEFAULT_MCP_PATH))
+    mcp_endpoint = f'{mcp_host}:{mcp_port}'
+    mcp_reachable = is_port_open(mcp_endpoint, timeout=0.5)
+    daemons = daemon.inspect_daemons(repo_root=root)
+
+    status_payload = {
+        'temporal': t_info,
+        'worker': daemons.get('worker') or [],
+        'monitor': daemons.get('monitor') or [],
+        'mcp': {
+            'processes': daemons.get('mcp') or [],
+            'reachable': mcp_reachable,
+            'url': f'http://{mcp_endpoint}{mcp_path}',
+        },
+        'warnings': daemons.get('warnings') or [],
+    }
+    all_up = (
+        bool(t_info['reachable'])
+        and bool(status_payload['worker'])
+        and bool(status_payload['monitor'])
+        and bool(status_payload['mcp']['processes'])
+        and mcp_reachable
+    )
     if args.json:
-        print(json.dumps(info, indent=2))
+        print(json.dumps(status_payload, indent=2))
     else:
-        state = 'RUNNING' if info['reachable'] else 'STOPPED'
         print(
-            f"Temporal dev server: {state} (address={info['address']}, "
-            f"pid={info['pid']}, db={info['db_path']})"
+            f"temporal: {'RUNNING' if t_info['reachable'] else 'STOPPED'} "
+            f"(address={t_info['address']}, pid={t_info['pid']})"
         )
-    return 0 if info['reachable'] else 1
+        print(f"worker:   {'RUNNING' if status_payload['worker'] else 'STOPPED'} (count={len(status_payload['worker'])})")
+        print(f"monitor:  {'RUNNING' if status_payload['monitor'] else 'STOPPED'} (count={len(status_payload['monitor'])})")
+        print(
+            f"mcp:      {'RUNNING' if (status_payload['mcp']['processes'] and mcp_reachable) else 'STOPPED'} "
+            f"(url={status_payload['mcp']['url']}, reachable={mcp_reachable})"
+        )
+        for w in status_payload['warnings']:
+            print(f'warning:  {w}')
+    return 0 if all_up else 1
 
 
 def _run_worker_preflight(
@@ -326,29 +563,79 @@ def _run_worker_preflight(
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:
-    if not getattr(args, 'skip_preflight', False):
-        import sys
+    root = Path(
+        getattr(args, 'repo_root', None) or Path(__file__).resolve().parents[2]
+    ).resolve()
+    db_arg = getattr(args, 'db', None)
+    db_p = Path(db_arg).resolve() if db_arg else None
+    pid_arg = getattr(args, 'pid_file', None)
+    pid_p = Path(pid_arg).resolve() if pid_arg else (root / '.alforce' / 'worker.pid')
+    log_arg = getattr(args, 'log_file', None)
+    log_p = Path(log_arg).resolve() if log_arg else (root / '.alforce' / 'worker.log')
 
-        root = Path(getattr(args, 'repo_root', None) or Path(__file__).resolve().parents[2]).resolve()
-        db_arg = getattr(args, 'db', None)
-        db_p = Path(db_arg).resolve() if db_arg else None
+    if not getattr(args, 'skip_preflight', False):
         errors = _run_worker_preflight(root, db_p)
         if errors:
             for err in errors:
                 print(f'[worker preflight] {err}', file=sys.stderr)
             return 2
-    asyncio.run(
-        run_worker(
-            address=args.address,
-            namespace=args.namespace,
-            task_queue=args.task_queue,
-            max_workers=args.max_workers,
-            graceful_shutdown_timeout=args.graceful_timeout,
-            reconcile_on_start=True,
-            repo_root=Path(getattr(args, 'repo_root', None) or Path(__file__).resolve().parents[2]).resolve(),
-            db_path=Path(args.db).resolve() if getattr(args, 'db', None) else None,
-        )
-    )
+
+    if getattr(args, 'daemon', False):
+        cli_entry = root / 'scripts_v2' / 'alforce_cli.py'
+        child_cmd = [
+            sys.executable,
+            '-u',
+            str(cli_entry),
+            'worker',
+            '--address',
+            str(args.address),
+            '--namespace',
+            str(args.namespace),
+            '--task-queue',
+            str(args.task_queue),
+            '--max-workers',
+            str(args.max_workers),
+            '--graceful-timeout',
+            str(args.graceful_timeout),
+            '--pid-file',
+            str(pid_p),
+            '--repo-root',
+            str(root),
+            '--skip-preflight',
+        ]
+        if db_p is not None:
+            child_cmd.extend(['--db', str(db_p)])
+        try:
+            pid, log_str = daemon.spawn_detached(
+                child_cmd,
+                cwd=root,
+                log_path=log_p,
+                pid_path=pid_p,
+            )
+        except RuntimeError as exc:
+            print(f'[worker daemon] {exc}', file=sys.stderr)
+            return 2
+        print(f'Started worker: pid={pid} log={log_str} pid_file={pid_p}')
+        return 0
+
+    try:
+        lock_cm = daemon.acquire_pid_lock(pid_p) if pid_arg else nullcontext()
+        with lock_cm:
+            asyncio.run(
+                run_worker(
+                    address=args.address,
+                    namespace=args.namespace,
+                    task_queue=args.task_queue,
+                    max_workers=args.max_workers,
+                    graceful_shutdown_timeout=args.graceful_timeout,
+                    reconcile_on_start=True,
+                    repo_root=root,
+                    db_path=db_p,
+                )
+            )
+    except RuntimeError as exc:
+        print(f'[worker] {exc}', file=sys.stderr)
+        return 2
     return 0
 
 
@@ -590,30 +877,47 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
 
 def register_orch_subcommands(subparsers: Any) -> None:
     """Register ``server``, ``worker``, ``run``, ``stop``, ``abort``, ``resume``."""
+    from edd import supervisor_api
+
     # server up|down|status
-    p_srv = subparsers.add_parser('server', help='Manage local Temporal dev server')
+    p_srv = subparsers.add_parser('server', help='Manage ALForce background stack (temporal, worker, monitor, mcp)')
     srv_sub = p_srv.add_subparsers(dest='server_cmd', required=True)
 
-    p_up = srv_sub.add_parser('up', help='Start SQLite-backed Temporal dev server')
+    p_up = srv_sub.add_parser('up', help='Start Temporal server, worker, monitor, and streamable-http MCP')
     p_up.add_argument('--address', default=DEFAULT_ADDRESS)
+    p_up.add_argument('--namespace', default=DEFAULT_NAMESPACE)
+    p_up.add_argument('--task-queue', default=DEFAULT_TASK_QUEUE)
     p_up.add_argument('--ui-port', type=int, default=DEFAULT_UI_PORT)
     p_up.add_argument('--db-filename', default=None,
                       help='Path to temporal.db (default: <repo>/.alforce/temporal.db)')
+    p_up.add_argument('--db', default=None, help='Path to SQLite state.db')
     p_up.add_argument('--repo-root', default=None)
     p_up.add_argument('--temporal-bin', default=None)
     p_up.add_argument('--wait-timeout', type=float, default=20.0)
+    p_up.add_argument('--mcp-host', default=supervisor_api.DEFAULT_MCP_HOST)
+    p_up.add_argument('--mcp-port', type=int, default=supervisor_api.DEFAULT_MCP_PORT)
+    p_up.add_argument('--mcp-path', default=supervisor_api.DEFAULT_MCP_PATH)
+    p_up.add_argument('--skip-preflight', action='store_true')
     p_up.add_argument('--json', action='store_true')
     p_up.set_defaults(func=_cmd_server_up)
 
-    p_down = srv_sub.add_parser('down', help='Stop local Temporal dev server')
+    p_down = srv_sub.add_parser('down', help='Stop MCP, monitor, worker, and Temporal server')
+    p_down.add_argument('--address', default=DEFAULT_ADDRESS)
+    p_down.add_argument('--namespace', default=DEFAULT_NAMESPACE)
+    p_down.add_argument('--task-queue', default=DEFAULT_TASK_QUEUE)
     p_down.add_argument('--repo-root', default=None)
     p_down.add_argument('--timeout', type=float, default=10.0)
+    p_down.add_argument('--force', action='store_true',
+                        help='Stop stack even if workflows are running')
     p_down.add_argument('--json', action='store_true')
     p_down.set_defaults(func=_cmd_server_down)
 
-    p_st = srv_sub.add_parser('status', help='Check local Temporal dev server status')
+    p_st = srv_sub.add_parser('status', help='Check Temporal, worker, monitor, and MCP status')
     p_st.add_argument('--address', default=DEFAULT_ADDRESS)
     p_st.add_argument('--repo-root', default=None)
+    p_st.add_argument('--mcp-host', default=supervisor_api.DEFAULT_MCP_HOST)
+    p_st.add_argument('--mcp-port', type=int, default=supervisor_api.DEFAULT_MCP_PORT)
+    p_st.add_argument('--mcp-path', default=supervisor_api.DEFAULT_MCP_PATH)
     p_st.add_argument('--json', action='store_true')
     p_st.set_defaults(func=_cmd_server_status)
 
@@ -626,6 +930,16 @@ def register_orch_subcommands(subparsers: Any) -> None:
                        help='Graceful shutdown timeout in seconds')
     p_wrk.add_argument('--skip-preflight', action='store_true',
                        help='Skip startup invariant & store preflight checks')
+    p_wrk.add_argument('--daemon', action='store_true',
+                       help='Detach worker into its own session/cgroup and return')
+    p_wrk.add_argument('--log-file', default=None,
+                       help='Daemon log path (default: <repo>/.alforce/worker.log)')
+    p_wrk.add_argument('--pid-file', default=None,
+                       help='PID lock file (default: <repo>/.alforce/worker.pid when --daemon)')
+    p_wrk.add_argument('--repo-root', default=None,
+                       help='Repository root containing .alforce/ and scripts_v2/')
+    p_wrk.add_argument('--db', default=None,
+                       help='SQLite state.db path')
     p_wrk.set_defaults(func=_cmd_worker)
 
     # run

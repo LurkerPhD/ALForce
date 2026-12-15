@@ -60,10 +60,23 @@ class MacroEpochID(_CachedHash):
                                 self.predecessor.ordinal + 1)
 
 
+IMPLICIT_ELSE_ARM_INDEX: int = -1
+
+
 @dataclass(frozen=True, slots=True)
 class ArmID:
     conditional_origin: OriginID
     source_index: int
+
+    @property
+    def is_implicit_else(self) -> bool:
+        """Whether this arm represents the implicit fall-through of a partial conditional."""
+        return self.source_index == IMPLICIT_ELSE_ARM_INDEX
+
+    @classmethod
+    def implicit_else(cls, conditional_origin: OriginID) -> "ArmID":
+        """Construct the canonical implicit-else ArmID for *conditional_origin*."""
+        return cls(conditional_origin, IMPLICIT_ELSE_ARM_INDEX)
 
 
 @dataclass(frozen=True, slots=True)

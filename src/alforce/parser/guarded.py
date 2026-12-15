@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeAlias, cast
 
 from alforce.ast_nodes import ASTNode
-from alforce.hir.guards import GuardArena
+from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_values import GuardID, NodeID, OriginID, SourceID
 from alforce.hir.source_model import (
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, NoSourceDiagnostic,
@@ -243,6 +243,10 @@ def _parse_with_unit_kernel(
         top_choice = next((it for it in dag.items if isinstance(it, SourceChoice)), None)
         top_key = top_choice.continuation_key if top_choice is not None else ("program-file", source_path)
         top_arm_ids = {arm.arm_id for arm in top_choice.alternatives} if top_choice is not None else set()
+        if (top_choice is not None and top_choice.alternatives
+                and isinstance(top_choice.alternatives[0].arm_id, ArmID)
+                and arena.satisfiable(arena.not_(top_choice.source_guard)) is not Proof.NO):
+            top_arm_ids.add(ArmID.implicit_else(top_choice.alternatives[0].arm_id.conditional_origin))
         alts = []
         for comp in completed:
             comp_result = comp.result

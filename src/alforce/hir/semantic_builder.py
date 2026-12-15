@@ -2850,21 +2850,27 @@ class SemanticBuilder:
         if isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 if isinstance(alt.arm_id, ArmID):
-                    self._record_group_arm(
-                        alt.arm_id.conditional_origin,
-                        alt.arm_id,
-                        self.remap_guard(alt.guard, prog_idx),
-                    )
+                    if alt.arm_id.is_implicit_else:
+                        self._arm_directives.setdefault(alt.arm_id, "#else")
+                    else:
+                        self._record_group_arm(
+                            alt.arm_id.conditional_origin,
+                            alt.arm_id,
+                            self.remap_guard(alt.guard, prog_idx),
+                        )
                 for item in alt.items:
                     self._scan_choice_guards(item, prog_idx)
         elif isinstance(val, SourceFieldValueChoice):
             for fv_alt in val.alternatives:
                 if isinstance(fv_alt.arm_id, ArmID):
-                    self._record_group_arm(
-                        fv_alt.arm_id.conditional_origin,
-                        fv_alt.arm_id,
-                        self.remap_guard(fv_alt.guard, prog_idx),
-                    )
+                    if fv_alt.arm_id.is_implicit_else:
+                        self._arm_directives.setdefault(fv_alt.arm_id, "#else")
+                    else:
+                        self._record_group_arm(
+                            fv_alt.arm_id.conditional_origin,
+                            fv_alt.arm_id,
+                            self.remap_guard(fv_alt.guard, prog_idx),
+                        )
         elif isinstance(val, SourceUnitBodySyntax):
             for body_item in val.source_order:
                 self._scan_choice_guards(body_item.child, prog_idx)

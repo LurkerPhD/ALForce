@@ -17,7 +17,7 @@ from alforce.hir.source_model import (
     ActualKeywordToken, ExpressionActual, GuardedExpressionActual, NoActualKeyword,
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, PercentValueActual,
     SourceActual, SourceAlternative, SourceAlternativeID, SourceChild, SourceChoice,
-    SourceConditionalArmEvent, SourceEventBundle, SourceField, SourceFieldName,
+    SourceConditionalArmEvent, SourceConditionalEndEvent, SourceEventBundle, SourceField, SourceFieldName,
     SourceDummyArgument, SourceSyntaxDiagnostic,
     SourceFieldValueAlternative, SourceFieldValueChoice,
     SourceFile, SourceMappingEntry,
@@ -541,13 +541,26 @@ def _native_syntax_values(
         common_native_ids = (set.intersection(*native_token_sets)
                              if native_token_sets else set())
         for candidate in candidates:
-            if len(candidate.alternatives) != len(value.alternatives):
+            cand_alts = candidate.alternatives
+            cand_guard = candidate.source_guard
+            extra_implicit: SourceAlternative | None = None
+            if (len(cand_alts) + 1 == len(value.alternatives)
+                    and cand_alts
+                    and isinstance(cand_alts[0].arm_id, ArmID)):
+                imp_arm = ArmID.implicit_else(cand_alts[0].arm_id.conditional_origin)
+                if value.alternatives[-1].arm_id == imp_arm:
+                    imp_guard = arena.not_(cand_guard)
+                    if arena.satisfiable(imp_guard) is not Proof.NO:
+                        extra_implicit = SourceAlternative(imp_arm, imp_guard, ())
+                        cand_alts = (*cand_alts, extra_implicit)
+                        cand_guard = arena.or_(cand_guard, imp_guard)
+            if len(cand_alts) != len(value.alternatives):
                 continue
-            if arena.equivalent(value.source_guard, candidate.source_guard) is not Proof.YES:
+            if arena.equivalent(value.source_guard, cand_guard) is not Proof.YES:
                 continue
             aligned = True
             for native_arm, source_arm in zip(
-                    value.alternatives, candidate.alternatives):
+                    value.alternatives, cand_alts):
                 native_token_ids = {
                     id(token) for token in syntax_value_tokens(native_arm.value)}
                 source_token_ids = {
@@ -560,7 +573,11 @@ def _native_syntax_values(
                     aligned = False
                     break
             if aligned:
-                matches.append(candidate)
+                if extra_implicit is not None:
+                    matches.append(SourceChoice(
+                        cand_alts, candidate.continuation_key, cand_guard))
+                else:
+                    matches.append(candidate)
         if len(matches) != 1:
             raise ValueError(
                 "native SyntaxChoice has no unique exact SourceTokenDAG choice owner")
@@ -1260,18 +1277,38 @@ def build_source_program(
     consumed_native_list_slots: list[GuardedNativeExpressionListSlot] = []
     consumed_native_list_slot_ids: set[int] = set()
     serialized_slot_ast_cache: dict[int, Any] = {}
+    implicit_arm_guards, cond_end_guards = _conditional_implicit_else_guards(
+        bundle.files, proof_arena)
     source_arm_path_guards: dict[SourceAlternativeID, set[GuardID]] = {}
     for candidates in choices.values():
         for choice in candidates:
             for alternative in choice.alternatives:
                 source_arm_path_guards.setdefault(alternative.arm_id, set()).add(
                     alternative.guard)
-    source_arm_guards = {
+            if choice.alternatives and isinstance(choice.alternatives[0].arm_id, ArmID):
+                imp_id = ArmID.implicit_else(choice.alternatives[0].arm_id.conditional_origin)
+                imp_g = proof_arena.not_(choice.source_guard)
+                if proof_arena.satisfiable(imp_g) is not Proof.NO:
+                    source_arm_path_guards.setdefault(imp_id, set()).add(imp_g)
+                    if imp_id in implicit_arm_guards:
+                        source_arm_path_guards[imp_id].add(implicit_arm_guards[imp_id])
+    source_arm_guards: dict[ArmID, GuardID] = {
         event.payload.arm_id: event.guard
         for source_file in bundle.files
         for event in source_file.events
         if isinstance(event.payload, SourceConditionalArmEvent)
     }
+    source_arm_guards.update(implicit_arm_guards)
+    candidate_domains: dict[int, GuardID] = {}
+    for candidates in choices.values():
+        for choice in candidates:
+            if (choice.alternatives
+                    and isinstance(choice.alternatives[0].arm_id, ArmID)):
+                cond_origin = choice.alternatives[0].arm_id.conditional_origin
+                end_g = cond_end_guards.get(cond_origin)
+                if end_g is not None and proof_arena.satisfiable(
+                        proof_arena.and_(end_g, proof_arena.not_(choice.source_guard))) is not Proof.NO:
+                    candidate_domains[id(choice)] = end_g
 
     def source_arm_path_is_owned(entry: SourceArmPathEntry) -> bool:
         owned_guards = source_arm_path_guards.get(entry.arm_id, ())
@@ -2485,7 +2522,7 @@ def build_source_program(
             if not source_choice_candidates:
                 raise ValueError(f"syntax choice {item.continuation_key!r} has no token-DAG owner")
             matches: list[
-                tuple[SourceChoice, dict[int, int], tuple[SourceChoice, ...]]
+                tuple[SourceChoice, dict[int, int], tuple[SourceChoice, ...], ArmID | None]
             ] = []
             syntax_domain = proof_arena.or_(
                 *(proof_arena.and_(guard, alternative.guard) for alternative in item.alternatives))
@@ -2514,12 +2551,13 @@ def build_source_program(
 
             candidate_groups: dict[tuple[object, ...], list[SourceChoice]] = {}
             for candidate in source_choice_candidates:
+                cand_domain = candidate_domains.get(id(candidate), candidate.source_guard)
                 candidate_guard = proof_arena.and_(guard, candidate.source_guard)
                 if proof_arena.satisfiable(candidate_guard) is Proof.NO:
                     continue
                 if not (
-                    projection_guard_implies(candidate.source_guard, guard)
-                    or projection_guard_implies(guard, candidate.source_guard)
+                    projection_guard_implies(cand_domain, guard)
+                    or projection_guard_implies(guard, cand_domain)
                 ):
                     continue
                 candidate_groups.setdefault(
@@ -2533,10 +2571,22 @@ def build_source_program(
                         for candidate in group))
                     for index in range(len(representative.alternatives)))
                 choice_domain = proof_arena.or_(*effective_arm_guards)
-                if (proof_arena.satisfiable(syntax_domain) is Proof.NO
-                        or not projection_guards_match(
-                            choice_domain, syntax_domain)):
+                if proof_arena.satisfiable(syntax_domain) is Proof.NO:
                     continue
+                match_arm_guards = effective_arm_guards
+                implicit_else_arm_id: ArmID | None = None
+                if not projection_guards_match(choice_domain, syntax_domain):
+                    if not (representative.alternatives
+                            and isinstance(representative.alternatives[0].arm_id, ArmID)):
+                        continue
+                    rem_guard = proof_arena.and_(guard, proof_arena.not_(choice_domain))
+                    if (proof_arena.satisfiable(rem_guard) is Proof.NO
+                            or not projection_guards_match(
+                                proof_arena.or_(choice_domain, rem_guard), syntax_domain)):
+                        continue
+                    match_arm_guards = (*effective_arm_guards, rem_guard)
+                    implicit_else_arm_id = ArmID.implicit_else(
+                        representative.alternatives[0].arm_id.conditional_origin)
 
                 matched_alternatives: dict[int, int] = {}
                 used_source_alternatives: set[int] = set()
@@ -2545,7 +2595,7 @@ def build_source_program(
                     eff_syntax_guard = proof_arena.and_(guard, syntax_alternative.guard)
                     matching_indices = [
                         index for index, effective_guard in enumerate(
-                            effective_arm_guards)
+                            match_arm_guards)
                         if projection_guards_match(
                             effective_guard, eff_syntax_guard)
                     ]
@@ -2559,13 +2609,15 @@ def build_source_program(
 
                 active_indices = {
                     index for index, effective_guard in enumerate(
-                        effective_arm_guards)
+                        match_arm_guards)
                     if proof_arena.satisfiable(effective_guard) is not Proof.NO
                 }
                 if (len(matched_alternatives) != len(item.alternatives)
                         or used_source_alternatives != active_indices):
                     continue
-                matches.append((representative, matched_alternatives, tuple(group)))
+                matches.append((
+                    representative, matched_alternatives, tuple(group),
+                    implicit_else_arm_id))
             if len(matches) != 1:
                 raise ValueError(
                     "guarded syntax choice has no unique exact token-DAG arm match: "
@@ -2573,7 +2625,7 @@ def build_source_program(
                     f"inherited={guard.expression_key!r}, "
                     f"syntax={[alt.guard.expression_key for alt in item.alternatives]!r}, "
                     f"candidates={len(source_choice_candidates)}")
-            source_choice, matched_alternatives, selected_group = matches[0]
+            source_choice, matched_alternatives, selected_group, implicit_else_arm_id = matches[0]
             selected_ids = {id(candidate) for candidate in selected_group}
             updated_candidates: list[SourceChoice] = []
             for candidate in source_choice_candidates:
@@ -2584,9 +2636,11 @@ def build_source_program(
                     candidate.source_guard, proof_arena.not_(guard)
                 )
                 if proof_arena.satisfiable(remaining_guard) is not Proof.NO:
-                    updated_candidates.append(
-                        replace(candidate, source_guard=remaining_guard)
-                    )
+                    updated_cand = replace(candidate, source_guard=remaining_guard)
+                    if id(candidate) in candidate_domains:
+                        candidate_domains[id(updated_cand)] = proof_arena.and_(
+                            candidate_domains[id(candidate)], proof_arena.not_(guard))
+                    updated_candidates.append(updated_cand)
             source_choice_candidates[:] = updated_candidates
             alternatives: list[SourceAlternative] = []
             for source_index, raw_alternative in enumerate(
@@ -2621,6 +2675,28 @@ def build_source_program(
                 alternatives.append(SourceAlternative(
                     raw_alternative.arm_id, effective_guard,
                     tuple(alternative_items), diagnostic))
+            if implicit_else_arm_id is not None:
+                imp_arm_guard = source_arm_guards.get(
+                    implicit_else_arm_id,
+                    proof_arena.not_(source_choice.source_guard))
+                imp_effective_guard = proof_arena.and_(guard, imp_arm_guard)
+                imp_syntax_idx = matched_alternatives.get(len(source_choice.alternatives))
+                imp_items: list[SourceRootItem] = []
+                if imp_syntax_idx is not None:
+                    imp_alt = item.alternatives[imp_syntax_idx]
+                    imp_arm_path = (*arm_path, SourceArmPathEntry(
+                        implicit_else_arm_id, imp_arm_guard))
+                    for child_index, child in enumerate(imp_alt.items):
+                        imp_items.append(item_to_root(
+                            child, imp_effective_guard,
+                            (*structural_path, "choice", imp_syntax_idx,
+                             child_index), inherited, imp_arm_path))
+                    imp_diag: NoSourceDiagnostic | SourceSyntaxDiagnostic = imp_alt.diagnostic
+                else:
+                    imp_diag = NoSourceDiagnostic()
+                alternatives.append(SourceAlternative(
+                    implicit_else_arm_id, imp_effective_guard,
+                    tuple(imp_items), imp_diag))
             return SourceChoice(tuple(alternatives), item.continuation_key,
                                 proof_arena.or_(*(alternative.guard
                                                  for alternative in alternatives)))
@@ -3143,14 +3219,42 @@ def _conditional_arm_owners(files: tuple[SourceFile, ...]) -> dict[ArmID, FileID
     }
 
 
+def _conditional_implicit_else_guards(
+    files: tuple[SourceFile, ...],
+    arena: GuardArena,
+) -> tuple[dict[ArmID, GuardID], dict[OriginID, GuardID]]:
+    explicit_by_origin: dict[OriginID, list[GuardID]] = {}
+    end_guards: dict[OriginID, GuardID] = {}
+    for source_file in files:
+        for event in source_file.events:
+            if isinstance(event.payload, SourceConditionalArmEvent):
+                explicit_by_origin.setdefault(
+                    event.payload.arm_id.conditional_origin, []).append(event.guard)
+            elif isinstance(event.payload, SourceConditionalEndEvent):
+                end_guards[event.payload.conditional_origin] = event.guard
+    implicit_guards: dict[ArmID, GuardID] = {}
+    for cond_origin, guards in explicit_by_origin.items():
+        enclosing = end_guards.get(cond_origin)
+        if enclosing is None:
+            continue
+        rem = arena.and_(enclosing, arena.not_(arena.or_(*guards)))
+        if arena.satisfiable(rem) is not Proof.NO:
+            implicit_guards[ArmID.implicit_else(cond_origin)] = rem
+    return implicit_guards, end_guards
+
+
 def _root_item_owner(item: SourceRootItem,
                      node_map: Mapping[NodeID, SourceNode],
                      arm_owners: Mapping[ArmID, FileID]) -> FileID:
     if isinstance(item, SourceChild):
         return node_map[item.node_id].origin.file_id
+    origin_owners = {aid.conditional_origin: fid for aid, fid in arm_owners.items()}
+
     def owner_for_arm(arm_id: SourceAlternativeID) -> FileID | None:
         if isinstance(arm_id, MacroExpansionArmID):
             return arm_id.invocation_origin.file_id
+        if arm_id.is_implicit_else:
+            return origin_owners.get(arm_id.conditional_origin)
         return arm_owners.get(arm_id)
 
     owners = [owner_for_arm(alternative.arm_id)
@@ -3557,14 +3661,20 @@ def _validate_field_choice_provenance(
         expected_by_id = dict(expected)
         actual_ids = tuple(arm_id for arm_id in arm_ids
                            if isinstance(arm_id, ArmID))
-        if (not expected or len(actual_ids) != len(expected)
-                or set(actual_ids) != set(expected_by_id)):
-            raise ValueError(
-                "field-value choice arms differ from source conditional events")
         expected_by_id = {
             arm_id: arena.and_(inherited_guard, arm_guard)
             for arm_id, arm_guard in expected_by_id.items()
         }
+        imp_arm_id = ArmID.implicit_else(owner)
+        if imp_arm_id in actual_ids and expected:
+            imp_guard = arena.and_(
+                inherited_guard, arena.not_(arena.or_(*expected_by_id.values())))
+            if arena.satisfiable(imp_guard) is not Proof.NO:
+                expected_by_id[imp_arm_id] = imp_guard
+        if (not expected or len(actual_ids) != len(expected_by_id)
+                or set(actual_ids) != set(expected_by_id)):
+            raise ValueError(
+                "field-value choice arms differ from source conditional events")
         source_domain = arena.or_(*expected_by_id.values())
         if not _same_guard(arena, choice.source_guard, source_domain):
             raise ValueError(

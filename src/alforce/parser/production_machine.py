@@ -5269,6 +5269,41 @@ class ProductionMachine:
             raise ValueError("control answer has no compatible source provenance")
         return tuple(result)
 
+    def _implicit_else_arm(
+        self,
+        source_choice: SourceChoice,
+    ) -> tuple[ArmID, GuardID] | None:
+        if not source_choice.alternatives:
+            return None
+        first_arm = source_choice.alternatives[0].arm_id
+        if not isinstance(first_arm, ArmID):
+            return None
+        implicit_guard = self.guards.not_(source_choice.source_guard)
+        if self.guards.satisfiable(implicit_guard) is Proof.NO:
+            return None
+        return ArmID.implicit_else(first_arm.conditional_origin), implicit_guard
+
+    def _live_fallthrough(
+        self,
+        choice: CanonicalTokenChoice,
+        guard: GuardID,
+        paths: tuple[tuple[SourceArmPathEntry, ...], ...],
+    ) -> tuple[ArmID, GuardID, GuardID, tuple[tuple[SourceArmPathEntry, ...], ...]] | None:
+        implicit = self._implicit_else_arm(choice.source_choice)
+        if implicit is None:
+            return None
+        implicit_arm_id, implicit_guard = implicit
+        domain = self.guards.and_(guard, implicit_guard)
+        if self.guards.satisfiable(domain) is Proof.NO:
+            return None
+        compatible = tuple(
+            path for path in paths
+            if not path or self.guards.satisfiable(self.guards.and_(
+                domain, *(entry.guard for entry in path))) is not Proof.NO)
+        if compatible:
+            return implicit_arm_id, implicit_guard, domain, compatible
+        return None
+
     def _live_alternatives(
         self,
         choice: CanonicalTokenChoice,
@@ -5330,8 +5365,18 @@ class ProductionMachine:
                 finished.append((guard, paths, tokens + (None,)))
                 continue
             if isinstance(observation, CanonicalTokenChoice):
-                for alternative, domain, compatible in reversed(tuple(
-                        self._live_alternatives(observation, guard, paths))):
+                live = tuple(self._live_alternatives(observation, guard, paths))
+                fallthrough = self._live_fallthrough(observation, guard, paths)
+                if not live and fallthrough is not None:
+                    pending.append((cursor.skip_choice(), guard, paths, tokens))
+                    continue
+                if fallthrough is not None:
+                    ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
+                    ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard)
+                    pending.append((
+                        cursor.skip_choice(), ft_domain,
+                        tuple(path + (ft_entry,) for path in ft_compatible), tokens))
+                for alternative, domain, compatible in reversed(live):
                     entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
                     pending.append((
                         cursor.select(alternative), domain,
@@ -5389,12 +5434,16 @@ class ProductionMachine:
                         cursor, guard, paths, depth, False))
                     break
                 if isinstance(token, CanonicalTokenChoice):
+                    live = tuple(self._live_alternatives(token, guard, paths))
+                    fallthrough = self._live_fallthrough(token, guard, paths)
+                    if not live and fallthrough is not None:
+                        cursor = cursor.skip_choice()
+                        continue
                     branches: list[_ArrayScanStep] = []
                     child_sink = len(sinks)
                     sinks.append([])
                     suffix: BranchCursor | None = None
-                    for alternative, domain, compatible in self._live_alternatives(
-                            token, guard, paths):
+                    for alternative, domain, compatible in live:
                         selected = cursor.select(alternative)
                         if selected.returns is None:
                             raise ValueError("array lookahead choice has no continuation edge")
@@ -5408,6 +5457,17 @@ class ProductionMachine:
                         branches.append(_ArrayScanStep(
                             selected, domain, tuple(path + (entry,) for path in compatible),
                             depth, _branch_cursor_key(branch_suffix), child_sink))
+                    if fallthrough is not None:
+                        ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
+                        skip_suffix = _normalize_choice_return_cursor(cursor.skip_choice())
+                        if suffix is None:
+                            suffix = skip_suffix
+                        elif _branch_cursor_key(suffix) != _branch_cursor_key(skip_suffix):
+                            raise ValueError("array lookahead alternatives have different continuations")
+                        ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard)
+                        ft_paths = tuple(path + (ft_entry,) for path in ft_compatible)
+                        sinks[child_sink].append(_ArrayScanOutcome(
+                            skip_suffix, ft_domain, ft_paths, depth, None))
                     if suffix is None:
                         raise ValueError("array lookahead choice has no reachable arm")
                     actions.append(_ArrayScanJoin(
@@ -5556,8 +5616,52 @@ class ProductionMachine:
                 self._has_branched = True
                 live = tuple(self._live_alternatives(
                     observation, current.active_guard, current.source_paths))
+                fallthrough = self._live_fallthrough(
+                    observation, current.active_guard, current.source_paths)
+                is_choice_boundary_frame = (
+                    type(top_frame) is StatementBodyFrame
+                    or (type(top_frame) is TypeDeclFrame
+                        and top_frame.phase in (TypeDeclPhase.BODY_LOOP, TypeDeclPhase.CONTAINS_LOOP))
+                    or (type(top_frame) is InterfaceFrame
+                        and top_frame.phase is InterfacePhase.BODY_LOOP)
+                )
+
+                def _enqueue_branch(selected: MachineWorkItem, branch: BranchCursor) -> None:
+                    if ((stop_depth >= 0 and _cursor_return_depth(branch) <= stop_depth)
+                            or (is_choice_boundary_frame
+                                and isinstance(branch.peek(), CanonicalTokenChoice))):
+                        finished.append(selected._with_token(
+                            branch, None, current.lookahead_results))
+                    else:
+                        pending.append(selected)
+
+                if not live and fallthrough is not None:
+                    branch = current.cursor.skip_choice()
+                    selected = current._clone(
+                        cursor=branch,
+                        last_token=None, last_return=None, control_answer=None)
+                    _enqueue_branch(selected, branch)
+                    continue
+                total_live = len(live) + (1 if fallthrough is not None else 0)
+                total_arms = (len(observation.alternatives)
+                              + (1 if self._implicit_else_arm(observation.source_choice) is not None else 0))
                 sole_live = (observation.source_choice
-                             if len(live) == 1 and len(observation.alternatives) > 1 else None)
+                             if total_live == 1 and total_arms > 1 else None)
+                if fallthrough is not None:
+                    ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
+                    branch = current.cursor.skip_choice()
+                    ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard, sole_live)
+                    ft_matching = tuple(
+                        path for path in ft_compatible
+                        if any(existing.arm_id == ft_entry.arm_id for existing in path))
+                    ft_paths = (
+                        ft_matching if ft_matching else tuple(
+                            path + (ft_entry,) for path in ft_compatible))
+                    selected = current._clone(
+                        cursor=branch, active_guard=ft_domain,
+                        source_paths=ft_paths,
+                        last_token=None, last_return=None, control_answer=None)
+                    _enqueue_branch(selected, branch)
                 for alternative, domain, compatible in reversed(live):
                     branch = current.cursor.select(alternative)
                     entry = SourceArmPathEntry(
@@ -5572,17 +5676,7 @@ class ProductionMachine:
                         cursor=branch, active_guard=domain,
                         source_paths=selected_paths,
                         last_token=None, last_return=None, control_answer=None)
-                    if ((stop_depth >= 0 and _cursor_return_depth(branch) <= stop_depth)
-                            or ((type(top_frame) is StatementBodyFrame
-                                 or (type(top_frame) is TypeDeclFrame
-                                     and top_frame.phase in (TypeDeclPhase.BODY_LOOP, TypeDeclPhase.CONTAINS_LOOP))
-                                 or (type(top_frame) is InterfaceFrame
-                                     and top_frame.phase is InterfacePhase.BODY_LOOP))
-                                and isinstance(branch.peek(), CanonicalTokenChoice))):
-                        finished.append(selected._with_token(
-                            branch, None, current.lookahead_results))
-                    else:
-                        pending.append(selected)
+                    _enqueue_branch(selected, branch)
                 continue
             if consume:
                 token, cursor = current.cursor.advance()
@@ -5612,8 +5706,25 @@ class ProductionMachine:
                 continue
             if isinstance(observation, CanonicalTokenChoice):
                 self._has_branched = True
-                for alternative, domain, compatible in reversed(tuple(
-                        self._live_alternatives(observation, current.active_guard, current.source_paths))):
+                live = tuple(self._live_alternatives(
+                    observation, current.active_guard, current.source_paths))
+                fallthrough = self._live_fallthrough(
+                    observation, current.active_guard, current.source_paths)
+                if not live and fallthrough is not None:
+                    pending.append(current._clone(
+                        cursor=current.cursor.skip_choice(),
+                        last_token=None, last_return=None, control_answer=None))
+                    continue
+                if fallthrough is not None:
+                    ft_arm_id, ft_guard, ft_domain, ft_compatible = fallthrough
+                    ft_entry = SourceArmPathEntry(ft_arm_id, ft_guard)
+                    pending.append(current._clone(
+                        cursor=current.cursor.skip_choice(),
+                        active_guard=ft_domain,
+                        source_paths=tuple(path + (ft_entry,)
+                                           for path in ft_compatible),
+                        last_token=None, last_return=None, control_answer=None))
+                for alternative, domain, compatible in reversed(live):
                     entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
                     pending.append(current._clone(
                         cursor=current.cursor.select(alternative),
@@ -5742,285 +5853,338 @@ class ProductionMachine:
                 )
                 for source_choice in _join_candidate_choices(
                         group[0].cursor, cursors[key], owner):
-                    if len(indices) == 1 and len(source_choice.alternatives) != 1:
-                        continue
-                    arm_ids = {arm.arm_id for arm in source_choice.alternatives}
+                    explicit_arms: tuple[tuple[SourceAlternativeID, GuardID, GuardID], ...] = tuple(
+                        (arm.arm_id, arm.guard, self.guards.and_(source_choice.source_guard, arm.guard))
+                        for arm in source_choice.alternatives)
+                    implicit_else = self._implicit_else_arm(source_choice)
+                    all_arms: tuple[tuple[SourceAlternativeID, GuardID, GuardID], ...] = (
+                        (*explicit_arms, (implicit_else[0], implicit_else[1], implicit_else[1]))
+                        if implicit_else is not None
+                        else explicit_arms
+                    )
+                    arm_ids = {arm_id for arm_id, _, _ in all_arms}
                     if arm_ids & in_flight_arm_ids:
                         continue
-                    by_arm: dict[object, MachineWorkItem] = {}
-                    compatible = True
-                    for item in group:
+                    sub_groups: dict[tuple[tuple[SourceArmPathEntry, ...], ...], list[int]] = {}
+                    for index in indices:
+                        cand_item = current[index]
                         matching = {
                             path[-1].arm_id
-                            for path in item.source_paths
+                            for path in cand_item.source_paths
                             if path and path[-1].arm_id in arm_ids
                         }
                         if len(matching) != 1:
-                            compatible = False
-                            break
-                        arm_id = next(iter(matching))
-                        if arm_id in by_arm:
-                            compatible = False
-                            break
-                        by_arm[arm_id] = item
-                    if not compatible or not by_arm or not by_arm.keys() <= arm_ids:
-                        continue
-                    # The arm identity of a re-used continuation is not unique:
-                    # reject a candidate whose guards contradict the context
-                    # the arm items were actually parsed under.
-                    if any(
-                            self.guards.satisfiable(self.guards.and_(
-                                by_arm[arm.arm_id].active_guard,
-                                source_choice.source_guard, arm.guard)) is Proof.NO
-                            for arm in source_choice.alternatives
-                            if arm.arm_id in by_arm):
-                        continue
-                    # Arms absent from the parse were pruned as unsatisfiable.
-                    outer_entries = tuple(
-                        entry.guard for entry in group[0].source_paths[0]
-                        if entry.arm_id not in arm_ids)
-                    outer_guard = (self.guards.and_(*outer_entries)
-                                   if outer_entries else self.guards.true())
-                    if any(
-                            self.guards.satisfiable(self.guards.and_(
-                                outer_guard, source_choice.source_guard,
-                                arm.guard)) is not Proof.NO
-                            for arm in source_choice.alternatives
-                            if arm.arm_id not in by_arm):
-                        continue
-                    present_arms = tuple(
-                        arm for arm in source_choice.alternatives
-                        if arm.arm_id in by_arm)
-                    values: dict[object, SyntaxBuildValue] = {}
-                    diagnostics: dict[object, SourceDiagnostic] = {}
-                    stmt_kind: StatementResultKind | None = None
-                    sel_kind: SelectorResultKind | None = None
-                    sel_syntaxes: dict[object, SyntaxBuildValue] = {}
-                    sel_exprs: dict[object, SyntaxBuildValue] = {}
-                    for arm in present_arms:
-                        branch_return = by_arm[arm.arm_id].last_return
-                        if branch_return is None:
-                            compatible = False
-                            break
-                        bval = branch_return.value
-                        if type(bval) is StatementProductionResult and sel_kind is None:
-                            if bval.kind not in (
-                                    StatementResultKind.ONE_STATEMENT,
-                                    StatementResultKind.NO_STATEMENT,
-                                    StatementResultKind.STATEMENT_SEGMENT):
+                            continue
+                        outer_paths = tuple(dict.fromkeys(
+                            tuple(entry for entry in path if entry.arm_id not in arm_ids)
+                            for path in cand_item.source_paths))
+                        sub_groups.setdefault(outer_paths, []).append(index)
+                    joined_any = False
+                    for outer_paths, sub_indices in sub_groups.items():
+                        if len(sub_indices) == 1:
+                            if len(source_choice.alternatives) != 1:
+                                continue
+                            lr = current[sub_indices[0]].last_return
+                            if lr is None or not (
+                                    isinstance(lr.value, StatementProductionResult)
+                                    and lr.value.kind is StatementResultKind.STATEMENT_SEGMENT):
+                                continue
+                        sub_group = tuple(current[index] for index in sub_indices)
+                        by_arm: dict[SourceAlternativeID, MachineWorkItem] = {}
+                        compatible = True
+                        for item in sub_group:
+                            matching = {
+                                path[-1].arm_id
+                                for path in item.source_paths
+                                if path and path[-1].arm_id in arm_ids
+                            }
+                            if len(matching) != 1:
                                 compatible = False
                                 break
-                            if stmt_kind is None:
-                                stmt_kind = bval.kind
-                            elif stmt_kind is not bval.kind:
+                            arm_id = next(iter(matching))
+                            if arm_id in by_arm:
                                 compatible = False
                                 break
-                            values[arm.arm_id] = bval.value
-                            diagnostics[arm.arm_id] = bval.diagnostic
-                        elif type(bval) is SelectorProductionResult and stmt_kind is None:
-                            if sel_kind is None:
-                                sel_kind = bval.selector
-                            elif sel_kind is not bval.selector:
+                            by_arm[arm_id] = item
+                        if not compatible or not by_arm or not by_arm.keys() <= arm_ids:
+                            continue
+                        # The arm identity of a re-used continuation is not unique:
+                        # reject a candidate whose guards contradict the context
+                        # the arm items were actually parsed under.
+                        if any(
+                                self.guards.satisfiable(self.guards.and_(
+                                    by_arm[arm_id].active_guard, eff_guard)) is Proof.NO
+                                for arm_id, _arm_guard, eff_guard in all_arms
+                                if arm_id in by_arm):
+                            continue
+                        # Arms absent from the parse were pruned as unsatisfiable.
+                        outer_guard = (self._remaining_paths_guard(outer_paths)
+                                       if any(outer_paths) else self.guards.true())
+                        if any(
+                                self.guards.satisfiable(self.guards.and_(
+                                    outer_guard, eff_guard)) is not Proof.NO
+                                for arm_id, _arm_guard, eff_guard in all_arms
+                                if arm_id not in by_arm):
+                            continue
+                        present_arms = tuple(
+                            (arm_id, arm_guard)
+                            for arm_id, arm_guard, _eff_guard in all_arms
+                            if arm_id in by_arm)
+                        values: dict[SourceAlternativeID, SyntaxBuildValue] = {}
+                        diagnostics: dict[SourceAlternativeID, SourceDiagnostic] = {}
+                        stmt_kind: StatementResultKind | None = None
+                        sel_kind: SelectorResultKind | None = None
+                        sel_syntaxes: dict[SourceAlternativeID, SyntaxBuildValue] = {}
+                        sel_exprs: dict[SourceAlternativeID, SyntaxBuildValue] = {}
+                        for arm_id, _arm_guard in present_arms:
+                            branch_return = by_arm[arm_id].last_return
+                            if branch_return is None:
                                 compatible = False
                                 break
-                            sel_syntaxes[arm.arm_id] = bval.syntax
-                            sel_exprs[arm.arm_id] = bval.expression
-                            diagnostics[arm.arm_id] = NoSourceDiagnostic()
-                        elif type(bval) in _SYNTAX_VALUE_TYPES and stmt_kind is None and sel_kind is None:
-                            values[arm.arm_id] = cast(SyntaxBuildValue, bval)
-                            diagnostics[arm.arm_id] = NoSourceDiagnostic()
-                        else:
-                            compatible = False
-                            break
-                    if not compatible:
-                        continue
-                    joined_val: ProductionPortValue
-                    if sel_kind is not None:
-                        def _join_sel_field(field_values: dict[object, SyntaxBuildValue]) -> SyntaxBuildValue:
-                            ordered = tuple(field_values[arm.arm_id] for arm in present_arms)
-                            if all(v == ordered[0] for v in ordered[1:]):
-                                return ordered[0]
-                            return SyntaxChoice(
-                                source_choice.continuation_key,
-                                source_choice.source_guard,
-                                tuple(SyntaxArm(arm.arm_id, arm.guard, field_values[arm.arm_id])
-                                      for arm in present_arms),
-                            )
+                            bval = branch_return.value
+                            if type(bval) is StatementProductionResult and sel_kind is None:
+                                if bval.kind not in (
+                                        StatementResultKind.ONE_STATEMENT,
+                                        StatementResultKind.NO_STATEMENT,
+                                        StatementResultKind.STATEMENT_SEGMENT):
+                                    compatible = False
+                                    break
+                                if stmt_kind is None:
+                                    stmt_kind = bval.kind
+                                elif stmt_kind is not bval.kind:
+                                    compatible = False
+                                    break
+                                values[arm_id] = bval.value
+                                diagnostics[arm_id] = bval.diagnostic
+                            elif type(bval) is SelectorProductionResult and stmt_kind is None:
+                                if sel_kind is None:
+                                    sel_kind = bval.selector
+                                elif sel_kind is not bval.selector:
+                                    compatible = False
+                                    break
+                                sel_syntaxes[arm_id] = bval.syntax
+                                sel_exprs[arm_id] = bval.expression
+                                diagnostics[arm_id] = NoSourceDiagnostic()
+                            elif type(bval) in _SYNTAX_VALUE_TYPES and stmt_kind is None and sel_kind is None:
+                                values[arm_id] = cast(SyntaxBuildValue, bval)
+                                diagnostics[arm_id] = NoSourceDiagnostic()
+                            else:
+                                compatible = False
+                                break
+                        if not compatible:
+                            continue
 
-                        syntax_ordered = tuple(sel_syntaxes[arm.arm_id] for arm in present_arms)
-                        if all(type(v) is SyntaxSequence for v in syntax_ordered):
-                            seqs_sel = tuple(cast(SyntaxSequence, v).items for v in syntax_ordered)
-                            if all(len(s) == len(seqs_sel[0]) for s in seqs_sel[1:]):
-                                syntax_items_sel: list[SyntaxBuildValue] = []
-                                for idx_s in range(len(seqs_sel[0])):
-                                    vals_at = tuple(s[idx_s] for s in seqs_sel)
-                                    if all(v == vals_at[0] for v in vals_at[1:]):
-                                        syntax_items_sel.append(vals_at[0])
-                                    else:
-                                        syntax_items_sel.append(SyntaxChoice(
-                                            source_choice.continuation_key,
-                                            source_choice.source_guard,
-                                            tuple(SyntaxArm(arm.arm_id, arm.guard, v)
-                                                  for arm, v in zip(present_arms, vals_at)),
-                                        ))
-                                joined_syntax: SyntaxBuildValue = SyntaxSequence(tuple(syntax_items_sel))
+                        def _choice_guard_for(arms: tuple[tuple[SourceAlternativeID, GuardID], ...]) -> GuardID:
+                            if any(isinstance(aid, ArmID) and aid.is_implicit_else for aid, _ in arms):
+                                return self._factored_guard_union(tuple(ag for _aid, ag in arms))
+                            return source_choice.source_guard
+
+                        joined_val: ProductionPortValue
+                        if sel_kind is not None:
+                            sel_choice_guard = _choice_guard_for(present_arms)
+
+                            def _join_sel_field(field_values: dict[SourceAlternativeID, SyntaxBuildValue]) -> SyntaxBuildValue:
+                                ordered = tuple(field_values[arm_id] for arm_id, _ in present_arms)
+                                if all(v == ordered[0] for v in ordered[1:]):
+                                    return ordered[0]
+                                return SyntaxChoice(
+                                    source_choice.continuation_key,
+                                    sel_choice_guard,
+                                    tuple(SyntaxArm(arm_id, arm_guard, field_values[arm_id])
+                                          for arm_id, arm_guard in present_arms),
+                                )
+
+                            syntax_ordered = tuple(sel_syntaxes[arm_id] for arm_id, _ in present_arms)
+                            if all(type(v) is SyntaxSequence for v in syntax_ordered):
+                                seqs_sel = tuple(cast(SyntaxSequence, v).items for v in syntax_ordered)
+                                if all(len(s) == len(seqs_sel[0]) for s in seqs_sel[1:]):
+                                    syntax_items_sel: list[SyntaxBuildValue] = []
+                                    for idx_s in range(len(seqs_sel[0])):
+                                        vals_at = tuple(s[idx_s] for s in seqs_sel)
+                                        if all(v == vals_at[0] for v in vals_at[1:]):
+                                            syntax_items_sel.append(vals_at[0])
+                                        else:
+                                            syntax_items_sel.append(SyntaxChoice(
+                                                source_choice.continuation_key,
+                                                sel_choice_guard,
+                                                tuple(SyntaxArm(arm_id, arm_guard, v)
+                                                      for (arm_id, arm_guard), v in zip(present_arms, vals_at)),
+                                            ))
+                                    joined_syntax: SyntaxBuildValue = SyntaxSequence(tuple(syntax_items_sel))
+                                else:
+                                    joined_syntax = _join_sel_field(sel_syntaxes)
                             else:
                                 joined_syntax = _join_sel_field(sel_syntaxes)
+                            expr_ordered = tuple(sel_exprs[arm_id] for arm_id, _ in present_arms)
+                            if (sel_kind is SelectorResultKind.CHARACTER_LENGTH
+                                    and all(type(v) is SyntaxSequence
+                                            and len(cast(SyntaxSequence, v).items) == 2
+                                            for v in expr_ordered)):
+                                expr_seqs = tuple(cast(SyntaxSequence, v).items for v in expr_ordered)
+                                joined_expr: SyntaxBuildValue = SyntaxSequence(tuple(
+                                    _join_sel_field({arm_id: seq[idx_e]
+                                                     for (arm_id, _), seq in zip(present_arms, expr_seqs, strict=True)})
+                                    for idx_e in range(2)))
+                            else:
+                                joined_expr = _join_sel_field(sel_exprs)
+                            joined_val = SelectorProductionResult(sel_kind, joined_syntax, joined_expr)
                         else:
-                            joined_syntax = _join_sel_field(sel_syntaxes)
-                        expr_ordered = tuple(sel_exprs[arm.arm_id] for arm in present_arms)
-                        if (sel_kind is SelectorResultKind.CHARACTER_LENGTH
-                                and all(type(v) is SyntaxSequence
-                                        and len(cast(SyntaxSequence, v).items) == 2
-                                        for v in expr_ordered)):
-                            expr_seqs = tuple(cast(SyntaxSequence, v).items for v in expr_ordered)
-                            joined_expr: SyntaxBuildValue = SyntaxSequence(tuple(
-                                _join_sel_field({arm.arm_id: seq[idx_e]
-                                                 for arm, seq in zip(present_arms, expr_seqs, strict=True)})
-                                for idx_e in range(2)))
-                        else:
-                            joined_expr = _join_sel_field(sel_exprs)
-                        joined_val = SelectorProductionResult(sel_kind, joined_syntax, joined_expr)
-                    else:
-                        arm_values = [values[arm.arm_id] for arm in present_arms]
-                        actual_arms = [type(value) is SyntaxActualArgumentSequence
-                                       for value in arm_values]
-                        if stmt_kind is None and any(actual_arms):
-                            # Guarded single actual: every arm contributed exactly
-                            # one actual with the same keyword/paren form.
-                            if not all(actual_arms):
-                                continue
-                            seqs = cast(list[SyntaxActualArgumentSequence], arm_values)
-                            rep = seqs[0].items[0] if len(seqs[0].items) == 1 else None
-                            if rep is None or any(
-                                    len(seq.items) != 1
-                                    or seq.items[0].keyword != rep.keyword
-                                    or seq.items[0].parenthesized != rep.parenthesized
-                                    for seq in seqs):
-                                continue
-                            joined_val = SyntaxActualArgumentSequence((
-                                ActualArgumentProductionResult(
-                                    SyntaxChoice(
-                                        source_choice.continuation_key,
-                                        source_choice.source_guard,
-                                        tuple(SyntaxArm(
-                                            arm.arm_id, arm.guard, seq.items[0].expression,
-                                            diagnostic=diagnostics[arm.arm_id])
-                                            for arm, seq in zip(present_arms, seqs))),
-                                    rep.keyword, rep.parenthesized),))
-                        elif stmt_kind is StatementResultKind.NO_STATEMENT:
-                            joined_val = StatementProductionResult(
-                                StatementResultKind.NO_STATEMENT, SyntaxAbsent())
-                        else:
-                            common_tail: tuple[SyntaxBuildValue, ...] = ()
-                            if (stmt_kind is StatementResultKind.STATEMENT_SEGMENT
-                                    and len(present_arms) >= 2
-                                    and all(type(value) is SyntaxSequence
-                                            for value in arm_values)
-                                    and all(type(diagnostics[arm.arm_id])
-                                            is NoSourceDiagnostic
-                                            for arm in present_arms)):
-                                seq_items = [cast(SyntaxSequence, value).items
-                                             for value in arm_values]
-                                shortest = min(len(s_items) for s_items in seq_items)
-                                common = 0
-                                while common < shortest and all(
-                                        _syntax_converges(
-                                            seq_items[0][-common - 1], s_items[-common - 1])
-                                        for s_items in seq_items[1:]):
-                                    common += 1
-                                if common:
-                                    common_tail = tuple(
-                                        self._merge_converged_syntax([
-                                            s_items[len(s_items) - common + offset]
-                                            for s_items in seq_items])
-                                        for offset in range(common))
-                                    for arm, s_items in zip(present_arms, seq_items):
-                                        values[arm.arm_id] = SyntaxSequence(
-                                            s_items[:len(s_items) - common])
-                            syntax_choice = SyntaxChoice(
-                                source_choice.continuation_key,
-                                source_choice.source_guard,
-                                tuple(SyntaxArm(
-                                    arm.arm_id, arm.guard, values[arm.arm_id],
-                                    diagnostic=diagnostics[arm.arm_id])
-                                    for arm in present_arms),
-                            )
-                            if stmt_kind is StatementResultKind.ONE_STATEMENT:
-                                if (len(present_arms) >= 2
-                                        and all(type(v) is SyntaxNode and v.syntax_class is SourceSyntaxClass.ASSIGNMENT
-                                                and type(diagnostics[arm.arm_id]) is NoSourceDiagnostic
-                                                for arm, v in zip(present_arms, arm_values))):
-                                    fmaps = [{f.key: f.value for f in cast(SyntaxNode, v).fields}
-                                             for v in arm_values]
-                                    f0 = fmaps[0]
-                                    if all(fm.get("target") == f0.get("target")
-                                           and fm.get("is_assign_stmt") == f0.get("is_assign_stmt")
-                                           and fm.get("label") == f0.get("label")
-                                           for fm in fmaps[1:]):
-                                        rhs_choice = SyntaxChoice(
+                            arm_values = [values[arm_id] for arm_id, _ in present_arms]
+                            actual_arms = [type(value) is SyntaxActualArgumentSequence
+                                           for value in arm_values]
+                            if stmt_kind is None and any(actual_arms):
+                                # Guarded single actual: every arm contributed exactly
+                                # one actual with the same keyword/paren form.
+                                if not all(actual_arms):
+                                    continue
+                                seqs = cast(list[SyntaxActualArgumentSequence], arm_values)
+                                rep = seqs[0].items[0] if len(seqs[0].items) == 1 else None
+                                if rep is None or any(
+                                        len(seq.items) != 1
+                                        or seq.items[0].keyword != rep.keyword
+                                        or seq.items[0].parenthesized != rep.parenthesized
+                                        for seq in seqs):
+                                    continue
+                                joined_val = SyntaxActualArgumentSequence((
+                                    ActualArgumentProductionResult(
+                                        SyntaxChoice(
                                             source_choice.continuation_key,
-                                            source_choice.source_guard,
+                                            _choice_guard_for(present_arms),
                                             tuple(SyntaxArm(
-                                                arm.arm_id, arm.guard,
-                                                cast(SyntaxBuildValue, fm["value"]))
-                                                for arm, fm in zip(present_arms, fmaps)),
+                                                arm_id, arm_guard, seq.items[0].expression,
+                                                diagnostic=diagnostics[arm_id])
+                                                for (arm_id, arm_guard), seq in zip(present_arms, seqs))),
+                                        rep.keyword, rep.parenthesized),))
+                            elif stmt_kind is StatementResultKind.NO_STATEMENT:
+                                joined_val = StatementProductionResult(
+                                    StatementResultKind.NO_STATEMENT, SyntaxAbsent())
+                            else:
+                                common_tail: tuple[SyntaxBuildValue, ...] = ()
+                                if (stmt_kind is StatementResultKind.STATEMENT_SEGMENT
+                                        and len(present_arms) >= 2
+                                        and all(type(value) is SyntaxSequence
+                                                for value in arm_values)
+                                        and all(type(diagnostics[arm_id])
+                                                is NoSourceDiagnostic
+                                                for arm_id, _ in present_arms)):
+                                    seq_items = [cast(SyntaxSequence, value).items
+                                                 for value in arm_values]
+                                    shortest = min(len(s_items) for s_items in seq_items)
+                                    common = 0
+                                    while common < shortest and all(
+                                            _syntax_converges(
+                                                seq_items[0][-common - 1], s_items[-common - 1])
+                                            for s_items in seq_items[1:]):
+                                        common += 1
+                                    if common:
+                                        common_tail = tuple(
+                                            self._merge_converged_syntax([
+                                                s_items[len(s_items) - common + offset]
+                                                for s_items in seq_items])
+                                            for offset in range(common))
+                                        for (arm_id, _), s_items in zip(present_arms, seq_items):
+                                            values[arm_id] = SyntaxSequence(
+                                                s_items[:len(s_items) - common])
+                                emitted_arms = present_arms
+                                if stmt_kind is StatementResultKind.STATEMENT_SEGMENT:
+                                    non_empty = tuple(
+                                        (arm_id, arm_guard)
+                                        for arm_id, arm_guard in present_arms
+                                        if not (
+                                            isinstance(arm_id, ArmID)
+                                            and arm_id.is_implicit_else
+                                            and values[arm_id] == SyntaxSequence(())
+                                            and type(diagnostics[arm_id]) is NoSourceDiagnostic
                                         )
-                                        n0 = cast(SyntaxNode, arm_values[0])
-                                        merged_fields = tuple(
-                                            SyntaxField("value", rhs_choice) if f.key == "value" else f
-                                            for f in n0.fields
-                                        )
-                                        joined_val = StatementProductionResult(
-                                            StatementResultKind.ONE_STATEMENT,
-                                            SyntaxNode(
-                                                SourceSyntaxClass.ASSIGNMENT,
-                                                merged_fields,
-                                                n0.source_tokens,
-                                                n0.projection_source_file,
-                                            ),
-                                        )
+                                    )
+                                    if non_empty:
+                                        emitted_arms = non_empty
+                                emitted_choice_guard = _choice_guard_for(emitted_arms)
+                                syntax_choice = SyntaxChoice(
+                                    source_choice.continuation_key,
+                                    emitted_choice_guard,
+                                    tuple(SyntaxArm(
+                                        arm_id, arm_guard, values[arm_id],
+                                        diagnostic=diagnostics[arm_id])
+                                        for arm_id, arm_guard in emitted_arms),
+                                )
+                                if stmt_kind is StatementResultKind.ONE_STATEMENT:
+                                    if (len(present_arms) >= 2
+                                            and all(type(v) is SyntaxNode and v.syntax_class is SourceSyntaxClass.ASSIGNMENT
+                                                    and type(diagnostics[arm_id]) is NoSourceDiagnostic
+                                                    for (arm_id, _), v in zip(present_arms, arm_values))):
+                                        fmaps = [{f.key: f.value for f in cast(SyntaxNode, v).fields}
+                                                 for v in arm_values]
+                                        f0 = fmaps[0]
+                                        if all(fm.get("target") == f0.get("target")
+                                               and fm.get("is_assign_stmt") == f0.get("is_assign_stmt")
+                                               and fm.get("label") == f0.get("label")
+                                               for fm in fmaps[1:]):
+                                            rhs_choice = SyntaxChoice(
+                                                source_choice.continuation_key,
+                                                emitted_choice_guard,
+                                                tuple(SyntaxArm(
+                                                    arm_id, arm_guard,
+                                                    cast(SyntaxBuildValue, fm["value"]))
+                                                    for (arm_id, arm_guard), fm in zip(emitted_arms, fmaps)),
+                                            )
+                                            n0 = cast(SyntaxNode, arm_values[0])
+                                            merged_fields = tuple(
+                                                SyntaxField("value", rhs_choice) if f.key == "value" else f
+                                                for f in n0.fields
+                                            )
+                                            joined_val = StatementProductionResult(
+                                                StatementResultKind.ONE_STATEMENT,
+                                                SyntaxNode(
+                                                    SourceSyntaxClass.ASSIGNMENT,
+                                                    merged_fields,
+                                                    n0.source_tokens,
+                                                    n0.projection_source_file,
+                                                ),
+                                            )
+                                        else:
+                                            joined_val = StatementProductionResult(
+                                                StatementResultKind.ONE_STATEMENT, syntax_choice)
                                     else:
                                         joined_val = StatementProductionResult(
                                             StatementResultKind.ONE_STATEMENT, syntax_choice)
-                                else:
+                                elif stmt_kind is StatementResultKind.STATEMENT_SEGMENT:
                                     joined_val = StatementProductionResult(
-                                        StatementResultKind.ONE_STATEMENT, syntax_choice)
-                            elif stmt_kind is StatementResultKind.STATEMENT_SEGMENT:
-                                joined_val = StatementProductionResult(
-                                    StatementResultKind.STATEMENT_SEGMENT,
-                                    SyntaxSequence((syntax_choice, *common_tail))
-                                    if common_tail else syntax_choice)
-                            else:
-                                joined_val = syntax_choice
-                    first = group[0]
-                    assert first.last_return is not None
-                    remaining_paths = tuple(dict.fromkeys(
-                        tuple(entry for entry in path if entry.arm_id not in arm_ids)
-                        for item in group for path in item.source_paths))
-                    joined_item = first._clone(
-                        cursor=cursors[key],
-                        active_guard=(
-                            self.guards.true()
-                            if not any(path for path in remaining_paths)
-                            else (
-                                self._remaining_paths_guard(remaining_paths)
-                                if len(present_arms) == 1
-                                else self._factored_guard_union(tuple(
-                                    item.active_guard for item in group))
-                            )
-                        ),
-                        source_paths=remaining_paths,
-                        last_token=None,
-                        last_return=ProductionResume(
-                            first.last_return.caller,
-                            first.last_return.return_port,
-                            joined_val,
-                        ),
-                    )
-                    replacement[indices[0]] = joined_item
-                    removed.update(indices[1:])
-                    break
+                                        StatementResultKind.STATEMENT_SEGMENT,
+                                        SyntaxSequence((syntax_choice, *common_tail))
+                                        if common_tail else syntax_choice)
+                                else:
+                                    joined_val = syntax_choice
+                        first = sub_group[0]
+                        assert first.last_return is not None
+                        remaining_paths = tuple(dict.fromkeys(
+                            tuple(entry for entry in path if entry.arm_id not in arm_ids)
+                            for item in sub_group for path in item.source_paths))
+                        joined_item = first._clone(
+                            cursor=cursors[key],
+                            active_guard=(
+                                self.guards.true()
+                                if not any(path for path in remaining_paths)
+                                else (
+                                    self._remaining_paths_guard(remaining_paths)
+                                    if len(present_arms) == 1
+                                    else self._factored_guard_union(tuple(
+                                        item.active_guard for item in sub_group))
+                                )
+                            ),
+                            source_paths=remaining_paths,
+                            last_token=None,
+                            last_return=ProductionResume(
+                                first.last_return.caller,
+                                first.last_return.return_port,
+                                joined_val,
+                            ),
+                        )
+                        replacement[sub_indices[0]] = joined_item
+                        removed.update(sub_indices[1:])
+                        joined_any = True
+                    if joined_any:
+                        break
             if not replacement:
                 return tuple(current)
             current = [replacement.get(index, item)

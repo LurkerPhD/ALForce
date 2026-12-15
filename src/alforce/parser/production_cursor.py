@@ -454,6 +454,16 @@ class BranchCursor:
             CursorReturn(parent_suffix, normalized.returns),
         )
 
+    def skip_choice(self) -> "BranchCursor":
+        """Skip a partial choice along its implicit fall-through edge."""
+        normalized = self._normalized()
+        item = normalized.current.peek()
+        if not isinstance(item, CanonicalTokenChoice):
+            raise ValueError("branch skip requires a canonical token choice")
+        parent_suffix = ProductionCursor(
+            normalized.current.input, normalized.current.position + 1)
+        return BranchCursor(parent_suffix, normalized.returns)
+
 
 _BC_SET_CUR = getattr(BranchCursor, "current").__set__
 _BC_SET_RET = getattr(BranchCursor, "returns").__set__

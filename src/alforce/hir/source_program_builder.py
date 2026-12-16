@@ -1915,8 +1915,19 @@ def build_source_program(
         ) if line else None
         if same_line:
             candidates = list(same_line)
-            if col == 0 and syntax_name in _UNIT_CLASSES:
-                keyword = {
+            if syntax_name in _UNIT_CLASSES:
+                is_entry = bool(
+                    value.get("is_entry", False)
+                    if isinstance(value, Mapping)
+                    else getattr(value, "is_entry", False)
+                )
+                unit_name_raw = (
+                    value.get("name", "")
+                    if isinstance(value, Mapping)
+                    else getattr(value, "name", "")
+                )
+                unit_name = unit_name_raw.strip().casefold() if isinstance(unit_name_raw, str) else ""
+                keyword = "entry" if (syntax_name == "Subroutine" and is_entry) else {
                     "Program": "program", "Subroutine": "subroutine",
                     "Function": "function", "BlockData": "block",
                     "Module": "module", "Submodule": "submodule",
@@ -1927,7 +1938,7 @@ def build_source_program(
                     if token.origin.source_span.start_line != line:
                         return False
                     folded = token.spelling.casefold()
-                    if folded == keyword:
+                    if folded == keyword or (syntax_name == "BlockData" and folded == "blockdata"):
                         return True
                     if (syntax_name in {"Subroutine", "Function"}
                             and folded == "procedure"):
@@ -1941,24 +1952,63 @@ def build_source_program(
                             cursor -= 1
                     return False
 
+                def _narrow_unit_header_matches(matches: list[int]) -> list[int]:
+                    if len(matches) <= 1:
+                        return matches
+                    narrowed = matches
+                    if unit_name:
+                        by_name: list[int] = []
+                        for idx in narrowed:
+                            pos = idx + 1
+                            while pos < len(source_tokens):
+                                nxt = source_tokens[pos]
+                                if nxt.origin.source_span.start_line != line or "\n" in nxt.spelling or nxt.spelling.strip() == ";":
+                                    break
+                                if nxt.spelling.strip():
+                                    if nxt.spelling.casefold() == unit_name:
+                                        by_name.append(idx)
+                                    break
+                                pos += 1
+                        if by_name:
+                            narrowed = by_name
+                    if len(narrowed) > 1 and inherited is None:
+                        root_only = [
+                            idx for idx in narrowed
+                            if source_tokens[idx].origin.expansion_id.caller is None
+                        ]
+                        if root_only:
+                            narrowed = root_only
+                    if len(narrowed) > 1 and col:
+                        by_col = [
+                            idx for idx in narrowed
+                            if source_tokens[idx].origin.source_span.start_column == col
+                        ]
+                        if by_col:
+                            narrowed = by_col
+                    return narrowed
+
                 line_indices = token_indices_by_line.get(line, ())
-                token_matches = [
+                token_matches = _narrow_unit_header_matches([
                     index for index in line_indices
                     if index >= token_cursor and _is_unit_header_token(index)
-                ]
+                ])
                 if token_matches:
                     token_cursor = token_matches[0]
                     return source_tokens[token_cursor].origin
-                fallback_matches = [
+                fallback_matches = _narrow_unit_header_matches([
                     index for index in line_indices
                     if _is_unit_header_token(index)
                     and (inherited is None
                          or (source_tokens[index].origin.file_id == inherited.file_id
                              and source_tokens[index].origin.expansion_id
                              == inherited.expansion_id))
-                ]
-                if len(fallback_matches) == 1:
-                    return source_tokens[fallback_matches[0]].origin
+                ])
+                if fallback_matches:
+                    fallback_origins = {
+                        source_tokens[index].origin for index in fallback_matches
+                    }
+                    if len(fallback_origins) == 1:
+                        return source_tokens[fallback_matches[0]].origin
             if col:
                 exact = [origin for origin in candidates
                          if origin.source_span.start_column == col]

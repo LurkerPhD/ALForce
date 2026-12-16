@@ -816,8 +816,9 @@ def format_snapshot_json(snapshot: dict[str, Any]) -> str:
 
 def _unit_ts_key(u: dict[str, Any]) -> tuple[str, int, str]:
     uid = u.get('id')
+    ts = str(u.get('started') or u.get('finished') or '').strip()
     return (
-        str(u.get('started') or u.get('finished') or ''),
+        ts or '\uffff',
         int(uid) if uid is not None else 0,
         str(u.get('unit_key') or ''),
     )
@@ -847,6 +848,100 @@ def _pick_parent_unit(
     if failing:
         return failing[-1]
     return prior[-1]
+
+
+def _relocate_concurrent_control_signals(
+    wf_units: dict[str, list[dict[str, Any]]],
+    children_by_parent_wf: dict[str, list[str]],
+    children_by_unit_inst: dict[tuple[Any, ...], list[str]],
+) -> None:
+    """Move parent ``control_signal`` units that overlap an active child into that child.
+
+    When a user sends ``stop``/``abort`` while a child ``FixWorkflow`` or
+    ``TddWorkflow`` is mid-flight, the parent workflow logs a concurrent
+    ``control_signal`` unit whose timestamp falls inside the active child's
+    span.  Leaving it at parent depth makes DFS pre-order emit the later child
+    completion before the earlier parent signal; attaching it inside the
+    deepest overlapping active descendant keeps display order strictly
+    chronological.
+    """
+    span_cache: dict[str, tuple[str, str]] = {}
+
+    def _subtree_span(wid: str) -> tuple[str, str]:
+        if wid in span_cache:
+            return span_cache[wid]
+        # Guard against unexpected cycles while computing span.
+        span_cache[wid] = ('', '')
+        starts: list[str] = []
+        ends: list[str] = []
+        for u in wf_units.get(wid, ()):
+            s_ts = str(u.get('started') or u.get('finished') or '').strip()
+            e_ts = str(u.get('finished') or u.get('started') or '').strip()
+            if s_ts:
+                starts.append(s_ts)
+            if e_ts:
+                ends.append(e_ts)
+            for cw in children_by_unit_inst.get(_unit_inst_key(u), ()):
+                cs, ce = _subtree_span(cw)
+                if cs:
+                    starts.append(cs)
+                if ce:
+                    ends.append(ce)
+        for cw in children_by_parent_wf.get(wid, ()):
+            cs, ce = _subtree_span(cw)
+            if cs:
+                starts.append(cs)
+            if ce:
+                ends.append(ce)
+        span = (min(starts) if starts else '', max(ends) if ends else '')
+        span_cache[wid] = span
+        return span
+
+    def _find_deepest_child(wid: str, u_ts: str, u_ts_key: tuple[str, int, str]) -> str | None:
+        cands: list[tuple[str, str]] = []
+        for cw in children_by_parent_wf.get(wid, ()):
+            cs, ce = _subtree_span(cw)
+            if cs and ce and cs <= u_ts <= ce:
+                cands.append((cs, cw))
+        for pu in wf_units.get(wid, ()):
+            if _unit_ts_key(pu) > u_ts_key:
+                continue
+            for cw in children_by_unit_inst.get(_unit_inst_key(pu), ()):
+                cs, ce = _subtree_span(cw)
+                if cs and ce and cs <= u_ts <= ce:
+                    cands.append((cs, cw))
+        if not cands:
+            return None
+        cands.sort(key=lambda pair: pair[0])
+        chosen = cands[-1][1]
+        deeper = _find_deepest_child(chosen, u_ts, u_ts_key)
+        return deeper or chosen
+
+    moves: list[tuple[str, str, dict[str, Any]]] = []
+    for wid, items in wf_units.items():
+        for u in items:
+            if str(u.get('kind') or '') != 'control_signal':
+                continue
+            if children_by_unit_inst.get(_unit_inst_key(u)):
+                continue
+            u_ts = str(u.get('started') or u.get('finished') or '').strip()
+            if not u_ts:
+                continue
+            target_wid = _find_deepest_child(wid, u_ts, _unit_ts_key(u))
+            if target_wid and target_wid != wid:
+                moves.append((wid, target_wid, u))
+
+    if not moves:
+        return
+    moved_ids = {id(u) for _, _, u in moves}
+    for src_wid in {src for src, _, _ in moves}:
+        wf_units[src_wid] = [u for u in wf_units[src_wid] if id(u) not in moved_ids]
+    touched_dst: set[str] = set()
+    for _, dst_wid, u in moves:
+        wf_units[dst_wid].append(u)
+        touched_dst.add(dst_wid)
+    for dst_wid in touched_dst:
+        wf_units[dst_wid].sort(key=_unit_ts_key)
 
 
 def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -901,6 +996,10 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         root_wids.append(wid)
 
+    _relocate_concurrent_control_signals(
+        wf_units, children_by_parent_wf, children_by_unit_inst
+    )
+
     visited: set[str] = set()
 
     def _build_node(wid: str) -> dict[str, Any] | None:
@@ -949,11 +1048,64 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
 
     nodes: list[dict[str, Any]] = []
-    for wid in sorted(root_wids, key=lambda w: _unit_ts_key(wf_units[w][0])):
+    for wid in sorted(
+        (w for w in root_wids if wf_units.get(w)),
+        key=lambda w: _unit_ts_key(wf_units[w][0]),
+    ):
         node = _build_node(wid)
         if node is not None:
             nodes.append(node)
     return nodes
+
+
+def validate_tree_monotonic(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return any non-monotonic timestamp transitions in display DFS pre-order."""
+    violations: list[dict[str, Any]] = []
+    prev_ts = ''
+    prev_unit: dict[str, Any] | None = None
+
+    def _walk_wf(wf_node: dict[str, Any]) -> None:
+        nonlocal prev_ts, prev_unit
+        for entry in wf_node.get('entries') or ():
+            if entry.get('type') == 'unit':
+                u = entry['unit']
+                ts = str(u.get('started') or u.get('finished') or '').strip()
+                if prev_ts and ts and ts < prev_ts:
+                    violations.append({
+                        'prev_ts': prev_ts,
+                        'prev_unit_key': (prev_unit or {}).get('unit_key', ''),
+                        'prev_kind': (prev_unit or {}).get('kind', ''),
+                        'curr_ts': ts,
+                        'curr_unit_key': u.get('unit_key', ''),
+                        'curr_kind': u.get('kind', ''),
+                    })
+                if ts:
+                    prev_ts = ts
+                    prev_unit = u
+                for c_wf in entry.get('children') or ():
+                    _walk_wf(c_wf)
+            else:
+                _walk_wf(entry['workflow'])
+
+    for grp in tree:
+        for st_grp in grp.get('stages') or ():
+            for wf_node in st_grp.get('workflows') or ():
+                _walk_wf(wf_node)
+        for wf_node in grp.get('workflows') or ():
+            _walk_wf(wf_node)
+    return violations
+
+
+def assert_tree_monotonic(tree: list[dict[str, Any]]) -> None:
+    """Hard gate: raise ``ValueError`` if projected tree is not chronologically monotonic."""
+    violations = validate_tree_monotonic(tree)
+    if violations:
+        v = violations[0]
+        raise ValueError(
+            f"workflow tree timestamp inversion ({len(violations)} total): "
+            f"{v['prev_ts']} [{v['prev_kind']} {v['prev_unit_key']}] -> "
+            f"{v['curr_ts']} [{v['curr_kind']} {v['curr_unit_key']}]"
+        )
 
 
 def build_workflow_tree_data(
@@ -1040,8 +1192,9 @@ def build_workflow_tree_data(
     result: list[dict[str, Any]] = []
 
     for cname, seg_units in segments:
+        ordered_units = sorted(seg_units, key=_unit_ts_key)
         if not cname:
-            wf_nodes = _build_wf_nodes(seg_units)
+            wf_nodes = _build_wf_nodes(ordered_units)
             result.append({
                 'corpus': '',
                 'is_global': True,
@@ -1049,39 +1202,47 @@ def build_workflow_tree_data(
                 'total': None,
                 'stages': [],
                 'workflows': wf_nodes,
-                'stats': _summarize_units(seg_units),
+                'stats': _summarize_units(ordered_units),
             })
             continue
 
         c_info = corpora_map.get(cname)
         total = c_info.get('total') if isinstance(c_info, dict) else None
 
-        stage_buckets: dict[str, list[dict[str, Any]]] = {}
-        other_units: list[dict[str, Any]] = []
-        for u in seg_units:
+        stage_blocks: list[tuple[str, list[dict[str, Any]]]] = []
+        leading_other: list[dict[str, Any]] = []
+        for u in ordered_units:
             stage = _effective_stage_for_unit(u)
             if stage in STAGE_ORDER:
-                stage_buckets.setdefault(stage, []).append(u)
+                if stage_blocks and stage_blocks[-1][0] == stage:
+                    stage_blocks[-1][1].append(u)
+                else:
+                    if not stage_blocks and leading_other:
+                        stage_blocks.append((stage, [*leading_other, u]))
+                        leading_other = []
+                    else:
+                        stage_blocks.append((stage, [u]))
             else:
-                other_units.append(u)
+                if stage_blocks:
+                    stage_blocks[-1][1].append(u)
+                else:
+                    leading_other.append(u)
 
         stages: list[dict[str, Any]] = []
         corpus_units: list[dict[str, Any]] = []
-        for stage in STAGE_ORDER:
-            s_units = stage_buckets.get(stage)
-            if s_units:
-                corpus_units.extend(s_units)
-                stages.append({
-                    'stage': stage,
-                    'workflows': _build_wf_nodes(s_units),
-                    'stats': _summarize_units(s_units),
-                })
+        for stage, s_units in stage_blocks:
+            corpus_units.extend(s_units)
+            stages.append({
+                'stage': stage,
+                'workflows': _build_wf_nodes(s_units),
+                'stats': _summarize_units(s_units),
+            })
 
         is_reentry = cname in seen_corpora
         seen_corpora.add(cname)
-        other_wfs = _build_wf_nodes(other_units) if other_units else []
-        if other_units:
-            corpus_units.extend(other_units)
+        other_wfs = _build_wf_nodes(leading_other) if leading_other else []
+        if leading_other:
+            corpus_units.extend(leading_other)
         result.append({
             'corpus': cname,
             'is_global': False,
@@ -1092,6 +1253,7 @@ def build_workflow_tree_data(
             'stats': _summarize_units(corpus_units),
         })
 
+    assert_tree_monotonic(result)
     return result
 
 

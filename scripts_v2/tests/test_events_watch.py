@@ -2558,3 +2558,82 @@ def test_projection_attaches_child_wfs_by_parent_workflow_and_exact_unit_instanc
     assert wf2_units[0]['children'] == []
     assert wf2_units[1]['unit']['outcome'] == 'not_passed'
     assert [c['workflow_id'] for c in wf2_units[1]['children']] == [fix2]
+
+
+def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotonic(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    wf1 = 'EDD主流程-demo-1216_163413'
+    wf2 = 'EDD主流程-demo-续跑-1216_194933'
+    fix1 = 'EDD↳提取-demo-转换失败-a-第1轮-163413'
+    tdd1 = 'EDD↳提取↳TDD-demo-gap_a-第1轮-163413'
+    with store.Store(db_path) as s:
+        rows = [
+            ('wf:enter:1', wf1, '', '', 'setup', 'wf_enter', 'completed', 'ok', '2026-12-16 16:34:13', '2026-12-16 16:34:13'),
+            ('edd:convert:demo:h1', wf1, '', '', 'convert', 'u_convert_candidates', 'completed', 'ok', '2026-12-16 16:34:14', '2026-12-16 16:35:00'),
+            ('fix:begin:demo:a.F90:1', fix1, wf1, 'edd:convert:demo:h1', 'convert', 'fix_begin', 'completed', 'ok', '2026-12-16 16:35:01', '2026-12-16 16:35:01'),
+            ('tdd:fix:gap_a:1', tdd1, fix1, '', 'convert', 'tdd_agent_fix', 'completed', 'ok', '2026-12-16 16:35:02', '2026-12-16 16:38:00'),
+            # Asynchronous parent pause signal sent while grandchild tdd_agent_fix is running
+            (f'control:stop:{wf1}:1', wf1, '', '', 'convert', 'control_signal', 'completed', 'ok', '2026-12-16 16:36:10', '2026-12-16 16:36:10'),
+            ('tdd:commit:gap_a:1', tdd1, fix1, '', 'convert', 'tdd_commit_src', 'completed', 'ok', '2026-12-16 16:38:01', '2026-12-16 16:38:02'),
+            ('edd:sweep_build:demo:h2:1', wf1, '', '', 'build', 'u_sweep_build_all_cpp', 'completed', 'ok', '2026-12-16 16:40:10', '2026-12-16 16:40:20'),
+            ('edd:stem_bench:demo', wf1, '', '', 'runtime', 'u_stem_bench_classify', 'completed', 'ok', '2026-12-16 18:31:40', '2026-12-16 18:31:42'),
+            # Resumed run repeats setup -> convert -> build -> runtime after wf1 runtime
+            ('wf:enter:2', wf2, '', '', 'setup', 'wf_enter', 'completed', 'ok', '2026-12-16 19:49:34', '2026-12-16 19:49:34'),
+            ('edd:stage_pass:demo:convert', wf2, '', '', 'convert', 'stage_gate', 'completed', 'ok', '2026-12-16 19:49:35', '2026-12-16 19:49:35'),
+            ('edd:sweep_build:demo:h2:2', wf2, '', '', 'build', 'u_sweep_build_all_cpp', 'completed', 'ok', '2026-12-16 19:49:36', '2026-12-16 19:49:49'),
+            ('edd:stem_build:demo', wf2, '', '', 'runtime', 'u_stem_build', 'completed', 'ok', '2026-12-16 19:49:50', '2026-12-16 19:49:52'),
+        ]
+        for uk, wid, pwid, puk, stg, kind, status, outcome, started, finished in rows:
+            s.conn.execute(
+                """
+                INSERT INTO units (
+                    unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                    corpus, stage, kind, status, outcome, started, finished, result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (uk, wid, f'r-{uk}', pwid, puk, 'demo', stg, kind, status, outcome, started, finished, '{}'),
+            )
+        s.conn.commit()
+
+    snap = projection.collect_snapshot(db_path, recent_units=50)
+    tree_data = projection.build_workflow_tree_data(
+        snap['recent_units'], active_keys=set(), corpora=snap['corpora']
+    )
+    assert projection.validate_tree_monotonic(tree_data) == []
+    assert [st_grp['stage'] for st_grp in tree_data[0]['stages']] == [
+        'setup', 'convert', 'build', 'runtime',
+        'setup', 'convert', 'build', 'runtime',
+    ]
+
+    tree_widget: Tree = Tree('')
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    assert watch.validate_rendered_tree_monotonic(tree_widget) == []
+    stage_keys = [
+        node.data['_node_key']
+        for node in tree_widget.root.children[0].children
+        if isinstance(node.data, dict) and node.data.get('kind') == 'stage'
+    ]
+    assert len(stage_keys) == 8
+    assert len(set(stage_keys)) == 8
+
+
+def test_rendered_tree_monotonic_hard_gate_rejects_inversion():
+    tree_widget: Tree = Tree('')
+    tree_widget.root.add_leaf(
+        'later-unit',
+        data={
+            '_node_key': 'unit:1',
+            'kind': 'unit',
+            'data': {'unit_key': 'u:later', 'started': '2026-12-16 20:00:00', 'finished': '2026-12-16 20:00:01'},
+        },
+    )
+    tree_widget.root.add_leaf(
+        'earlier-unit',
+        data={
+            '_node_key': 'unit:2',
+            'kind': 'unit',
+            'data': {'unit_key': 'u:earlier', 'started': '2026-12-16 19:00:00', 'finished': '2026-12-16 19:00:01'},
+        },
+    )
+    with pytest.raises(ValueError, match='timestamp inversion'):
+        watch.assert_rendered_tree_monotonic(tree_widget)

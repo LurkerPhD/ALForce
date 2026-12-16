@@ -1046,6 +1046,52 @@ def _last_expanded_node(node: Any) -> Any | None:
     return node
 
 
+def validate_rendered_tree_monotonic(tree: Tree) -> list[dict[str, Any]]:
+    """Return any non-monotonic timestamp transitions in the rendered Textual ``Tree``."""
+    violations: list[dict[str, Any]] = []
+    prev_ts = ''
+    prev_label = ''
+    prev_unit_key = ''
+
+    def _walk(node: Any) -> None:
+        nonlocal prev_ts, prev_label, prev_unit_key
+        d = getattr(node, 'data', None)
+        if isinstance(d, dict) and d.get('kind') == 'unit':
+            u = d.get('data') or {}
+            ts = str(u.get('started') or u.get('finished') or '').strip()
+            lbl = node.label.plain if hasattr(node.label, 'plain') else str(node.label)
+            uk = str(u.get('unit_key') or '')
+            if prev_ts and ts and ts < prev_ts:
+                violations.append({
+                    'prev_ts': prev_ts,
+                    'prev_label': prev_label,
+                    'prev_unit_key': prev_unit_key,
+                    'curr_ts': ts,
+                    'curr_label': lbl,
+                    'curr_unit_key': uk,
+                })
+            if ts:
+                prev_ts = ts
+                prev_label = lbl
+                prev_unit_key = uk
+        for ch in getattr(node, 'children', ()):
+            _walk(ch)
+
+    _walk(tree.root)
+    return violations
+
+
+def assert_rendered_tree_monotonic(tree: Tree) -> None:
+    """Hard gate: raise ``ValueError`` if final rendered ``Tree`` has non-monotonic time."""
+    violations = validate_rendered_tree_monotonic(tree)
+    if violations:
+        v = violations[0]
+        raise ValueError(
+            f"rendered workflow tree timestamp inversion ({len(violations)} total): "
+            f"{v['prev_ts']} ({v['prev_label']}) -> {v['curr_ts']} ({v['curr_label']})"
+        )
+
+
 def _populate_workflow_tree(
     tree: Tree[dict[str, Any]],
     snapshot: dict[str, Any],
@@ -1215,7 +1261,7 @@ def _populate_workflow_tree(
             },
             expand=(g_key not in collapsed),
         )
-        for st_grp in grp['stages']:
+        for s_idx, st_grp in enumerate(grp['stages']):
             st_name = str(st_grp['stage'])
             zh_lbl, en_lbl, st_style = _STAGE_META[st_name]
             s_lbl = zh_lbl if lang == 'zh' else en_lbl
@@ -1225,7 +1271,7 @@ def _populate_workflow_tree(
                 if s_stats.get('duration_s') is not None
                 else ''
             )
-            s_key = f'{g_key}/stage:{st_name}'
+            s_key = f'{g_key}/stage:{s_idx}:{st_name}'
             s_node = c_node.add(
                 Text.from_markup(f'[{st_style}]{s_lbl}[/{st_style}]{s_dur}'),
                 data={
@@ -1239,6 +1285,8 @@ def _populate_workflow_tree(
                 _add_wf(s_node, wf_node, depth=1, key_prefix=s_key)
         for wf_node in grp['workflows']:
             _add_wf(c_node, wf_node, depth=1, key_prefix=g_key)
+
+    assert_rendered_tree_monotonic(tree)
 
     # Rebuild cached line indices synchronously so ``target._line`` is resolved
     # before ``move_cursor`` assigns ``cursor_line``.

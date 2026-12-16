@@ -1012,7 +1012,7 @@ class ImplicitEntityPass(Pass):
                     tag == "FunctionCall"
                     and not explicit_intrinsic
                     and (
-                        builder.resolve_procedure_unit(call_scope, name) is not None
+                        builder.find_interface_proc(call_scope, name) is not None
                         or any(
                             tc.entity_id.kind is EntityKind.PROCEDURE
                             and not any(

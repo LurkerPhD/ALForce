@@ -176,13 +176,13 @@ def test_the_runtime_path_still_lands_wip(tmp_path, monkeypatch):
 
 
 def _setup_reconvert_ctx(tmp_path, monkeypatch, initial_states, produced_stems,
-                         pipeline_failures=()):
+                         pipeline_failures=(), all_keys=None):
     monkeypatch.setenv('ALFORCE_DB_PATH', str(tmp_path / 'state.db'))
     src_root = tmp_path / 'src_corpus' / 'Source'
     src_root.mkdir(parents=True, exist_ok=True)
     all_sources = []
     stem_to_subdir = {}
-    for key in initial_states:
+    for key in (all_keys if all_keys is not None else initial_states):
         stem_file = src_root / Path(key).name
         stem_file.write_text('      subroutine s\n      end\n')
         all_sources.append(stem_file)
@@ -255,3 +255,20 @@ def test_f2c_run_reset_true_resets_pass_to_todo(tmp_path, monkeypatch):
     f2c_mod.run(ctx, reset=True)
     after = st.load_state(ctx.state_path)
     assert after == {'Source/A.F90': st.STATE_TODO}
+
+
+def test_f2c_run_populates_empty_state_on_fresh_db(tmp_path, monkeypatch):
+    ctx, f2c_mod = _setup_reconvert_ctx(
+        tmp_path,
+        monkeypatch,
+        initial_states={},
+        produced_stems=('A',),
+        pipeline_failures=('Source/B',),
+        all_keys=('Source/A.F90', 'Source/B.F90'),
+    )
+    f2c_mod.run(ctx, reset=True)
+    after = st.load_state(ctx.state_path)
+    assert after == {
+        'Source/A.F90': st.STATE_TODO,
+        'Source/B.F90': F2C_FAIL,
+    }

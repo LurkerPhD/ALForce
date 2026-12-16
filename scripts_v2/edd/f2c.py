@@ -746,6 +746,43 @@ def triage_f2c_failures(
     return ordered, details
 
 
+def judge_stems_from_artifacts(
+    cpp_candidates: Path,
+    cfg: dict,
+    all_sources: list[Path],
+    stem_to_subdir: dict[Path, str],
+    existing_status: Optional[dict[str, str]] = None,
+    *,
+    reset: bool = False,
+    placed: Optional[dict] = None,
+) -> tuple[dict[str, str], int, int, int]:
+    """Derive stem states from generated ``.cpp`` artifacts without dropping verified states."""
+    resolved_placed = (
+        placed
+        if placed is not None
+        else convert_project.placement_dirs(all_sources, cfg.get('tree_roots'))
+    )
+    status = dict(existing_status or {})
+    n_todo = 0
+    n_preserved = 0
+    n_fail = 0
+    for src in all_sources:
+        key = convert_project.stem_key(src, stem_to_subdir)
+        sub = resolved_placed.get(src, stem_to_subdir[src])
+        artifact = f'{sub}/{src.name}' if sub else src.name
+        if converted(cpp_candidates, artifact):
+            prev = status.get(key)
+            if reset or prev in (None, '', st.STATE_F2C_FAIL):
+                status[key] = st.STATE_TODO
+                n_todo += 1
+            else:
+                n_preserved += 1
+        else:
+            status[key] = st.STATE_F2C_FAIL
+            n_fail += 1
+    return status, n_todo, n_preserved, n_fail
+
+
 def run(ctx, reset: bool = False, force: bool = False,
         targets: list[str] | None = None,
         timeout: int | None = None, explicit: bool = False) -> None:
@@ -855,29 +892,17 @@ def run(ctx, reset: bool = False, force: bool = False,
     placed = convert_project.placement_dirs(all_sources,
                                            cfg.get('tree_roots'))
     n_fail = 0
-    n_todo = 0
-    n_preserved = 0
     status = st.load_state(state_path)
-    if status:
-        for src in all_sources:
-            # The STATE key is `stem_key`'s -- one spelling shared with the
-            # dependency index and the bisect flow -- while the ARTIFACT is
-            # looked for under `placed`, the rule the mover was given.  The
-            # two differ only for a source at its tree's root, and mixing them
-            # would split the state table from every other reader of it.
-            key = convert_project.stem_key(src, stem_to_subdir)
-            sub = placed.get(src, stem_to_subdir[src])
-            artifact = f'{sub}/{src.name}' if sub else src.name
-            if converted(cpp_candidates, artifact):
-                prev = status.get(key)
-                if reset or prev in (None, '', st.STATE_F2C_FAIL):
-                    status[key] = st.STATE_TODO
-                    n_todo += 1
-                else:
-                    n_preserved += 1
-            else:
-                status[key] = st.STATE_F2C_FAIL
-                n_fail += 1
+    if all_sources:
+        status, n_todo, n_preserved, n_fail = judge_stems_from_artifacts(
+            cpp_candidates,
+            cfg,
+            all_sources,
+            stem_to_subdir,
+            status,
+            reset=reset,
+            placed=placed,
+        )
         st.save_state(state_path, status)
         if n_preserved:
             log.action(f"Conversion judgment: {n_todo} stem(s) → TODO, "

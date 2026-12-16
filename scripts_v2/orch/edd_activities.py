@@ -199,6 +199,31 @@ def _load_stems_from_store_or_file(
     return dict(getattr(ctx, 'stem_status', {}) or {})
 
 
+def _bootstrap_stems_from_artifacts(
+    ctx: Any,
+    *,
+    reset: bool,
+) -> dict[str, str]:
+    """Derive stem states from generated ``.cpp`` artifacts when ``stems`` is empty."""
+    cfg = getattr(ctx, 'cfg', None)
+    if not isinstance(cfg, dict) or 'sources' not in cfg or 'source_to_dir' not in cfg:
+        return {}
+    from scripts_v2.build_plan import from_plan
+
+    all_sources, stem_to_subdir = from_plan(cfg)
+    if not all_sources:
+        return {}
+    status, _, _, _ = f2c_mod.judge_stems_from_artifacts(
+        ctx.cpp_candidates,
+        cfg,
+        all_sources,
+        stem_to_subdir,
+        {},
+        reset=reset,
+    )
+    return status
+
+
 def _build_ctx(
     *,
     config_path: str,
@@ -527,6 +552,12 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
             reason = '' if ok else '_pipeline_done sentinel missing after conversion'
             if ok:
                 loaded = st.load_state(ctx.state_path)
+                if not loaded:
+                    loaded = _load_stems_from_store_or_file(ctx, db_path, corpus)
+                if not loaded:
+                    loaded = _bootstrap_stems_from_artifacts(
+                        ctx, reset=(inp.action != 'resume'),
+                    )
                 if loaded:
                     ctx.stem_status = loaded
                     _save_stems_to_store(ctx, db_path, corpus)

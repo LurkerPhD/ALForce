@@ -1135,6 +1135,72 @@ def test_convert_candidates_returns_unit_key_on_run_and_skip(tmp_path, monkeypat
     assert second.skipped is True and second.unit_key == first.unit_key
 
 
+def test_convert_candidates_cache_hit_populates_fresh_db_stems_for_phase1_and_phase2(
+    tmp_path, monkeypatch
+):
+    from orch.edd_activities import u_convert_candidates, u_f2c_check_fatal
+    from orch.edd_types import ConvertCandidatesInput, F2cCheckFatalInput
+
+    stems = ['sub/a.f', 'sub/b.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    _materialize_cpp_candidates(repo / 'build_demo', stems)
+    builder = _FakeBuilder()
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    # Simulate _pipeline_done cache hit: no new transpile, no f2c_state.json, fresh state.db.
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda ctx, **k: False)
+
+    conv = u_convert_candidates(
+        ConvertCandidatesInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            action='reset',
+        )
+    )
+    assert conv.ok is True
+    assert conv.converted is False
+
+    with Store(db_path) as s:
+        assert s.stems.get_all('demo') == {
+            'sub/a.f': st.STATE_TODO,
+            'sub/b.f': st.STATE_TODO,
+        }
+
+    fatal = u_f2c_check_fatal(
+        F2cCheckFatalInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+        )
+    )
+    assert fatal.ok is True
+
+    sweep = u_sweep_build_all_cpp(
+        SweepBuildInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            round_no=1,
+        )
+    )
+    assert sweep.enabled is True
+    assert sweep.empty is False
+    assert sweep.build_ok is True
+    assert len(builder.mixed_calls) == 1
+
+    with Store(db_path) as s:
+        gates = {
+            (r['stage'], r['outcome'])
+            for r in s.conn.execute(
+                "SELECT stage, outcome FROM units WHERE corpus='demo' AND kind='stage_gate'"
+            ).fetchall()
+        }
+        assert gates == {('convert', 'ok'), ('build', 'ok')}
+
+
 def test_edd_workflow_default_runtime_mode_bisect_completes(
     temporal_server, tmp_path, monkeypatch
 ):

@@ -28,6 +28,7 @@ from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
     IntrinsicTypeExpr,
     EntityID,
+    InvalidSubdomainRecord,
     ScopeID,
     EntityKind,
     GuardedValue,
@@ -188,6 +189,22 @@ def _plan_calls(state: OperationPlanState) -> None:
     _classify_procedure_actual = state.classify_procedure_actual
     source_actuals = state.source_actuals
     alternate_labels = state.alternate_labels
+    input_missing_by_scope: dict[ScopeID, list[GuardID]] = {}
+    for rec in builder.invalid_subdomains():
+        if rec.status is ConfigDomainStatus.INPUT_MISSING:
+            input_missing_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
+
+    def _guard_in_input_missing(sc_id: ScopeID, g: GuardID) -> bool:
+        if g == arena.true() or not input_missing_by_scope:
+            return False
+        guards_im: list[GuardID] = []
+        cur: ScopeID | None = sc_id
+        while cur is not None:
+            guards_im.extend(input_missing_by_scope.get(cur, ()))
+            cur = builder.parent_scope_of(cur) or cur.parent
+        if not guards_im:
+            return False
+        return arena.implies(g, arena.or_(*guards_im)) is Proof.YES
 
     construct_assoc_names_by_origin: dict[object, set[str]] = {}
     if builder.has_syntax_class(SourceSyntaxClass.SELECTTYPE, SourceSyntaxClass.ASSOCIATECONSTRUCT):
@@ -946,7 +963,22 @@ def _plan_calls(state: OperationPlanState) -> None:
                                             )
                                             if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
                                                     and actual_node and not arg_plan.actual_is_definable):
-                                                dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
+                                                if (
+                                                    _guard_in_input_missing(call.scope_id, case_guard)
+                                                    and arena.satisfiable(arena.not_(case_guard)) is Proof.YES
+                                                ):
+                                                    builder.add_invalid_subdomain(
+                                                        InvalidSubdomainRecord(
+                                                            guard=case_guard,
+                                                            node_id=call.node_id,
+                                                            scope_id=call.scope_id,
+                                                            status=ConfigDomainStatus.INPUT_MISSING,
+                                                            reason=f"non-definable argument for '{formal_names[position]}' under guarded INPUT_MISSING subdomain",
+                                                            candidate_entities=(),
+                                                        )
+                                                    )
+                                                else:
+                                                    dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
                                             argument_cases.append(GuardedCase(case_guard, arg_plan, (source.origin,)))
             # Equal descriptions can arise from intersecting a formal's
             # type, role and shape guards.  Merge them within this slot;

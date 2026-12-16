@@ -3064,7 +3064,10 @@ def _expand_macro_tokens_rec(
         bindings = snapshot.lookup(token.macro_epoch, token.spelling)
         if not bindings:
             if (not candidate_universe_complete
-                    and _is_declaration_prefix_macro(items, index)
+                    and _is_declaration_prefix_macro(
+                        items, index,
+                        arena=arena, active_guard=active_guard, code_mask=code_mask,
+                    )
                     and diagnostics is not None):
                 diagnostic = SourceMacroCandidateDiagnostic(
                     token.origin, active_guard, token.spelling,
@@ -3194,26 +3197,70 @@ _NON_MACRO_DECLARATION_PREFIXES = frozenset({
     "use", "generic", "final", "enumerator",
 })
 
+_NON_MACRO_STATEMENT_KEYWORDS = _NON_MACRO_DECLARATION_PREFIXES | frozenset({
+    "subroutine", "function", "program", "module", "submodule", "block",
+    "blockdata", "end", "call", "include", "common", "equivalence", "data",
+    "parameter", "implicit", "print", "read", "write", "open", "close",
+    "inquire", "backspace", "rewind", "endfile", "stop", "error", "return",
+    "goto", "go", "do", "if", "else", "elseif", "endif", "select", "case",
+    "where", "elsewhere", "endwhere", "forall", "endforall", "cycle", "exit",
+    "allocate", "deallocate", "nullify", "assign", "format", "entry",
+    "contains", "interface", "abstract", "enum", "sequence", "intent",
+    "bind", "pure", "elemental", "impure", "recursive", "non_recursive",
+    "byte", "sync", "lock", "unlock", "critical", "associate", "change",
+    "flush", "wait", "namelist", "structure", "record", "union", "map",
+    "automatic", "static", "continue", "pause", "enddo", "endselect",
+    "endtype", "endinterface", "endsubroutine", "endfunction", "endprogram",
+    "endmodule", "endsubmodule", "endblock", "endblockdata", "endenum",
+    "endassociate", "endcritical", "endprocedure", "then", "default",
+    "precision", "kind", "len", "only", "operator", "assignment",
+    "nopass", "pass", "deferred", "non_overridable", "extends", "bind",
+    "recursive", "result", "while", "concurrent", "do", "to", "forall",
+})
 
-def _is_declaration_prefix_macro(tokens: tuple[SourceToken, ...], index: int) -> bool:
-    """Recognize the bounded `DECL :: name` syntax-macro position.
 
-    This deliberately does not classify arbitrary uppercase identifiers as
-    missing macros. Other grammar positions are owned by the parser-stage
-    syntax-macro diagnostic once the guarded parser consumes the token DAG.
+def _is_declaration_prefix_macro(
+    tokens: tuple[SourceToken, ...],
+    index: int,
+    *,
+    arena: GuardArena | None = None,
+    active_guard: GuardID | None = None,
+    code_mask: tuple[bool, ...] | None = None,
+) -> bool:
+    """Recognize `DECL :: name` or guarded external type-spec `MACRO name`.
+
+    For the space-separated F77/F90 form (`MACRO name`), require that
+    *active_guard* strictly implies ``defined(MACRO)`` so ordinary undeclared
+    identifiers or bogus syntax outside a defining preprocessor guard are not
+    misclassified as missing macro inputs.
     """
     token = tokens[index]
-    if token.spelling.lower() in _NON_MACRO_DECLARATION_PREFIXES:
+    low = token.spelling.lower()
+    if low in _NON_MACRO_DECLARATION_PREFIXES:
         return False
     before = index - 1
     while before >= 0 and tokens[before].spelling.isspace():
         before -= 1
-    if before >= 0 and tokens[before].origin.source_span.start_line == token.origin.source_span.start_line:
+    if (before >= 0
+            and tokens[before].spelling != ";"
+            and tokens[before].origin.source_span.start_line == token.origin.source_span.start_line):
         return False
     after = index + 1
     while after < len(tokens) and tokens[after].spelling.isspace():
         after += 1
-    return after < len(tokens) and tokens[after].spelling == "::"
+    if after >= len(tokens):
+        return False
+    if code_mask is not None and not code_mask[after]:
+        return False
+    if tokens[after].spelling == "::":
+        return True
+    if (arena is not None and active_guard is not None
+            and low not in _NON_MACRO_STATEMENT_KEYWORDS
+            and tokens[after].origin.source_span.start_line == token.origin.source_span.start_line
+            and _IDENT_RE.fullmatch(tokens[after].spelling) is not None
+            and arena.implies_macro_defined(active_guard, token.spelling)):
+        return True
+    return False
 
 
 def _macro_expansion_token(

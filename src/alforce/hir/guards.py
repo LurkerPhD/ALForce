@@ -974,6 +974,16 @@ class GuardArena:
             return Proof.NO
         return Proof.UNKNOWN
 
+    def implies_macro_defined(self, guard: GuardID, name: str) -> bool:
+        """True if *guard* strictly implies ``defined(name)`` in this arena."""
+        if guard == _TRUE or guard == _FALSE:
+            return False
+        for key, atom in self._atoms.items():
+            if (atom.source_key == ("macro-defined", name)
+                    and self.implies(guard, GuardID(("atom", key))) is Proof.YES):
+                return True
+        return False
+
 
 _CPP_BINOPS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,

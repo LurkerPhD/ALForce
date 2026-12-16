@@ -608,6 +608,21 @@ def _solve_call_expr(
             )
         )
         if not result_arms and not _generic_intr_fallthrough:
+            if (
+                state.guard_in_input_missing_subdomain(scope_id, guard)
+                and arena.satisfiable(arena.not_(guard)) is Proof.YES
+            ):
+                builder.add_invalid_subdomain(
+                    InvalidSubdomainRecord(
+                        guard=guard,
+                        node_id=node_id,
+                        scope_id=scope_id,
+                        status=ConfigDomainStatus.INPUT_MISSING,
+                        reason=f"unresolved call/reference '{raw_fn.lower()}' under guarded INPUT_MISSING subdomain",
+                        candidate_entities=(),
+                    )
+                )
+                return None
             imp_none_g = builder.implicit_none_guard(scope_id, raw_fn)
             implicit_none_on_guard = (
                 arena.satisfiable(arena.and_(guard, arena.not_(imp_none_g))) is Proof.NO

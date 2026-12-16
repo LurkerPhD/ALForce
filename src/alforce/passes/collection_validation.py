@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import SemanticBuilder, StageToken
-from alforce.hir.semantic_values import ConfigDomainStatus, InvalidSubdomainRecord, ScopeID
+from alforce.hir.semantic_values import ConfigDomainStatus, GuardID, InvalidSubdomainRecord, ScopeID
 from alforce.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -46,19 +46,29 @@ class CollectionValidationPass(Pass):
             if uc.node_id is not None
         }
         arena: GuardArena = builder.guard_arena()
-        input_missing_scopes = {
-            rec.scope_id
-            for rec in builder.invalid_subdomains()
-            if rec.status is ConfigDomainStatus.INPUT_MISSING
-        }
+        input_missing_by_scope: dict[ScopeID, list[GuardID]] = {}
+        for rec in builder.invalid_subdomains():
+            if rec.status is ConfigDomainStatus.INPUT_MISSING:
+                input_missing_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
 
         def _scope_has_guarded_missing_use(sc: ScopeID) -> bool:
             cur: ScopeID | None = sc
             while cur is not None:
-                if cur in input_missing_scopes:
+                if cur in input_missing_by_scope and any(
+                    ur.node_id in missing_use_nodes
+                    for ur in builder.use_records(cur)
+                ):
                     return True
                 cur = builder.parent_scope_of(cur) or cur.parent
             return False
+
+        def _scope_input_missing_guard(sc: ScopeID) -> GuardID:
+            guards_im: list[GuardID] = []
+            cur: ScopeID | None = sc
+            while cur is not None:
+                guards_im.extend(input_missing_by_scope.get(cur, ()))
+                cur = builder.parent_scope_of(cur) or cur.parent
+            return arena.or_(*guards_im) if guards_im else arena.false()
 
         for ref in builder.ref_records():
             res = builder.resolve_name_in_scope(ref.scope_id, ref.name, ref.guard)
@@ -100,8 +110,16 @@ class CollectionValidationPass(Pass):
                     ))
                 elif (
                     ref.guard != arena.true()
-                    and _scope_has_guarded_missing_use(ref.scope_id)
                     and arena.satisfiable(arena.not_(res.unresolved_guard)) is not Proof.NO
+                    and (
+                        _scope_has_guarded_missing_use(ref.scope_id)
+                        or (
+                            arena.implies(
+                                res.unresolved_guard,
+                                _scope_input_missing_guard(ref.scope_id),
+                            ) is Proof.YES
+                        )
+                    )
                 ):
                     builder.add_invalid_subdomain(
                         InvalidSubdomainRecord(
@@ -109,7 +127,7 @@ class CollectionValidationPass(Pass):
                             node_id=ref.node_id,
                             scope_id=ref.scope_id,
                             status=ConfigDomainStatus.INPUT_MISSING,
-                            reason=f"unbound reference '{ref.name}' under guarded missing USE provider",
+                            reason=f"unbound reference '{ref.name}' under guarded INPUT_MISSING subdomain",
                             candidate_entities=tuple(c.entity_id for c in res.cases),
                         )
                     )

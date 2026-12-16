@@ -26,19 +26,24 @@ from alforce.hir.semantic_builder import (
 )
 from alforce.hir.semantic_values import (
     CompilationID,
+    ConfigDomainStatus,
     EntityID,
     EntityKind,
     FileCompileOptions,
     FileID,
     GuardID,
+    InvalidSubdomainRecord,
     NodeID,
     ScopeID,
     ScopeKind,
 )
+from alforce.hir.source_macro_provenance import canonical_normalized_dag
 from alforce.hir.source_model import (
     NoSourceValue,
     SourceChild,
     SourceChoice,
+    SourceEventBundle,
+    SourceMacroEnvironmentEvent,
     SourceNode,
     SourceNodeKind,
     SourceProgram,
@@ -1249,6 +1254,80 @@ class ScopeCollectPass(Pass):
                                     ).error
                                     dc.error("E_CONFLICT", str(cerr))
                             seen_modules.setdefault(rec.name, []).append(rec)
+
+        all_units = builder.units()
+        seen_im_records: set[tuple[GuardID, ScopeID]] = set()
+        for prog_idx, prog in enumerate(programs):
+            if (not prog.files
+                    or (not prog.guard_domain.atoms and not prog.guard_domain.unknowns)):
+                continue
+            env = next(
+                (
+                    ev.payload
+                    for ev in prog.files[0].events
+                    if isinstance(ev.payload, SourceMacroEnvironmentEvent)
+                ),
+                None,
+            )
+            if env is not None and env.candidate_universe_complete:
+                continue
+            macro_diags = canonical_normalized_dag(
+                SourceEventBundle(
+                    prog.source_id,
+                    prog.files,
+                    prog.macro_epochs,
+                    prog.diagnostics,
+                    prog.guard_domain,
+                ),
+                prog.normalization,
+            ).diagnostics
+            if not macro_diags:
+                continue
+            prog_file_ids = {sf.file_id for sf in prog.files}
+            for diag in macro_diags:
+                if diag.code != "SOURCE_MACRO_CANDIDATE_INPUT_MISSING":
+                    continue
+                remapped_g = builder.remap_guard(diag.guard, prog_idx)
+                if (remapped_g == arena.true()
+                        or arena.satisfiable(remapped_g) is Proof.NO
+                        or arena.satisfiable(arena.not_(remapped_g)) is not Proof.YES):
+                    continue
+                diag_file_id = diag.origin.file_id
+                diag_line = diag.origin.source_span.start_line
+                same_file_candidates: list[tuple[int, CollectedUnitRecord]] = []
+                for u in all_units:
+                    if u.unit_scope.file_id != diag_file_id:
+                        continue
+                    ug = builder.node_guard(u.unit_node_id)
+                    if arena.satisfiable(arena.and_(ug, remapped_g)) is Proof.NO:
+                        continue
+                    u_line = builder.source_node(u.unit_node_id).origin.source_span.start_line
+                    if u_line <= diag_line:
+                        same_file_candidates.append((u_line, u))
+                if same_file_candidates:
+                    max_line = max(ln for ln, _ in same_file_candidates)
+                    matched_units = [u for ln, u in same_file_candidates if ln == max_line]
+                else:
+                    matched_units = [
+                        u for u in all_units
+                        if u.unit_scope.file_id in prog_file_ids
+                        and arena.satisfiable(arena.and_(builder.node_guard(u.unit_node_id), remapped_g)) is not Proof.NO
+                    ]
+                for u in matched_units:
+                    rec_key = (remapped_g, u.unit_scope)
+                    if rec_key in seen_im_records:
+                        continue
+                    seen_im_records.add(rec_key)
+                    builder.add_invalid_subdomain(
+                        InvalidSubdomainRecord(
+                            guard=remapped_g,
+                            node_id=u.unit_node_id,
+                            scope_id=u.unit_scope,
+                            status=ConfigDomainStatus.INPUT_MISSING,
+                            reason=f"guarded external macro '{diag.macro_name}' has missing candidate input",
+                            candidate_entities=(),
+                        )
+                    )
 
         if ctx.session_has_program_override is not None:
             ctx.mixed_build = not ctx.session_has_program_override

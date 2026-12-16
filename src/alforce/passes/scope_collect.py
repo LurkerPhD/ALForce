@@ -38,17 +38,18 @@ from alforce.hir.semantic_values import (
     ScopeKind,
 )
 from alforce.hir.source_macro_provenance import canonical_normalized_dag
+from alforce.hir.source_normalization import program_text_events
 from alforce.hir.source_model import (
     NoSourceValue,
     SourceChild,
     SourceChoice,
     SourceEventBundle,
+    SourceForm,
     SourceMacroEnvironmentEvent,
     SourceNode,
     SourceNodeKind,
     SourceProgram,
     SourceSequenceValue,
-    SourceTextEvent,
     SourceToken,
     SourceTypeSelectorKind,
     SourceTypeSelectorSyntax,
@@ -66,28 +67,27 @@ from alforce.passes.infrastructure import (
 
 _LOGICAL_EVENT_INDEX_CACHE: dict[
     tuple[int, Any],
-    dict[FileID, tuple[list[int], list[int], list[tuple[int, int, int, SourceTextEvent, GuardID]]]],
+    dict[FileID, tuple[list[int], list[int], list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]]],
 ] = {}
 
 
 def _get_logical_event_index(
     builder: SemanticBuilder,
     file_id: FileID,
-) -> tuple[list[int], list[int], list[tuple[int, int, int, SourceTextEvent, GuardID]]]:
+) -> tuple[list[int], list[int], list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]]:
     key = (id(builder), builder.compilation_id)
     by_fid = _LOGICAL_EVENT_INDEX_CACHE.get(key)
     if by_fid is None:
         if len(_LOGICAL_EVENT_INDEX_CACHE) >= 8:
             _LOGICAL_EVENT_INDEX_CACHE.clear()
-        raw_by_fid: dict[FileID, list[tuple[int, int, int, SourceTextEvent, GuardID]]] = {}
+        raw_by_fid: dict[FileID, list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]] = {}
         for prog_idx, sp_prog in enumerate(builder.source_programs()):
             for sf in sp_prog.files:
+                fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
                 bucket = raw_by_fid.setdefault(sf.file_id, [])
-                for ev in sf.events:
-                    if not isinstance(ev.payload, SourceTextEvent):
-                        continue
+                for ev, tokens in program_text_events(sf, fixed_form=fixed_form):
                     sp_ev = ev.origin.source_span
-                    bucket.append((sp_ev.start_line, sp_ev.end_line, prog_idx, ev.payload, ev.guard))
+                    bucket.append((sp_ev.start_line, sp_ev.end_line, prog_idx, tokens, ev.guard))
         by_fid = {}
         for fid, items in raw_by_fid.items():
             items.sort(key=lambda it: (it[0], it[1]))
@@ -117,7 +117,7 @@ def _collect_logical_statements_for_origin(
     if items:
         lo = bisect_left(max_ends, start_line)
         hi = bisect_right(starts, end_line) if end_line is not None else len(items)
-        for ev_s, ev_e, prog_idx, tev, raw_guard in items[lo:hi]:
+        for ev_s, ev_e, prog_idx, tokens, raw_guard in items[lo:hi]:
             if ev_e < start_line:
                 continue
             if end_line is not None and ev_s > end_line:
@@ -125,7 +125,7 @@ def _collect_logical_statements_for_origin(
             ev_guard = builder.remap_guard(raw_guard, prog_idx)
             if arena.satisfiable(arena.and_(guard, ev_guard)) is Proof.NO:
                 continue
-            for tok in tev.tokens:
+            for tok in tokens:
                 s = tok.spelling.strip()
                 if not s:
                     continue

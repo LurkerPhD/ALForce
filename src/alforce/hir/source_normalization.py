@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, cast
+from typing import Dict, Iterator, List, Optional, Tuple, cast
 
 from alforce.hir.guards import GuardArena
 from alforce.hir.semantic_values import GuardID
-from alforce.hir.source_model import SourceToken
+from alforce.hir.source_model import (
+    SourceEvent, SourceFile, SourceTextEvent, SourceToken)
 from alforce.lexer.lexer import (
     STATEMENT_OPENING_KEYWORDS, FortranLexer, is_omp_directive)
 
@@ -386,6 +387,70 @@ def _in_spans(offset: int, spans: tuple[tuple[int, int], ...]) -> bool:
         if offset < end:
             return True
     return False
+
+
+def program_text_tokens(
+    tokens: Tuple[SourceToken, ...],
+    *,
+    fixed_form: bool = False,
+    in_block_comment: bool = False,
+) -> Tuple[Tuple[SourceToken, ...], bool]:
+    """Return the tokens in *tokens* that are program text, not comment text.
+
+    Source-event tokens retain comments losslessly, and with external macro
+    candidates active each line is lexed without coalescing — a comment line
+    becomes separate word tokens (including the prose word ``function``).
+    F2018 6.3.2.2: a comment is not part of a statement, so statement readers
+    must drop them.  ``comment_free_spans`` is the shared comment authority.
+
+    A token is program text when its first non-whitespace character lies in a
+    code span.  Judging by the token start would keep a coalesced comment token
+    whose leading blanks precede the ``!``.  Returns the kept tokens and the
+    C block-comment state carried to the next line.
+    """
+    if not tokens:
+        return (), in_block_comment
+    text = "".join(token.spelling for token in tokens)
+    if not in_block_comment and not line_has_comment_syntax(
+            text, fixed_form=fixed_form):
+        return tokens, False
+    code_spans, ends_in_block_comment = comment_free_spans(
+        text, fixed_form=fixed_form, in_block_comment=in_block_comment)
+    if not code_spans:
+        return (), ends_in_block_comment
+    kept: List[SourceToken] = []
+    offset = 0
+    for token in tokens:
+        spelling = token.spelling
+        lead = 0
+        while lead < len(spelling) and spelling[lead].isspace():
+            lead += 1
+        if lead < len(spelling) and _in_spans(offset + lead, code_spans):
+            kept.append(token)
+        offset += len(spelling)
+    return tuple(kept), ends_in_block_comment
+
+
+def program_text_events(
+    source_file: SourceFile,
+    *,
+    fixed_form: bool = False,
+) -> Iterator[Tuple[SourceEvent, Tuple[SourceToken, ...]]]:
+    """Yield ``(event, program_text_tokens)`` for each text event of *source_file*.
+
+    The block-comment state is carried across the file's text events in order.
+    """
+    in_block_comment = False
+    for event in source_file.events:
+        payload = event.payload
+        if not isinstance(payload, SourceTextEvent):
+            continue
+        tokens, in_block_comment = program_text_tokens(
+            payload.tokens,
+            fixed_form=fixed_form,
+            in_block_comment=in_block_comment,
+        )
+        yield event, tokens
 
 
 def _is_cpp_directive(line: str) -> bool:

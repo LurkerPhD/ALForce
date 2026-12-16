@@ -27,14 +27,15 @@ from alforce.hir.semantic_builder import (
     source_single_field,
 )
 from alforce.hir.semantic_values import EntityID, EntityKind, FileID, GuardID, NodeID, OriginID, ScopeID, TypeID
+from alforce.hir.source_normalization import program_text_events
 from alforce.hir.source_model import (
     SourceChild,
     SourceChoice,
+    SourceForm,
     SourceMappingValue,
     SourceNode,
     SourceScalarValue,
     SourceSequenceValue,
-    SourceTextEvent,
     SourceToken,
     SourceTokenSlice,
     SourceTypeSelectorSyntax,
@@ -710,11 +711,9 @@ def _get_file_line_tokens(
         for sp in builder.source_programs():
             for sf in sp.files:
                 lmap = raw_by_fid.setdefault(sf.file_id, {})
-                for ev in sf.events:
-                    tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
-                    if not isinstance(tev, SourceTextEvent):
-                        continue
-                    for tok in tev.tokens:
+                fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
+                for _ev, tokens in program_text_events(sf, fixed_form=fixed_form):
+                    for tok in tokens:
                         lmap.setdefault(tok.origin.source_span.start_line, []).append(tok)
         by_fid = {f_k: (sorted(lmap), lmap) for f_k, lmap in raw_by_fid.items()}
         _LINE_TOKENS_CACHE[key] = by_fid
@@ -740,12 +739,10 @@ def _get_file_event_index(
         for sp in builder.source_programs():
             for sf in sp.files:
                 items: list[tuple[int, int, tuple[Any, ...]]] = []
-                for ev in sf.events:
-                    tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
-                    if not isinstance(tev, SourceTextEvent):
-                        continue
+                fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
+                for ev, tokens in program_text_events(sf, fixed_form=fixed_form):
                     sp_ev = ev.origin.source_span
-                    items.append((sp_ev.start_line, sp_ev.end_line, tev.tokens))
+                    items.append((sp_ev.start_line, sp_ev.end_line, tokens))
                 items.sort(key=lambda it: (it[0], it[1]))
                 starts = [it[0] for it in items]
                 max_ends: list[int] = []
@@ -778,20 +775,11 @@ def _event_tokens_for_span(builder: SemanticBuilder, origin: OriginID) -> list[s
         return []
     matched.reverse()
     toks: list[str] = []
-    comment_line: int | None = None
     for ev_toks in matched:
         for tok in ev_toks:
-            tline = tok.origin.source_span.start_line
-            if comment_line is not None and tline == comment_line:
-                continue
-            comment_line = None
             s = tok.spelling.strip()
-            if not s:
-                continue
-            if s.startswith("!"):
-                comment_line = tline
-                continue
-            toks.append(s)
+            if s:
+                toks.append(s)
     return toks
 
 

@@ -2319,7 +2319,8 @@ def build_source_program(
             if syntax_class is SourceSyntaxClass.SUBROUTINE
             else {"function", "entry", "procedure"})
         header_tokens = {
-            id(tok): tok for _seq, _idx, tok in dag_index.header_locations.get(inherited, ())
+            (tok.origin, tok.spelling.casefold()): tok
+            for _seq, _idx, tok in dag_index.header_locations.get(inherited, ())
             if tok.spelling.casefold() in header_keywords
         }
         if len(header_tokens) != 1:

@@ -150,12 +150,20 @@ def write_graph(ctx) -> None:
     that skipped that gets an AttributeError here rather than a half-page.
     """
     _, groups = ctx.deps.conversion_layers()
-    edges = []
-    for consumer, used in ctx.deps.module_uses.items():
-        for module_name in used:
-            producer = ctx.deps.module_to_stem.get(module_name)
-            if producer is not None and producer != consumer:
-                edges.append([consumer, producer])
+    if getattr(ctx.deps, 'producer_consumers', None):
+        edges = [
+            [consumer, producer]
+            for producer, consumers in sorted(ctx.deps.producer_consumers.items())
+            for consumer in sorted(consumers)
+            if producer != consumer
+        ]
+    else:
+        edges = []
+        for consumer, used in ctx.deps.module_uses.items():
+            for module_name in used:
+                producer = ctx.deps.module_to_stem.get(module_name)
+                if producer is not None and producer != consumer:
+                    edges.append([consumer, producer])
     graph = {
         'total': len(ctx.stem_status),
         'mode': mode_label(ctx),

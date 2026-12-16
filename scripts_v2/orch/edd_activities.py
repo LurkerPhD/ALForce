@@ -706,6 +706,15 @@ def u_f2c_check_fatal(inp: F2cCheckFatalInput) -> F2cCheckFatalResult:
 
 # ── Phase ② activities (7–8): BUILD_FAIL sweep (in-memory overlay, C8) ──
 
+def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:
+    """Return the lowest fix_round whose ``fix:finalize`` unit is not yet completed."""
+    with store_mod.Store(db_path) as s:
+        r = 1
+        while s.units.get_completed(f'fix:finalize:{corpus}:{key}:{r}') is not None:
+            r += 1
+        return r
+
+
 @activity.defn(name=ACT_SWEEP_BUILD_ALL_CPP)
 def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
     """Unit 7: build whole tree as C++ using an IN-MEMORY all-PASS overlay (C8).
@@ -804,6 +813,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         stage='build',
     )
     payload = dict(res.data or {})
+    next_fix_round = _next_unfinalized_fix_round(db_path, corpus, 'baseline/baseline')
     return SweepBuildResult(
         enabled=bool(payload.get('enabled', True)),
         empty=bool(payload.get('empty', False)),
@@ -816,6 +826,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
         unit_key=str(payload.get('unit_key') or unit_key),
+        next_fix_round=next_fix_round,
     )
 
 

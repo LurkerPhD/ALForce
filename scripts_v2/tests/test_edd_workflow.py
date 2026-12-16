@@ -1361,3 +1361,93 @@ def test_cli_edd_runtime_mode_defaults_to_bisect_and_accepts_stem(tmp_path: Path
     args_stem = parser.parse_args(['run', 'edd', '-c', str(cfg), '--runtime-mode', 'stem'])
     inp_stem = _build_edd_input(args_stem, is_resume=False)
     assert inp_stem.runtime_mode == 'stem'
+
+
+def test_edd_sweep_advances_fix_round_from_next_fix_round(
+    temporal_server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import orch.edd_activities as edd_acts
+
+    probe_db = tmp_path / 'probe.db'
+    with Store(probe_db) as ps:
+        assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 1
+        ps.units.start('fix:finalize:demo:baseline/baseline:1', corpus='demo', kind='fix_finalize_stem')
+        ps.units.finish('fix:finalize:demo:baseline/baseline:1', status='completed', outcome='ok')
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 2
+    with Store(probe_db) as ps:
+        ps.units.start('fix:finalize:demo:baseline/baseline:2', corpus='demo', kind='fix_finalize_stem')
+        ps.units.finish('fix:finalize:demo:baseline/baseline:2', status='completed', outcome='ok')
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 3
+
+    stems = ['sub/a.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    target_dir = repo / 'build_demo'
+    _materialize_cpp_candidates(target_dir, stems)
+
+    with Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(target_dir))
+        s.stems.replace_all('demo', {'sub/a.f': st.STATE_TODO})
+
+    monkeypatch.setattr(edd_acts, '_next_unfinalized_fix_round', lambda *a, **k: 2)
+
+    sweep_calls = {'n': 0}
+
+    def _on_build(_build_dir: Path, _state: dict[str, Any]):
+        sweep_calls['n'] += 1
+        if sweep_calls['n'] == 1:
+            return False, 'sub/a.cpp:1:1: error: synthetic\n'
+        return True, ''
+
+    builder = _FakeBuilder(on_build_mixed=_on_build)
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+    monkeypatch.setattr(
+        bench,
+        'run_benchmark_suite',
+        lambda *a, **k: ('PASS: 1, FAIL: 0, TOTAL: 1\n', True),
+    )
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda *a, **k: False)
+
+    seen_fix_inputs: list[FixWorkflowInput] = []
+
+    def _on_fix(inp: FixWorkflowInput) -> FixWorkflowResult:
+        seen_fix_inputs.append(inp)
+        return FixWorkflowResult(
+            status=WorkflowStatus.COMPLETED.value,
+            fix_outcome='done',
+            reconverted=True,
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], '_FIX_HOOK_HANDLER', _on_fix)
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='resume',
+        runtime_mode='stem',
+        fix=True,
+        sweep_benchmark=False,
+        max_fix_attempts=2,
+    )
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=f'edd-sweep-round-{os.getpid()}',
+            task_queue=f'tq-edd-sweep-round-{os.getpid()}',
+            workflows=[EddWorkflow, _StubFixWorkflow],
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert len(seen_fix_inputs) == 1
+    assert seen_fix_inputs[0].fix_round == 2
+    assert seen_fix_inputs[0].max_fix_attempts >= 3

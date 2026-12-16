@@ -122,6 +122,18 @@ def _resolve_substring_base_ref(
     return None
 
 
+def _solved_rank(builder: SemanticBuilder, node_id: NodeID) -> int:
+    """Rank of a solved expression, taking the widest guarded case."""
+    fact = builder.solved_expr(node_id)
+    if fact is None:
+        return 0
+    return (
+        max((c.value for c in fact.guarded_rank.cases), default=0)
+        if fact.guarded_rank is not None
+        else fact.rank
+    )
+
+
 def _actual_is_section(
     builder: SemanticBuilder,
     actual_syntax: SourceNode | None,
@@ -136,7 +148,7 @@ def _actual_is_section(
     if is_elem_slot or case_rank <= 0:
         return False
     tgt_rank_act = 0
-    has_range_member = False
+    has_section_subscript = False
     if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
         tgt_f_act = source_single_field(actual_syntax, "target")
         tgt_fact_act = builder.solved_expr(tgt_f_act.node_id) if isinstance(tgt_f_act, SourceChild) else None
@@ -148,11 +160,22 @@ def _actual_is_section(
             )
         if actual_tag == "MemberArrayRef":
             sub_m = source_array_subscripts(actual_syntax)
-            has_range_member = bool(sub_m is not None and any(s.is_range for s in sub_m[1]))
+            # A member reference is a section when any subscript is a section
+            # subscript: a triplet (`x%num(1:2)`) or a vector subscript
+            # (`x%num(x%id)`) — F2018 9.4.2.  A vector-subscripted array
+            # section is a non-definable value, never an lvalue.
+            has_section_subscript = bool(
+                sub_m is not None
+                and any(
+                    s.is_range
+                    or (s.expr_node is not None and _solved_rank(builder, s.expr_node) > 0)
+                    for s in sub_m[1]
+                )
+            )
     return bool(
         (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
         or (actual_tag in ("MemberAccess", "MemberArrayRef") and tgt_rank_act > 0)
-        or has_range_member
+        or has_section_subscript
         or is_substring
     )
 

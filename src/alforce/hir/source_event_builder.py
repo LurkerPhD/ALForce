@@ -1929,7 +1929,12 @@ def _normalize_expanded_source_items(
     def remaining_physical_widths(
         sequence: tuple[_NormalizationInputItem, ...], following: int,
     ) -> tuple[int, ...]:
-        """Memoized suffix bounds over DAG edges, never configuration paths."""
+        """Memoized suffix bounds, in columns, over DAG edges.
+
+        The bound reaches the last non-blank character of the current
+        physical line: fixed-form columns past 72 are discarded, so trailing
+        column filler cannot carry program text across the column-72 cut.
+        """
         key = (id(sequence), following)
         cached = width_cache.get(key)
         if cached is not None:
@@ -1939,14 +1944,23 @@ def _normalize_expanded_source_items(
         width = following
         for item in reversed(sequence):
             if isinstance(item, SourceToken):
-                prefix = item.spelling.split("\n", 1)[0].split("\r", 1)[0]
-                if len(prefix) != len(item.spelling):
-                    width = 0
-                # This suffix bound is consumed only after a proven code
-                # list delimiter (column >= 7). Tabs there occupy one column under
-                # both existing compiler modes; the initial field is handled
-                # by _expand_fixed_form_tabs on the complete physical prefix.
-                width += len(prefix)
+                spelling = item.spelling
+                newline = len(spelling)
+                for marker in ("\n", "\r"):
+                    position = spelling.find(marker)
+                    if position != -1 and position < newline:
+                        newline = position
+                if newline != len(spelling):
+                    # The line ends inside this token; trailing blanks before
+                    # the break are column filler, not code columns.
+                    width = len(spelling[:newline].rstrip())
+                elif width:
+                    # Tabs in the statement field occupy one column under
+                    # both compiler modes; the initial field is handled by
+                    # _expand_fixed_form_tabs on the complete prefix.
+                    width += len(spelling)
+                else:
+                    width = len(spelling.rstrip())
             elif isinstance(item, SourceChoice):
                 width = max((remaining_physical_widths(
                     cast(tuple[_NormalizationInputItem, ...], alternative.items), width)[0]

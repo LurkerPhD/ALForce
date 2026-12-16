@@ -831,12 +831,13 @@ def run(ctx, reset: bool = False, force: bool = False,
 
     # Parse & judge.  The conversion phase keeps no state while it runs and
     # makes no incremental mark: after the conversion it judges EVERY stem
-    # from the artifact alone — a stem whose ``.cpp`` exists is TODO
-    # (pending the next stage), one that produced none is F2C_FAIL — and
-    # writes that whole set over whatever was there.  A full overwrite is
-    # what makes a mark unable to go stale: a stem that was PASS and lost
-    # its ``.cpp`` in this conversion is marked like any other, and a stem
-    # that failed for the first time needs no special case.
+    # from the artifact alone.  A stem that produced no ``.cpp`` is always
+    # marked ``F2C_FAIL`` (even if it previously held ``PASS``, so a real
+    # conversion regression never leaves a stale pass).  A stem that HAS a
+    # ``.cpp`` moves to ``TODO`` on ``reset=True`` or when previously
+    # ``F2C_FAIL`` / unset, while on ``reset=False`` (e.g. post-fix
+    # reconversion during runtime EDD) existing verified/runtime states such
+    # as ``PASS`` and ``WIP`` are preserved.
     pipeline_failed = convert_project.parse_pipeline_failures(pipeline_log)
     # WHERE the .cpp actually is, asked of the same rule the mover above was
     # handed.  `stem_to_subdir` is `final_dirs`, which differs from
@@ -854,6 +855,8 @@ def run(ctx, reset: bool = False, force: bool = False,
     placed = convert_project.placement_dirs(all_sources,
                                            cfg.get('tree_roots'))
     n_fail = 0
+    n_todo = 0
+    n_preserved = 0
     status = st.load_state(state_path)
     if status:
         for src in all_sources:
@@ -866,15 +869,26 @@ def run(ctx, reset: bool = False, force: bool = False,
             sub = placed.get(src, stem_to_subdir[src])
             artifact = f'{sub}/{src.name}' if sub else src.name
             if converted(cpp_candidates, artifact):
-                status[key] = st.STATE_TODO
+                prev = status.get(key)
+                if reset or prev in (None, '', st.STATE_F2C_FAIL):
+                    status[key] = st.STATE_TODO
+                    n_todo += 1
+                else:
+                    n_preserved += 1
             else:
                 status[key] = st.STATE_F2C_FAIL
                 n_fail += 1
         st.save_state(state_path, status)
-        log.action(f"Conversion judgment: {len(all_sources) - n_fail} "
-                   f"stem(s) have a .cpp → TODO, {n_fail} produced none → "
-                   f"{st.color_status(st.STATE_F2C_FAIL)}",
-                   action=Action.INFO)
+        if n_preserved:
+            log.action(f"Conversion judgment: {n_todo} stem(s) → TODO, "
+                       f"{n_preserved} existing state(s) preserved, {n_fail} "
+                       f"produced none → {st.color_status(st.STATE_F2C_FAIL)}",
+                       action=Action.INFO)
+        else:
+            log.action(f"Conversion judgment: {len(all_sources) - n_fail} "
+                       f"stem(s) have a .cpp → TODO, {n_fail} produced none → "
+                       f"{st.color_status(st.STATE_F2C_FAIL)}",
+                       action=Action.INFO)
 
     # Summary
     categorize = []

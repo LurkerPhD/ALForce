@@ -173,3 +173,85 @@ def test_the_runtime_path_still_lands_wip(tmp_path, monkeypatch):
     monkeypatch.setattr(et.gap_mod, 'cleanup_invalid_tests', lambda files: None)
     assert et.et_check_extracted(ctx2) == RETRY
     assert st.load_state(ctx2.state_path)['Source/A.F90'] == st.STATE_WIP
+
+
+def _setup_reconvert_ctx(tmp_path, monkeypatch, initial_states, produced_stems,
+                         pipeline_failures=()):
+    monkeypatch.setenv('ALFORCE_DB_PATH', str(tmp_path / 'state.db'))
+    src_root = tmp_path / 'src_corpus' / 'Source'
+    src_root.mkdir(parents=True, exist_ok=True)
+    all_sources = []
+    stem_to_subdir = {}
+    for key in initial_states:
+        stem_file = src_root / Path(key).name
+        stem_file.write_text('      subroutine s\n      end\n')
+        all_sources.append(stem_file)
+        stem_to_subdir[stem_file] = 'Source'
+
+    target_dir = tmp_path / 'build_demo'
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ctx = _Ctx(target_dir, initial_states)
+    ctx.target_dir = target_dir
+    ctx.cfg = {'tree_roots': [str(tmp_path / 'src_corpus')]}
+
+    from edd import f2c as f2c_mod
+    import scripts_v2.build_plan as build_plan_mod
+
+    monkeypatch.setattr(build_plan_mod, 'from_plan',
+                        lambda _cfg: (all_sources, stem_to_subdir))
+    monkeypatch.setattr(f2c_mod.convert_project, 'placement_dirs',
+                        lambda sources, _roots: {s: 'Source' for s in sources})
+    monkeypatch.setattr(f2c_mod.convert_project, 'organize_pipeline_output',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(f2c_mod.convert_project, 'write_failure_logs',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(f2c_mod.convert_project, 'parse_pipeline_failures',
+                        lambda _log: set(pipeline_failures))
+
+    def _fake_run_pipeline(_sources, out_dir, _cfg, **_kw):
+        sub_dir = out_dir / 'Source'
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        for name in produced_stems:
+            (sub_dir / f'{name}.cpp').write_text('// translated\n')
+        plog = out_dir.parent / 'pipeline.log'
+        plog.write_text('')
+        return plog
+
+    monkeypatch.setattr(f2c_mod.convert_project, 'run_pipeline', _fake_run_pipeline)
+    return ctx, f2c_mod
+
+
+def test_f2c_run_reconvert_preserves_pass_and_demotes_missing_cpp(
+        tmp_path, monkeypatch):
+    ctx, f2c_mod = _setup_reconvert_ctx(
+        tmp_path,
+        monkeypatch,
+        initial_states={
+            'Source/A.F90': st.STATE_PASS,
+            'Source/B.F90': st.STATE_PASS,
+            'Source/C.F90': F2C_FAIL,
+            'Source/D.F90': st.STATE_WIP,
+        },
+        produced_stems=('A', 'C', 'D'),
+        pipeline_failures=('Source/B',),
+    )
+    f2c_mod.run(ctx, reset=False)
+    after = st.load_state(ctx.state_path)
+    assert after == {
+        'Source/A.F90': st.STATE_PASS,
+        'Source/B.F90': F2C_FAIL,
+        'Source/C.F90': st.STATE_TODO,
+        'Source/D.F90': st.STATE_WIP,
+    }
+
+
+def test_f2c_run_reset_true_resets_pass_to_todo(tmp_path, monkeypatch):
+    ctx, f2c_mod = _setup_reconvert_ctx(
+        tmp_path,
+        monkeypatch,
+        initial_states={'Source/A.F90': st.STATE_PASS},
+        produced_stems=('A',),
+    )
+    f2c_mod.run(ctx, reset=True)
+    after = st.load_state(ctx.state_path)
+    assert after == {'Source/A.F90': st.STATE_TODO}

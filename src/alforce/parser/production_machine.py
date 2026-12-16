@@ -1918,6 +1918,7 @@ class UnitFrame(_EvolvableFrame):
     is_pure: bool = False
     is_bind_c: bool = False
     bind_c_name: str = ""
+    bind_c_name_expr: Any = None
     body: tuple[SyntaxBuildValue, ...] = ()
     contains: tuple[SyntaxBuildValue, ...] = ()
     in_contains: bool = False
@@ -1967,6 +1968,7 @@ class UnitFrame(_EvolvableFrame):
         is_pure: Any = _MISSING,
         is_bind_c: Any = _MISSING,
         bind_c_name: Any = _MISSING,
+        bind_c_name_expr: Any = _MISSING,
         body: Any = _MISSING,
         contains: Any = _MISSING,
         in_contains: Any = _MISSING,
@@ -1998,6 +2000,7 @@ class UnitFrame(_EvolvableFrame):
         _UF_is_pure(nf, self.is_pure if is_pure is _MISSING else is_pure)
         _UF_is_bind_c(nf, self.is_bind_c if is_bind_c is _MISSING else is_bind_c)
         _UF_bind_c_name(nf, self.bind_c_name if bind_c_name is _MISSING else bind_c_name)
+        _UF_bind_c_name_expr(nf, self.bind_c_name_expr if bind_c_name_expr is _MISSING else bind_c_name_expr)
         _UF_body(nf, self.body if body is _MISSING else body)
         _UF_contains(nf, self.contains if contains is _MISSING else contains)
         _UF_in_contains(nf, self.in_contains if in_contains is _MISSING else in_contains)
@@ -2030,6 +2033,7 @@ _UF_is_elemental = getattr(UnitFrame, "is_elemental").__set__
 _UF_is_pure = getattr(UnitFrame, "is_pure").__set__
 _UF_is_bind_c = getattr(UnitFrame, "is_bind_c").__set__
 _UF_bind_c_name = getattr(UnitFrame, "bind_c_name").__set__
+_UF_bind_c_name_expr = getattr(UnitFrame, "bind_c_name_expr").__set__
 _UF_body = getattr(UnitFrame, "body").__set__
 _UF_contains = getattr(UnitFrame, "contains").__set__
 _UF_in_contains = getattr(UnitFrame, "in_contains").__set__

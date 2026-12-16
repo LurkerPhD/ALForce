@@ -93,6 +93,7 @@ from alforce.passes.solve_const import (
     extract_call_actuals,
     intrinsic_category,
     make_intrinsic_type,
+    unique_const_if_covered,
 )
 from alforce.passes._solve_state import (
     SemanticSolveState,
@@ -1238,6 +1239,52 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 input_ids=(im_spec.entity_id,),
             )
             builder.set_param_value(im_spec.entity_id, im_gv)
+
+    def _fold_bind_name(expr_node: NodeID, scope_id: ScopeID, active_guard: GuardID) -> str | None:
+        if not builder.has_source_node(expr_node):
+            return None
+        expr_guard = arena.and_(active_guard, builder.node_guard(expr_node))
+        if arena.satisfiable(expr_guard) is Proof.NO:
+            return None
+        cases = evaluator.eval_const_under_guard(expr_node, scope_id, expr_guard)
+        str_cases = [(g, v, p) for g, v, p in cases if isinstance(v, str)]
+        val = unique_const_if_covered(arena, expr_guard, str_cases)
+        return val if isinstance(val, str) else None
+
+    for unit in builder.units():
+        expr_node = unit.bind_c_name_expr_node
+        if expr_node is None:
+            continue
+        label = _fold_bind_name(expr_node, unit.unit_scope, builder.node_guard(unit.unit_node_id))
+        if label is None or label == unit.bind_c_name:
+            continue
+        new_unit = replace(unit, bind_c_name=label)
+        builder.replace_unit(new_unit)
+        if units_by_scope.get(unit.unit_scope) is unit:
+            units_by_scope[unit.unit_scope] = new_unit
+        if unit.proc_entity_id is not None:
+            if proc_units_by_eid.get(unit.proc_entity_id) is unit:
+                proc_units_by_eid[unit.proc_entity_id] = new_unit
+            parent_key = (unit.parent_scope, unit.name)
+            if proc_units_by_parent_name.get(parent_key) is unit:
+                proc_units_by_parent_name[parent_key] = new_unit
+
+    for iface_rec in builder.all_interfaces():
+        changed = False
+        new_entries = []
+        for iface_ent in iface_rec.entries:
+            ent_expr = iface_ent.bind_c_name_expr_node
+            if ent_expr is None:
+                new_entries.append(iface_ent)
+                continue
+            label = _fold_bind_name(ent_expr, iface_ent.scope_id, iface_ent.guard)
+            if label is not None and label != iface_ent.bind_c_name:
+                new_entries.append(replace(iface_ent, bind_c_name=label))
+                changed = True
+            else:
+                new_entries.append(iface_ent)
+        if changed:
+            builder.replace_interface_record(replace(iface_rec, entries=tuple(new_entries)))
 
     for eqrec in builder.equivalence_groups():
         eq_nodes: list[NodeID] = []

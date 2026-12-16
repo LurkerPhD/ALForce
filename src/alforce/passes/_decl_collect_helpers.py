@@ -915,6 +915,7 @@ def _collect_interface_block(
     guard = builder.node_guard(node.node_id)
 
     bind_c_names = _mapping_entries(source_single_field(node, "bind_c_names"))
+    bind_c_exprs = _mapping_entries(source_single_field(node, "bind_c_name_exprs"))
     ret_types = _mapping_entries(source_single_field(node, "proc_return_types"))
     res_names = _mapping_entries(source_single_field(node, "proc_result_names"))
     param_types_map = _mapping_entries(source_single_field(node, "proc_param_types"))
@@ -1019,8 +1020,14 @@ def _collect_interface_block(
         if tp.get("return_type") and (not raw_ret or "(" not in raw_ret):
             raw_ret = str(tp["return_type"]).upper()
         raw_bcn = _scalar(bind_c_names.get(pname))
+        bc_expr_val = bind_c_exprs.get(pname)
+        bc_expr_node = (
+            bc_expr_val.node_id if isinstance(bc_expr_val, SourceChild) else None
+        )
         is_bc = bool(raw_bcn) or bool(tp.get("is_bind_c"))
-        if not raw_bcn and is_bc and tp.get("bind_c_name") is not None:
+        if bc_expr_node is not None and builder.has_source_node(bc_expr_node):
+            is_bc = True
+        if not raw_bcn and is_bc and bc_expr_node is None and tp.get("bind_c_name") is not None:
             raw_bcn = str(tp["bind_c_name"])
         res_name_d = (_scalar(res_names.get(pname)).strip().lower() or str(tp.get("result_name") or pname).lower())
         raw_rdims = tp.get("result_dims") or pdims.get(res_name_d, ())
@@ -1052,6 +1059,7 @@ def _collect_interface_block(
                 bind_c_result=_scalar(bind_c_res_map.get(pname)),
                 guard=guard,
                 is_bind_c=is_bc,
+                bind_c_name_expr_node=bc_expr_node,
                 result_dims=rdims_t,
                 result_attrs=rattrs_t,
                 is_elemental=bool(tp.get("is_elemental")),

@@ -905,6 +905,7 @@ def _collect_unit_node(
 
     is_bind_c = False
     bind_c_name = ""
+    bind_c_name_expr_node: NodeID | None = None
     is_elemental = False
 
     entry_records: list[CollectedEntryRecord] = []
@@ -920,6 +921,9 @@ def _collect_unit_node(
         builder.set_entity_name(proc_eid, raw_unit_name)
         is_bind_c = source_scalar_bool(node, "is_bind_c", False)
         bind_c_name = source_scalar_str(node, "bind_c_name").strip()
+        bind_expr_f = source_single_field(node, "bind_c_name_expr")
+        if isinstance(bind_expr_f, SourceChild):
+            bind_c_name_expr_node = bind_expr_f.node_id
         if not is_bind_c:
             tok_bc, tok_bc_name = extract_unit_bind_c_from_source(
                 builder, node, builder.node_guard(node.node_id), raw_unit_name
@@ -1098,6 +1102,7 @@ def _collect_unit_node(
         alt_return_count=alt_return_count,
         is_bind_c=is_bind_c,
         bind_c_name=bind_c_name,
+        bind_c_name_expr_node=bind_c_name_expr_node,
         is_elemental=is_elemental,
         entries=tuple(entry_records),
         parent_scope=parent_scope,

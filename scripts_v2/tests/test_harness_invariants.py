@@ -140,3 +140,27 @@ def test_worker_preflight_passes_clean_and_blocks_violations(tmp_path, monkeypat
     ))
     assert rc == 2
     assert called['worker'] is False
+
+
+def test_monotonic_guardrail_separation_rejects_cheating_and_verifier_imports():
+    for rel in ('edd/projection.py', 'edd/watch.py'):
+        bad_imp = gate.check_source(
+            'from util import check_tree_monotonic\n',
+            rel,
+        )
+        assert any('monotonic-verification-separation' in e for e in bad_imp)
+
+    bad_sort = gate.check_source(
+        'def _unit_ts_key(u):\n    return u["started"]\n'
+        'def _relocate_concurrent_control_signals():\n    pass\n'
+        'def _effective_stage_for_unit(u):\n    return u["stage"]\n',
+        'edd/projection.py',
+    )
+    assert sum('no-forced-projection-reorder' in e for e in bad_sort) == 3
+
+    # monitor.py is verification/audit side and is allowed to import check_tree_monotonic.
+    ok_mon = gate.check_source(
+        'from util import check_tree_monotonic\n',
+        'edd/monitor.py',
+    )
+    assert ok_mon == []

@@ -473,3 +473,49 @@ def test_monitor_emits_advisory_agent_long_no_artifact_and_auto_resolves(
     with store.Store(db_path) as s:
         assert s.alerts.list(status='active') == []
         assert s.alerts.get(alert['id'])['status'] == 'resolved'
+
+
+def test_monitor_emits_critical_tree_monotonic_violation_and_auto_resolves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / '.alforce' / 'state.db'
+    now_ts = datetime(2026, 12, 16, 22, 30, 0).timestamp()
+    wf_id = 'EDD主流程-demo-1216_220000'
+    run_id = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'
+
+    with store.Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(tmp_path))
+        for uk, stg, kind, ts in (
+            ('edd:stem_bench:demo', 'runtime', 'u_stem_bench_classify', '2026-12-16 22:00:01'),
+            # Stage regression after runtime triggers monotonic tree violation.
+            ('edd:stem_build:demo', 'build', 'u_stem_build', '2026-12-16 22:00:05'),
+        ):
+            s.units.start(
+                uk, workflow_id=wf_id, run_id=run_id, corpus='demo',
+                stage=stg, kind=kind, started=ts,
+            )
+            s.units.finish(uk, status='completed', outcome='ok', finished=ts)
+
+    monkeypatch.setattr(monitor, '_list_running_workflows', lambda _r, _a: ([], None))
+    monkeypatch.setattr(
+        monitor.daemon,
+        'inspect_daemons',
+        lambda **_kw: {'temporal': [{}], 'worker': [{}], 'monitor': [{}], 'mcp': [{}], 'run_wait': [], 'warnings': []},
+    )
+
+    sweep1 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts)
+    mono_alerts = [a for a in sweep1['upserted'] if a['kind'] == 'tree_monotonic_violation']
+    assert len(mono_alerts) == 1
+    assert mono_alerts[0]['severity'] == 'critical'
+    assert '1 inversions' in mono_alerts[0]['summary']
+
+    # Fixing the DB state (clean monotonic sequence) auto-resolves the alert on next productivity sweep.
+    with store.Store(db_path) as s, s.tx():
+        s.conn.execute("UPDATE units SET stage = 'runtime' WHERE unit_key = 'edd:stem_build:demo'")
+
+    sweep2 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts + 300)
+    assert sweep2['auto_resolved'] >= 1
+    with store.Store(db_path) as s:
+        assert s.alerts.list(status='active') == []
+        assert s.alerts.get(mono_alerts[0]['id'])['status'] == 'resolved'

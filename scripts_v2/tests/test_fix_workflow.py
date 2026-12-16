@@ -78,6 +78,7 @@ from orch.fix_types import (  # noqa: E402
     FixWorkflowInput,
     FixWorkflowResult,
 )
+from util import check_tree_monotonic  # noqa: E402
 from orch.fix_workflow import AGENT_EXIT_CODE, PAUSE_EXIT_CODE, FixWorkflow  # noqa: E402
 from orch.signals import UnitStatus, WorkflowStatus  # noqa: E402
 from orch.tdd_activities import TDD_ACTIVITIES  # noqa: E402
@@ -249,6 +250,13 @@ async def _run_fix_wf(
             await on_started(client, handle)
         result = await handle.result()
     executor.shutdown(wait=False)
+    db_candidate = (
+        Path(wf_input.db_path)
+        if wf_input.db_path
+        else (Path(wf_input.repo_root) / '.alforce' / 'state.db' if wf_input.repo_root else None)
+    )
+    if db_candidate is not None and db_candidate.is_file():
+        assert check_tree_monotonic.check_db(db_candidate) == []
     return result
 
 

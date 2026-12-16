@@ -99,6 +99,7 @@ from orch.unit import (  # noqa: E402
     worktree_hash,
 )
 from orch.worker import default_activities, default_workflows  # noqa: E402
+from util import check_tree_monotonic  # noqa: E402
 
 
 # ── Helpers & Fixtures ───────────────────────────────────────────────────
@@ -264,8 +265,16 @@ async def _run_wf(
         )
         if on_started is not None:
             await on_started(client, handle)
-        return await handle.result()
+        result = await handle.result()
     executor.shutdown(wait=False)
+    db_candidate = (
+        Path(wf_input.db_path)
+        if wf_input.db_path
+        else (Path(wf_input.repo_root) / '.alforce' / 'state.db' if wf_input.repo_root else None)
+    )
+    if db_candidate is not None and db_candidate.is_file():
+        assert check_tree_monotonic.check_db(db_candidate) == []
+    return result
 
 
 # ── 1. Hash Helpers Tests ────────────────────────────────────────────────

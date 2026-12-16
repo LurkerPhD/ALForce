@@ -37,6 +37,7 @@ AUTO_RESOLVE_KINDS = frozenset({
     'heartbeat_stale',
     'no_effective_output',
     'agent_long_no_artifact',
+    'tree_monotonic_violation',
 })
 
 
@@ -471,6 +472,38 @@ def inspect_once(
                         'evidence': {'outcomes': evidence['outcomes']},
                     })
 
+        # 4b. Workflow tree chronological monotonicity guardrail (when productivity due)
+        mono_eval_ok = False
+        if check_productivity and resolved_db.is_file():
+            try:
+                from util import check_tree_monotonic
+
+                mono_viols = check_tree_monotonic.check_db(resolved_db)
+                mono_eval_ok = True
+                if mono_viols:
+                    v0 = mono_viols[0]
+                    candidates.append({
+                        'dedupe_key': (
+                            f"tree_monotonic:{_slug(v0.get('prev_unit_key', ''))}:"
+                            f"{_slug(v0.get('curr_unit_key', ''))}"
+                        ),
+                        'severity': 'critical',
+                        'kind': 'tree_monotonic_violation',
+                        'corpus': '',
+                        'workflow_id': '',
+                        'run_id': '',
+                        'summary': (
+                            f"Workflow tree monotonic check failed ({len(mono_viols)} inversions): "
+                            f"{v0['prev_ts']} -> {v0['curr_ts']}"
+                        ),
+                        'evidence': {
+                            'count': len(mono_viols),
+                            'violations': mono_viols[:10],
+                        },
+                    })
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                errors.append(f'tree_monotonic: {exc}')
+
         # 5. Upsert all triggered alerts & auto-resolve cleared transient ones
         upserted: list[dict[str, Any]] = []
         active_auto_keys: set[str] = set()
@@ -493,6 +526,8 @@ def inspect_once(
             eval_auto_kinds.add('daemon_unhealthy')
         if prod_eval_ok:
             eval_auto_kinds.add('no_effective_output')
+        if mono_eval_ok:
+            eval_auto_kinds.add('tree_monotonic_violation')
 
         auto_resolved = s.alerts.resolve_absent_kinds(
             active_auto_keys,

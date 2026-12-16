@@ -73,6 +73,7 @@ from orch.client import (  # noqa: E402
 from orch.fix_types import FixWorkflowInput, FixWorkflowResult  # noqa: E402
 from orch.signals import WorkflowStatus  # noqa: E402
 from orch.unit import u_reconcile_crash, u_wf_lifecycle  # noqa: E402
+from util import check_tree_monotonic  # noqa: E402
 
 
 # ── Helpers & Fixtures ───────────────────────────────────────────────────
@@ -486,6 +487,7 @@ def test_bisect_workflow_happy_path_isolates_bad_stem(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.COMPLETED.value
     assert res.exit_code == 0
     assert res.bad_stems == ['src/c.f90']
@@ -594,6 +596,7 @@ def test_bisect_workflow_fix_child_workflow_repairs_bad_stem(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.COMPLETED.value
     assert res.exit_code == 0
     assert _STUB_FIX_STATE['fixed_keys'] == ['src/b.f90']
@@ -686,6 +689,7 @@ def test_bisect_workflow_graceful_stop_and_resume(
                 return res1, res2
 
     res1, res2 = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res1.status == WorkflowStatus.PAUSED.value
     assert res1.exit_code == PAUSE_EXIT_CODE
     assert res1.batches_processed == 1
@@ -745,6 +749,7 @@ def test_bisect_workflow_global_fail_aborts_cleanly(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.FAILED.value
     assert res.exit_code == 1
     assert 'unrelated_xyz.f' in res.reason
@@ -792,6 +797,7 @@ def test_bisect_workflow_agent_failed_exits_75(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.FAILED.value
     assert res.exit_code == AGENT_EXIT_CODE
 
@@ -842,6 +848,7 @@ def test_bisect_workflow_continue_as_new_preserves_progress(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.COMPLETED.value
     assert res.exit_code == 0
     assert res.bad_stems == ['src/c.f90']

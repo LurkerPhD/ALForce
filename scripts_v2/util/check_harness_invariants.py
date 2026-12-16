@@ -16,6 +16,11 @@ Rules enforced:
 4. Single corpus resolver & no ``todo_v2.yml`` regressions (``orch/*.py``,
    ``edd/*.py``): must not define ``_resolve_corpus`` inside ``orch/`` and must
    not contain non-docstring string literals referencing ``todo_v2.yml``.
+5. Monotonic guardrail separation (``edd/projection.py``, ``edd/watch.py``):
+   must not import ``check_tree_monotonic``, and ``edd/projection.py`` must not
+   reintroduce forced timestamp sorting, ownership relocation, or stage
+   rewriting (``_unit_ts_key``, ``_relocate_concurrent_control_signals``,
+   ``_effective_stage_for_unit``).
 """
 
 from __future__ import annotations
@@ -64,6 +69,17 @@ _PROJECTION_WRITE_SQL_TOKENS = (
     'DROP TABLE',
     'ALTER TABLE',
 )
+
+_MONOTONIC_VERIFIER_IMPORTS = frozenset({
+    'check_tree_monotonic',
+    'util.check_tree_monotonic',
+})
+
+_FORBIDDEN_PROJECTION_REORDER_NAMES = frozenset({
+    '_unit_ts_key',
+    '_relocate_concurrent_control_signals',
+    '_effective_stage_for_unit',
+})
 
 
 def _docstring_node_ids(tree: ast.AST) -> set[int]:
@@ -257,6 +273,41 @@ def _check_single_resolver_and_no_todo_yml(
     return errors
 
 
+def _check_monotonic_guardrail_separation(
+    tree: ast.Module, rel_path: str,
+) -> list[str]:
+    errors: list[str] = []
+    norm = rel_path.replace('\\', '/')
+    if norm not in ('edd/projection.py', 'edd/watch.py'):
+        return errors
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            seen: set[str] = set()
+            for tgt in _iter_import_targets(node):
+                if tgt in _MONOTONIC_VERIFIER_IMPORTS and tgt not in seen:
+                    seen.add(tgt)
+                    errors.append(
+                        f'{rel_path}:{node.lineno}: monotonic-verification-separation: '
+                        f'forbidden import {tgt!r}'
+                    )
+        elif norm == 'edd/projection.py':
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in _FORBIDDEN_PROJECTION_REORDER_NAMES:
+                    errors.append(
+                        f'{rel_path}:{node.lineno}: no-forced-projection-reorder: '
+                        f'forbidden helper def {node.name!r}'
+                    )
+            elif isinstance(node, ast.Name):
+                if node.id in _FORBIDDEN_PROJECTION_REORDER_NAMES:
+                    errors.append(
+                        f'{rel_path}:{node.lineno}: no-forced-projection-reorder: '
+                        f'forbidden reference {node.id!r}'
+                    )
+
+    return errors
+
+
 def check_source(source: str, rel_path: str) -> list[str]:
     """Check Python *source* at repo/scripts_v2-relative *rel_path*."""
     tree = ast.parse(source, filename=rel_path)
@@ -266,6 +317,7 @@ def check_source(source: str, rel_path: str) -> list[str]:
     errors.extend(_check_projection_readonly(tree, doc_ids, rel_path))
     errors.extend(_check_destructive_rollback(tree, rel_path))
     errors.extend(_check_single_resolver_and_no_todo_yml(tree, doc_ids, rel_path))
+    errors.extend(_check_monotonic_guardrail_separation(tree, rel_path))
     return errors
 
 

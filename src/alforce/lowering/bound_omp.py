@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 import re
+from typing import TYPE_CHECKING
 
 from alforce.abi.mangle import safe_ident as _safe_ident
-from alforce.cpp_ir.expressions import CppBinaryOp, CppVariableRef
+from alforce.abi.names import (
+    omp_array_reduction_pack_fn_name,
+    omp_array_reduction_unpack_fn_name,
+    omp_array_reduction_view_fn_name,
+)
+from alforce.cpp_ir.cpp_types import CppFundamentalType, CppPointerType, CppReferenceType
+from alforce.cpp_ir.expressions import (
+    CppBinaryOp,
+    CppFunctionCall,
+    CppMethodCall,
+    CppStaticCast,
+    CppVariableRef,
+)
 from alforce.cpp_ir.nodes import (
+    CppCase,
     CppCompound,
+    CppElsewhere,
     CppExprStmt,
     CppFor,
     CppForallStmt,
+    CppOmpArrayReduction,
     CppOmpDirective,
     CppPreprocDirective,
     CppPreprocessorArm,
@@ -19,7 +36,15 @@ from alforce.cpp_ir.nodes import (
     CppStatement,
     CppVarDecl,
     CppWhile,
+    cpp_stmt_body_attrs,
 )
+
+if TYPE_CHECKING:
+    from alforce.hir.bound_program import BoundProgram
+    from alforce.hir.guards import GuardArena
+    from alforce.hir.semantic_values import EntityID, GuardID, NodeID, ScopeID
+    from alforce.hir.semantic_plans import NamePlan
+    from alforce.lowering.bound_stmt import BoundLoweringState
 
 _OPENMP_GUARD_RE = re.compile(
     r"^#\s*(?:ifdef\s+_OPENMP|if\s+defined\s*\(\s*_OPENMP\s*\)|if\s+defined\s+_OPENMP)\s*$"
@@ -169,7 +194,441 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
     return text, all(w in _OMP_SAME_SPELLING for w in name_words) and bool(name_words)
 
 
-def lower_omp_directive(payload: str) -> list[CppStatement]:
+_REDUCTION_CLAUSE_KEYWORDS = ("reduction", "task_reduction", "in_reduction")
+
+
+def _iter_clause_spans(text: str, keywords: Sequence[str]) -> Iterator[tuple[str, int, int]]:
+    """Yield ``(keyword, open_paren_index, close_paren_index)`` for each clause."""
+    pattern = re.compile(r"\b(" + "|".join(keywords) + r")\s*\(", re.IGNORECASE)
+    pos = 0
+    while True:
+        match = pattern.search(text, pos)
+        if match is None:
+            return
+        open_idx = match.end() - 1
+        depth = 0
+        k = open_idx
+        while k < len(text):
+            ch = text[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if depth != 0:
+            return
+        yield match.group(1).lower(), open_idx, k
+        pos = k + 1
+
+
+def _parse_reduction_clause_items(content: str) -> list[tuple[str, int, int]] | None:
+    """Split a reduction clause's content into ``(item_token, start, end)`` spans.
+
+    Offsets are relative to *content* and delimit the trimmed item text.  The
+    operator and optional ``inscan,`` modifier are skipped: only the variable
+    list items are returned.
+    """
+    body = content
+    lead = 0
+    m_inscan = re.match(r"\s*inscan\s*,", body, re.IGNORECASE)
+    if m_inscan is not None:
+        lead = m_inscan.end()
+    depth = 0
+    colon = -1
+    for idx in range(len(body)):
+        ch = body[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            colon = idx
+            break
+    if colon < 0:
+        return None
+    items_start = lead + colon + 1
+    rest = body[items_start:]
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(rest):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            spans.append((start, idx))
+            start = idx + 1
+    spans.append((start, len(rest)))
+    items: list[tuple[str, int, int]] = []
+    for a, b in spans:
+        raw = rest[a:b]
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        lead_ws = len(raw) - len(raw.lstrip())
+        trail_ws = len(raw) - len(raw.rstrip())
+        items.append((stripped.lower(), items_start + a + lead_ws, items_start + b - trail_ws))
+    return items
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def _entity_declared_name(program: "BoundProgram", entity_id: "EntityID") -> str:
+    """Return the Fortran source name of *entity_id* from its declaration node."""
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_builder import source_scalar_str
+
+    if not program.has_entity(entity_id):
+        return ""
+    for decl in program.entity(entity_id).declarations:
+        nid = decl.entity.declaration_node
+        try:
+            syn = program.node(nid).syntax.source
+        except MissingBoundRecord:
+            syn = None
+        if syn is None:
+            continue
+        name = source_scalar_str(syn, "base_name") or source_scalar_str(syn, "name")
+        if name:
+            return name.strip().lower()
+    return ""
+
+
+def _entity_is_reducible_array(
+    program: "BoundProgram",
+    entity_id: "EntityID",
+    arena: "GuardArena",
+    guard: "GuardID",
+) -> bool:
+    """True when *entity_id* is an array DATA entity a packed reduction can view."""
+    from alforce.hir.guards import Proof
+    from alforce.hir.semantic_plans import ShapeForm, ShapeSpec
+    from alforce.hir.semantic_values import (
+        EntityKind,
+        IntrinsicCategory,
+        IntrinsicTypeExpr,
+    )
+    from alforce.lowering.bound_guards import guarded_case_value_or_none
+
+    if entity_id.kind is not EntityKind.DATA:
+        return False
+    if not program.has_entity(entity_id):
+        return False
+    decls = program.entity(entity_id).declarations
+    if not decls:
+        return False
+    decl = decls[0]
+    for rc in decl.role.cases:
+        if arena.satisfiable(arena.and_(guard, rc.guard)) is Proof.NO:
+            continue
+        role = rc.value
+        if (
+            role.parameter
+            or role.pointer
+            or role.component
+            or role.external
+            or role.statement_function
+            or role.polymorphic
+            or role.intrinsic
+        ):
+            return False
+    shape = guarded_case_value_or_none(decl.shape, guard, arena)
+    if not isinstance(shape, ShapeSpec) or not shape.dimensions:
+        return False
+    if any(fc.value is ShapeForm.ASSUMED_RANK for fc in shape.form.cases):
+        return False
+    type_expr = guarded_case_value_or_none(decl.type, guard, arena) if decl.type.cases else None
+    if not isinstance(type_expr, IntrinsicTypeExpr):
+        # Derived-type / polymorphic arrays have no packed-buffer view helper.
+        return False
+    if type_expr.category is IntrinsicCategory.CHARACTER:
+        return False
+    return True
+
+
+def _resolve_entity_name_plan(
+    program: "BoundProgram",
+    entity_id: "EntityID",
+    guard: "GuardID",
+    arena: "GuardArena",
+) -> "NamePlan | None":
+    from alforce.hir.bound_program import MissingBoundRecord
+
+    try:
+        return program.name_for(entity_id, guard, arena)
+    except (ValueError, MissingBoundRecord):
+        try:
+            return program.single_name_for(entity_id)
+        except (ValueError, MissingBoundRecord):
+            return None
+
+
+def resolve_omp_array_reductions(
+    program: "BoundProgram",
+    arena: "GuardArena",
+    node_id: "NodeID",
+    state: "BoundLoweringState",
+    payload: str,
+) -> tuple[CppOmpArrayReduction, ...]:
+    """Resolve reduction-clause arrays of *payload* in the current scope.
+
+    Only a directive that opens a parallel region is eligible: its prologue
+    and epilogue run in the enclosing (serial) context, where the packed
+    buffer and its shared view are declared.  An orphaned ``do``/``for``
+    directive inside an enclosing parallel region is left untouched.
+    """
+    words = _omp_construct_words(payload)
+    if "end" in words or "parallel" not in words:
+        return ()
+    items: list[str] = []
+    for _kw, op, cl in _iter_clause_spans(payload, _REDUCTION_CLAUSE_KEYWORDS):
+        parsed = _parse_reduction_clause_items(payload[op + 1:cl])
+        if parsed is None:
+            continue
+        for token, _a, _b in parsed:
+            if _IDENTIFIER_RE.match(token) and token not in items:
+                items.append(token)
+    if not items:
+        return ()
+    scope = state.scope_id
+    if scope is None:
+        return ()
+    guard = program.node(node_id).source_guard
+    local_vars = state.local_vars or {}
+    wanted = set(items)
+    found: dict[str, str] = {}
+    cur: ScopeID | None = scope
+    while cur is not None and len(found) < len(wanted):
+        for ent in program.entities_in_scope(cur):
+            if len(found) >= len(wanted):
+                break
+            eid = ent.entity_id
+            name = _entity_declared_name(program, eid)
+            if name not in wanted or name in found or name in local_vars:
+                continue
+            if not _entity_is_reducible_array(program, eid, arena, guard):
+                continue
+            np = _resolve_entity_name_plan(program, eid, guard, arena)
+            if np is None or np.module_name:
+                continue
+            var_name = np.emitted_name
+            if not var_name or not _IDENTIFIER_RE.match(var_name):
+                continue
+            found[name] = var_name
+        cur = cur.parent
+    if not found:
+        return ()
+    result: list[CppOmpArrayReduction] = []
+    for token in items:
+        resolved_name = found.get(token)
+        if resolved_name is None:
+            continue
+        state.omp_tmp_counter += 1
+        prefix = f"_f2c_omp_{resolved_name}_{state.omp_tmp_counter}"
+        result.append(CppOmpArrayReduction(
+            source_name=token,
+            var_name=resolved_name,
+            prefix=prefix,
+        ))
+    return tuple(result)
+
+
+def _rewrite_omp_array_reduction_payload(
+    payload: str,
+    specs: Sequence[CppOmpArrayReduction],
+) -> str:
+    """Rewrite reduced array items into packed array-section reductions."""
+    token_to_prefix: dict[str, str] = {}
+    for spec in specs:
+        for tok in (
+            spec.source_name.lower(),
+            spec.var_name.lower(),
+            _safe_ident(spec.source_name.lower()),
+        ):
+            if tok:
+                token_to_prefix.setdefault(tok, spec.prefix)
+    replacements: list[tuple[int, int, str]] = []
+    for _kw, op, cl in _iter_clause_spans(payload, _REDUCTION_CLAUSE_KEYWORDS):
+        parsed = _parse_reduction_clause_items(payload[op + 1:cl])
+        if parsed is None:
+            continue
+        for token, a, b in parsed:
+            prefix = token_to_prefix.get(token)
+            if prefix is None:
+                continue
+            replacements.append((
+                op + 1 + a,
+                op + 1 + b,
+                f"{prefix}_p[0:{prefix}_len]",
+            ))
+    for a, b, text in sorted(replacements, key=lambda r: r[0], reverse=True):
+        payload = payload[:a] + text + payload[b:]
+    extra: list[str] = []
+    for spec in specs:
+        extra.append(f"{spec.prefix}_proto")
+        extra.append(f"{spec.prefix}_len")
+    if extra:
+        shared = next(iter(_iter_clause_spans(payload, ("shared",))), None)
+        if shared is not None:
+            _kw, _op, cl = shared
+            payload = payload[:cl] + ", " + ", ".join(extra) + payload[cl:]
+        else:
+            payload = payload + " shared(" + ", ".join(extra) + ")"
+    return payload
+
+
+def _omp_array_reduction_prologue(
+    specs: Sequence[CppOmpArrayReduction],
+) -> list[CppStatement]:
+    stmts: list[CppStatement] = []
+    for spec in specs:
+        proto = f"{spec.prefix}_proto"
+        buf = f"{spec.prefix}_buf"
+        ptr = f"{spec.prefix}_p"
+        length = f"{spec.prefix}_len"
+        stmts.append(CppVarDecl(
+            name=proto,
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=CppVariableRef(name=spec.var_name),
+        ))
+        stmts.append(CppVarDecl(
+            name=buf,
+            type=CppFundamentalType("auto", 0),
+            init_expr=CppFunctionCall(
+                name=omp_array_reduction_pack_fn_name(),
+                args=[CppVariableRef(name=proto)],
+            ),
+        ))
+        stmts.append(CppVarDecl(
+            name=ptr,
+            type=CppPointerType(pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=CppMethodCall(
+                target=CppVariableRef(name=buf),
+                method="data",
+                args=[],
+            ),
+        ))
+        stmts.append(CppVarDecl(
+            name=length,
+            type=CppFundamentalType("long long", 8),
+            is_const=True,
+            init_expr=CppStaticCast(
+                target_type="long long",
+                inner=CppMethodCall(
+                    target=CppVariableRef(name=buf),
+                    method="size",
+                    args=[],
+                ),
+            ),
+        ))
+    return stmts
+
+
+def _omp_array_reduction_shadows(
+    specs: Sequence[CppOmpArrayReduction],
+) -> list[CppStatement]:
+    return [
+        CppVarDecl(
+            name=spec.var_name,
+            type=CppFundamentalType("auto", 0),
+            is_shadow=True,
+            init_expr=CppFunctionCall(
+                name=omp_array_reduction_view_fn_name(),
+                args=[
+                    CppVariableRef(name=f"{spec.prefix}_proto"),
+                    CppVariableRef(name=f"{spec.prefix}_p"),
+                ],
+            ),
+        )
+        for spec in specs
+    ]
+
+
+def _omp_array_reduction_epilogue(
+    specs: Sequence[CppOmpArrayReduction],
+) -> list[CppStatement]:
+    return [
+        CppExprStmt(expr_obj=CppFunctionCall(
+            name=omp_array_reduction_unpack_fn_name(),
+            args=[
+                CppVariableRef(name=spec.var_name),
+                CppVariableRef(name=f"{spec.prefix}_buf"),
+            ],
+        ))
+        for spec in specs
+    ]
+
+
+def _expand_omp_stmt_children(stmt: object) -> None:
+    if isinstance(stmt, (CppPreprocessorArm, CppCase, CppElsewhere)):
+        stmt.body = _expand_omp_array_reductions(stmt.body)
+        return
+    for attr in cpp_stmt_body_attrs(stmt):
+        children = getattr(stmt, attr, None)
+        if not children:
+            continue
+        if attr == "arms":
+            for arm in children:
+                arm.body = _expand_omp_array_reductions(arm.body)
+        elif attr == "cases":
+            for case in children:
+                if hasattr(case, "body"):
+                    case.body = _expand_omp_array_reductions(case.body)
+        else:
+            setattr(stmt, attr, _expand_omp_array_reductions(children))
+
+
+def _expand_omp_array_reductions(stmts: list[CppStatement]) -> list[CppStatement]:
+    """Expand array reductions into pack/view/unpack around their construct."""
+    result: list[CppStatement] = []
+    i = 0
+    n = len(stmts)
+    while i < n:
+        st = stmts[i]
+        if isinstance(st, CppOmpDirective) and st.array_reductions:
+            j = i + 1
+            while j < n and isinstance(stmts[j], CppOmpDirective):
+                j += 1
+            if j < n and not any(
+                isinstance(m, CppOmpDirective) and m.array_reductions
+                for m in stmts[i + 1:j]
+            ):
+                target = stmts[j]
+                middle = stmts[i + 1:j]
+                specs = st.array_reductions
+                new_payload = _rewrite_omp_array_reduction_payload(st.payload, specs)
+                new_dir = replace(st, payload=new_payload, array_reductions=())
+                prologue = _omp_array_reduction_prologue(specs)
+                shadows = _omp_array_reduction_shadows(specs)
+                epilogue = _omp_array_reduction_epilogue(specs)
+                result.extend(prologue)
+                result.append(new_dir)
+                result.extend(middle)
+                if isinstance(target, CppFor):
+                    target.body = _expand_omp_array_reductions([*shadows, *target.body])
+                    result.append(target)
+                elif isinstance(target, CppCompound):
+                    target.stmts = _expand_omp_array_reductions([*shadows, *target.stmts])
+                    result.append(target)
+                else:
+                    result.append(CppCompound(stmts=[*shadows, target]))
+                result.extend(epilogue)
+                i = j + 1
+                continue
+        _expand_omp_stmt_children(st)
+        result.append(st)
+        i += 1
+    return result
+
+
+def lower_omp_directive(
+    payload: str,
+    array_reductions: Sequence[CppOmpArrayReduction] = (),
+) -> list[CppStatement]:
     """Lower an OpenMP sentinel directive payload into ``CppOmpDirective`` nodes."""
     words = _omp_construct_words(payload)
     if len(words) >= 2 and words[0] == "end":
@@ -180,7 +639,11 @@ def lower_omp_directive(payload: str) -> list[CppStatement]:
     c_payload, mapped = omp_payload_to_c(payload)
     if c_payload is None:
         return []
-    return [CppOmpDirective(payload=c_payload, mapped=mapped)]
+    return [CppOmpDirective(
+        payload=c_payload,
+        mapped=mapped,
+        array_reductions=tuple(array_reductions),
+    )]
 
 
 def _insert_before_last_loop(
@@ -412,4 +875,4 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
         out.append(st)
         i += 1
     out.extend(pending)
-    return out
+    return _expand_omp_array_reductions(out)

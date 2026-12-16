@@ -1274,6 +1274,7 @@ def _lower_bound_program_impl(
                 assign_labels=collect_unit_assign_labels(program, unit_syntax),
                 format_labels=collect_unit_format_labels(program, unit_syntax),
                 finit_local_zero=finit_local_zero,
+                scope_id=first_owner_by_node.get(root_id),
             )
             prog_scope = first_owner_by_node.get(root_id)
             if prog_scope is not None:

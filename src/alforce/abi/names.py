@@ -993,6 +993,21 @@ def do_add_fn_name() -> str:
     return "f2c::do_add"
 
 
+def omp_array_reduction_pack_fn_name() -> str:
+    """C++ helper packing an array's elements into a flat reduction buffer."""
+    return "f2c::omp_array_reduction_pack"
+
+
+def omp_array_reduction_unpack_fn_name() -> str:
+    """C++ helper writing a flat reduction buffer back into an array."""
+    return "f2c::omp_array_reduction_unpack"
+
+
+def omp_array_reduction_view_fn_name() -> str:
+    """C++ helper viewing a flat reduction buffer with an array's shape."""
+    return "f2c::omp_array_reduction_view"
+
+
 def ext_fn_name() -> str:
     """Return the C++ helper clamping dynamic array bounds to [0, INT32_MAX]."""
     return "f2c::clamp_ext"

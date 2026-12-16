@@ -489,6 +489,26 @@ class CppPreprocDirective(CppStatement):
     text: str = ""
 
 
+@dataclass(frozen=True)
+class CppOmpArrayReduction:
+    """One array variable an OpenMP reduction clause is lowered for.
+
+    C/C++ OpenMP's predefined reduction identifiers accept only scalars and
+    raw pointer sections, while every generated Fortran array is a class type.
+    A whole-array reduction is therefore lowered to an array-section reduction
+    over a contiguous pack of the array's elements, with the array name
+    shadowed inside the construct by a view over that pack and unpacked back
+    afterwards.  ``source_name`` is the clause item's Fortran spelling (the
+    token the pragma text carries); ``var_name`` is the emitted C++ variable
+    the view shadows and the unpack writes into; ``prefix`` names the
+    generated temporaries (``<prefix>_proto``, ``<prefix>_buf``,
+    ``<prefix>_p``, ``<prefix>_len``).
+    """
+    source_name: str = ""
+    var_name: str = ""
+    prefix: str = ""
+
+
 @dataclass
 class CppOmpDirective(CppStatement):
     """An OpenMP pragma, at its statement position.
@@ -504,9 +524,16 @@ class CppOmpDirective(CppStatement):
     mapping table recognises: the pragma is still emitted (dropping it would
     delete a requirement the source stated), and the PASS that owns
     diagnostics reports it, because lowering itself has no reporting channel.
+
+    ``array_reductions`` lists the array variables of this directive's
+    reduction clauses that lowering resolved to packed element-buffer
+    reductions; the construct expander in ``lowering/bound_omp.py`` turns
+    them into the pack/view/unpack statements and rewrites the pragma's
+    section reduction.  Empty for every ordinary directive.
     """
     payload: str = ""
     mapped: bool = True
+    array_reductions: Tuple[CppOmpArrayReduction, ...] = ()
 
 
 @dataclass

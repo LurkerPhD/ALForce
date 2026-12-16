@@ -1431,7 +1431,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                assign_labels=collect_unit_assign_labels(program, unit),
                                format_labels=collect_unit_format_labels(program, unit),
                                finit_local_zero=finit_local_zero,
-                               res_tmp_counter=proc_res_tmp_counter)
+                               res_tmp_counter=proc_res_tmp_counter,
+                               scope_id=active_plan.owner)
     from alforce.lowering.bound_final import emit_scope_exit_cleanup
     exit_cleanup_computed = False
     entry_start_map: dict[int, list[int]] = {}

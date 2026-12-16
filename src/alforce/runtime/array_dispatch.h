@@ -164,4 +164,75 @@ inline array<T, static_cast<int>(N)> view_lb(void* p, std::array<int, N> extents
     return array<T, static_cast<int>(N)>(static_cast<T*>(p), extents, lbs);
 }
 
+// ── OpenMP array reductions over class-type arrays ───────────────
+//
+// Fortran allows an array list item in an OpenMP reduction clause; C/C++
+// OpenMP's predefined reduction identifiers accept only scalars and raw
+// pointer array sections, while every generated array object (arr, farrs,
+// farrs_view, fortran_array) is a class type.  Lowering rewrites such a
+// clause into an array-section reduction over a contiguous pack of the
+// array's elements (see lowering/bound_omp.py):
+//
+//   auto& _proto = d;
+//   auto _buf = f2c::omp_array_reduction_pack(_proto);   // flat element order
+//   auto _ptr = _buf.data();
+//   auto _len = static_cast<long long>(_buf.size());
+//   #pragma omp parallel for ... shared(_proto, d) reduction(op:_ptr[0:_len])
+//   for (...) { auto d = f2c::omp_array_reduction_view(_proto, _ptr); ... }
+//   f2c::omp_array_reduction_unpack(d, _buf);
+//
+// The pack/unpack pair walks the flat element sequence every array
+// representation already states (flat_elem(i) / size()), so one body serves
+// all four.  `view` rebuilds the original logical shape (extents and lower
+// bounds) over the packed buffer, so the body's subscripts name the same
+// elements as before; the buffer's column-major layout is the flat order.
+template<typename A>
+inline auto omp_array_reduction_pack(const A& a) {
+    using elem_t = std::decay_t<decltype(a.flat_elem(0))>;
+    const long long n = static_cast<long long>(a.size());
+    std::vector<elem_t> buf(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i)
+        buf[static_cast<std::size_t>(i)] = a.flat_elem(static_cast<int>(i));
+    return buf;
+}
+
+template<typename A, typename Buf>
+inline void omp_array_reduction_unpack(A& a, const Buf& buf) {
+    const long long n = static_cast<long long>(a.size());
+    for (long long i = 0; i < n; ++i)
+        a.flat_elem(static_cast<int>(i)) = buf[static_cast<std::size_t>(i)];
+}
+
+template<typename T, int N>
+inline arr<T, N> omp_array_reduction_view(const arr<T, N>& proto, T* p) {
+    std::array<int, N> dims{}, lbs{};
+    for (int k = 0; k < N; ++k) {
+        dims[k] = proto.extent(k);
+        lbs[k] = proto.lbound(k);
+    }
+    return arr<T, N>(p, dims, lbs);
+}
+
+template<typename T, int... Spec>
+inline farrs_view<T, Spec...> omp_array_reduction_view(const farrs_view<T, Spec...>&, T* p) {
+    return farrs_view<T, Spec...>(p);
+}
+
+template<typename T, int... Spec>
+inline farrs_view<T, Spec...> omp_array_reduction_view(const farrs<T, Spec...>&, T* p) {
+    return farrs_view<T, Spec...>(p);
+}
+
+template<typename T, int Rank>
+inline fortran_array<T, Rank> omp_array_reduction_view(const fortran_array<T, Rank>& proto, T* p) {
+    static_assert(Rank > 0, "omp_array_reduction_view: rank-erased descriptor");
+    ptrdiff_t extents[Rank];
+    ptrdiff_t lbs[Rank];
+    for (int k = 0; k < Rank; ++k) {
+        extents[k] = proto.extent(k);
+        lbs[k] = proto.lbound(k);
+    }
+    return fortran_array<T, Rank>::from_contiguous(p, extents, lbs);
+}
+
 }  // namespace f2c

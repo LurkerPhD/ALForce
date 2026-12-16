@@ -1925,42 +1925,112 @@ def _normalize_expanded_source_items(
 
     width_cache: dict[tuple[int, int], tuple[int, ...]] = {}
     width_sequences: dict[int, tuple[_NormalizationInputItem, ...]] = {}
+    comment_opener_cache: dict[int, frozenset[int]] = {}
+    comment_opener_sequences: dict[int, tuple[_NormalizationInputItem, ...]] = {}
+
+    def comment_opener_indices(
+        sequence: tuple[_NormalizationInputItem, ...],
+    ) -> frozenset[int]:
+        """Item positions whose ``!`` token opens an inline comment.
+
+        A ``!`` comment tail is not program text: fixed-form truncation at
+        column 72 can cut it without touching the statement, so it must not
+        extend the physical width bound.  The physical line is classified by
+        ``comment_free_spans`` — the shared comment authority — so a ``!``
+        inside a literal or Hollerith payload, or on a sentinelled directive
+        line, is program text and does not open a comment.
+        """
+        key = id(sequence)
+        cached = comment_opener_cache.get(key)
+        if cached is not None:
+            return cached
+        comment_opener_sequences[key] = sequence
+        openers: set[int] = set()
+        line_chars: list[str] = []
+        candidates: list[tuple[int, int]] = []
+        block_state = False
+
+        def flush() -> None:
+            nonlocal block_state
+            if not line_chars:
+                candidates.clear()
+                return
+            text = "".join(line_chars)
+            code_spans, block_state = comment_free_spans(
+                text, fixed_form=fixed_form, in_block_comment=block_state)
+            for item_index, offset in candidates:
+                if not _in_spans(offset, code_spans):
+                    openers.add(item_index)
+            line_chars.clear()
+            candidates.clear()
+
+        for index, item in enumerate(sequence):
+            if isinstance(item, SourceToken):
+                spelling = item.spelling
+                at_token_start = True
+                for char in spelling:
+                    if char in ("\n", "\r"):
+                        flush()
+                        at_token_start = True
+                        continue
+                    if at_token_start and char == "!":
+                        candidates.append((index, len(line_chars)))
+                    at_token_start = False
+                    line_chars.append(char)
+            elif line_chars:
+                # A mid-line choice expands to code between the line prefix
+                # and any later token.  A neutral non-quote character keeps
+                # the recorded offsets valid and lets the shared comment
+                # scanner judge only the fixed prefix and tokens we know.
+                line_chars.append("0")
+        flush()
+        result = frozenset(openers)
+        comment_opener_cache[key] = result
+        return result
 
     def remaining_physical_widths(
         sequence: tuple[_NormalizationInputItem, ...], following: int,
     ) -> tuple[int, ...]:
         """Memoized suffix bounds, in columns, over DAG edges.
 
-        The bound reaches the last non-blank character of the current
-        physical line: fixed-form columns past 72 are discarded, so trailing
-        column filler cannot carry program text across the column-72 cut.
+        The bound reaches the last non-blank, non-comment character of the
+        current physical line: fixed-form columns past 72 are discarded, so
+        neither trailing column filler nor an inline ``!`` comment tail can
+        carry program text across the column-72 cut.
         """
         key = (id(sequence), following)
         cached = width_cache.get(key)
         if cached is not None:
             return cached
         width_sequences[id(sequence)] = sequence
+        comment_openers = comment_opener_indices(sequence)
         bounds = [following]
         width = following
-        for item in reversed(sequence):
+        for index in range(len(sequence) - 1, -1, -1):
+            item = sequence[index]
             if isinstance(item, SourceToken):
-                spelling = item.spelling
-                newline = len(spelling)
-                for marker in ("\n", "\r"):
-                    position = spelling.find(marker)
-                    if position != -1 and position < newline:
-                        newline = position
-                if newline != len(spelling):
-                    # The line ends inside this token; trailing blanks before
-                    # the break are column filler, not code columns.
-                    width = len(spelling[:newline].rstrip())
-                elif width:
-                    # Tabs in the statement field occupy one column under
-                    # both compiler modes; the initial field is handled by
-                    # _expand_fixed_form_tabs on the complete prefix.
-                    width += len(spelling)
+                if index in comment_openers:
+                    # Program text ends before this token; the comment tail
+                    # contributes no code columns.
+                    width = 0
                 else:
-                    width = len(spelling.rstrip())
+                    spelling = item.spelling
+                    newline = len(spelling)
+                    for marker in ("\n", "\r"):
+                        position = spelling.find(marker)
+                        if position != -1 and position < newline:
+                            newline = position
+                    if newline != len(spelling):
+                        # The line ends inside this token; trailing blanks before
+                        # the break are column filler, not code columns.
+                        width = len(spelling[:newline].rstrip())
+                    elif width:
+                        # Tabs in the statement field occupy one column under
+                        # both compiler modes; the initial field is handled by
+                        # _expand_fixed_form_tabs on the complete prefix.
+                        width += len(spelling)
+                    else:
+                        width = len(spelling.rstrip())
             elif isinstance(item, SourceChoice):
                 width = max((remaining_physical_widths(
                     cast(tuple[_NormalizationInputItem, ...], alternative.items), width)[0]

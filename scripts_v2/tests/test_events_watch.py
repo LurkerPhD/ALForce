@@ -2388,3 +2388,173 @@ def test_runtime_phase_build_activities_record_runtime_stage(tmp_path: Path, mon
         ('u_stem_build', 'runtime'),
         ('u_bisect_batch_build', 'runtime'),
     ]
+
+
+def test_projection_attaches_child_wfs_by_parent_workflow_and_exact_unit_instance(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    wf1 = 'EDD主流程-demo-1216_160000'
+    wf2 = 'EDD主流程-demo-1216_190000'
+    fix1 = 'EDD↳提取-demo-运行失败-alpha-160000'
+    fix2 = 'EDD↳提取-demo-运行失败-beta-190000'
+    with store.Store(db_path) as s:
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                'edd:stem_bench:demo',
+                wf1,
+                'r1',
+                '',
+                '',
+                'demo',
+                'runtime',
+                'u_stem_bench_classify',
+                'completed',
+                'ok',
+                '2026-12-16 16:00:01',
+                '2026-12-16 16:00:02',
+                json.dumps({'latest_key': 'mod0.F90', 'n_pass': 0, 'n_total': 10}),
+            ),
+        )
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                'edd:stem_bench:demo',
+                wf1,
+                'r2',
+                '',
+                '',
+                'demo',
+                'runtime',
+                'u_stem_bench_classify',
+                'completed',
+                'not_passed',
+                '2026-12-16 16:00:10',
+                '2026-12-16 16:00:11',
+                json.dumps({'latest_key': 'alpha.F90', 'n_pass': 1, 'n_total': 10}),
+            ),
+        )
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                'fix:begin:demo:alpha.F90:1',
+                fix1,
+                'rf1',
+                wf1,
+                'edd:stem_bench:demo',
+                'demo',
+                'runtime',
+                'fix_begin',
+                'completed',
+                'ok',
+                '2026-12-16 16:00:11',
+                '2026-12-16 16:00:11',
+                '{}',
+            ),
+        )
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                'edd:stem_bench:demo',
+                wf2,
+                'r3',
+                '',
+                '',
+                'demo',
+                'runtime',
+                'u_stem_bench_classify',
+                'completed',
+                'ok',
+                '2026-12-16 19:00:01',
+                '2026-12-16 19:00:02',
+                json.dumps({'latest_key': 'mod0.F90', 'n_pass': 1, 'n_total': 10}),
+            ),
+        )
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                'edd:stem_bench:demo',
+                wf2,
+                'r4',
+                '',
+                '',
+                'demo',
+                'runtime',
+                'u_stem_bench_classify',
+                'completed',
+                'not_passed',
+                '2026-12-16 19:00:10',
+                '2026-12-16 19:00:11',
+                json.dumps({'latest_key': 'beta.F90', 'n_pass': 1, 'n_total': 10}),
+            ),
+        )
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                'fix:begin:demo:beta.F90:1',
+                fix2,
+                'rf2',
+                wf2,
+                'edd:stem_bench:demo',
+                'demo',
+                'runtime',
+                'fix_begin',
+                'completed',
+                'ok',
+                '2026-12-16 19:00:11',
+                '2026-12-16 19:00:11',
+                '{}',
+            ),
+        )
+        s.conn.commit()
+
+    snap = projection.collect_snapshot(db_path, recent_units=20)
+    tree = projection.build_workflow_tree_data(
+        snap['recent_units'],
+        active_keys=set(),
+        corpora=snap['corpora'],
+    )
+    runtime_wfs = tree[0]['stages'][0]['workflows']
+    by_wf = {w['workflow_id']: w for w in runtime_wfs}
+    assert sorted(by_wf) == [wf1, wf2]
+
+    wf1_units = [e for e in by_wf[wf1]['entries'] if e['type'] == 'unit']
+    assert wf1_units[0]['unit']['outcome'] == 'ok'
+    assert wf1_units[0]['children'] == []
+    assert wf1_units[1]['unit']['outcome'] == 'not_passed'
+    assert [c['workflow_id'] for c in wf1_units[1]['children']] == [fix1]
+
+    wf2_units = [e for e in by_wf[wf2]['entries'] if e['type'] == 'unit']
+    assert wf2_units[0]['unit']['outcome'] == 'ok'
+    assert wf2_units[0]['children'] == []
+    assert wf2_units[1]['unit']['outcome'] == 'not_passed'
+    assert [c['workflow_id'] for c in wf2_units[1]['children']] == [fix2]

@@ -823,19 +823,41 @@ def _unit_ts_key(u: dict[str, Any]) -> tuple[str, int, str]:
     )
 
 
+def _unit_inst_key(u: dict[str, Any]) -> tuple[Any, ...]:
+    uid = u.get('id')
+    if uid is not None:
+        return (uid,)
+    return (id(u),)
+
+
+def _pick_parent_unit(
+    candidates: list[dict[str, Any]],
+    child_ts: tuple[str, int, str],
+) -> dict[str, Any]:
+    ordered = sorted(candidates, key=_unit_ts_key)
+    prior = [u for u in ordered if _unit_ts_key(u) <= child_ts]
+    if not prior:
+        return ordered[0]
+    max_started = str(prior[-1].get('started') or '')
+    same_ts = [u for u in prior if str(u.get('started') or '') == max_started]
+    failing = [
+        u for u in same_ts
+        if u.get('outcome') in ('not_passed', 'failed') or u.get('status') == 'failed'
+    ]
+    if failing:
+        return failing[-1]
+    return prior[-1]
+
+
 def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build nested workflow/unit nodes strictly from DB parent columns."""
     wf_units: dict[str, list[dict[str, Any]]] = {}
     parent_by_wid: dict[str, str] = {}
     parent_unit_by_wid: dict[str, str] = {}
-    unit_to_wf: dict[str, str] = {}
 
     for u in items:
         wid = str(u.get('workflow_id') or '-')
-        ukey = str(u.get('unit_key') or '')
         wf_units.setdefault(wid, []).append(u)
-        if ukey and ukey not in unit_to_wf:
-            unit_to_wf[ukey] = wid
         pwid = str(u.get('parent_workflow_id') or '').strip()
         if pwid and pwid != wid and wid not in parent_by_wid:
             parent_by_wid[wid] = pwid
@@ -846,16 +868,34 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for w_items in wf_units.values():
         w_items.sort(key=_unit_ts_key)
 
+    units_by_wf_ukey: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    units_by_ukey: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for wid, w_items in wf_units.items():
+        for u in w_items:
+            ukey = str(u.get('unit_key') or '')
+            if ukey:
+                units_by_wf_ukey.setdefault((wid, ukey), []).append(u)
+                units_by_ukey.setdefault(ukey, []).append((wid, u))
+
     children_by_parent_wf: dict[str, list[str]] = {}
-    children_by_unit: dict[str, list[str]] = {}
+    children_by_unit_inst: dict[tuple[Any, ...], list[str]] = {}
     root_wids: list[str] = []
     for wid in wf_units:
-        puk = parent_unit_by_wid.get(wid)
-        owner_wid = unit_to_wf.get(puk) if puk else None
-        if puk and owner_wid and owner_wid in wf_units and owner_wid != wid:
-            children_by_unit.setdefault(puk, []).append(wid)
-            continue
+        child_ts = _unit_ts_key(wf_units[wid][0])
         pwid = parent_by_wid.get(wid)
+        puk = parent_unit_by_wid.get(wid)
+        if puk and pwid and pwid in wf_units and pwid != wid:
+            cands = units_by_wf_ukey.get((pwid, puk))
+            if cands:
+                parent_u = _pick_parent_unit(cands, child_ts)
+                children_by_unit_inst.setdefault(_unit_inst_key(parent_u), []).append(wid)
+                continue
+        elif puk:
+            cands = [u for ow, u in units_by_ukey.get(puk, ()) if ow != wid]
+            if cands:
+                parent_u = _pick_parent_unit(cands, child_ts)
+                children_by_unit_inst.setdefault(_unit_inst_key(parent_u), []).append(wid)
+                continue
         if pwid and pwid in wf_units and pwid != wid:
             children_by_parent_wf.setdefault(pwid, []).append(wid)
             continue
@@ -868,7 +908,7 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return None
         visited.add(wid)
 
-        timeline: list[tuple[tuple[str, str, str], int, str, Any]] = []
+        timeline: list[tuple[tuple[str, int, str], int, str, Any]] = []
         for u in wf_units.get(wid, ()):
             timeline.append((_unit_ts_key(u), 0, 'unit', u))
         for cwid in children_by_parent_wf.get(wid, ()):
@@ -883,7 +923,7 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 u = payload
                 unit_children: list[dict[str, Any]] = []
                 for cwid in sorted(
-                    children_by_unit.get(str(u.get('unit_key') or ''), ()),
+                    children_by_unit_inst.get(_unit_inst_key(u), ()),
                     key=lambda cw: _unit_ts_key(wf_units[cw][0]),
                 ):
                     cnode = _build_node(cwid)
@@ -952,11 +992,13 @@ def build_workflow_tree_data(
         cur = wid
         seen = {cur}
         while True:
-            puk = parent_unit_by_wid.get(cur)
-            nxt = unit_to_wf.get(puk) if puk else None
-            if not (nxt and nxt in wf_buckets and nxt not in seen):
-                pwid = parent_by_wid.get(cur)
-                nxt = pwid if (pwid and pwid in wf_buckets and pwid not in seen) else None
+            pwid = parent_by_wid.get(cur)
+            nxt = pwid if (pwid and pwid in wf_buckets and pwid not in seen) else None
+            if nxt is None:
+                puk = parent_unit_by_wid.get(cur)
+                cand = unit_to_wf.get(puk) if puk else None
+                if cand and cand in wf_buckets and cand not in seen:
+                    nxt = cand
             if nxt is None:
                 root_cache[wid] = cur
                 return cur

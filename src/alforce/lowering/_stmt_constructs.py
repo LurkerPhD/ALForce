@@ -612,6 +612,62 @@ def _cpp_expr_or_stmts_may_modify(stmts: Sequence[CppStatement], var_name: str) 
     return False
 
 
+def _member_access_root_var(expr: CppExpression) -> CppVariableRef | None:
+    """Return the root variable of a pure scalar member-access chain, else None.
+
+    Only a bare variable or a chain of scalar ``CppMemberAccess`` steps on it
+    is pure: subscripts and through-pointer dereferences evaluate arbitrary
+    expressions or read mutable pointee data, so both are rejected.
+    """
+    cur: CppExpression | None = expr
+    while isinstance(cur, CppMemberAccess):
+        if cur.via_pointer or cur.indices or not cur.member:
+            return None
+        cur = cur.target
+    return cur if isinstance(cur, CppVariableRef) else None
+
+
+def _member_chain_components_readonly(
+    program: BoundProgram,
+    arena: GuardArena,
+    node_id: NodeID,
+) -> bool:
+    """Return True if every component in a MemberAccess chain is non-pointer data."""
+    from alforce.lowering._stmt_alloc_ptr import _member_component_entity
+
+    cur_id: NodeID | None = node_id
+    while cur_id is not None:
+        bn = program.node(cur_id)
+        syn = bn.syntax.source
+        sp = syn.node_id.structural_path
+        tag = str(sp[1]) if isinstance(sp, tuple) and len(sp) > 1 else ""
+        if tag == "Identifier":
+            return True
+        if tag != "MemberAccess":
+            return False
+        comp_eid = _member_component_entity(program, syn, bn.source_guard)
+        if comp_eid is None or not program.has_entity(comp_eid):
+            return False
+        decls = program.entity(comp_eid).declarations
+        if len(decls) != 1:
+            return False
+        role = guarded_case_value_or_none(decls[0].role, bn.source_guard, arena)
+        if role is None:
+            return False
+        # A pointer component's value is read through its association, so
+        # another alias may define the pointee without defining the parent.
+        # A TARGET component can be pointer-associated the same way, and an
+        # allocatable/volatile component has storage outside the parent's
+        # invariant data.
+        if role.pointer or role.target or role.allocatable or role.volatile:
+            return False
+        tgt_f = source_single_field(syn, "target")
+        if not isinstance(tgt_f, SourceChild):
+            return False
+        cur_id = tgt_f.node_id
+    return False
+
+
 def _is_loop_invariant_end(
     program: BoundProgram,
     arena: GuardArena,
@@ -620,10 +676,15 @@ def _is_loop_invariant_end(
     body: Sequence[CppStatement],
     var_cpp: str,
 ) -> bool:
-    """Return True if *end_expr* is a scalar variable guaranteed invariant across *body*."""
-    if not isinstance(end_expr, CppVariableRef) or end_expr.name == var_cpp:
+    """Return True if *end_expr* is a scalar lvalue guaranteed invariant across *body*."""
+    root_ref = _member_access_root_var(end_expr)
+    if root_ref is None or root_ref.name == var_cpp:
         return False
     if not isinstance(end_fld, SourceChild):
+        return False
+    if isinstance(end_expr, CppMemberAccess) and not _member_chain_components_readonly(
+        program, arena, end_fld.node_id
+    ):
         return False
     bnode = program.node(end_fld.node_id)
     if not isinstance(bnode.records, tuple):
@@ -661,7 +722,7 @@ def _is_loop_invariant_end(
         # multi-member plans allow modification through another name.
         if sp.storage_id.kind is not StorageKind.LOCAL or len(sp.members) != 1:
             return False
-    return not _cpp_expr_or_stmts_may_modify(body, end_expr.name)
+    return not _cpp_expr_or_stmts_may_modify(body, root_ref.name)
 
 
 def _lower_do_loop(

@@ -11,6 +11,7 @@ from alforce.hir.guards import Proof
 from alforce.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
+    CollectedDerivedTypeRecord,
     SolvedExprFact,
     SourceDimSpec,
     interface_type_str_to_expr,
@@ -531,30 +532,125 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                         pending.extend(dim_refs)
         return visited_names
 
+    def _collect_arm_ref_names(
+        target_set: set[str],
+        *,
+        initializer_node: NodeID | None,
+        kind_selector_node: NodeID | None,
+        kind_name: str,
+        char_len_name: str,
+        char_len_expr_node: NodeID | None,
+        dim_specs: tuple[SourceDimSpec, ...],
+    ) -> None:
+        if initializer_node is not None:
+            collect_node_ref_names(builder, initializer_node, target_set)
+        if kind_selector_node is not None:
+            collect_node_ref_names(builder, kind_selector_node, target_set)
+        if kind_name:
+            target_set.add(kind_name)
+        if char_len_name:
+            target_set.add(char_len_name)
+        if char_len_expr_node is not None:
+            collect_node_ref_names(builder, char_len_expr_node, target_set)
+        for ds in dim_specs:
+            _collect_dim_spec_refs(ds, target_set)
+
+    def _derived_type_name_from_var_type(var_type: str) -> str:
+        norm = normalize_derived_type_spelling(var_type or "")
+        upper = norm.upper()
+        if upper.startswith(("TYPE(", "CLASS(")) and norm.endswith(")"):
+            return norm[norm.find("(") + 1 : norm.rfind(")")].strip()
+        return ""
+
     for (scope_id, _name), eid in param_entities_by_key.items():
         raw_deps: set[str] = set()
         for arm in arms_by_entity[eid]:
-            if arm.initializer_node is not None:
-                collect_node_ref_names(builder, arm.initializer_node, raw_deps)
-            if arm.kind_selector_node is not None:
-                collect_node_ref_names(builder, arm.kind_selector_node, raw_deps)
-            if arm.kind_name:
-                raw_deps.add(arm.kind_name)
-            if arm.char_len_name:
-                raw_deps.add(arm.char_len_name)
-            if arm.char_len_expr_node is not None:
-                collect_node_ref_names(builder, arm.char_len_expr_node, raw_deps)
-            for ds in arm.dim_specs:
-                _collect_dim_spec_refs(ds, raw_deps)
+            _collect_arm_ref_names(
+                raw_deps,
+                initializer_node=arm.initializer_node,
+                kind_selector_node=arm.kind_selector_node,
+                kind_name=arm.kind_name,
+                char_len_name=arm.char_len_name,
+                char_len_expr_node=arm.char_len_expr_node,
+                dim_specs=arm.dim_specs,
+            )
         eid_guard = arena.or_(*(a.guard for a in arms_by_entity[eid]))
-        for dep_name in _expand_dep_names(scope_id, raw_deps):
-            res = builder.resolve_name_in_scope(scope_id, dep_name, eid_guard)
-            for rc in res.cases:
-                if rc.entity_id != eid and CellKey(rc.entity_id, "R2", "param_value") in builder._cells:
-                    builder.add_dependency(
-                        CellKey(eid, "R2", "param_value"),
-                        CellKey(rc.entity_id, "R2", "param_value"),
-                    )
+        dep_key = CellKey(eid, "R2", "param_value")
+
+        # A constant expression may reach a parameter indirectly: through a
+        # derived-type constant or constructor, whose component default
+        # initializers are evaluated in the type's defining scope.  Collect
+        # those parameter references transitively so evaluation order does not
+        # depend on the order the source files are handed to the compiler.
+        pending_refs: list[tuple[ScopeID, GuardID, frozenset[str]]] = [
+            (scope_id, eid_guard, frozenset(_expand_dep_names(scope_id, raw_deps)))
+        ]
+        pending_types: list[tuple[CollectedDerivedTypeRecord, GuardID]] = []
+        seen_refs: set[tuple[ScopeID, str, GuardID]] = set()
+        seen_types: set[tuple[TypeID, GuardID]] = set()
+
+        def _enqueue_derived_type(dt: CollectedDerivedTypeRecord, guard: GuardID) -> None:
+            if (dt.type_id, guard) in seen_types or arena.satisfiable(guard) is Proof.NO:
+                return
+            seen_types.add((dt.type_id, guard))
+            pending_types.append((dt, guard))
+
+        while pending_refs or pending_types:
+            while pending_refs:
+                cur_scope, cur_guard, dep_names = pending_refs.pop()
+                for dep_name in dep_names:
+                    if (cur_scope, dep_name, cur_guard) in seen_refs:
+                        continue
+                    seen_refs.add((cur_scope, dep_name, cur_guard))
+                    res = builder.resolve_name_in_scope(cur_scope, dep_name, cur_guard)
+                    for rc in res.cases:
+                        if rc.entity_id != eid and CellKey(rc.entity_id, "R2", "param_value") in builder._cells:
+                            builder.add_dependency(dep_key, CellKey(rc.entity_id, "R2", "param_value"))
+                        dt_direct = builder.derived_type_for_entity(rc.entity_id)
+                        if dt_direct is not None:
+                            _enqueue_derived_type(dt_direct, arena.and_(cur_guard, rc.guard))
+                            continue
+                        ent_scope = rc.entity_id.scope
+                        ent_name = builder.entity_name(rc.entity_id).lower()
+                        for ent_arm in builder.decl_arms_for_scope(ent_scope).get(ent_name, ()):
+                            dt_inner = _derived_type_name_from_var_type(ent_arm.var_type)
+                            if not dt_inner:
+                                continue
+                            dt_ent = builder.resolve_derived_type_in_scope(
+                                ent_scope, dt_inner, arena.and_(cur_guard, ent_arm.guard)
+                            )
+                            if dt_ent is None:
+                                dt_ent = builder.resolve_derived_type_in_scope(cur_scope, dt_inner, cur_guard)
+                            if dt_ent is not None:
+                                _enqueue_derived_type(dt_ent, arena.and_(cur_guard, ent_arm.guard))
+            while pending_types:
+                dt, dt_guard = pending_types.pop()
+                dt_chain: list[tuple[GuardID, CollectedDerivedTypeRecord]] = [(dt_guard, dt)]
+                dt_chain.extend(builder.derived_type_ancestors(dt.type_id, dt_guard))
+                for chain_guard, rec in dt_chain:
+                    for mem in rec.members:
+                        if mem.is_procedure:
+                            continue
+                        mem_guard = arena.and_(chain_guard, mem.guard)
+                        member_refs: set[str] = set()
+                        _collect_arm_ref_names(
+                            member_refs,
+                            initializer_node=mem.initializer_node,
+                            kind_selector_node=mem.kind_selector_node,
+                            kind_name=mem.kind_name,
+                            char_len_name=mem.char_len_name,
+                            char_len_expr_node=mem.char_len_expr_node,
+                            dim_specs=mem.dim_specs,
+                        )
+                        if member_refs:
+                            pending_refs.append(
+                                (rec.scope_id, mem_guard, frozenset(_expand_dep_names(rec.scope_id, member_refs)))
+                            )
+                        mem_dt_inner = _derived_type_name_from_var_type(mem.var_type)
+                        if mem_dt_inner:
+                            nested_dt = builder.resolve_derived_type_in_scope(rec.scope_id, mem_dt_inner, mem_guard)
+                            if nested_dt is not None:
+                                _enqueue_derived_type(nested_dt, mem_guard)
 
     block_assoc_types: dict[ScopeID, dict[str, IntrinsicTypeExpr]] = {}
     dynamic_rank_locals: set[str] = set()

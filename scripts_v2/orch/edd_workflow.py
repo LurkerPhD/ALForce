@@ -79,6 +79,7 @@ from .edd_types import (
     SweepBuildInput,
     SweepBuildResult,
 )
+from .bisect_types import BisectWorkflowInput, BisectWorkflowResult
 from .fix_types import FixWorkflowInput, FixWorkflowResult
 from .signals import (
     ACT_WF_LIFECYCLE,
@@ -91,7 +92,7 @@ from .signals import (
     WorkflowStatus,
     stage_for_fail_status,
 )
-from .wf_ids import child_fix_workflow_id
+from .wf_ids import child_bisect_workflow_id, child_fix_workflow_id
 
 T = TypeVar('T')
 
@@ -302,6 +303,78 @@ class EddWorkflow:
             self._active_child = None
             self._current_unit = ''
 
+    async def _run_bisect_child(
+        self,
+        inp: EddWorkflowInput,
+        *,
+        corpus: str,
+    ) -> BisectWorkflowResult:
+        info = workflow.info()
+        child_wf_id = child_bisect_workflow_id(
+            info.workflow_id,
+            corpus=corpus,
+            fix=inp.fix,
+        )
+        self._child_workflow_id = child_wf_id
+        self._current_unit = 'BisectWorkflow'
+        bisect_input = BisectWorkflowInput(
+            config_path=inp.config_path,
+            repo_root=inp.repo_root,
+            db_path=inp.db_path,
+            corpus=corpus,
+            mode=inp.mode,
+            agent=inp.agent,
+            fix=inp.fix,
+            resume=(inp.action == 'resume'),
+            all_cpp=True,
+            batch_size=max(1, int(inp.bisect_batches)),
+            dry_run=inp.dry_run,
+            jobs=inp.jobs,
+            strategy=inp.strategy,
+            max_verify_retries=inp.max_verify_retries,
+            max_fix_attempts=inp.max_fix_attempts,
+            max_tdd_iterations=inp.max_tdd_iterations,
+            build_timeout=inp.build_timeout,
+            bench_timeout=inp.bench_timeout,
+            agent_timeout=inp.agent_timeout,
+            heartbeat_interval=inp.heartbeat_interval,
+            heartbeat_timeout=inp.heartbeat_timeout,
+            deterministic_max_attempts=inp.deterministic_max_attempts,
+            parent_workflow_id=info.workflow_id,
+            embedded_in_edd=True,
+        )
+        child_handle = await workflow.start_child_workflow(
+            'BisectWorkflow',
+            bisect_input,
+            id=child_wf_id,
+            result_type=BisectWorkflowResult,
+            cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
+        )
+        self._active_child = child_handle
+        if self._abort_requested and not child_handle.done():
+            asyncio.create_task(
+                self._forward_child_signal(
+                    child_handle,
+                    SIGNAL_ABORT,
+                    AbortPayload(reason=self._abort_reason),
+                )
+            )
+            child_handle.cancel()
+        elif self._stop_requested and not child_handle.done():
+            asyncio.create_task(
+                self._forward_child_signal(
+                    child_handle,
+                    SIGNAL_REQUEST_STOP,
+                    StopPayload(reason=self._stop_reason),
+                )
+            )
+
+        try:
+            return await child_handle
+        finally:
+            self._active_child = None
+            self._current_unit = ''
+
     def _finish(
         self,
         status: WorkflowStatus,
@@ -383,6 +456,8 @@ class EddWorkflow:
             fresh=False,
             dry_run=inp.dry_run,
             sweep_benchmark=inp.sweep_benchmark,
+            runtime_mode=inp.runtime_mode,
+            bisect_batches=inp.bisect_batches,
             jobs=inp.jobs,
             max_verify_retries=inp.max_verify_retries,
             max_fix_attempts=inp.max_fix_attempts,
@@ -873,12 +948,14 @@ class EddWorkflow:
                     )
                 self._is_baseline = bool(load_res.is_baseline)
 
-            # ── Main branch: Baseline vs Per-Stem (one unit per run, continue_as_new)
+            # ── Main branch: Baseline vs Bisect vs Per-Stem
             ctrl = self._check_control()
             if ctrl is not None:
                 return ctrl
 
-            if self._is_baseline:
+            runtime_mode = (inp.runtime_mode or 'bisect').strip().lower()
+
+            if (inp.action == 'allcpp' or runtime_mode != 'bisect') and self._is_baseline:
                 # Unit 10: u_baseline_build
                 self._current_stage = 'runtime'
                 bl_build = await self._run_act(
@@ -951,6 +1028,34 @@ class EddWorkflow:
                         n_processed=self._n_processed,
                         fix_round_by_key=fix_round_by_key,
                     )
+                )
+
+            if runtime_mode == 'bisect' and inp.action != 'allcpp':
+                self._current_stage = 'runtime'
+                b_res = await self._run_bisect_child(inp, corpus=corpus)
+                if b_res.status == WorkflowStatus.ABORTED.value or self._abort_requested:
+                    return self._finish(
+                        WorkflowStatus.ABORTED,
+                        exit_code=1,
+                        reason=b_res.reason or self._abort_reason or 'aborted during BisectWorkflow',
+                    )
+                if b_res.status == WorkflowStatus.PAUSED.value or self._stop_requested:
+                    return self._finish(
+                        WorkflowStatus.PAUSED,
+                        exit_code=PAUSE_EXIT_CODE,
+                        reason=b_res.reason or self._stop_reason or 'paused during BisectWorkflow',
+                    )
+                if b_res.status == WorkflowStatus.FAILED.value or b_res.exit_code != 0:
+                    return self._finish(
+                        WorkflowStatus.FAILED,
+                        exit_code=b_res.exit_code or 1,
+                        reason=b_res.reason or 'child BisectWorkflow failed',
+                    )
+                await self._run_summary(inp, corpus, det_attempts)
+                return self._finish(
+                    WorkflowStatus.COMPLETED,
+                    exit_code=0,
+                    reason='runtime bisection complete',
                 )
 
             # ── Per-stem branch ──────────────────────────────────────────

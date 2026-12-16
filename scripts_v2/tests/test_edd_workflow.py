@@ -366,6 +366,7 @@ def test_edd_workflow_happy_path_two_stems_and_continue_as_new(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         keep_going=True,
     )
     res = asyncio.run(
@@ -475,6 +476,7 @@ def test_edd_workflow_stem_fail_fix_child_retry_then_pass(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         fix=True,
         keep_going=True,
     )
@@ -557,6 +559,7 @@ def test_edd_workflow_phase1_f2c_fail_repair_and_fatal_gate(
         db_path=str(db_path),
         corpus='demo',
         action='resume',
+        runtime_mode='stem',
         fix=True,
         keep_going=True,
     )
@@ -709,6 +712,7 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
         db_path=str(db_path),
         corpus='demo',
         action='resume',
+        runtime_mode='stem',
         keep_going=True,
     )
     res = asyncio.run(
@@ -758,6 +762,7 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
                 db_path=str(db2),
                 corpus='demo2',
                 action='resume',
+                runtime_mode='stem',
                 fix=True,
                 keep_going=True,
             ),
@@ -807,6 +812,7 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
                 db_path=str(db3),
                 corpus='demo3',
                 action='resume',
+                runtime_mode='stem',
                 fix=True,
                 keep_going=True,
             ),
@@ -851,6 +857,7 @@ def test_edd_workflow_continue_as_new_preserves_n_processed_and_advance(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         keep_going=True,
         advance=2,
     )
@@ -1022,6 +1029,7 @@ def test_edd_workflow_f2c_loop_rescans_immediately_after_reconvert(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         fix=True,
         keep_going=True,
     )
@@ -1117,3 +1125,152 @@ def test_convert_candidates_returns_unit_key_on_run_and_skip(tmp_path, monkeypat
     second = u_convert_candidates(inp)
     assert first.ok is True and first.unit_key.startswith('edd:convert:demo:')
     assert second.skipped is True and second.unit_key == first.unit_key
+
+
+def test_edd_workflow_default_runtime_mode_bisect_completes(
+    temporal_server, tmp_path, monkeypatch
+):
+    from orch.bisect_activities import BISECT_ACTIVITIES
+    from orch.bisect_workflow import BisectWorkflow
+
+    stems = ['sub/a.f', 'sub/b.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    builder = _FakeBuilder()
+
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+    monkeypatch.setattr(
+        reconcile_mod,
+        'ensure_current',
+        lambda ctx, reset=False: (_materialize_cpp_candidates(ctx.target_dir, stems) or True),
+    )
+    monkeypatch.setattr(
+        bench,
+        'run_benchmark_suite',
+        lambda *a, **k: ('PASS: 2\nFAIL: 0\n', True),
+    )
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+    )
+    assert wf_input.runtime_mode == 'bisect'
+
+    wf_id = f'edd-default-bisect-{os.getpid()}'
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=wf_id,
+            task_queue=f'tq-edd-bisect-ok-{os.getpid()}',
+            workflows=[EddWorkflow, BisectWorkflow],
+            activities=[u_reconcile_crash, u_wf_lifecycle, *EDD_ACTIVITIES, *BISECT_ACTIVITIES],
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.exit_code == 0
+
+    with Store(db_path) as s:
+        assert s.stems.get_all('demo') == {
+            'sub/a.f': st.STATE_PASS,
+            'sub/b.f': st.STATE_PASS,
+        }
+        rt_gate = s.conn.execute(
+            "SELECT outcome FROM units WHERE corpus='demo' AND kind='stage_gate' AND stage='runtime'"
+        ).fetchall()
+        assert rt_gate and all(r['outcome'] == 'ok' for r in rt_gate)
+        bisect_rows = s.conn.execute(
+            "SELECT kind, stage, parent_workflow_id FROM units WHERE corpus='demo' AND kind LIKE 'u_bisect_%'"
+        ).fetchall()
+        assert bisect_rows
+        assert all(r['parent_workflow_id'] == wf_id for r in bisect_rows)
+        assert all(r['stage'] == 'runtime' for r in bisect_rows)
+        assert not any(r['kind'] == 'u_bisect_ensure_origin' for r in bisect_rows)
+        stem_rows = s.conn.execute(
+            "SELECT count(*) FROM units WHERE corpus='demo' AND kind='u_stem_build'"
+        ).fetchone()[0]
+        assert stem_rows == 0
+
+
+def test_edd_workflow_bisect_mode_forwards_stop_signal(
+    temporal_server, tmp_path, monkeypatch
+):
+    from orch.bisect_activities import BISECT_ACTIVITIES
+    from orch.bisect_workflow import BisectWorkflow
+
+    stems = ['sub/a.f', 'sub/b.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    builder = _FakeBuilder()
+    bench_entered = threading.Event()
+    allow_bench_finish = threading.Event()
+
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+    monkeypatch.setattr(
+        reconcile_mod,
+        'ensure_current',
+        lambda ctx, reset=False: (_materialize_cpp_candidates(ctx.target_dir, stems) or True),
+    )
+
+    def _blocking_bench(*a, **k):
+        bench_entered.set()
+        allow_bench_finish.wait(timeout=15.0)
+        return ('FAIL: 1 DIFF\n', False)
+
+    monkeypatch.setattr(bench, 'run_benchmark_suite', _blocking_bench)
+
+    wf_id = f'edd-bisect-stop-{os.getpid()}'
+
+    async def _send_stop_during_bisect(client, handle):
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: bench_entered.wait(timeout=15.0))
+        await signal_stop(client, wf_id, reason='stop during embedded BisectWorkflow')
+        allow_bench_finish.set()
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+    )
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=wf_id,
+            task_queue=f'tq-edd-bisect-stop-{os.getpid()}',
+            workflows=[EddWorkflow, BisectWorkflow],
+            activities=[u_reconcile_crash, u_wf_lifecycle, *EDD_ACTIVITIES, *BISECT_ACTIVITIES],
+            on_started=_send_stop_during_bisect,
+        )
+    )
+
+    assert res.status == WorkflowStatus.PAUSED.value
+    assert res.exit_code == PAUSE_EXIT_CODE
+
+
+def test_cli_edd_runtime_mode_defaults_to_bisect_and_accepts_stem(tmp_path: Path):
+    cfg = tmp_path / 'f2c_demo.json'
+    cfg.write_text('{"target_dir": "build_demo"}\n', encoding='utf-8')
+    parser = build_parser()
+
+    args_default = parser.parse_args(['run', 'edd', '-c', str(cfg)])
+    inp_default = _build_edd_input(args_default, is_resume=False)
+    assert inp_default.runtime_mode == 'bisect'
+
+    args_stem = parser.parse_args(['run', 'edd', '-c', str(cfg), '--runtime-mode', 'stem'])
+    inp_stem = _build_edd_input(args_stem, is_resume=False)
+    assert inp_stem.runtime_mode == 'stem'

@@ -100,6 +100,7 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         advance=args.advance,
         fresh=bool(args.fresh),
         dry_run=bool(getattr(args, 'dry_run', False)),
+        runtime_mode=getattr(args, 'runtime_mode', 'bisect') or 'bisect',
         jobs=int(jobs),
     )
     wf_id = (
@@ -173,6 +174,8 @@ def main() -> None:
                     help='Build mode')
     ap.add_argument('--advance', type=int, default=None,
                     help='Number of stems to process (-1 = unlimited)')
+    ap.add_argument('--runtime-mode', choices=['bisect', 'stem'], default='bisect',
+                    help='Phase 3 runtime verification strategy: bisect or stem (default: bisect)')
     ap.add_argument('--temporal', action='store_true', default=True,
                     help=argparse.SUPPRESS)
     ap.add_argument('--address', default='127.0.0.1:7233', help=argparse.SUPPRESS)

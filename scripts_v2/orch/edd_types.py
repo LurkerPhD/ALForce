@@ -50,6 +50,8 @@ class EddWorkflowInput:
     fresh: bool = False
     dry_run: bool = False
     sweep_benchmark: bool = False
+    runtime_mode: str = 'bisect'  # 'bisect' | 'stem'
+    bisect_batches: int = 3
     jobs: int = 16
     max_verify_retries: int = 3
     max_fix_attempts: int = 3

@@ -181,6 +181,8 @@ def _build_edd_input(
         fresh=bool(getattr(args, 'fresh', False)) and not is_resume,
         dry_run=bool(getattr(args, 'dry_run', False)),
         sweep_benchmark=bool(getattr(args, 'sweep_benchmark', False)),
+        runtime_mode=getattr(args, 'runtime_mode', 'bisect') or 'bisect',
+        bisect_batches=int(getattr(args, 'batches', 3)),
         jobs=int(getattr(args, 'jobs', 16)),
         max_verify_retries=int(getattr(args, 'max_verify_retries', 3)),
         max_fix_attempts=fix_attempt_budget(getattr(args, 'max_fix_attempts', None)),
@@ -839,6 +841,8 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Wipe target directory before starting (EDD)')
     parser.add_argument('--sweep-benchmark', action='store_true',
                         help='Also run benchmark during Phase 2 all-C++ sweep (EDD)')
+    parser.add_argument('--runtime-mode', choices=['bisect', 'stem'], default='bisect',
+                        help='Phase 3 runtime verification strategy: bisect or stem (default: bisect)')
     parser.add_argument('--max-iter', type=int, default=10,
                         help='Maximum loop iterations')
     parser.add_argument('--max-iterations', type=int, default=None,

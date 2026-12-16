@@ -202,3 +202,20 @@ def child_tdd_workflow_id(
     if lng == 'zh':
         return _join_parts(['EDD↳提取↳TDD', corp, eid, f'第{fix_round}轮', anchor])
     return _join_parts(['EDD-Fix-TDD', corp, eid, f'try{fix_round}', anchor])
+
+
+def child_bisect_workflow_id(
+    parent_wf_id: str,
+    *,
+    corpus: str,
+    fix: bool = False,
+    lang: str | None = None,
+) -> str:
+    """Build a concise child ``BisectWorkflow`` ID anchored to its parent ``EddWorkflow``."""
+    del fix  # anchor + corpus already identify the embedded bisect child
+    lng = normalize_lang(lang) if lang is not None else infer_lang(parent_wf_id)
+    corp = normalize_corpus_name(corpus)
+    anchor = extract_time_anchor(parent_wf_id)
+    if lng == 'zh':
+        return _join_parts(['EDD↳二分', corp, anchor])
+    return _join_parts(['EDD-Bisect', corp, anchor])

@@ -233,7 +233,7 @@ class BisectWorkflow:
         info = workflow.info()
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         track_lifecycle = getattr(info, 'parent', None) is None and bool(inp.repo_root or inp.db_path)
-        self._current_stage = 'runtime' if inp.setup_done else 'setup'
+        self._current_stage = 'runtime' if (inp.setup_done or inp.embedded_in_edd) else 'setup'
         self._continued = False
         res: BisectWorkflowResult | None = None
         err_reason = ''
@@ -299,7 +299,7 @@ class BisectWorkflow:
                     return ctrl
 
                 # Crash reconciliation on fresh start (Plan §4.3)
-                if inp.repo_root:
+                if inp.repo_root and not inp.embedded_in_edd:
                     await self._run_act(
                         ACT_RECONCILE_CRASH,
                         BisectReconcileInput(
@@ -333,32 +333,33 @@ class BisectWorkflow:
                 if ctrl is not None:
                     return ctrl
 
-                # Unit 1: u_bisect_ensure_origin
-                origin_res = await self._run_act(
-                    ACT_BISECT_ENSURE_ORIGIN,
-                    BisectEnsureOriginInput(
-                        config_path=inp.config_path,
-                        repo_root=inp.repo_root,
-                        db_path=inp.db_path,
-                        corpus=inp.corpus,
-                        mode=inp.mode,
-                        jobs=inp.jobs,
-                        dry_run=inp.dry_run,
-                    ),
-                    BisectEnsureOriginResult,
-                    start_to_close_s=build_timeout,
-                    heartbeat_timeout_s=hb_timeout,
-                    max_attempts=det_attempts,
-                )
-                if not origin_res.ok:
-                    return self._finish(
-                        WorkflowStatus.FAILED,
-                        exit_code=1,
-                        reason=origin_res.reason or 'ensure_origin failed',
+                # Unit 1: u_bisect_ensure_origin (skipped when embedded in EddWorkflow)
+                if not inp.embedded_in_edd:
+                    origin_res = await self._run_act(
+                        ACT_BISECT_ENSURE_ORIGIN,
+                        BisectEnsureOriginInput(
+                            config_path=inp.config_path,
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            corpus=inp.corpus,
+                            mode=inp.mode,
+                            jobs=inp.jobs,
+                            dry_run=inp.dry_run,
+                        ),
+                        BisectEnsureOriginResult,
+                        start_to_close_s=build_timeout,
+                        heartbeat_timeout_s=hb_timeout,
+                        max_attempts=det_attempts,
                     )
-                ctrl = self._check_control()
-                if ctrl is not None:
-                    return ctrl
+                    if not origin_res.ok:
+                        return self._finish(
+                            WorkflowStatus.FAILED,
+                            exit_code=1,
+                            reason=origin_res.reason or 'ensure_origin failed',
+                        )
+                    ctrl = self._check_control()
+                    if ctrl is not None:
+                        return ctrl
 
                 # Unit 2: u_bisect_prepare
                 prep_res = await self._run_act(
@@ -378,6 +379,8 @@ class BisectWorkflow:
                         jobs=inp.jobs,
                         strategy=inp.strategy,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        embedded_in_edd=inp.embedded_in_edd,
                     ),
                     BisectPrepareResult,
                     start_to_close_s=build_timeout,
@@ -402,7 +405,7 @@ class BisectWorkflow:
 
                 # Units 3 & 4: u_bisect_all_cpp_probe_build -> bench (fresh --all-cpp)
                 if inp.all_cpp and not prep_res.resume_mode:
-                    self._current_stage = 'build'
+                    self._current_stage = 'runtime' if inp.embedded_in_edd else 'build'
                     pbuild_res = await self._run_act(
                         ACT_BISECT_ALL_CPP_PROBE_BUILD,
                         BisectAllCppProbeBuildInput(
@@ -415,6 +418,8 @@ class BisectWorkflow:
                             jobs=inp.jobs,
                             strategy=inp.strategy,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            embedded_in_edd=inp.embedded_in_edd,
                         ),
                         BisectAllCppProbeBuildResult,
                         start_to_close_s=build_timeout,
@@ -441,6 +446,8 @@ class BisectWorkflow:
                             jobs=inp.jobs,
                             strategy=inp.strategy,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            embedded_in_edd=inp.embedded_in_edd,
                         ),
                         BisectAllCppProbeBenchResult,
                         start_to_close_s=bench_timeout,
@@ -466,6 +473,8 @@ class BisectWorkflow:
                             jobs=inp.jobs,
                             strategy=inp.strategy,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            embedded_in_edd=inp.embedded_in_edd,
                         ),
                         BisectBaselineResult,
                         start_to_close_s=build_timeout + bench_timeout,
@@ -527,6 +536,9 @@ class BisectWorkflow:
                             setup_done=True,
                             batches_processed=self._batches_processed,
                             fix_round=self._fix_round,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            embedded_in_edd=inp.embedded_in_edd,
                         )
                     )
 
@@ -544,6 +556,8 @@ class BisectWorkflow:
                         jobs=inp.jobs,
                         strategy=inp.strategy,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        embedded_in_edd=inp.embedded_in_edd,
                     ),
                     BisectBatchBuildResult,
                     start_to_close_s=build_timeout,
@@ -581,6 +595,8 @@ class BisectWorkflow:
                         fail_details=bbuild_res.fail_details,
                         log_path=bbuild_res.log_path,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        embedded_in_edd=inp.embedded_in_edd,
                     ),
                     BisectBatchBenchClassifyResult,
                     start_to_close_s=bench_timeout,
@@ -769,6 +785,8 @@ class BisectWorkflow:
                     jobs=inp.jobs,
                     strategy=inp.strategy,
                     dry_run=inp.dry_run,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    embedded_in_edd=inp.embedded_in_edd,
                 ),
                 BisectFinalProbeResult,
                 start_to_close_s=build_timeout + bench_timeout,

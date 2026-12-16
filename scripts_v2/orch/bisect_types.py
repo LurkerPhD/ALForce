@@ -65,6 +65,9 @@ class BisectWorkflowInput:
     setup_done: bool = False
     batches_processed: int = 0
     fix_round: int = 0
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -118,6 +121,8 @@ class BisectPrepareInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -144,6 +149,8 @@ class BisectAllCppProbeBuildInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -173,6 +180,8 @@ class BisectAllCppProbeBenchInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -198,6 +207,8 @@ class BisectBaselineInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -222,6 +233,8 @@ class BisectBatchBuildInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -261,6 +274,8 @@ class BisectBatchBenchClassifyInput:
     fail_details: str = ''
     log_path: str = ''
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -351,6 +366,8 @@ class BisectFinalProbeInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass

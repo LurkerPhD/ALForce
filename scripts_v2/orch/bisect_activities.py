@@ -20,6 +20,7 @@ and exporting it read-only):
 from __future__ import annotations
 
 import hashlib
+import shutil
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -434,6 +435,73 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
                 suspect_count=len(ctx.suspect),
             )
 
+        if inp.embedded_in_edd:
+            loaded = st.load_state(ctx.state_path)
+            if loaded:
+                ctx.stem_status = loaded
+            try:
+                all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
+            except ValueError as exc:
+                log.action(f'module dependency analysis failed: {exc}', action=Action.ERROR)
+                return BisectPrepareResult(
+                    ok=False,
+                    has_work=False,
+                    resume_mode=False,
+                    reason=str(exc),
+                )
+            added_new = False
+            for src in all_sources:
+                key = f'{stem_to_subdir[src]}/{src.name}'
+                if key not in ctx.stem_status:
+                    ctx.stem_status[key] = st.STATE_TODO
+                    added_new = True
+            if added_new:
+                try:
+                    all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
+                except ValueError as exc:
+                    log.action(f'module dependency analysis failed: {exc}', action=Action.ERROR)
+                    return BisectPrepareResult(
+                        ok=False,
+                        has_work=False,
+                        resume_mode=False,
+                        reason=str(exc),
+                    )
+            ctx.stem_line_counts = bisect_mods._build_line_counts(all_sources, stem_to_subdir)
+            ctx.bisect_log_dir = ctx.target_dir / bisect_mods.LOG_DIR
+            if inp.resume:
+                ctx.clean = {
+                    k for k, v in ctx.stem_status.items()
+                    if v == st.STATE_PASS
+                }
+                ctx.suspect = [
+                    k for k, v in ctx.stem_status.items()
+                    if k not in ctx.clean and v != st.STATE_F2C_FAIL
+                ]
+            else:
+                ctx.clean = set()
+                ctx.suspect = [
+                    k for k, v in ctx.stem_status.items()
+                    if v != st.STATE_F2C_FAIL
+                ]
+            ctx.bad = set()
+            ctx.bisect_log_seq = 0
+            ctx.pending = []
+            ctx.all_cpp_probe_passed = False
+            ctx.batch_queue = []
+            ctx.timeout_retried = set()
+            ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
+            if ctx.bisect_log_dir.exists():
+                shutil.rmtree(ctx.bisect_log_dir)
+            (ctx.target_dir / bisect_mods.CKPT_NAME).unlink(missing_ok=True)
+            bisect_mods._save_state(ctx)
+            _persist_bisect_state(s, corpus, ctx)
+            return BisectPrepareResult(
+                ok=True,
+                has_work=bisect_mods.bisect_has_batch(ctx),
+                resume_mode=False,
+                suspect_count=len(ctx.suspect),
+            )
+
         # Fresh start (or legacy --resume from bisect_ckpt.json when DB has no row)
         sig = bisect_mods.bisect_prepare(ctx)
         if sig == AGENT_FAILED:
@@ -493,17 +561,20 @@ def u_bisect_all_cpp_probe_build(
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'all_cpp_probe_build', 'corpus': corpus})
         saved_status = dict(ctx.stem_status)
-        for k in ctx.stem_status:
-            ctx.stem_status[k] = st.STATE_PASS
-        try:
-            ok, build_output = _build_mixed_only(
-                ctx,
-                clean=False,
-                prev_converted=None,
-                incremental_override=False,
-            )
-        finally:
-            ctx.stem_status = saved_status
+        if inp.dry_run:
+            ok, build_output = True, ''
+        else:
+            for k in ctx.stem_status:
+                ctx.stem_status[k] = st.STATE_PASS
+            try:
+                ok, build_output = _build_mixed_only(
+                    ctx,
+                    clean=False,
+                    prev_converted=None,
+                    incremental_override=False,
+                )
+            finally:
+                ctx.stem_status = saved_status
 
         ctx.cur_converted = set(saved_status)
         ctx.bisect_log_seq += 1
@@ -525,7 +596,8 @@ def u_bisect_all_cpp_probe_build(
         db_path=db_p,
         repo_root=root,
         corpus=corpus,
-        stage='build',
+        stage='runtime' if inp.embedded_in_edd else 'build',
+        parent_workflow_id=inp.parent_workflow_id,
     )
     d = res.data
     return BisectAllCppProbeBuildResult(
@@ -573,25 +645,31 @@ def u_bisect_all_cpp_probe_bench(
         if log_path is not None and log_path.is_file():
             build_output = log_path.read_text(encoding='utf-8', errors='replace')
 
-        if inp.build_ok:
-            bench_output, fail_details, _elapsed = _run_bench_only(
-                ctx, keep_going=False
-            )
-            full_output = (build_output + '\n' + bench_output) if build_output else bench_output
-            if log_path is not None:
-                log.write_log(log_path, full_output)
-        else:
+        if inp.dry_run:
             full_output = build_output
             fail_details = inp.fail_details
+            bc = count.BenchCounts(crash=0, timeout=0, diff=0)
+            passed = bool(inp.build_ok) and not fail_details
+        else:
+            if inp.build_ok:
+                bench_output, fail_details, _elapsed = _run_bench_only(
+                    ctx, keep_going=False
+                )
+                full_output = (build_output + '\n' + bench_output) if build_output else bench_output
+                if log_path is not None:
+                    log.write_log(log_path, full_output)
+            else:
+                full_output = build_output
+                fail_details = inp.fail_details
 
-        bc = count.BenchCounts.parse(full_output)
-        passed = (
-            inp.build_ok
-            and bc.crash == 0
-            and bc.timeout == 0
-            and bc.diff == 0
-            and not fail_details
-        )
+            bc = count.BenchCounts.parse(full_output)
+            passed = (
+                inp.build_ok
+                and bc.crash == 0
+                and bc.timeout == 0
+                and bc.diff == 0
+                and not fail_details
+            )
         if passed:
             ctx.clean = set(ctx.stem_status)
             ctx.suspect = []
@@ -640,6 +718,7 @@ def u_bisect_all_cpp_probe_bench(
         repo_root=root,
         corpus=corpus,
         stage='runtime',
+        parent_workflow_id=inp.parent_workflow_id,
     )
     d = res.data
     return BisectAllCppProbeBenchResult(
@@ -677,10 +756,13 @@ def u_bisect_baseline(inp: BisectBaselineInput) -> BisectBaselineResult:
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'bisect_baseline', 'corpus': corpus})
-        sig = bisect_mods.bisect_baseline(ctx)
+        if inp.dry_run:
+            ok = True
+        else:
+            sig = bisect_mods.bisect_baseline(ctx)
+            ok = sig == NEXT
         with store_mod.Store(db_p) as s:
             _persist_bisect_state(s, corpus, ctx)
-        ok = sig == NEXT
         return asdict(
             BisectBaselineResult(
                 ok=ok,
@@ -699,6 +781,7 @@ def u_bisect_baseline(inp: BisectBaselineInput) -> BisectBaselineResult:
         skip_if_completed=False,
         corpus=corpus,
         stage='runtime',
+        parent_workflow_id=inp.parent_workflow_id,
     )
     payload = dict(res.data or {})
     return BisectBaselineResult(
@@ -771,20 +854,23 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         ctx.cur_converted = set(ctx.clean) | set(batch)
 
         saved_status = dict(ctx.stem_status)
-        for k in ctx.stem_status:
-            ctx.stem_status[k] = st.STATE_TODO
-        for k in ctx.clean | set(batch):
-            if k in ctx.stem_status:
-                ctx.stem_status[k] = st.STATE_PASS
-        try:
-            build_ok, build_output = _build_mixed_only(
-                ctx,
-                clean=False,
-                prev_converted=ctx.prev_converted,
-                incremental_override=False,
-            )
-        finally:
-            ctx.stem_status = saved_status
+        if inp.dry_run:
+            build_ok, build_output = True, ''
+        else:
+            for k in ctx.stem_status:
+                ctx.stem_status[k] = st.STATE_TODO
+            for k in ctx.clean | set(batch):
+                if k in ctx.stem_status:
+                    ctx.stem_status[k] = st.STATE_PASS
+            try:
+                build_ok, build_output = _build_mixed_only(
+                    ctx,
+                    clean=False,
+                    prev_converted=ctx.prev_converted,
+                    incremental_override=False,
+                )
+            finally:
+                ctx.stem_status = saved_status
 
         log.write_log(batch_log, build_output)
         _persist_bisect_state(handle.store, corpus, ctx)
@@ -808,6 +894,7 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         repo_root=root,
         corpus=corpus,
         stage='runtime',
+        parent_workflow_id=inp.parent_workflow_id,
     )
     d = res.data
     return BisectBatchBuildResult(
@@ -867,28 +954,35 @@ def u_bisect_batch_bench_classify(
         if log_path is not None and log_path.is_file():
             build_output = log_path.read_text(encoding='utf-8', errors='replace')
 
-        if inp.build_ok:
-            bench_output, fail_details, bench_elapsed = _run_bench_only(
-                ctx, keep_going=False
-            )
-            ctx.output = (build_output + '\n' + bench_output) if build_output else bench_output
-            ctx.fail_details = fail_details
-            ctx.bench_elapsed = bench_elapsed
-            if log_path is not None:
-                log.write_log(log_path, ctx.output)
-        else:
+        if inp.dry_run:
             ctx.output = build_output
             ctx.fail_details = inp.fail_details
             ctx.bench_elapsed = 0.0
+            bc = count.BenchCounts(crash=0, timeout=0, diff=0)
+            passed = bool(ctx.build_ok) and not ctx.fail_details
+        else:
+            if inp.build_ok:
+                bench_output, fail_details, bench_elapsed = _run_bench_only(
+                    ctx, keep_going=False
+                )
+                ctx.output = (build_output + '\n' + bench_output) if build_output else bench_output
+                ctx.fail_details = fail_details
+                ctx.bench_elapsed = bench_elapsed
+                if log_path is not None:
+                    log.write_log(log_path, ctx.output)
+            else:
+                ctx.output = build_output
+                ctx.fail_details = inp.fail_details
+                ctx.bench_elapsed = 0.0
 
-        bc = count.BenchCounts.parse(ctx.output)
-        passed = (
-            ctx.build_ok
-            and bc.crash == 0
-            and bc.timeout == 0
-            and bc.diff == 0
-            and not ctx.fail_details
-        )
+            bc = count.BenchCounts.parse(ctx.output)
+            passed = (
+                ctx.build_ok
+                and bc.crash == 0
+                and bc.timeout == 0
+                and bc.diff == 0
+                and not ctx.fail_details
+            )
 
         def _batch_event(outcome: str, **extra: Any) -> dict[str, Any]:
             ev: dict[str, Any] = {
@@ -974,7 +1068,7 @@ def u_bisect_batch_bench_classify(
 
             # 3. PASS -> verify C++ compilation (anti-false-clean), promote to clean
             if passed:
-                if not bisect_mods._batch_stems_verified(ctx, batch):
+                if not inp.dry_run and not bisect_mods._batch_stems_verified(ctx, batch):
                     missing = [
                         k for k in batch
                         if not bisect_mods._batch_stems_verified(ctx, [k])
@@ -1124,6 +1218,7 @@ def u_bisect_batch_bench_classify(
         skip_if_completed=False,
         corpus=corpus,
         stage='runtime',
+        parent_workflow_id=inp.parent_workflow_id,
     )
     payload = dict(res.data or {})
     return BisectBatchBenchClassifyResult(
@@ -1288,10 +1383,17 @@ def u_bisect_final_probe(inp: BisectFinalProbeInput) -> BisectFinalProbeResult:
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'final_probe', 'corpus': corpus})
-        sig = bisect_mods.bisect_final_probe(ctx)
+        if inp.dry_run:
+            for key, val in list(ctx.stem_status.items()):
+                if val != st.STATE_F2C_FAIL:
+                    ctx.stem_status[key] = st.STATE_PASS
+            bisect_mods._save_state(ctx)
+            ok = True
+        else:
+            sig = bisect_mods.bisect_final_probe(ctx)
+            ok = sig == NEXT
         with store_mod.Store(db_p) as s:
             _persist_bisect_state(s, corpus, ctx)
-        ok = sig == NEXT
         return asdict(
             BisectFinalProbeResult(
                 applicable=True,
@@ -1309,6 +1411,7 @@ def u_bisect_final_probe(inp: BisectFinalProbeInput) -> BisectFinalProbeResult:
         skip_if_completed=False,
         corpus=corpus,
         stage='runtime',
+        parent_workflow_id=inp.parent_workflow_id,
     )
     payload = dict(res.data or {})
     return BisectFinalProbeResult(

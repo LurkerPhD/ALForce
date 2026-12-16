@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,75 @@ from alforce.lowering.bound_stmt import (
     lower_scope_data_initializations,
     lower_scope_storage_bindings,
 )
+
+
+def _procedure_symbol_key(fn: CppFunction) -> tuple[str, ...]:
+    """Match ``cpp_ir.validation._validate_function_names`` identity key."""
+    if fn.is_constructor:
+        return ("ctor", fn.name)
+    if fn.module_name:
+        return ("mod", fn.module_name.lower(), fn.name)
+    if fn.is_program:
+        from alforce.abi.target import DEFAULT_TARGET
+
+        return ("prog", DEFAULT_TARGET.program_entry_symbol())
+    return ("fn", fn.name)
+
+
+def _wrap_single_guarded_function(
+    program: BoundProgram, arena: GuardArena, guard: GuardID, fn: CppFunction
+) -> CppFunction | None:
+    """Wrap one guarded C++ function in ``#if guard ... #endif`` when non-trivial."""
+    if guard == arena.true():
+        return fn
+    return guarded_function(
+        program, arena, arena.true(), ((guard, fn), (arena.not_(guard), None))
+    )
+
+
+def _finalize_guarded_functions(
+    program: BoundProgram,
+    arena: GuardArena,
+    pending: Sequence[tuple[GuardID, CppFunction]],
+) -> list[CppFunction]:
+    """Coalesce pairwise-disjoint alternatives of the same ABI symbol into one CppFunction."""
+    grouped: dict[tuple[str, ...], list[tuple[GuardID, CppFunction]]] = {}
+    ordered_keys: list[tuple[str, ...]] = []
+    for guard, fn in pending:
+        skey = _procedure_symbol_key(fn)
+        if skey not in grouped:
+            ordered_keys.append(skey)
+            grouped[skey] = [(guard, fn)]
+        else:
+            grouped[skey].append((guard, fn))
+
+    result: list[CppFunction] = []
+    for skey in ordered_keys:
+        group = grouped[skey]
+        if len(group) == 1:
+            wrapped = _wrap_single_guarded_function(program, arena, group[0][0], group[0][1])
+            if wrapped is not None:
+                result.append(wrapped)
+            continue
+        all_disjoint = all(
+            arena.disjoint(group[i][0], group[j][0]) is Proof.YES
+            for i in range(len(group))
+            for j in range(i + 1, len(group))
+        )
+        if all_disjoint:
+            cases: list[tuple[GuardID, CppFunction | None]] = list(group)
+            remainder = arena.not_(arena.or_(*(g for g, _ in group)))
+            if arena.satisfiable(remainder) is not Proof.NO:
+                cases.append((remainder, None))
+            wrapped = guarded_function(program, arena, arena.true(), cases)
+            if wrapped is not None:
+                result.append(wrapped)
+        else:
+            for guard, fn in group:
+                wrapped = _wrap_single_guarded_function(program, arena, guard, fn)
+                if wrapped is not None:
+                    result.append(wrapped)
+    return result
 
 
 def _prune_and_collapse_global_vars(items: list[CppGlobalVar]) -> list[CppGlobalVar]:
@@ -428,19 +497,13 @@ def _lower_bound_program_impl(
             real_width = default_real_width
             finit_local_zero = False
         source_path = program.source_path(file_id)
-        functions: list[CppFunction] = []
+        pending_functions: list[tuple[GuardID, CppFunction]] = []
 
         def append_procedure(guard: GuardID, fn: CppFunction) -> None:
-            # Signatures and bodies are lowered within the procedure domain.
-            # At file scope the entire function is absent outside that domain.
-            if guard != arena.true():
-                wrapped = guarded_function(program, arena, arena.true(), (
-                    (guard, fn), (arena.not_(guard), None),
-                ))
-                if wrapped is None:
-                    return
-                fn = wrapped
-            functions.append(fn)
+            # Signatures and bodies are lowered within the procedure domain;
+            # file-scope coalescing merges mutually exclusive alternatives once
+            # every procedure in the TU has been lowered.
+            pending_functions.append((guard, fn))
 
         global_vars: list[CppGlobalVar] = []
         has_module_unit = False
@@ -1333,7 +1396,8 @@ def _lower_bound_program_impl(
                     for vname in sorted(state.assign_labels)
                 ]
             )
-            functions.append(
+            append_procedure(
+                bnode.source_guard,
                 CppFunction(
                     name=unit_name,
                     return_type=CppFundamentalType(name="void", size=0),
@@ -1752,6 +1816,7 @@ def _lower_bound_program_impl(
             for export in program.exports_for_owner_node(rid)
             for dependency in export.header_dependencies
         }
+        functions = _finalize_guarded_functions(program, arena, pending_functions)
         if is_ext_file:
             ext_structs[file_id] = struct_defs
             ext_globals[file_id] = global_vars

@@ -583,6 +583,23 @@ TYPE_ONLY_INQUIRY_INTRINSICS = frozenset({
     "MINEXPONENT", "MAXEXPONENT", "BIT_SIZE",
 })
 
+# ── Inquiries whose result is O(1) metadata of the argument's descriptor ──
+# The standard defines an inquiry function as one whose "result depends on the
+# properties of one or more of its arguments, other than their values"
+# (F2018 15.5.2.3), and these are the scalar descriptor-metadata members: the
+# extents/bounds (SIZE/LBOUND/UBOUND), the rank (RANK), the declared length
+# (LEN) and the shape (SHAPE). Their runtime helpers read the descriptor or
+# type, never the element values, so evaluating them once or on every loop
+# iteration yields the same answer as long as the argument's descriptor cannot
+# be redefined by the loop body. Consumers that reason about loop invariance
+# use this set rather than the C++ runtime name: a call whose result is a
+# reduction (SUM, COUNT, ...) reads values and is NOT here.
+#
+# Keys are UPPER CASE Fortran names (Invariant 6c).
+METADATA_INQUIRY_INTRINSICS = frozenset({
+    "SIZE", "SHAPE", "LBOUND", "UBOUND", "RANK", "LEN",
+})
+
 # Inquiry intrinsics whose result is a DEFAULT INTEGER.  Fortran decides
 # `x**n` by the exponent's type, so rendering an unfoldable constant
 # expression needs to know whether a call is an integer: the alternative is

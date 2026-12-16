@@ -488,29 +488,32 @@ def _plan_calls(state: OperationPlanState) -> None:
                         call.scope_id, call.callee_name, rem_call_g
                     )
                     if not proc_candidates:
-                        cand_ext = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
                         cand_iface = iface_hits_op[0][1] if iface_hits_op else builder.find_interface_proc(call.scope_id, call.callee_name)
-                        if cand_iface is not None and cand_ext is not None:
-                            iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
-                            ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
-                            if (
-                                (cand_iface.is_bind_c != cand_ext.is_bind_c)
-                                or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
-                                or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
-                            ):
-                                cand_ext = None
-                        if cand_ext is not None:
+                        matched_any_ext = False
+                        for cand_ext in builder.resolve_procedure_units(call.scope_id, call.callee_name):
+                            if cand_iface is not None:
+                                iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                                ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                                if (
+                                    (cand_iface.is_bind_c != cand_ext.is_bind_c)
+                                    or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
+                                    or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
+                                ):
+                                    continue
                             ext_p = builder.procedure_plan_for_scope(cand_ext.unit_scope)
                             if ext_p is not None:
                                 _add_proc_cand(rem_call_g, ext_p)
+                                matched_any_ext = True
                                 rem_call_g = arena.and_(call.guard, arena.not_(proc_covered_g))
+                                if arena.satisfiable(rem_call_g) is Proof.NO:
+                                    break
                         if arena.satisfiable(rem_call_g) is not Proof.NO:
                             if iface_hits_op:
                                 for ig_h, ip_h in iface_hits_op:
                                     ig_rem = arena.and_(rem_call_g, ig_h)
                                     if arena.satisfiable(ig_rem) is not Proof.NO:
                                         iface_candidates.append((ig_rem, ip_h))
-                            elif cand_iface is not None and cand_ext is None:
+                            elif cand_iface is not None and not matched_any_ext:
                                 iface_candidates.append((rem_call_g, cand_iface))
                     elif iface_hits_op:
                         iface_candidates.extend(iface_hits_op)

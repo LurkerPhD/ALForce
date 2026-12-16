@@ -386,23 +386,26 @@ def _solve_call_expr(
                 if arena.satisfiable(rem_g) is not Proof.NO:
                     iface_hits = builder.find_interface_procs_with_guards(scope_id, low_fn, rem_g)
                     if not target_candidates:
-                        cand_ext = builder.resolve_procedure_unit(scope_id, low_fn)
                         cand_iface = iface_hits[0][1] if iface_hits else builder.find_interface_proc(scope_id, low_fn)
-                        if cand_iface is not None and cand_ext is not None:
-                            iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
-                            ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
-                            if (cand_iface.is_bind_c != cand_ext.is_bind_c) or (cand_iface.is_bind_c and iface_lbl != ext_lbl) or (len(cand_iface.param_names) != len(cand_ext.dummy_names)):
-                                cand_ext = None
-                        if cand_ext is not None:
+                        matched_any_ext = False
+                        for cand_ext in builder.resolve_procedure_units(scope_id, low_fn):
+                            if cand_iface is not None:
+                                iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                                ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                                if (cand_iface.is_bind_c != cand_ext.is_bind_c) or (cand_iface.is_bind_c and iface_lbl != ext_lbl) or (len(cand_iface.param_names) != len(cand_ext.dummy_names)):
+                                    continue
                             _add_target_cand(rem_g, cand_ext)
+                            matched_any_ext = True
                             rem_g = arena.and_(guard, arena.not_(covered_by_targets))
+                            if arena.satisfiable(rem_g) is Proof.NO:
+                                break
                         if arena.satisfiable(rem_g) is not Proof.NO:
                             if iface_hits:
                                 for ig_h, ip_h in iface_hits:
                                     ig_rem = arena.and_(rem_g, ig_h)
                                     if arena.satisfiable(ig_rem) is not Proof.NO:
                                         iface_candidates.append((ig_rem, ip_h))
-                            elif cand_iface is not None and cand_ext is None:
+                            elif cand_iface is not None and not matched_any_ext:
                                 iface_candidates.append((rem_g, cand_iface))
                     elif iface_hits:
                         iface_candidates.extend(iface_hits)
@@ -550,11 +553,22 @@ def _solve_call_expr(
                     comb_type_cases.append(GuardedCase(ig, ip_res_t, (node.origin,)))
                     comb_rank_cases.append(GuardedCase(ig, ip_rk, (node.origin,)))
                     comb_covered = arena.or_(comb_covered, ig)
-            if comb_type_cases and arena.implies(guard, comb_covered) is Proof.YES:
+            if comb_type_cases:
                 guarded_comb_t = make_guarded_value(arena, guard, tuple(comb_type_cases), input_ids=(node_id,))
                 guarded_comb_r = make_guarded_value(arena, guard, tuple(comb_rank_cases), input_ids=(node_id,))
+                guarded_comb_t, guarded_comb_r, comb_covered_ok = state.narrow_missing_to_valid_domain(
+                    guarded_comb_t,
+                    guarded_comb_r,
+                    guard,
+                    scope_id,
+                    node_id,
+                    extra_scopes=tuple(tu.unit_scope for _, tu, _ in target_candidates),
+                    extra_nodes=tuple(aid for _kw, aid in actuals),
+                    reason=f"call to '{raw_fn}' invalidated by SOURCE_INVALID subdomain",
+                )
                 if (
-                    arena.satisfiable(guarded_comb_t.missing) is Proof.NO
+                    comb_covered_ok
+                    and arena.satisfiable(guarded_comb_t.missing) is Proof.NO
                     and arena.satisfiable(guarded_comb_t.conflict) is Proof.NO
                     and arena.satisfiable(guarded_comb_r.missing) is Proof.NO
                     and arena.satisfiable(guarded_comb_r.conflict) is Proof.NO

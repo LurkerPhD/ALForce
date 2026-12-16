@@ -3298,6 +3298,23 @@ class SemanticBuilder:
             return candidates[0]
         return min(candidates, key=lambda pair: self._nearest_unit_order_key(caller, pair[0]))
 
+    def resolve_procedure_units(
+        self, caller_scope: ScopeID, name: str
+    ) -> tuple[CollectedUnitRecord, ...]:
+        """Resolve all compilation-local external procedure variants ordered by nearest source tree."""
+        self._require_open_read()
+        caller = self._enclosing_unit_for_scope(caller_scope)
+        if caller is None:
+            return ()
+        candidates = self._ext_proc_units_by_name.get(name.lower())
+        if not candidates:
+            return ()
+        if len(candidates) == 1:
+            return (candidates[0],)
+        return tuple(
+            sorted(candidates, key=lambda unit: self._nearest_unit_order_key(caller, unit))
+        )
+
     def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
         """Resolve a compilation-local external procedure by file, then nearest source tree."""
         self._require_open_read()

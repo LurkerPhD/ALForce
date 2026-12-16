@@ -2171,3 +2171,70 @@ def test_watch_workflow_trees_default_to_latest_and_auto_follow(tmp_path: Path):
             await pilot.press('q')
 
     asyncio.run(_run())
+
+
+def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    wf_id = 'EDD主流程-demo-续跑-1216_163000'
+    with store.Store(db_path) as s:
+        for idx in range(40):
+            uk = f'edd:stem_build:demo:item_{idx:02d}.f90:1'
+            s.units.start(
+                uk,
+                workflow_id=wf_id,
+                run_id='r1',
+                corpus='demo',
+                stage='build',
+                kind='u_stem_build',
+                started=f'2026-12-16 16:00:{idx:02d}',
+            )
+            s.units.finish(uk, status='completed', finished=f'2026-12-16 16:00:{idx:02d}')
+            s.events.emit(
+                'agent.tool_call',
+                {'backend': 'claude', 'tool_name': f'Tool_{idx:02d}', 'tool_input': {'path': f'f{idx}.f90'}},
+                unit_key=uk,
+                ts=f'2026-12-16 16:00:{idx:02d}',
+            )
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            footer = _static_text(app, '#footer-bar')
+            assert 'Ctrl-u/d' in footer
+            assert 'q/Esc' in footer
+
+            ov = app.query_one('#overview-tree', Tree)
+            await pilot.press('g')
+            await pilot.pause()
+            start_line = ov.cursor_line
+            assert start_line == 0
+            await pilot.press('ctrl+d')
+            await pilot.pause()
+            down_line = ov.cursor_line
+            assert down_line > start_line + 1
+            await pilot.press('ctrl+u')
+            await pilot.pause()
+            assert ov.cursor_line == 0
+
+            await pilot.press('2')
+            await pilot.pause()
+            tbl = app.query_one('#tools-table', DataTable)
+            await pilot.press('g')
+            await pilot.pause()
+            assert tbl.cursor_row == 0
+            await pilot.press('ctrl+d')
+            await pilot.pause()
+            down_row = tbl.cursor_row
+            assert down_row > 1
+            assert f'Tool_{down_row:02d}' in _static_text(app, '#hover-content')
+            await pilot.press('ctrl+u')
+            await pilot.pause()
+            assert tbl.cursor_row == 0
+            assert 'Tool_00' in _static_text(app, '#hover-content')
+
+            await pilot.press('escape')
+            await pilot.pause()
+            assert not app.is_running
+
+    asyncio.run(_run())

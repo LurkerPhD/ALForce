@@ -1326,6 +1326,7 @@ class AlforceWatchApp(App[None]):
     BINDINGS = [
         Binding('q', 'quit', 'Quit', show=False, priority=True),
         Binding('Q', 'quit', 'Quit', show=False, priority=True),
+        Binding('escape', 'quit', 'Quit', show=False, priority=True),
         Binding('l', 'toggle_lang', 'Lang', show=False, priority=True),
         Binding('L', 'toggle_lang', 'Lang', show=False, priority=True),
         Binding('i', 'toggle_hover', 'Hover', show=False, priority=True),
@@ -1336,6 +1337,8 @@ class AlforceWatchApp(App[None]):
         Binding('tab', 'cycle_tab', 'Cycle tab', show=False, priority=True),
         Binding('j', 'cursor_down', 'Down', show=False),
         Binding('k', 'cursor_up', 'Up', show=False),
+        Binding('ctrl+d', 'half_page_down', 'Half Page Down', show=False, priority=True),
+        Binding('ctrl+u', 'half_page_up', 'Half Page Up', show=False, priority=True),
         Binding('g', 'cursor_top', 'Top', show=False),
         Binding('G', 'cursor_bottom', 'End', show=False),
         Binding('r', 'refresh_now', 'Refresh', show=False, priority=True),
@@ -1448,9 +1451,9 @@ class AlforceWatchApp(App[None]):
                 parts.append(f'[dim]  {lbl}  [/dim]')
         tab_bar = ' '.join(parts)
         if zh:
-            keys = '[dim]j/k/↑↓:移动选中  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q:退出[/dim]'
+            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
         else:
-            keys = '[dim]j/k/Arrows:Move/Select  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q:Quit[/dim]'
+            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
         self.query_one('#footer-bar', Static).update(Text.from_markup(f'{tab_bar}\n{keys}'))
 
     def _populate_tools_table(self) -> None:
@@ -1634,6 +1637,32 @@ class AlforceWatchApp(App[None]):
 
     def action_cursor_up(self) -> None:
         self._active_widget().action_cursor_up()
+
+    def _move_half_page(self, direction: int) -> None:
+        widget = self._active_widget()
+        if isinstance(widget, Tree):
+            if not widget.root.children:
+                return
+            step = max(1, widget.scrollable_content_region.height // 2)
+            cur = 0 if widget.cursor_line < 0 else widget.cursor_line
+            last = max(0, widget.last_line)
+            target = max(0, min(last, cur + direction * step))
+            widget.move_cursor_to_line(target, animate=False)
+            widget.scroll_to_line(target, animate=False)
+        elif self._tool_order:
+            height = widget.scrollable_content_region.height
+            if height > 1:
+                height -= 1  # account for DataTable header row
+            step = max(1, height // 2)
+            target = max(0, min(len(self._tool_order) - 1, widget.cursor_row + direction * step))
+            widget.move_cursor(row=target, animate=False, scroll=True)
+        self._sync_hover_from_active()
+
+    def action_half_page_down(self) -> None:
+        self._move_half_page(1)
+
+    def action_half_page_up(self) -> None:
+        self._move_half_page(-1)
 
     def action_cursor_top(self) -> None:
         widget = self._active_widget()

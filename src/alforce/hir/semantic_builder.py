@@ -505,6 +505,67 @@ def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
 
 _NO_SOURCE_VALUE = NoSourceValue()
 _NO_SHAPE = NoShape()
+
+
+def source_subtree_has_macro_operand(
+    builder: "SemanticBuilder", node_id: NodeID,
+    *,
+    active_guard: GuardID | None = None,
+) -> bool:
+    """Whether *node_id*'s syntax subtree holds a symbolic macro operand.
+
+    A macro the source layer left symbolic keeps its spelling as a token
+    OriginID recorded in the macro-invocation inventory; that origin is the
+    authority for "this identifier is a preprocessor macro, not a Fortran
+    object" (never an all-caps name heuristic).  With *active_guard*, only an
+    operand whose node guard is satisfiable together with the guard counts:
+    a guarded macro-expansion choice spells the macro in its externally
+    supplied arm and a literal in its source arm, and the declaration arm
+    under consideration owns only one of them.
+    """
+    operands = builder.macro_operand_origins()
+    if not operands:
+        return False
+    arena = builder.guard_arena()
+    stack: list[object] = [SourceChild(node_id)]
+    seen_nodes: set[NodeID] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, SourceChild):
+            if item.node_id in seen_nodes or not builder.has_source_node(item.node_id):
+                continue
+            seen_nodes.add(item.node_id)
+            node = builder.source_node(item.node_id)
+            live = (
+                active_guard is None
+                or arena.satisfiable(
+                    arena.and_(active_guard, builder.node_guard(item.node_id)))
+                is not Proof.NO
+            )
+            if node.origin in operands and live:
+                return True
+            for fld in node.fields:
+                stack.extend(fld.items)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                stack.extend(alt.items)
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(item.items)
+        elif isinstance(item, SourceMappingValue):
+            for entry in item.entries:
+                stack.append(entry.value)
+        elif isinstance(item, SourceActual):
+            stack.append(item.value)
+        elif isinstance(item, GuardedExpressionActual):
+            stack.append(item.choice)
+        elif isinstance(item, SourceFieldValueChoice):
+            for val_alt in item.alternatives:
+                stack.append(val_alt.value)
+        elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
+            stack.append(getattr(item, "choice"))
+        elif hasattr(item, "expression_node") and isinstance(getattr(item, "expression_node"), NodeID):
+            stack.append(SourceChild(getattr(item, "expression_node")))
+    return False
 _STR_TO_FIELD_NAME: dict[str, SourceFieldName] = {m.value: m for m in SourceFieldName}
 
 

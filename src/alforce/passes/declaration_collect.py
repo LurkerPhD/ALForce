@@ -37,12 +37,16 @@ from alforce.hir.semantic_builder import (
     source_scalar_int,
     source_scalar_str,
     source_single_field,
+    source_subtree_has_macro_operand,
 )
 from alforce.hir.semantic_values import EntityID, EntityKind, FileID, GuardID, NodeID, ScopeID, ScopeKind
 from alforce.hir.source_model import (
+    GuardedExpressionActual,
     NoSourceValue,
+    SourceActual,
     SourceChild,
     SourceChoice,
+    SourceFieldValueChoice,
     SourceMappingEntry,
     SourceMappingValue,
     MacroExpansionArmID,
@@ -100,43 +104,114 @@ __all__ = [
 ]
 
 
-def _subtree_has_macro_operand(
+def _iter_expression_choices(
     builder: SemanticBuilder, node_id: NodeID,
-) -> bool:
-    """Whether *node_id*'s expression subtree holds a symbolic macro operand.
-
-    A macro the source layer left symbolic keeps its spelling as a token
-    OriginID recorded in the macro-invocation inventory; that origin is the
-    authority for "this identifier is a preprocessor macro, not a Fortran
-    object" (never an all-caps name heuristic).
-    """
-    operands = builder.macro_operand_origins()
-    if not operands:
-        return False
-    stack: list[NodeID] = [node_id]
-    seen: set[NodeID] = set()
+) -> list[SourceChoice]:
+    """Return the guarded choices nested inside *node_id*'s expression subtree."""
+    choices: list[SourceChoice] = []
+    seen_nodes: set[NodeID] = set()
+    seen_choices: set[int] = set()
+    stack: list[object] = [SourceChild(node_id)]
     while stack:
-        cur = stack.pop()
-        if cur in seen or not builder.has_source_node(cur):
-            continue
-        seen.add(cur)
-        node = builder.source_node(cur)
-        if node.origin in operands:
-            return True
-        for fld in node.fields:
-            for item in fld.items:
-                if isinstance(item, SourceChild):
-                    stack.append(item.node_id)
-                elif isinstance(item, SourceChoice):
-                    for alt in item.alternatives:
-                        for sub in alt.items:
-                            if isinstance(sub, SourceChild):
-                                stack.append(sub.node_id)
-                elif isinstance(item, SourceMappingValue):
-                    for entry in item.entries:
-                        if isinstance(entry.value, SourceChild):
-                            stack.append(entry.value.node_id)
-    return False
+        item = stack.pop()
+        if isinstance(item, SourceChild):
+            if item.node_id in seen_nodes or not builder.has_source_node(item.node_id):
+                continue
+            seen_nodes.add(item.node_id)
+            node = builder.source_node(item.node_id)
+            for fld in node.fields:
+                stack.extend(fld.items)
+        elif isinstance(item, SourceChoice):
+            if id(item) in seen_choices:
+                continue
+            seen_choices.add(id(item))
+            choices.append(item)
+            for alt in item.alternatives:
+                stack.extend(alt.items)
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(item.items)
+        elif isinstance(item, SourceMappingValue):
+            stack.extend(entry.value for entry in item.entries)
+        elif isinstance(item, SourceActual):
+            stack.append(item.value)
+        elif isinstance(item, GuardedExpressionActual):
+            stack.append(item.choice)
+        elif isinstance(item, SourceFieldValueChoice):
+            stack.extend(val_alt.value for val_alt in item.alternatives)
+        elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
+            stack.append(getattr(item, "choice"))
+        elif hasattr(item, "expression_node") and isinstance(getattr(item, "expression_node"), NodeID):
+            stack.append(SourceChild(getattr(item, "expression_node")))
+    return choices
+
+
+def _nested_macro_choice_arms(
+    builder: SemanticBuilder, node_id: NodeID,
+) -> list[tuple[GuardID, NodeID, str, bool, "MacroExpansionArmID | None"]]:
+    """Split an initializer holding nested macro-expansion choices into arms.
+
+    Each macro-expansion choice inside the expression (for example the two
+    operand references in ``(M + M)``) is consumed by the parser in place,
+    so the initializer stays one expression node whose operand fields carry
+    the ``SourceChoice``.  The build-dependent side of every such choice is
+    spelled by the macro name, while its sibling arm is the source text.  A
+    declaration arm is one live combination of those arm guards; evaluating
+    the same initializer node under that guard selects exactly the arm's
+    operands.  Returns an empty list when the subtree holds no macro-expansion
+    choice (the initializer is unconditional).
+    """
+    arena = builder.guard_arena()
+    choices = [
+        choice for choice in _iter_expression_choices(builder, node_id)
+        if choice.alternatives and any(
+            isinstance(alt.arm_id, MacroExpansionArmID)
+            for alt in choice.alternatives)
+    ]
+    if not choices:
+        return []
+    options: list[list[tuple[GuardID, "MacroExpansionArmID | None", str]]] = []
+    for choice in choices:
+        choice_options: list[tuple[GuardID, MacroExpansionArmID | None, str]] = []
+        for alt in choice.alternatives:
+            child_ids = [it.node_id for it in alt.items if isinstance(it, SourceChild)]
+            if not child_ids:
+                continue
+            arm_guard = builder.node_guard(child_ids[0])
+            for cid in child_ids[1:]:
+                arm_guard = arena.and_(arm_guard, builder.node_guard(cid))
+            arm_id = alt.arm_id if isinstance(alt.arm_id, MacroExpansionArmID) else None
+            choice_options.append((arm_guard, arm_id, arm_id.macro_name if arm_id is not None else ""))
+        if not choice_options:
+            return []
+        options.append(choice_options)
+
+    combos: list[list[tuple[GuardID, MacroExpansionArmID | None, str]]] = [[]]
+    for choice_options in options:
+        nxt: list[list[tuple[GuardID, MacroExpansionArmID | None, str]]] = []
+        for combo in combos:
+            for option in choice_options:
+                merged: list[tuple[GuardID, MacroExpansionArmID | None, str]] = [*combo, option]
+                guard = option[0]
+                for prev in combo:
+                    guard = arena.and_(guard, prev[0])
+                if arena.satisfiable(guard) is Proof.NO:
+                    continue
+                nxt.append(merged)
+        combos = nxt
+        if not combos:
+            return []
+    arms: list[tuple[GuardID, NodeID, str, bool, MacroExpansionArmID | None]] = []
+    for combo in combos:
+        guard = combo[0][0]
+        for _g, _aid, _mn in combo[1:]:
+            guard = arena.and_(guard, _g)
+        names = {mn for _g, _aid, mn in combo if mn}
+        macro_name = next(iter(names)) if len(names) == 1 else ""
+        external = bool(macro_name) and source_subtree_has_macro_operand(
+            builder, node_id, active_guard=guard)
+        arm_id = next((aid for _g, aid, _mn in combo if aid is not None), None)
+        arms.append((guard, node_id, macro_name, external, arm_id))
+    return arms
 
 
 def _macro_initializer_arms(
@@ -144,14 +219,22 @@ def _macro_initializer_arms(
 ) -> list[tuple[GuardID | None, NodeID | None, str, bool, "MacroExpansionArmID | None"]]:
     """Split a PARAMETER initializer into its guarded source arms.
 
-    A plain ``SourceChild`` initializer is one unconditional arm.  A
-    ``SourceChoice`` initializer (a macro whose expansion differs per guard)
-    yields one arm per alternative, each carrying its *remapped* node guard,
-    the macro name that produced the choice, whether the arm is the
-    externally-supplied side (its subtree still spells the macro name), and
-    the producing ``MacroExpansionArmID`` (or ``None``).
+    A plain ``SourceChild`` initializer is one unconditional arm, unless its
+    expression subtree carries nested macro-expansion choices (an operand
+    reference the parser consumed in place); those choices partition the
+    initializer into a build-supplied arm and its source-spelled sibling.  A
+    top-level ``SourceChoice`` initializer (a macro whose expansion differs
+    per guard) yields one arm per alternative, each carrying its *remapped*
+    node guard, the macro name that produced the choice, whether the arm is
+    the externally-supplied side (its subtree still spells the macro name),
+    and the producing ``MacroExpansionArmID`` (or ``None``).
     """
     if isinstance(init_val, SourceChild):
+        nested_arms: list[
+            tuple[GuardID | None, NodeID | None, str, bool, MacroExpansionArmID | None]
+        ] = list(_nested_macro_choice_arms(builder, init_val.node_id))
+        if nested_arms:
+            return nested_arms
         return [(None, init_val.node_id, "", False, None)]
     if isinstance(init_val, SourceChoice):
         arms: list[tuple[GuardID | None, NodeID | None, str, bool, MacroExpansionArmID | None]] = []
@@ -163,12 +246,13 @@ def _macro_initializer_arms(
                 alt.arm_id.macro_name
                 if isinstance(alt.arm_id, MacroExpansionArmID) else ""
             )
-            external = bool(macro_name) and _subtree_has_macro_operand(builder, child.node_id)
+            child_guard = builder.node_guard(child.node_id)
+            external = bool(macro_name) and source_subtree_has_macro_operand(
+                builder, child.node_id, active_guard=child_guard)
             # The child node already carries the authoritatively remapped arm
             # guard (registration remapped its source guard).
             arm_id = alt.arm_id if isinstance(alt.arm_id, MacroExpansionArmID) else None
-            arms.append((builder.node_guard(child.node_id), child.node_id,
-                         macro_name, external, arm_id))
+            arms.append((child_guard, child.node_id, macro_name, external, arm_id))
         return arms
     return []
 

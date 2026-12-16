@@ -55,6 +55,7 @@ from alforce.hir.semantic_values import (
 )
 from alforce.hir.source_model import (
     SourceChild,
+    SourceChoice,
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
@@ -104,6 +105,36 @@ __all__ = [
     "lower_proc_target_expr",
     "lower_scalar_const_value",
 ]
+
+
+def _operand_field_arms(
+    program: BoundProgram,
+    arena: GuardArena,
+    value: object,
+    inherited_guard: GuardID,
+) -> list[tuple[GuardID, NodeID]]:
+    """Resolve one expression operand field into its live guarded node arms.
+
+    A parser-consumed macro-expansion choice inside an expression stays as a
+    ``SourceChoice`` on the operand field (it is not lifted around the whole
+    expression), so an operand field of a bound expression can be either one
+    ``SourceChild`` or a guarded choice of them.  Every arm carries the guard
+    under which its node is written, intersected with the enclosing guard.
+    """
+    if isinstance(value, SourceChild):
+        return [(inherited_guard, value.node_id)]
+    if isinstance(value, SourceChoice):
+        arms: list[tuple[GuardID, NodeID]] = []
+        for alternative in value.alternatives:
+            arm_guard = arena.and_(inherited_guard, alternative.guard)
+            if arena.satisfiable(arm_guard) is Proof.NO:
+                continue
+            for item in alternative.items:
+                for sub_guard, node_id in _operand_field_arms(
+                        program, arena, item, arm_guard):
+                    arms.append((sub_guard, node_id))
+        return arms
+    return []
 
 
 def lower_bound_expr(
@@ -503,16 +534,20 @@ def lower_bound_expr(
                 _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
         op = source_scalar_str(syntax, "op").strip().upper()
         cpp_op = _UNARY_OP_MAP[op]
-        op_child = source_single_field(syntax, "operand")
-        assert isinstance(op_child, SourceChild)
+        op_field = source_single_field(syntax, "operand")
+        operand_arms = _operand_field_arms(program, _get_arena(), op_field, eff_guard)
 
-        def _lower_unary_body(eff_ag: GuardID | None) -> tuple[CppExpression, bool]:
+        def _lower_unary_body(
+            eff_ag: GuardID | None,
+            operand_id: NodeID | None = None,
+        ) -> tuple[CppExpression, bool]:
+            use_id = operand_id if operand_id is not None else operand_arms[0][1]
             inner = lower_bound_expr(
-                program, op_child.node_id, int_width, real_width, local_vars,
+                program, use_id, int_width, real_width, local_vars,
                 optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
                 arena=arena, active_guard=eff_ag,
             )
-            if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
+            if op == "+" and expr_rank_in_domain(program, use_id) > 0:
                 return (CppParenExpr(inner=inner) if source_scalar_bool(syntax, "parenthesized", False) else inner), True
             folded_narrowed = False
             if op == "-" and expr_rank_in_domain(program, node_id) == 0:
@@ -542,7 +577,32 @@ def lower_bound_expr(
                 u_res = CppUnaryOp(op=cpp_op, operand=inner)
             return u_res, folded_narrowed
 
-        if op == "+" and expr_rank_in_domain(program, op_child.node_id) > 0:
+        if len(operand_arms) > 1:
+            u_choice_arms: list[tuple[GuardID, CppExpression]] = []
+            for ug, unode in operand_arms:
+                if op == "+" and expr_rank_in_domain(program, unode) > 0:
+                    uexpr, _ = _lower_unary_body(ug, unode)
+                else:
+                    uexpr, _fold = _lower_unary_body(ug, unode)
+                    if source_scalar_bool(syntax, "parenthesized", False):
+                        uexpr = CppParenExpr(inner=uexpr)
+                u_choice_arms.append((ug, uexpr))
+            if not u_choice_arms:
+                raise ValueError(f"unary operand choice has no live arm under {eff_guard}")
+            if all(e == u_choice_arms[0][1] for _g, e in u_choice_arms[1:]):
+                return u_choice_arms[0][1]
+            from alforce.cpp_ir.expressions import CppIifeExpr
+            from alforce.cpp_ir.nodes import CppReturn
+            from alforce.lowering.bound_guards import guarded_statements
+
+            return CppIifeExpr(
+                stmts=guarded_statements(
+                    program, _get_arena(), eff_guard,
+                    [(ug, [CppReturn(value_expr=uexpr)]) for ug, uexpr in u_choice_arms],
+                ),
+                return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
+            )
+        if op == "+" and expr_rank_in_domain(program, operand_arms[0][1]) > 0:
             res, _ = _lower_unary_body(active_guard)
             return res
         narrow_u = (
@@ -588,9 +648,14 @@ def lower_bound_expr(
                 int_width, real_width, local_vars, optional_bindings,
                 _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
         op = source_scalar_str(syntax, "op").strip().upper()
-        lc = source_single_field(syntax, "left")
-        rc = source_single_field(syntax, "right")
-        assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
+        lc_field = source_single_field(syntax, "left")
+        rc_field = source_single_field(syntax, "right")
+        left_arms = _operand_field_arms(program, _get_arena(), lc_field, eff_guard)
+        right_arms = _operand_field_arms(program, _get_arena(), rc_field, eff_guard)
+        if not left_arms or not right_arms:
+            raise ValueError(f"binary operator '{op}' has an operand with no live arm")
+        lc = SourceChild(left_arms[0][1])
+        rc = SourceChild(right_arms[0][1])
 
         def _active_type_for_op(nid_op: NodeID, eff_ag: GuardID | None) -> TypeExpr | None:
             t = expr_type_in_domain(program, nid_op)
@@ -606,14 +671,20 @@ def lower_bound_expr(
             }
             return next(iter(live_vals)) if len(live_vals) == 1 else None
 
-        def _lower_binary_body(eff_ag: GuardID | None) -> CppExpression:
+        def _lower_binary_body(
+            eff_ag: GuardID | None,
+            left_id: NodeID | None = None,
+            right_id: NodeID | None = None,
+        ) -> CppExpression:
+            lc_cur = SourceChild(left_id) if left_id is not None else lc
+            rc_cur = SourceChild(right_id) if right_id is not None else rc
             left = lower_bound_expr(
-                program, lc.node_id, int_width, real_width, local_vars,
+                program, lc_cur.node_id, int_width, real_width, local_vars,
                 optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
                 arena=arena, active_guard=eff_ag,
             )
             right = lower_bound_expr(
-                program, rc.node_id, int_width, real_width, local_vars,
+                program, rc_cur.node_id, int_width, real_width, local_vars,
                 optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
                 arena=arena, active_guard=eff_ag,
             )
@@ -622,10 +693,10 @@ def lower_bound_expr(
                     from alforce.abi.names import concat_arrays_fn_name
                     from alforce.lowering.bound_array import _materialize_section_if_needed
                     l_cat = _materialize_section_if_needed(
-                        program, lc.node_id, left, expr_rank_in_domain(program, lc.node_id)
+                        program, lc_cur.node_id, left, expr_rank_in_domain(program, lc_cur.node_id)
                     )
                     r_cat = _materialize_section_if_needed(
-                        program, rc.node_id, right, expr_rank_in_domain(program, rc.node_id)
+                        program, rc_cur.node_id, right, expr_rank_in_domain(program, rc_cur.node_id)
                     )
                     return CppFunctionCall(
                         name=concat_arrays_fn_name(),
@@ -647,9 +718,9 @@ def lower_bound_expr(
                             return True
                     return False
 
-                if _is_single_char_expr(lc.node_id, left):
+                if _is_single_char_expr(lc_cur.node_id, left):
                     left = CppFunctionCall(name=char_value_fn_name(), args=[left], is_intrinsic=True)
-                if _is_single_char_expr(rc.node_id, right):
+                if _is_single_char_expr(rc_cur.node_id, right):
                     right = CppFunctionCall(name=char_value_fn_name(), args=[right], is_intrinsic=True)
                 return CppBinaryOp(left=left, op=" + ", right=right)
             if op == "**":
@@ -666,11 +737,11 @@ def lower_bound_expr(
                 lhs_b = CppFunctionCall(name="bool", args=[left], is_intrinsic=True)
                 rhs_b = CppFunctionCall(name="bool", args=[right], is_intrinsic=True)
                 return CppBinaryOp(left=lhs_b, op=bool_op, right=rhs_b)
-            lt_b = _active_type_for_op(lc.node_id, eff_ag)
-            rt_b = _active_type_for_op(rc.node_id, eff_ag)
+            lt_b = _active_type_for_op(lc_cur.node_id, eff_ag)
+            rt_b = _active_type_for_op(rc_cur.node_id, eff_ag)
             if op in ("==", "/=", ".EQ.", ".NE."):
-                lsyn = program.node(lc.node_id).syntax.source
-                rsyn = program.node(rc.node_id).syntax.source
+                lsyn = program.node(lc_cur.node_id).syntax.source
+                rsyn = program.node(rc_cur.node_id).syntax.source
                 l_lit_t = source_scalar_str(lsyn, "lit_type").strip().upper() if len(lsyn.node_id.structural_path) > 1 and str(lsyn.node_id.structural_path[1]) == "Literal" else ""
                 r_lit_t = source_scalar_str(rsyn, "lit_type").strip().upper() if len(rsyn.node_id.structural_path) > 1 and str(rsyn.node_id.structural_path[1]) == "Literal" else ""
                 l_is_h = l_lit_t in ("HOLLERITH", "CHARACTER", "STRING")
@@ -815,6 +886,32 @@ def lower_bound_expr(
                 right = _as_bool_sc(right)
             return CppBinaryOp(left=left, op=_BINARY_OP_MAP[op], right=right)
 
+        if len(left_arms) > 1 or len(right_arms) > 1:
+            binary_choice_arms: list[tuple[GuardID, CppExpression]] = []
+            for lg, lnid in left_arms:
+                for rg, rnid in right_arms:
+                    cg = _get_arena().and_(lg, rg)
+                    if _get_arena().satisfiable(cg) is Proof.NO:
+                        continue
+                    cexpr = _lower_binary_body(cg, lnid, rnid)
+                    if source_scalar_bool(syntax, "parenthesized", False):
+                        cexpr = CppParenExpr(inner=cexpr)
+                    binary_choice_arms.append((cg, cexpr))
+            if not binary_choice_arms:
+                raise ValueError(f"binary operator '{op}' has no live operand arm under {eff_guard}")
+            if all(e == binary_choice_arms[0][1] for _g, e in binary_choice_arms[1:]):
+                return binary_choice_arms[0][1]
+            from alforce.cpp_ir.expressions import CppIifeExpr
+            from alforce.cpp_ir.nodes import CppReturn
+            from alforce.lowering.bound_guards import guarded_statements
+
+            return CppIifeExpr(
+                stmts=guarded_statements(
+                    program, _get_arena(), eff_guard,
+                    [(cg, [CppReturn(value_expr=cexpr)]) for cg, cexpr in binary_choice_arms],
+                ),
+                return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
+            )
         narrow_b = (
             _narrow_int_cases(
                 program, node_id, int_width, _get_arena(),
@@ -826,7 +923,7 @@ def lower_bound_expr(
         if narrow_b is not None:
             b_cases, b_domain = narrow_b
             if len(b_cases) == 1:
-                res_b = _lower_binary_body(active_guard)
+                res_b = _lower_binary_body(active_guard, lc.node_id, rc.node_id)
                 kw0_b = b_cases[0][1]
                 if kw0_b in (1, 2):
                     res_b = CppStaticCast(target_type=default_int_type_name(kw0_b), inner=res_b)
@@ -841,9 +938,9 @@ def lower_bound_expr(
                         [
                             CppReturn(
                                 value_expr=(
-                                    CppStaticCast(target_type=default_int_type_name(kw), inner=_lower_binary_body(cg))
+                                    CppStaticCast(target_type=default_int_type_name(kw), inner=_lower_binary_body(cg, lc.node_id, rc.node_id))
                                     if kw in (1, 2)
-                                    else _lower_binary_body(cg)
+                                    else _lower_binary_body(cg, lc.node_id, rc.node_id)
                                 )
                             )
                         ],
@@ -857,7 +954,7 @@ def lower_bound_expr(
                 else:
                     res_b = CppIifeExpr(stmts=guarded_statements(program, _get_arena(), b_domain, b_arms))
         else:
-            res_b = _lower_binary_body(active_guard)
+            res_b = _lower_binary_body(active_guard, lc.node_id, rc.node_id)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_b)
         return res_b

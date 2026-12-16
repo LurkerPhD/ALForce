@@ -93,6 +93,37 @@ _OMP_CLAUSE_KEYWORDS = frozenset((
 ))
 
 
+# Fortran OpenMP reduction identifiers that have a distinct C/C++ spelling.
+# OpenMP names the operator in the clause; Fortran spells bitwise operators as
+# intrinsic names (IAND/IOR/IEOR) and logical ones as dotted tokens (.AND./.OR.),
+# while the C/C++ pragma parser expects the C operators below.
+_OMP_REDUCTION_OPERATORS = {
+    ".and.": "&&",
+    ".or.": "||",
+    "iand": "&",
+    "ior": "|",
+    "ieor": "^",
+}
+
+_OMP_REDUCTION_OP_RE = re.compile(
+    r"(?P<pre>\b(?:reduction|task_reduction|in_reduction)\s*\(\s*(?:inscan\s*,\s*)?)"
+    r"(?P<op>[^\s:(),]+)(?P<post>\s*:)"
+)
+
+
+def _translate_reduction_operators(tail: str) -> str:
+    """Replace Fortran reduction-operator spellings in *tail* with C/C++ ones."""
+
+    def _replace(match: re.Match[str]) -> str:
+        op = match.group("op")
+        c_op = _OMP_REDUCTION_OPERATORS.get(op)
+        if c_op is None:
+            return match.group(0)
+        return match.group("pre") + c_op + match.group("post")
+
+    return _OMP_REDUCTION_OP_RE.sub(_replace, tail)
+
+
 def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
     """Translate a Fortran OpenMP directive payload into ``(c_payload, mapped)``."""
     text = " ".join(payload.split()).lower()
@@ -111,6 +142,7 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
                 return word
             return _safe_ident(word)
 
+        tail = _translate_reduction_operators(tail)
         text = head + re.sub(r"[A-Za-z_]\w*", _mangle, tail)
     if not text:
         return None, True

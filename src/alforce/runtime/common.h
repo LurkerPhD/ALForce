@@ -278,6 +278,28 @@ struct f2c_l8 {
 inline constexpr f2c_l8 F2C_TRUE8  = F2C_LOGICAL_TRUE_8;
 inline constexpr f2c_l8 F2C_FALSE8 = 0;
 
+// OpenMP reductions for the LOGICAL wrapper types.  f2c_l4/f2c_l8 are class
+// types, so OpenMP's built-in ``||``/``&&`` reduction identifiers are not
+// available for them (g++: "user defined reduction not found").  Declare the
+// Fortran logical reductions once, here, where the types are defined.
+// Fortran ``!$omp reduction(.or.: flag)`` / ``.and.`` lowers to the C
+// operators ``||`` / ``&&`` (see lowering/bound_omp.py), so the declarations
+// use those identifiers.  f2c_l1/f2c_l2/f2c_l16 are integral types and use
+// OpenMP's built-in reduction.
+#ifdef _OPENMP
+// The initializer is restricted by the OpenMP grammar to literals and the
+// omp_priv/omp_orig variables, so spell the logical values as constructor
+// calls on literal arguments rather than naming the F2C_TRUE/FALSE globals.
+#pragma omp declare reduction(|| : f2c_l4 : omp_out = omp_out || omp_in) \
+    initializer(omp_priv = f2c_l4(false))
+#pragma omp declare reduction(&& : f2c_l4 : omp_out = omp_out && omp_in) \
+    initializer(omp_priv = f2c_l4(F2C_LOGICAL_TRUE_4))
+#pragma omp declare reduction(|| : f2c_l8 : omp_out = omp_out || omp_in) \
+    initializer(omp_priv = f2c_l8(false))
+#pragma omp declare reduction(&& : f2c_l8 : omp_out = omp_out && omp_in) \
+    initializer(omp_priv = f2c_l8(F2C_LOGICAL_TRUE_8))
+#endif
+
 // LOGICAL widths that are DISTINCT types (f2c_l1/f2c_l2 are plain int8_t/
 // int16_t).  A read of one of these cannot ride the integral path: f2c_l4 and
 // f2c_l8 are class types, so `std::is_integral_v<T>` is false and the L edit

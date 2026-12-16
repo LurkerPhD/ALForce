@@ -253,6 +253,12 @@ def _solve_call_expr(
                     return None
                 if stmt_func is None and _is_proc_designator_actual(actual_id, scope_id, guard, local_types):
                     continue
+                if builder.is_macro_operand(actual_id):
+                    # A build-supplied macro actual has no static type; its
+                    # value is chosen by the C++ preprocessor, not by this
+                    # program.  Skip solving this alternative so the sibling
+                    # actuals of the call still receive their own facts.
+                    continue
                 actual_fact = solve_expr_fact(actual_id, scope_id, local_types)
                 if actual_fact is None:
                     return None

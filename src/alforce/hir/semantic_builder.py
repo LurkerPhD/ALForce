@@ -2256,6 +2256,7 @@ class SemanticBuilder:
     _file_compilers: dict[FileID, str] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
     _macro_operand_origins: set[OriginID] = field(default_factory=set)
+    _macro_operand_names: set[str] = field(default_factory=set)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _file_macro_directives: dict[FileID, list[tuple[tuple[str, ...], str, str]]] = field(default_factory=dict)
@@ -2960,6 +2961,7 @@ class SemanticBuilder:
         for program in programs:
             for invocation in getattr(program, "macro_invocations", ()):
                 self._macro_operand_origins.add(invocation.invocation_origin)
+                self._macro_operand_names.add(invocation.macro_name)
         for prog_idx, program in enumerate(programs):
             line_guards: dict[tuple[FileID, ExpansionID, int], GuardID] = {}
             for sf in program.files:
@@ -3167,6 +3169,10 @@ class SemanticBuilder:
     def macro_operand_origins(self) -> frozenset[OriginID]:
         self._require_open_read()
         return frozenset(self._macro_operand_origins)
+
+    def macro_operand_names(self) -> tuple[str, ...]:
+        self._require_open_read()
+        return tuple(sorted(self._macro_operand_names))
 
     def is_macro_operand(self, node_id: NodeID) -> bool:
         self._require_open_read()

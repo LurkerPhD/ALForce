@@ -272,6 +272,7 @@ class BoundProgram:
     conditional_groups: tuple[tuple[OriginID, tuple[tuple[ArmID, GuardID], ...]], ...] = ()
     file_macro_directives: tuple[tuple[FileID, tuple[tuple[tuple[str, ...], str, str], ...]], ...] = ()
     macro_operand_origins: tuple[OriginID, ...] = ()
+    macro_operand_names: tuple[str, ...] = ()
     guard_domain: GuardDomainSnapshot = field(
         default_factory=lambda: GuardDomainSnapshot(14, (), (), (), ())
     )
@@ -301,6 +302,7 @@ class BoundProgram:
         init=False, repr=False, compare=False
     )
     _macro_operand_origin_set: frozenset[OriginID] = field(init=False, repr=False, compare=False)
+    _macro_operand_name_set: frozenset[str] = field(init=False, repr=False, compare=False)
     _constant_value_map: dict[EntityID, GuardedValue[ParameterValue]] = field(
         init=False, repr=False, compare=False
     )
@@ -350,6 +352,7 @@ class BoundProgram:
         object.__setattr__(self, "_end_directive_map", end_dir_map)
         object.__setattr__(self, "_file_macro_directive_map", dict(self.file_macro_directives))
         object.__setattr__(self, "_macro_operand_origin_set", frozenset(self.macro_operand_origins))
+        object.__setattr__(self, "_macro_operand_name_set", frozenset(self.macro_operand_names))
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
         object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
         object.__setattr__(self, "_expr_guarded_shape_map", dict(self.expr_guarded_shapes))
@@ -479,6 +482,10 @@ class BoundProgram:
 
     def macro_directives_for_file(self, file_id: FileID) -> tuple[tuple[tuple[str, ...], str, str], ...]:
         return self._file_macro_directive_map.get(file_id, ())
+
+    def is_macro_operand_name(self, name: str) -> bool:
+        """Whether *name* spells a preprocessor macro referenced by lowered code."""
+        return name in self._macro_operand_name_set
 
     def end_directive(self, conditional_origin: OriginID) -> str:
         found = self._end_directive_map.get(conditional_origin)
@@ -1076,6 +1083,11 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         if hasattr(builder, "macro_operand_origins")
         else ()
     )
+    macro_operand_names = (
+        _verify_sealed_immutable(builder.macro_operand_names(), verified_ids)
+        if hasattr(builder, "macro_operand_names")
+        else ()
+    )
     constant_values = (
         _verify_sealed_immutable(builder.param_values(), verified_ids)
         if hasattr(builder, "param_values")
@@ -1135,6 +1147,7 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         conditional_groups=conditional_groups,
         file_macro_directives=file_macro_directives,
         macro_operand_origins=macro_operand_origins,
+        macro_operand_names=macro_operand_names,
         guard_domain=guard_domain,
         constant_values=constant_values,
         expr_guarded_types=expr_guarded_types,

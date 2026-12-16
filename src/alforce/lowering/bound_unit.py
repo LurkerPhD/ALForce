@@ -518,7 +518,7 @@ def _lower_bound_program_impl(
             _open_conds: list[str] = []
             for fid_u in tu_file_ids:
                 for md_conds, md_name, md_text in program.macro_directives_for_file(fid_u):
-                    if md_name not in _cond_macro_names:
+                    if md_name not in _cond_macro_names and not program.is_macro_operand_name(md_name):
                         continue
                     # Only emit when all enclosing conditions are standalone #if/#ifdef/#ifndef
                     # (skip #elif/#else arms whose preceding arm isn't reconstructed here).

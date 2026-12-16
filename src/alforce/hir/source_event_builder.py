@@ -2680,7 +2680,73 @@ def _normalize_expanded_source_items(
 
     validate_state(state)
     validate_items((*output, *final_output))
-    return (*output, *final_output)
+    return _merge_split_source_choices((*output, *final_output))
+
+
+def _merge_split_source_choices(
+    items: tuple[SourceItem, ...],
+) -> tuple[SourceItem, ...]:
+    """Recombine consecutive fragments of one split guarded choice.
+
+    A guarded choice whose arms leave pending fixed-form statements in
+    differing normalizer states is materialized lazily: the arm output
+    emitted at one boundary and the output flushed at a later boundary become
+    two adjacent ``SourceChoice`` nodes carrying the same continuation key
+    and matching arm identities.  Each fragment is a slice of the same choice,
+    so concatenating the corresponding arms restores the single choice its
+    key denotes.  Choices in different arms (repeated projections under
+    disjoint guards) are never adjacent siblings and stay distinct.
+    """
+    rebuilt: list[SourceItem] = []
+    for item in items:
+        if isinstance(item, SourceChoice):
+            merged_alternatives = tuple(
+                SourceAlternative(
+                    alternative.arm_id, alternative.guard,
+                    _merge_split_source_choices(alternative.items),
+                    alternative.diagnostic)
+                for alternative in item.alternatives)
+            if any(
+                    new_arm.items is not old_arm.items
+                    for new_arm, old_arm in zip(
+                        merged_alternatives, item.alternatives, strict=True)):
+                item = SourceChoice(
+                    merged_alternatives, item.continuation_key,
+                    item.source_guard)
+        if (isinstance(item, SourceChoice) and rebuilt
+                and isinstance(rebuilt[-1], SourceChoice)
+                and _same_split_choice_fragments(rebuilt[-1], item)):
+            previous = cast(SourceChoice, rebuilt[-1])
+            merged_items = tuple(
+                _merge_split_source_choices(
+                    (*previous_arm.items, *next_arm.items))
+                for previous_arm, next_arm in zip(
+                    previous.alternatives, item.alternatives, strict=True))
+            rebuilt[-1] = SourceChoice(
+                tuple(
+                    SourceAlternative(
+                        previous_arm.arm_id, previous_arm.guard, arm_items,
+                        previous_arm.diagnostic)
+                    for previous_arm, arm_items in zip(
+                        previous.alternatives, merged_items, strict=True)),
+                previous.continuation_key, previous.source_guard)
+        else:
+            rebuilt.append(item)
+    return tuple(rebuilt)
+
+
+def _same_split_choice_fragments(
+    first: SourceChoice, second: SourceChoice,
+) -> bool:
+    if (first.continuation_key != second.continuation_key
+            or first.source_guard != second.source_guard
+            or len(first.alternatives) != len(second.alternatives)):
+        return False
+    return all(
+        left.arm_id == right.arm_id and left.guard == right.guard
+        and left.diagnostic == right.diagnostic
+        for left, right in zip(
+            first.alternatives, second.alternatives, strict=True))
 
 def _code_token_mask(
     tokens: tuple[SourceToken, ...],

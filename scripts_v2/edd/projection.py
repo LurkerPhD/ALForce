@@ -953,62 +953,11 @@ def _build_wf_nodes(
     return nodes
 
 
-def validate_tree_monotonic(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return any non-monotonic timestamp transitions in display DFS pre-order."""
-    violations: list[dict[str, Any]] = []
-    prev_ts = ''
-    prev_unit: dict[str, Any] | None = None
-
-    def _walk_wf(wf_node: dict[str, Any]) -> None:
-        nonlocal prev_ts, prev_unit
-        for entry in wf_node.get('entries') or ():
-            if entry.get('type') == 'unit':
-                u = entry['unit']
-                ts = str(u.get('started') or u.get('finished') or '').strip()
-                if prev_ts and ts and ts < prev_ts:
-                    violations.append({
-                        'prev_ts': prev_ts,
-                        'prev_unit_key': (prev_unit or {}).get('unit_key', ''),
-                        'prev_kind': (prev_unit or {}).get('kind', ''),
-                        'curr_ts': ts,
-                        'curr_unit_key': u.get('unit_key', ''),
-                        'curr_kind': u.get('kind', ''),
-                    })
-                if ts:
-                    prev_ts = ts
-                    prev_unit = u
-                for c_wf in entry.get('children') or ():
-                    _walk_wf(c_wf)
-            else:
-                _walk_wf(entry['workflow'])
-
-    for grp in tree:
-        for st_grp in grp.get('stages') or ():
-            for wf_node in st_grp.get('workflows') or ():
-                _walk_wf(wf_node)
-        for wf_node in grp.get('workflows') or ():
-            _walk_wf(wf_node)
-    return violations
-
-
-def assert_tree_monotonic(tree: list[dict[str, Any]]) -> None:
-    """Hard gate: raise ``ValueError`` if projected tree is not chronologically monotonic."""
-    violations = validate_tree_monotonic(tree)
-    if violations:
-        v = violations[0]
-        raise ValueError(
-            f"workflow tree timestamp inversion ({len(violations)} total): "
-            f"{v['prev_ts']} [{v['prev_kind']} {v['prev_unit_key']}] -> "
-            f"{v['curr_ts']} [{v['curr_kind']} {v['curr_unit_key']}]"
-        )
-
-
 def build_workflow_tree_data(
     units: list[dict[str, Any]],
     *,
     active_keys: set[str],
     corpora: dict[str, dict[str, Any]] | None = None,
-    strict: bool = True,
 ) -> list[dict[str, Any]]:
     """Group *units* in DB insertion order per root workflow run."""
     if not units:
@@ -1151,8 +1100,6 @@ def build_workflow_tree_data(
             'stats': _summarize_units(corpus_units),
         })
 
-    if strict:
-        assert_tree_monotonic(result)
     return result
 
 

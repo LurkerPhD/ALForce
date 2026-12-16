@@ -831,19 +831,7 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
     kind = str(item['kind'])
     data = item.get('data') or {}
 
-    if kind == 'monotonic_violation':
-        viols = data.get('violations') if isinstance(data.get('violations'), list) else []
-        _add_pair('类型', 'Type', '时间单调性校验失败' if zh else 'Monotonic Time Violation', style='bold red')
-        _add_pair('异常数', 'Count', len(viols), style='bold bright_red')
-        for idx, v in enumerate(viols[:5], start=1):
-            _add_pair(
-                f'异常#{idx}',
-                f'Violation #{idx}',
-                f"{v.get('prev_ts', '?')} ({v.get('prev_unit_key', '')}) -> "
-                f"{v.get('curr_ts', '?')} ({v.get('curr_unit_key', '')})",
-                style='yellow',
-            )
-    elif kind == 'corpus':
+    if kind == 'corpus':
         is_global = bool(data.get('is_global'))
         cname = ('全局队列' if zh else 'Global Queue') if is_global else str(data.get('corpus') or '-')
         if data.get('is_reentry'):
@@ -1066,58 +1054,11 @@ def _last_expanded_node(node: Any) -> Any | None:
     return node
 
 
-def validate_rendered_tree_monotonic(tree: Tree) -> list[dict[str, Any]]:
-    """Return any non-monotonic timestamp transitions in the rendered Textual ``Tree``."""
-    violations: list[dict[str, Any]] = []
-    prev_ts = ''
-    prev_label = ''
-    prev_unit_key = ''
-
-    def _walk(node: Any) -> None:
-        nonlocal prev_ts, prev_label, prev_unit_key
-        d = getattr(node, 'data', None)
-        if isinstance(d, dict) and d.get('kind') == 'unit':
-            u = d.get('data') or {}
-            ts = str(u.get('started') or u.get('finished') or '').strip()
-            lbl = node.label.plain if hasattr(node.label, 'plain') else str(node.label)
-            uk = str(u.get('unit_key') or '')
-            if prev_ts and ts and ts < prev_ts:
-                violations.append({
-                    'prev_ts': prev_ts,
-                    'prev_label': prev_label,
-                    'prev_unit_key': prev_unit_key,
-                    'curr_ts': ts,
-                    'curr_label': lbl,
-                    'curr_unit_key': uk,
-                })
-            if ts:
-                prev_ts = ts
-                prev_label = lbl
-                prev_unit_key = uk
-        for ch in getattr(node, 'children', ()):
-            _walk(ch)
-
-    _walk(tree.root)
-    return violations
-
-
-def assert_rendered_tree_monotonic(tree: Tree) -> None:
-    """Hard gate: raise ``ValueError`` if final rendered ``Tree`` has non-monotonic time."""
-    violations = validate_rendered_tree_monotonic(tree)
-    if violations:
-        v = violations[0]
-        raise ValueError(
-            f"rendered workflow tree timestamp inversion ({len(violations)} total): "
-            f"{v['prev_ts']} ({v['prev_label']}) -> {v['curr_ts']} ({v['curr_label']})"
-        )
-
-
 def _populate_workflow_tree(
     tree: Tree[dict[str, Any]],
     snapshot: dict[str, Any],
     *,
     lang: str,
-    strict: bool = True,
 ) -> None:
     """Populate a Textual ``Tree`` from projection data while keeping state."""
     merged_units, active_keys = _merge_tree_units(snapshot, include_active=True)
@@ -1126,7 +1067,6 @@ def _populate_workflow_tree(
         merged_units,
         active_keys=active_keys,
         corpora=corpora,
-        strict=strict,
     )
 
     had_nodes = bool(tree.root.children)
@@ -1311,30 +1251,6 @@ def _populate_workflow_tree(
                 _add_wf(s_node, wf_node, depth=1, key_prefix=s_key)
         for wf_node in grp['workflows']:
             _add_wf(c_node, wf_node, depth=1, key_prefix=g_key)
-
-    violations = validate_rendered_tree_monotonic(tree)
-    if violations:
-        if strict:
-            assert_rendered_tree_monotonic(tree)
-        v = violations[0]
-        banner = (
-            f"[bold white on red]⚠ 时间单调性校验失败 ({len(violations)} 处): "
-            f"{v['prev_ts']} ({v['prev_unit_key']}) -> "
-            f"{v['curr_ts']} ({v['curr_unit_key']})[/bold white on red]"
-            if lang == 'zh'
-            else f"[bold white on red]! Monotonic time check failed ({len(violations)}): "
-            f"{v['prev_ts']} ({v['prev_unit_key']}) -> "
-            f"{v['curr_ts']} ({v['curr_unit_key']})[/bold white on red]"
-        )
-        tree.root.add_leaf(
-            Text.from_markup(banner),
-            data={
-                '_node_key': 'monotonic_violation',
-                'kind': 'monotonic_violation',
-                'data': {'violations': violations},
-            },
-            before=0,
-        )
 
     # Rebuild cached line indices synchronously so ``target._line`` is resolved
     # before ``move_cursor`` assigns ``cursor_line``.
@@ -1652,13 +1568,11 @@ class AlforceWatchApp(App[None]):
             self.query_one('#overview-tree', Tree),
             self.snapshot,
             lang=self.lang,
-            strict=False,
         )
         _populate_workflow_tree(
             self.query_one('#units-tree', Tree),
             self.snapshot,
             lang=self.lang,
-            strict=False,
         )
         self.query_one('#overview-progress', Static).update(_build_progress_text(self.snapshot, self.lang))
         self.query_one('#overview-corpus', Static).update(_build_corpus_text(self.snapshot, self.lang))

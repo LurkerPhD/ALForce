@@ -1201,15 +1201,16 @@ def test_edd_workflow_default_runtime_mode_bisect_completes(
 
     from textual.widgets import Tree
     from edd import projection, watch
+    from util import check_tree_monotonic
 
     snap = projection.collect_snapshot(db_path, recent_units=200)
     tree_data = projection.build_workflow_tree_data(
-        snap['recent_units'], active_keys=set(), corpora=snap['corpora'], strict=True,
+        snap['recent_units'], active_keys=set(), corpora=snap['corpora'],
     )
-    assert projection.validate_tree_monotonic(tree_data) == []
+    check_tree_monotonic.assert_tree_monotonic(tree_data)
     tree_widget: Tree = Tree('')
-    watch._populate_workflow_tree(tree_widget, snap, lang='zh', strict=True)
-    assert watch.validate_rendered_tree_monotonic(tree_widget) == []
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)
 
 
 def test_edd_workflow_bisect_mode_forwards_stop_signal(

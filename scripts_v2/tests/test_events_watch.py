@@ -21,6 +21,7 @@ from edd import agent as edd_agent  # noqa: E402
 from edd import events, projection, runner, state as st, store, todo_v2, watch, webprogress  # noqa: E402
 from flow import run as flow_run  # noqa: E402
 from stream_parsers import StreamEvent  # noqa: E402
+from util import check_tree_monotonic  # noqa: E402
 
 
 def _static_text(app: watch.AlforceWatchApp, selector: str) -> str:
@@ -57,6 +58,7 @@ def _render_tree_text(
         {'active_units': active_list, 'recent_units': units, 'corpora': corpora},
         lang=lang,
     )
+    check_tree_monotonic.assert_rendered_tree_monotonic(tree)
     return _textual_tree_text(tree)
 
 
@@ -2246,7 +2248,7 @@ def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
 
 def test_runtime_phase_stage_regression_trips_monotonic_hard_gate(tmp_path: Path):
     """Projection never rewrites ``stage`` labels: a later unit mis-tagged ``build``
-    after ``runtime`` inside one run must trip the monotonic hard gate."""
+    after ``runtime`` inside one run must trip verification-side monotonic checks."""
     db_path = tmp_path / 'state.db'
     wf_edd = 'EDD主流程-demo-1216_200000'
     with store.Store(db_path) as s:
@@ -2269,13 +2271,14 @@ def test_runtime_phase_stage_regression_trips_monotonic_hard_gate(tmp_path: Path
             s.units.finish(uk, status='completed', finished=ts)
 
     snap = projection.collect_snapshot(db_path, recent_units=20)
+    tree_data = projection.build_workflow_tree_data(
+        snap['recent_units'],
+        active_keys=set(),
+        corpora=snap['corpora'],
+    )
     with pytest.raises(ValueError, match='timestamp inversion'):
-        projection.build_workflow_tree_data(
-            snap['recent_units'],
-            active_keys=set(),
-            corpora=snap['corpora'],
-            strict=True,
-        )
+        check_tree_monotonic.assert_tree_monotonic(tree_data)
+    assert check_tree_monotonic.main([str(db_path)]) == 1
 
 
 def test_runtime_phase_build_activities_record_runtime_stage(tmp_path: Path, monkeypatch):
@@ -2590,17 +2593,19 @@ def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotoni
 
     snap = projection.collect_snapshot(db_path, recent_units=50)
     tree_data = projection.build_workflow_tree_data(
-        snap['recent_units'], active_keys=set(), corpora=snap['corpora'], strict=True,
+        snap['recent_units'], active_keys=set(), corpora=snap['corpora'],
     )
-    assert projection.validate_tree_monotonic(tree_data) == []
+    check_tree_monotonic.assert_tree_monotonic(tree_data)
     assert [st_grp['stage'] for st_grp in tree_data[0]['stages']] == [
         'setup', 'convert', 'build', 'runtime',
         'setup', 'convert', 'build', 'runtime',
     ]
 
     tree_widget: Tree = Tree('')
-    watch._populate_workflow_tree(tree_widget, snap, lang='zh', strict=True)
-    assert watch.validate_rendered_tree_monotonic(tree_widget) == []
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)
+    assert check_tree_monotonic.check_db(db_path) == []
+    assert check_tree_monotonic.main([str(db_path)]) == 0
     stage_keys = [
         node.data['_node_key']
         for node in tree_widget.root.children[0].children
@@ -2611,8 +2616,8 @@ def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotoni
 
 
 def test_monotonic_hard_gate_catches_parent_signal_and_out_of_order_timestamps(tmp_path: Path):
-    """Honest gate rejects both parent-attached concurrent signals and out-of-order DB timestamps;
-    non-strict live watch renders a bright warning node instead of hiding or crashing."""
+    """Production watch/projection render faithfully without crashing or hiding anomalies;
+    verification-side check_tree_monotonic rejects parent-signal and out-of-order bugs."""
     db_parent = tmp_path / 'parent_sig.db'
     wf1 = 'EDD主流程-demo-1216_163413'
     fix1 = 'EDD↳提取-demo-转换失败-a-第1轮-163413'
@@ -2638,10 +2643,15 @@ def test_monotonic_hard_gate_catches_parent_signal_and_out_of_order_timestamps(t
         s.conn.commit()
 
     snap_parent = projection.collect_snapshot(db_parent, recent_units=20)
+    parent_tree_data = projection.build_workflow_tree_data(
+        snap_parent['recent_units'], active_keys=set(), corpora=snap_parent['corpora'],
+    )
     with pytest.raises(ValueError, match='timestamp inversion'):
-        projection.build_workflow_tree_data(
-            snap_parent['recent_units'], active_keys=set(), corpora=snap_parent['corpora'], strict=True,
-        )
+        check_tree_monotonic.assert_tree_monotonic(parent_tree_data)
+    parent_tree: Tree = Tree('')
+    watch._populate_workflow_tree(parent_tree, snap_parent, lang='zh')
+    with pytest.raises(ValueError, match='timestamp inversion'):
+        check_tree_monotonic.assert_rendered_tree_monotonic(parent_tree)
 
     # Later DB id with earlier started timestamp must not be hidden by timestamp sorting.
     db_ooo = tmp_path / 'ooo.db'
@@ -2666,20 +2676,19 @@ def test_monotonic_hard_gate_catches_parent_signal_and_out_of_order_timestamps(t
         s.units.finish('tdd:commit:gap_a:1', status='completed', finished='2026-12-16 16:39:01')
 
     snap_ooo = projection.collect_snapshot(db_ooo, recent_units=20)
+    ooo_tree_data = projection.build_workflow_tree_data(
+        snap_ooo['recent_units'], active_keys=set(), corpora=snap_ooo['corpora'],
+    )
     with pytest.raises(ValueError, match='timestamp inversion'):
-        projection.build_workflow_tree_data(
-            snap_ooo['recent_units'], active_keys=set(), corpora=snap_ooo['corpora'], strict=True,
-        )
+        check_tree_monotonic.assert_tree_monotonic(ooo_tree_data)
 
-    tree_zh: Tree = Tree('')
-    watch._populate_workflow_tree(tree_zh, snap_ooo, lang='zh', strict=False)
-    rendered_zh = _textual_tree_text(tree_zh)
-    assert '时间单调性校验失败' in rendered_zh
-    assert tree_zh.root.children[0].data['kind'] == 'monotonic_violation'
-
-    tree_en: Tree = Tree('')
-    watch._populate_workflow_tree(tree_en, snap_ooo, lang='en', strict=False)
-    assert 'Monotonic time check failed' in _textual_tree_text(tree_en)
+    tree_widget: Tree = Tree('')
+    watch._populate_workflow_tree(tree_widget, snap_ooo, lang='zh')
+    # Live watch renders DB truth without injecting artificial warning banners or crashing.
+    assert '时间单调性校验失败' not in _textual_tree_text(tree_widget)
+    with pytest.raises(ValueError, match='timestamp inversion'):
+        check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)
+    assert check_tree_monotonic.main([str(db_ooo)]) == 1
 
 
 def test_rendered_tree_monotonic_hard_gate_rejects_inversion():
@@ -2701,4 +2710,4 @@ def test_rendered_tree_monotonic_hard_gate_rejects_inversion():
         },
     )
     with pytest.raises(ValueError, match='timestamp inversion'):
-        watch.assert_rendered_tree_monotonic(tree_widget)
+        check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)

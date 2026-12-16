@@ -101,13 +101,15 @@ __all__ = [
     "_lower_literal_node",
     "local_mod_param_array_eids",
     "lower_bound_expr",
+    "lower_bound_field_expr",
     "lower_hollerith_expr",
     "lower_proc_target_expr",
     "lower_scalar_const_value",
+    "operand_field_arms",
 ]
 
 
-def _operand_field_arms(
+def operand_field_arms(
     program: BoundProgram,
     arena: GuardArena,
     value: object,
@@ -130,11 +132,91 @@ def _operand_field_arms(
             if arena.satisfiable(arm_guard) is Proof.NO:
                 continue
             for item in alternative.items:
-                for sub_guard, node_id in _operand_field_arms(
+                for sub_guard, node_id in operand_field_arms(
                         program, arena, item, arm_guard):
                     arms.append((sub_guard, node_id))
         return arms
     return []
+
+
+_operand_field_arms = operand_field_arms
+
+
+def lower_bound_field_expr(
+    program: BoundProgram,
+    arena: GuardArena,
+    field_val: object,
+    domain_guard: GuardID,
+    int_width: int,
+    real_width: int,
+    local_vars: Mapping[str, str] | None = None,
+    *,
+    is_lhs: bool = False,
+    optional_bindings: OptionalBindings | None = None,
+    non_ptr_shadows: frozenset[str] = frozenset(),
+) -> CppExpression:
+    """Lower a statement/construct expression field that may hold a ``SourceChoice``."""
+    if isinstance(field_val, SourceChild):
+        return lower_bound_expr(
+            program,
+            field_val.node_id,
+            int_width,
+            real_width,
+            local_vars,
+            is_lhs=is_lhs,
+            optional_bindings=optional_bindings,
+            non_ptr_shadows=non_ptr_shadows,
+        )
+    arms = operand_field_arms(program, arena, field_val, domain_guard)
+    if not arms:
+        raise ValueError(f"expression field under {domain_guard} has no live arm")
+    if len(arms) == 1:
+        arm_g, arm_nid = arms[0]
+        return lower_bound_expr(
+            program,
+            arm_nid,
+            int_width,
+            real_width,
+            local_vars,
+            is_lhs=is_lhs,
+            optional_bindings=optional_bindings,
+            non_ptr_shadows=non_ptr_shadows,
+            arena=arena,
+            active_guard=arm_g,
+        )
+    lowered = [
+        (
+            arm_g,
+            lower_bound_expr(
+                program,
+                arm_nid,
+                int_width,
+                real_width,
+                local_vars,
+                is_lhs=is_lhs,
+                optional_bindings=optional_bindings,
+                non_ptr_shadows=non_ptr_shadows,
+                arena=arena,
+                active_guard=arm_g,
+            ),
+        )
+        for arm_g, arm_nid in arms
+    ]
+    if all(expr == lowered[0][1] for _g, expr in lowered[1:]):
+        return lowered[0][1]
+    from alforce.cpp_ir.expressions import CppIifeExpr
+    from alforce.cpp_ir.nodes import CppReturn
+    from alforce.lowering.bound_guards import guarded_statements
+
+    return CppIifeExpr(
+        stmts=guarded_statements(
+            program,
+            arena,
+            domain_guard,
+            [(cg, [CppReturn(value_expr=ce)]) for cg, ce in lowered],
+        ),
+        return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
+    )
 
 
 def lower_bound_expr(

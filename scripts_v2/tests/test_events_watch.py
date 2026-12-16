@@ -1038,9 +1038,10 @@ class TestWatchTreeScrollingAndBilingual:
         assert i_build < out.index('EDD↳提取↳TDD-demo-gap_bld-第1轮-154500')
 
     def test_workflow_tree_renders_rounds_and_steps_in_chronological_order(self):
-        # Input arrives in reverse-chronological DB order (newest first)
+        # Snapshots arrive with recent_units ordered newest-first, carrying DB id ASC insertion order.
         units = [
             {
+                'id': 2,
                 'unit_key': 'tdd:commit:gap_x:1',
                 'workflow_id': 'TDD主流程-清空待修队列-1214_150000',
                 'kind': 'tdd_commit_src',
@@ -1049,6 +1050,7 @@ class TestWatchTreeScrollingAndBilingual:
                 'finished': '2026-12-14 15:02:01',
             },
             {
+                'id': 1,
                 'unit_key': 'tdd:fix:gap_x:1',
                 'workflow_id': 'TDD主流程-清空待修队列-1214_150000',
                 'kind': 'tdd_agent_fix',
@@ -1057,6 +1059,7 @@ class TestWatchTreeScrollingAndBilingual:
                 'finished': '2026-12-14 15:01:00',
             },
             {
+                'id': 4,
                 'unit_key': 'fix:et_agent:build_demo:b.f90:2:1',
                 'workflow_id': 'EDD↳提取-demo-编译失败-b-第2轮-160000',
                 'corpus': 'demo',
@@ -1067,6 +1070,7 @@ class TestWatchTreeScrollingAndBilingual:
                 'finished': '2026-12-14 16:06:00',
             },
             {
+                'id': 3,
                 'unit_key': 'fix:et_agent:build_demo:b.f90:1:1',
                 'workflow_id': 'EDD↳提取-demo-编译失败-b-第1轮-160000',
                 'corpus': 'demo',
@@ -2240,82 +2244,38 @@ def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
     asyncio.run(_run())
 
 
-def test_projection_normalizes_runtime_phase_builds_out_of_build_stage(tmp_path: Path):
+def test_runtime_phase_stage_regression_trips_monotonic_hard_gate(tmp_path: Path):
+    """Projection never rewrites ``stage`` labels: a later unit mis-tagged ``build``
+    after ``runtime`` inside one run must trip the monotonic hard gate."""
     db_path = tmp_path / 'state.db'
     wf_edd = 'EDD主流程-demo-1216_200000'
-    wf_bisect = 'Bisect-demo-1216_201000'
     with store.Store(db_path) as s:
-        s.units.start(
-            'edd:sweep_build:demo:h1:1',
-            workflow_id=wf_edd,
-            run_id='r1',
-            corpus='demo',
-            stage='build',
-            kind='u_sweep_build_all_cpp',
-            started='2026-12-16 20:00:01',
-        )
-        s.units.finish('edd:sweep_build:demo:h1:1', status='completed', finished='2026-12-16 20:00:05')
-        s.units.start(
-            'edd:stage_pass:demo:build',
-            workflow_id=wf_edd,
-            run_id='r1',
-            corpus='demo',
-            stage='build',
-            kind='stage_gate',
-            started='2026-12-16 20:00:05',
-        )
-        s.units.finish('edd:stage_pass:demo:build', status='completed', finished='2026-12-16 20:00:05')
-
-        # Simulate legacy DB rows where runtime-phase builds were saved with stage='build'
-        for idx, (uk, kind, wf, ts) in enumerate((
-            ('edd:baseline_build:demo:h1:0', 'u_baseline_build', wf_edd, '2026-12-16 20:00:06'),
-            ('edd:stem_build:demo', 'u_stem_build', wf_edd, '2026-12-16 20:00:07'),
-            ('edd:stem_bench:demo', 'u_stem_bench_classify', wf_edd, '2026-12-16 20:00:08'),
-            ('bisect:batch_build:demo:1:h1', 'u_bisect_batch_build', wf_bisect, '2026-12-16 20:10:01'),
+        for idx, (uk, kind, stg, ts) in enumerate((
+            ('edd:sweep_build:demo:h1:1', 'u_sweep_build_all_cpp', 'build', '2026-12-16 20:00:01'),
+            ('edd:stage_pass:demo:build', 'stage_gate', 'build', '2026-12-16 20:00:05'),
+            ('edd:stem_bench:demo', 'u_stem_bench_classify', 'runtime', '2026-12-16 20:00:06'),
+            # Bug: later runtime-phase stem build mis-tagged under stage='build'
+            ('edd:stem_build:demo', 'u_stem_build', 'build', '2026-12-16 20:00:07'),
         )):
-            raw_stage = 'runtime' if kind == 'u_stem_bench_classify' else 'build'
             s.units.start(
                 uk,
-                workflow_id=wf,
-                run_id=f'r{idx + 2}',
+                workflow_id=wf_edd,
+                run_id=f'r{idx + 1}',
                 corpus='demo',
-                stage=raw_stage,
+                stage=stg,
                 kind=kind,
                 started=ts,
             )
             s.units.finish(uk, status='completed', finished=ts)
 
     snap = projection.collect_snapshot(db_path, recent_units=20)
-    tree = projection.build_workflow_tree_data(
-        snap['recent_units'],
-        active_keys=set(),
-        corpora=snap['corpora'],
-    )
-
-    def _collect_kinds(entries: list[dict]) -> list[str]:
-        out: list[str] = []
-        for ent in entries:
-            if ent.get('type') == 'unit':
-                out.append(str(ent['unit'].get('kind') or ''))
-            elif ent.get('type') == 'workflow':
-                out.extend(_collect_kinds(ent['workflow'].get('entries') or []))
-        return out
-
-    stage_kinds: dict[str, list[str]] = {}
-    for seg in tree:
-        for st_grp in seg.get('stages') or []:
-            ks: list[str] = []
-            for wf_node in st_grp.get('workflows') or []:
-                ks.extend(_collect_kinds(wf_node.get('entries') or []))
-            stage_kinds.setdefault(st_grp['stage'], []).extend(ks)
-
-    assert sorted(stage_kinds['build']) == ['stage_gate', 'u_sweep_build_all_cpp']
-    assert sorted(stage_kinds['runtime']) == [
-        'u_baseline_build',
-        'u_bisect_batch_build',
-        'u_stem_bench_classify',
-        'u_stem_build',
-    ]
+    with pytest.raises(ValueError, match='timestamp inversion'):
+        projection.build_workflow_tree_data(
+            snap['recent_units'],
+            active_keys=set(),
+            corpora=snap['corpora'],
+            strict=True,
+        )
 
 
 def test_runtime_phase_build_activities_record_runtime_stage(tmp_path: Path, monkeypatch):
@@ -2543,9 +2503,14 @@ def test_projection_attaches_child_wfs_by_parent_workflow_and_exact_unit_instanc
         active_keys=set(),
         corpora=snap['corpora'],
     )
-    runtime_wfs = tree[0]['stages'][0]['workflows']
+    assert [st_grp['stage'] for st_grp in tree[0]['stages']] == ['runtime', 'runtime']
+    runtime_wfs = [
+        wf_node
+        for st_grp in tree[0]['stages']
+        for wf_node in st_grp['workflows']
+    ]
+    assert [w['workflow_id'] for w in runtime_wfs] == [wf1, wf2]
     by_wf = {w['workflow_id']: w for w in runtime_wfs}
-    assert sorted(by_wf) == [wf1, wf2]
 
     wf1_units = [e for e in by_wf[wf1]['entries'] if e['type'] == 'unit']
     assert wf1_units[0]['unit']['outcome'] == 'ok'
@@ -2561,19 +2526,56 @@ def test_projection_attaches_child_wfs_by_parent_workflow_and_exact_unit_instanc
 
 
 def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotonic(tmp_path: Path):
+    from orch.cli import _record_control_signal
+
     db_path = tmp_path / 'state.db'
     wf1 = 'EDD主流程-demo-1216_163413'
     wf2 = 'EDD主流程-demo-续跑-1216_194933'
     fix1 = 'EDD↳提取-demo-转换失败-a-第1轮-163413'
     tdd1 = 'EDD↳提取↳TDD-demo-gap_a-第1轮-163413'
+
+    def _ins(s: store.Store, row: tuple[str, ...]) -> None:
+        uk, wid, pwid, puk, stg, kind, status, outcome, started, finished = row
+        s.conn.execute(
+            """
+            INSERT INTO units (
+                unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                corpus, stage, kind, status, outcome, started, finished, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (uk, wid, f'r-{uk}', pwid, puk, 'demo', stg, kind, status, outcome, started, finished, '{}'),
+        )
+
     with store.Store(db_path) as s:
-        rows = [
+        for row in (
             ('wf:enter:1', wf1, '', '', 'setup', 'wf_enter', 'completed', 'ok', '2026-12-16 16:34:13', '2026-12-16 16:34:13'),
             ('edd:convert:demo:h1', wf1, '', '', 'convert', 'u_convert_candidates', 'completed', 'ok', '2026-12-16 16:34:14', '2026-12-16 16:35:00'),
             ('fix:begin:demo:a.F90:1', fix1, wf1, 'edd:convert:demo:h1', 'convert', 'fix_begin', 'completed', 'ok', '2026-12-16 16:35:01', '2026-12-16 16:35:01'),
-            ('tdd:fix:gap_a:1', tdd1, fix1, '', 'convert', 'tdd_agent_fix', 'completed', 'ok', '2026-12-16 16:35:02', '2026-12-16 16:38:00'),
-            # Asynchronous parent pause signal sent while grandchild tdd_agent_fix is running
-            (f'control:stop:{wf1}:1', wf1, '', '', 'convert', 'control_signal', 'completed', 'ok', '2026-12-16 16:36:10', '2026-12-16 16:36:10'),
+            ('tdd:fix:gap_a:1', tdd1, fix1, '', 'convert', 'tdd_agent_fix', 'running', '', '2026-12-16 16:35:02', ''),
+        ):
+            _ins(s, row)
+        s.conn.commit()
+
+    # Sending stop to parent wf1 while grandchild tdd1 is running attaches control_signal to tdd1.
+    _record_control_signal(db_path, wf1, action='stop', reason='pause')
+
+    with store.Store(db_path) as s:
+        ctrl = s.conn.execute(
+            "SELECT workflow_id, parent_workflow_id, result_json FROM units WHERE kind = 'control_signal'"
+        ).fetchone()
+        assert ctrl is not None
+        assert ctrl['workflow_id'] == tdd1
+        assert ctrl['parent_workflow_id'] == fix1
+        assert json.loads(ctrl['result_json'])['target'] == wf1
+
+        # Back-date control_signal inside tdd1's window so DB id ASC matches realistic timing.
+        s.conn.execute(
+            "UPDATE units SET started = '2026-12-16 16:36:10', finished = '2026-12-16 16:36:10' WHERE kind = 'control_signal'"
+        )
+        s.conn.execute(
+            "UPDATE units SET status = 'completed', outcome = 'ok', finished = '2026-12-16 16:38:00' WHERE unit_key = 'tdd:fix:gap_a:1'"
+        )
+        for row in (
             ('tdd:commit:gap_a:1', tdd1, fix1, '', 'convert', 'tdd_commit_src', 'completed', 'ok', '2026-12-16 16:38:01', '2026-12-16 16:38:02'),
             ('edd:sweep_build:demo:h2:1', wf1, '', '', 'build', 'u_sweep_build_all_cpp', 'completed', 'ok', '2026-12-16 16:40:10', '2026-12-16 16:40:20'),
             ('edd:stem_bench:demo', wf1, '', '', 'runtime', 'u_stem_bench_classify', 'completed', 'ok', '2026-12-16 18:31:40', '2026-12-16 18:31:42'),
@@ -2582,22 +2584,13 @@ def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotoni
             ('edd:stage_pass:demo:convert', wf2, '', '', 'convert', 'stage_gate', 'completed', 'ok', '2026-12-16 19:49:35', '2026-12-16 19:49:35'),
             ('edd:sweep_build:demo:h2:2', wf2, '', '', 'build', 'u_sweep_build_all_cpp', 'completed', 'ok', '2026-12-16 19:49:36', '2026-12-16 19:49:49'),
             ('edd:stem_build:demo', wf2, '', '', 'runtime', 'u_stem_build', 'completed', 'ok', '2026-12-16 19:49:50', '2026-12-16 19:49:52'),
-        ]
-        for uk, wid, pwid, puk, stg, kind, status, outcome, started, finished in rows:
-            s.conn.execute(
-                """
-                INSERT INTO units (
-                    unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
-                    corpus, stage, kind, status, outcome, started, finished, result_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (uk, wid, f'r-{uk}', pwid, puk, 'demo', stg, kind, status, outcome, started, finished, '{}'),
-            )
+        ):
+            _ins(s, row)
         s.conn.commit()
 
     snap = projection.collect_snapshot(db_path, recent_units=50)
     tree_data = projection.build_workflow_tree_data(
-        snap['recent_units'], active_keys=set(), corpora=snap['corpora']
+        snap['recent_units'], active_keys=set(), corpora=snap['corpora'], strict=True,
     )
     assert projection.validate_tree_monotonic(tree_data) == []
     assert [st_grp['stage'] for st_grp in tree_data[0]['stages']] == [
@@ -2606,7 +2599,7 @@ def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotoni
     ]
 
     tree_widget: Tree = Tree('')
-    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh', strict=True)
     assert watch.validate_rendered_tree_monotonic(tree_widget) == []
     stage_keys = [
         node.data['_node_key']
@@ -2615,6 +2608,78 @@ def test_workflow_tree_resumed_runs_and_concurrent_signals_are_strictly_monotoni
     ]
     assert len(stage_keys) == 8
     assert len(set(stage_keys)) == 8
+
+
+def test_monotonic_hard_gate_catches_parent_signal_and_out_of_order_timestamps(tmp_path: Path):
+    """Honest gate rejects both parent-attached concurrent signals and out-of-order DB timestamps;
+    non-strict live watch renders a bright warning node instead of hiding or crashing."""
+    db_parent = tmp_path / 'parent_sig.db'
+    wf1 = 'EDD主流程-demo-1216_163413'
+    fix1 = 'EDD↳提取-demo-转换失败-a-第1轮-163413'
+    tdd1 = 'EDD↳提取↳TDD-demo-gap_a-第1轮-163413'
+    with store.Store(db_parent) as s:
+        for uk, wid, pwid, puk, kind, started, finished in (
+            ('edd:convert:demo:h1', wf1, '', '', 'u_convert_candidates', '2026-12-16 16:34:14', '2026-12-16 16:35:00'),
+            ('fix:begin:demo:a.F90:1', fix1, wf1, 'edd:convert:demo:h1', 'fix_begin', '2026-12-16 16:35:01', '2026-12-16 16:35:01'),
+            ('tdd:fix:gap_a:1', tdd1, fix1, '', 'tdd_agent_fix', '2026-12-16 16:35:02', '2026-12-16 16:38:00'),
+            # Pre-fix bug: concurrent control_signal recorded on blocked parent wf1
+            (f'control:stop:{wf1}:1', wf1, '', '', 'control_signal', '2026-12-16 16:36:10', '2026-12-16 16:36:10'),
+            ('tdd:commit:gap_a:1', tdd1, fix1, '', 'tdd_commit_src', '2026-12-16 16:38:01', '2026-12-16 16:38:02'),
+        ):
+            s.conn.execute(
+                """
+                INSERT INTO units (
+                    unit_key, workflow_id, run_id, parent_workflow_id, parent_unit_key,
+                    corpus, stage, kind, status, outcome, started, finished, result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (uk, wid, f'r-{uk}', pwid, puk, 'demo', 'convert', kind, 'completed', 'ok', started, finished, '{}'),
+            )
+        s.conn.commit()
+
+    snap_parent = projection.collect_snapshot(db_parent, recent_units=20)
+    with pytest.raises(ValueError, match='timestamp inversion'):
+        projection.build_workflow_tree_data(
+            snap_parent['recent_units'], active_keys=set(), corpora=snap_parent['corpora'], strict=True,
+        )
+
+    # Later DB id with earlier started timestamp must not be hidden by timestamp sorting.
+    db_ooo = tmp_path / 'ooo.db'
+    with store.Store(db_ooo) as s:
+        s.units.start(
+            'tdd:fix:gap_a:1',
+            workflow_id='TDD主流程-demo-1',
+            corpus='demo',
+            stage='convert',
+            kind='tdd_agent_fix',
+            started='2026-12-16 16:40:00',
+        )
+        s.units.finish('tdd:fix:gap_a:1', status='completed', finished='2026-12-16 16:40:01')
+        s.units.start(
+            'tdd:commit:gap_a:1',
+            workflow_id='TDD主流程-demo-1',
+            corpus='demo',
+            stage='convert',
+            kind='tdd_commit_src',
+            started='2026-12-16 16:39:00',
+        )
+        s.units.finish('tdd:commit:gap_a:1', status='completed', finished='2026-12-16 16:39:01')
+
+    snap_ooo = projection.collect_snapshot(db_ooo, recent_units=20)
+    with pytest.raises(ValueError, match='timestamp inversion'):
+        projection.build_workflow_tree_data(
+            snap_ooo['recent_units'], active_keys=set(), corpora=snap_ooo['corpora'], strict=True,
+        )
+
+    tree_zh: Tree = Tree('')
+    watch._populate_workflow_tree(tree_zh, snap_ooo, lang='zh', strict=False)
+    rendered_zh = _textual_tree_text(tree_zh)
+    assert '时间单调性校验失败' in rendered_zh
+    assert tree_zh.root.children[0].data['kind'] == 'monotonic_violation'
+
+    tree_en: Tree = Tree('')
+    watch._populate_workflow_tree(tree_en, snap_ooo, lang='en', strict=False)
+    assert 'Monotonic time check failed' in _textual_tree_text(tree_en)
 
 
 def test_rendered_tree_monotonic_hard_gate_rejects_inversion():

@@ -688,6 +688,52 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     return asyncio.run(_async_start(args, is_resume=True))
 
 
+def _resolve_active_control_target(conn: Any, wf_id: str) -> str:
+    """Return the deepest running descendant workflow under *wf_id*, or *wf_id*."""
+    edges = conn.execute(
+        'SELECT DISTINCT parent_workflow_id, workflow_id '
+        'FROM units WHERE parent_workflow_id != ""'
+    ).fetchall()
+    children_map: dict[str, list[str]] = {}
+    for row in edges:
+        pw = str(row['parent_workflow_id'] or '')
+        cw = str(row['workflow_id'] or '')
+        if pw and cw and pw != cw:
+            children_map.setdefault(pw, []).append(cw)
+
+    depth_by_wf: dict[str, int] = {wf_id: 0}
+    queue: list[str] = [wf_id]
+    idx = 0
+    while idx < len(queue):
+        cur = queue[idx]
+        idx += 1
+        cur_depth = depth_by_wf[cur]
+        for child in children_map.get(cur, ()):
+            if child not in depth_by_wf:
+                depth_by_wf[child] = cur_depth + 1
+                queue.append(child)
+
+    descendants = [w for w, d in depth_by_wf.items() if d > 0]
+    if not descendants:
+        return wf_id
+
+    ph = ','.join('?' for _ in descendants)
+    running_rows = conn.execute(
+        f'SELECT workflow_id, MAX(id) AS max_id FROM units '
+        f'WHERE status = "running" AND workflow_id IN ({ph}) '
+        f'GROUP BY workflow_id',
+        descendants,
+    ).fetchall()
+    if not running_rows:
+        return wf_id
+
+    best = max(
+        running_rows,
+        key=lambda r: (depth_by_wf.get(str(r['workflow_id']), 0), int(r['max_id'] or 0)),
+    )
+    return str(best['workflow_id'])
+
+
 def _record_control_signal(
     db_path: Path | None,
     wf_id: str,
@@ -708,12 +754,20 @@ def _record_control_signal(
     ts = log.now_str()
     try:
         with store.Store(resolved) as s:
+            unit_wf_id = _resolve_active_control_target(s.conn, wf_id)
             row = s.conn.execute(
                 'SELECT corpus, stage, parent_workflow_id, parent_unit_key '
                 'FROM units WHERE workflow_id = ? '
-                'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, id DESC LIMIT 1',
-                (wf_id,),
+                'ORDER BY id DESC LIMIT 1',
+                (unit_wf_id,),
             ).fetchone()
+            if row is None and unit_wf_id != wf_id:
+                row = s.conn.execute(
+                    'SELECT corpus, stage, parent_workflow_id, parent_unit_key '
+                    'FROM units WHERE workflow_id = ? '
+                    'ORDER BY id DESC LIMIT 1',
+                    (wf_id,),
+                ).fetchone()
             corpus = str(row['corpus'] or '') if row is not None else ''
             stage = str(row['stage'] or '') if row is not None else ''
             pwid = str(row['parent_workflow_id'] or '') if row is not None else ''
@@ -724,7 +778,7 @@ def _record_control_signal(
             )
             s.units.start(
                 unit_key,
-                workflow_id=wf_id,
+                workflow_id=unit_wf_id,
                 parent_workflow_id=pwid,
                 parent_unit_key=puk,
                 corpus=corpus,

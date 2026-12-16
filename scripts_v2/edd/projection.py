@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,25 +19,6 @@ from . import pricing, store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
-_RUNTIME_BUILD_KINDS = frozenset({
-    'u_stem_build',
-    'u_baseline_build',
-    'u_bisect_batch_build',
-})
-_RUNTIME_BUILD_PREFIXES = (
-    'edd:stem_build:',
-    'edd:baseline_build:',
-    'bisect:batch_build:',
-)
-
-
-def _effective_stage_for_unit(u: dict[str, Any]) -> str:
-    """Normalize runtime-phase mixed/baseline/batch builds into ``runtime``."""
-    kind = str(u.get('kind') or '').strip()
-    unit_key = str(u.get('unit_key') or '').strip()
-    if kind in _RUNTIME_BUILD_KINDS or unit_key.startswith(_RUNTIME_BUILD_PREFIXES):
-        return 'runtime'
-    return str(u.get('stage') or '').strip()
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -814,14 +796,19 @@ def format_snapshot_json(snapshot: dict[str, Any]) -> str:
     return json.dumps(snapshot, indent=2) + '\n'
 
 
-def _unit_ts_key(u: dict[str, Any]) -> tuple[str, int, str]:
-    uid = u.get('id')
-    ts = str(u.get('started') or u.get('finished') or '').strip()
-    return (
-        ts or '\uffff',
-        int(uid) if uid is not None else 0,
-        str(u.get('unit_key') or ''),
-    )
+def _make_order_key_fn(
+    units: list[dict[str, Any]],
+) -> Callable[[dict[str, Any]], tuple[int, int]]:
+    """Return a comparator key preserving DB insertion order (``id ASC``)."""
+    seq_by_obj = {id(u): idx for idx, u in enumerate(units)}
+
+    def _order_key(u: dict[str, Any]) -> tuple[int, int]:
+        uid = u.get('id')
+        if uid is not None:
+            return (0, int(uid))
+        return (1, seq_by_obj.get(id(u), 0))
+
+    return _order_key
 
 
 def _unit_inst_key(u: dict[str, Any]) -> tuple[Any, ...]:
@@ -833,16 +820,17 @@ def _unit_inst_key(u: dict[str, Any]) -> tuple[Any, ...]:
 
 def _pick_parent_unit(
     candidates: list[dict[str, Any]],
-    child_ts: tuple[str, int, str],
+    child_order_key: tuple[int, int],
+    order_key_fn: Callable[[dict[str, Any]], tuple[int, int]],
 ) -> dict[str, Any]:
-    ordered = sorted(candidates, key=_unit_ts_key)
-    prior = [u for u in ordered if _unit_ts_key(u) <= child_ts]
+    ordered = sorted(candidates, key=order_key_fn)
+    prior = [u for u in ordered if order_key_fn(u) <= child_order_key]
     if not prior:
         return ordered[0]
-    max_started = str(prior[-1].get('started') or '')
-    same_ts = [u for u in prior if str(u.get('started') or '') == max_started]
+    last_key = order_key_fn(prior[-1])
+    same_pos = [u for u in prior if order_key_fn(u) == last_key]
     failing = [
-        u for u in same_ts
+        u for u in same_pos
         if u.get('outcome') in ('not_passed', 'failed') or u.get('status') == 'failed'
     ]
     if failing:
@@ -850,102 +838,13 @@ def _pick_parent_unit(
     return prior[-1]
 
 
-def _relocate_concurrent_control_signals(
-    wf_units: dict[str, list[dict[str, Any]]],
-    children_by_parent_wf: dict[str, list[str]],
-    children_by_unit_inst: dict[tuple[Any, ...], list[str]],
-) -> None:
-    """Move parent ``control_signal`` units that overlap an active child into that child.
-
-    When a user sends ``stop``/``abort`` while a child ``FixWorkflow`` or
-    ``TddWorkflow`` is mid-flight, the parent workflow logs a concurrent
-    ``control_signal`` unit whose timestamp falls inside the active child's
-    span.  Leaving it at parent depth makes DFS pre-order emit the later child
-    completion before the earlier parent signal; attaching it inside the
-    deepest overlapping active descendant keeps display order strictly
-    chronological.
-    """
-    span_cache: dict[str, tuple[str, str]] = {}
-
-    def _subtree_span(wid: str) -> tuple[str, str]:
-        if wid in span_cache:
-            return span_cache[wid]
-        # Guard against unexpected cycles while computing span.
-        span_cache[wid] = ('', '')
-        starts: list[str] = []
-        ends: list[str] = []
-        for u in wf_units.get(wid, ()):
-            s_ts = str(u.get('started') or u.get('finished') or '').strip()
-            e_ts = str(u.get('finished') or u.get('started') or '').strip()
-            if s_ts:
-                starts.append(s_ts)
-            if e_ts:
-                ends.append(e_ts)
-            for cw in children_by_unit_inst.get(_unit_inst_key(u), ()):
-                cs, ce = _subtree_span(cw)
-                if cs:
-                    starts.append(cs)
-                if ce:
-                    ends.append(ce)
-        for cw in children_by_parent_wf.get(wid, ()):
-            cs, ce = _subtree_span(cw)
-            if cs:
-                starts.append(cs)
-            if ce:
-                ends.append(ce)
-        span = (min(starts) if starts else '', max(ends) if ends else '')
-        span_cache[wid] = span
-        return span
-
-    def _find_deepest_child(wid: str, u_ts: str, u_ts_key: tuple[str, int, str]) -> str | None:
-        cands: list[tuple[str, str]] = []
-        for cw in children_by_parent_wf.get(wid, ()):
-            cs, ce = _subtree_span(cw)
-            if cs and ce and cs <= u_ts <= ce:
-                cands.append((cs, cw))
-        for pu in wf_units.get(wid, ()):
-            if _unit_ts_key(pu) > u_ts_key:
-                continue
-            for cw in children_by_unit_inst.get(_unit_inst_key(pu), ()):
-                cs, ce = _subtree_span(cw)
-                if cs and ce and cs <= u_ts <= ce:
-                    cands.append((cs, cw))
-        if not cands:
-            return None
-        cands.sort(key=lambda pair: pair[0])
-        chosen = cands[-1][1]
-        deeper = _find_deepest_child(chosen, u_ts, u_ts_key)
-        return deeper or chosen
-
-    moves: list[tuple[str, str, dict[str, Any]]] = []
-    for wid, items in wf_units.items():
-        for u in items:
-            if str(u.get('kind') or '') != 'control_signal':
-                continue
-            if children_by_unit_inst.get(_unit_inst_key(u)):
-                continue
-            u_ts = str(u.get('started') or u.get('finished') or '').strip()
-            if not u_ts:
-                continue
-            target_wid = _find_deepest_child(wid, u_ts, _unit_ts_key(u))
-            if target_wid and target_wid != wid:
-                moves.append((wid, target_wid, u))
-
-    if not moves:
-        return
-    moved_ids = {id(u) for _, _, u in moves}
-    for src_wid in {src for src, _, _ in moves}:
-        wf_units[src_wid] = [u for u in wf_units[src_wid] if id(u) not in moved_ids]
-    touched_dst: set[str] = set()
-    for _, dst_wid, u in moves:
-        wf_units[dst_wid].append(u)
-        touched_dst.add(dst_wid)
-    for dst_wid in touched_dst:
-        wf_units[dst_wid].sort(key=_unit_ts_key)
-
-
-def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build nested workflow/unit nodes strictly from DB parent columns."""
+def _build_wf_nodes(
+    items: list[dict[str, Any]],
+    *,
+    order_key_fn: Callable[[dict[str, Any]], tuple[int, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build nested workflow/unit nodes strictly from DB parent columns and insertion order."""
+    key_fn = order_key_fn or _make_order_key_fn(items)
     wf_units: dict[str, list[dict[str, Any]]] = {}
     parent_by_wid: dict[str, str] = {}
     parent_unit_by_wid: dict[str, str] = {}
@@ -961,7 +860,7 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             parent_unit_by_wid[wid] = puk
 
     for w_items in wf_units.values():
-        w_items.sort(key=_unit_ts_key)
+        w_items.sort(key=key_fn)
 
     units_by_wf_ukey: dict[tuple[str, str], list[dict[str, Any]]] = {}
     units_by_ukey: dict[str, list[tuple[str, dict[str, Any]]]] = {}
@@ -976,29 +875,25 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     children_by_unit_inst: dict[tuple[Any, ...], list[str]] = {}
     root_wids: list[str] = []
     for wid in wf_units:
-        child_ts = _unit_ts_key(wf_units[wid][0])
+        child_order = key_fn(wf_units[wid][0])
         pwid = parent_by_wid.get(wid)
         puk = parent_unit_by_wid.get(wid)
         if puk and pwid and pwid in wf_units and pwid != wid:
             cands = units_by_wf_ukey.get((pwid, puk))
             if cands:
-                parent_u = _pick_parent_unit(cands, child_ts)
+                parent_u = _pick_parent_unit(cands, child_order, key_fn)
                 children_by_unit_inst.setdefault(_unit_inst_key(parent_u), []).append(wid)
                 continue
         elif puk:
             cands = [u for ow, u in units_by_ukey.get(puk, ()) if ow != wid]
             if cands:
-                parent_u = _pick_parent_unit(cands, child_ts)
+                parent_u = _pick_parent_unit(cands, child_order, key_fn)
                 children_by_unit_inst.setdefault(_unit_inst_key(parent_u), []).append(wid)
                 continue
         if pwid and pwid in wf_units and pwid != wid:
             children_by_parent_wf.setdefault(pwid, []).append(wid)
             continue
         root_wids.append(wid)
-
-    _relocate_concurrent_control_signals(
-        wf_units, children_by_parent_wf, children_by_unit_inst
-    )
 
     visited: set[str] = set()
 
@@ -1007,13 +902,13 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return None
         visited.add(wid)
 
-        timeline: list[tuple[tuple[str, int, str], int, str, Any]] = []
+        timeline: list[tuple[tuple[int, int], int, str, Any]] = []
         for u in wf_units.get(wid, ()):
-            timeline.append((_unit_ts_key(u), 0, 'unit', u))
+            timeline.append((key_fn(u), 0, 'unit', u))
         for cwid in children_by_parent_wf.get(wid, ()):
             c_items = wf_units.get(cwid)
             if c_items:
-                timeline.append((_unit_ts_key(c_items[0]), 1, 'child_wf', cwid))
+                timeline.append((key_fn(c_items[0]), 1, 'child_wf', cwid))
         timeline.sort(key=lambda item: (item[0], item[1]))
 
         entries: list[dict[str, Any]] = []
@@ -1023,7 +918,7 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 unit_children: list[dict[str, Any]] = []
                 for cwid in sorted(
                     children_by_unit_inst.get(_unit_inst_key(u), ()),
-                    key=lambda cw: _unit_ts_key(wf_units[cw][0]),
+                    key=lambda cw: key_fn(wf_units[cw][0]),
                 ):
                     cnode = _build_node(cwid)
                     if cnode is not None:
@@ -1050,7 +945,7 @@ def _build_wf_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for wid in sorted(
         (w for w in root_wids if wf_units.get(w)),
-        key=lambda w: _unit_ts_key(wf_units[w][0]),
+        key=lambda w: key_fn(wf_units[w][0]),
     ):
         node = _build_node(wid)
         if node is not None:
@@ -1113,17 +1008,19 @@ def build_workflow_tree_data(
     *,
     active_keys: set[str],
     corpora: dict[str, dict[str, Any]] | None = None,
+    strict: bool = True,
 ) -> list[dict[str, Any]]:
-    """Group *units* chronologically into contiguous corpus/global segments."""
+    """Group *units* in DB insertion order per root workflow run."""
     if not units:
         return []
 
+    order_key_fn = _make_order_key_fn(units)
     wf_buckets: dict[str, list[dict[str, Any]]] = {}
     parent_by_wid: dict[str, str] = {}
     parent_unit_by_wid: dict[str, str] = {}
     unit_to_wf: dict[str, str] = {}
 
-    for u in units:
+    for u in sorted(units, key=order_key_fn):
         wid = str(u.get('workflow_id') or '-')
         ukey = str(u.get('unit_key') or '')
         wf_buckets.setdefault(wid, []).append(u)
@@ -1162,7 +1059,7 @@ def build_workflow_tree_data(
         root_groups.setdefault(_resolve_root(wid), []).extend(items)
 
     def _group_corpus(root_wid: str, g_units: list[dict[str, Any]]) -> str:
-        ordered = sorted(g_units, key=_unit_ts_key)
+        ordered = sorted(g_units, key=order_key_fn)
         for u in ordered:
             if str(u.get('workflow_id') or '-') == root_wid:
                 cn = str(u.get('corpus') or '').strip()
@@ -1176,25 +1073,28 @@ def build_workflow_tree_data(
 
     sorted_roots = sorted(
         root_groups.items(),
-        key=lambda kv: min((_unit_ts_key(u) for u in kv[1]), default=('', 0, '')),
+        key=lambda kv: min((order_key_fn(u) for u in kv[1]), default=(1, 0)),
     )
 
-    segments: list[tuple[str, list[dict[str, Any]]]] = []
+    segments: list[tuple[str, list[tuple[str, list[dict[str, Any]]]]]] = []
     for root_wid, g_units in sorted_roots:
         cname = _group_corpus(root_wid, g_units)
         if segments and segments[-1][0] == cname:
-            segments[-1][1].extend(g_units)
+            segments[-1][1].append((root_wid, list(g_units)))
         else:
-            segments.append((cname, list(g_units)))
+            segments.append((cname, [(root_wid, list(g_units))]))
 
     corpora_map = corpora or {}
     seen_corpora: set[str] = set()
     result: list[dict[str, Any]] = []
 
-    for cname, seg_units in segments:
-        ordered_units = sorted(seg_units, key=_unit_ts_key)
+    for cname, seg_runs in segments:
         if not cname:
-            wf_nodes = _build_wf_nodes(ordered_units)
+            seg_units = sorted(
+                (u for _, run_units in seg_runs for u in run_units),
+                key=order_key_fn,
+            )
+            wf_nodes = _build_wf_nodes(seg_units, order_key_fn=order_key_fn)
             result.append({
                 'corpus': '',
                 'is_global': True,
@@ -1202,47 +1102,45 @@ def build_workflow_tree_data(
                 'total': None,
                 'stages': [],
                 'workflows': wf_nodes,
-                'stats': _summarize_units(ordered_units),
+                'stats': _summarize_units(seg_units),
             })
             continue
 
         c_info = corpora_map.get(cname)
         total = c_info.get('total') if isinstance(c_info, dict) else None
 
-        stage_blocks: list[tuple[str, list[dict[str, Any]]]] = []
-        leading_other: list[dict[str, Any]] = []
-        for u in ordered_units:
-            stage = _effective_stage_for_unit(u)
-            if stage in STAGE_ORDER:
-                if stage_blocks and stage_blocks[-1][0] == stage:
-                    stage_blocks[-1][1].append(u)
-                else:
-                    if not stage_blocks and leading_other:
-                        stage_blocks.append((stage, [*leading_other, u]))
-                        leading_other = []
-                    else:
-                        stage_blocks.append((stage, [u]))
-            else:
-                if stage_blocks:
-                    stage_blocks[-1][1].append(u)
-                else:
-                    leading_other.append(u)
-
         stages: list[dict[str, Any]] = []
         corpus_units: list[dict[str, Any]] = []
-        for stage, s_units in stage_blocks:
-            corpus_units.extend(s_units)
-            stages.append({
-                'stage': stage,
-                'workflows': _build_wf_nodes(s_units),
-                'stats': _summarize_units(s_units),
-            })
+        other_units: list[dict[str, Any]] = []
+        for _, run_units in seg_runs:
+            run_ordered = sorted(run_units, key=order_key_fn)
+            stage_buckets: dict[str, list[dict[str, Any]]] = {st: [] for st in STAGE_ORDER}
+            for u in run_ordered:
+                stage = str(u.get('stage') or '').strip()
+                if stage in stage_buckets:
+                    stage_buckets[stage].append(u)
+                else:
+                    other_units.append(u)
+            for stage in STAGE_ORDER:
+                s_units = stage_buckets[stage]
+                if s_units:
+                    corpus_units.extend(s_units)
+                    stages.append({
+                        'stage': stage,
+                        'workflows': _build_wf_nodes(s_units, order_key_fn=order_key_fn),
+                        'stats': _summarize_units(s_units),
+                    })
 
         is_reentry = cname in seen_corpora
         seen_corpora.add(cname)
-        other_wfs = _build_wf_nodes(leading_other) if leading_other else []
-        if leading_other:
-            corpus_units.extend(leading_other)
+        ordered_other = sorted(other_units, key=order_key_fn)
+        other_wfs = (
+            _build_wf_nodes(ordered_other, order_key_fn=order_key_fn)
+            if ordered_other
+            else []
+        )
+        if ordered_other:
+            corpus_units.extend(ordered_other)
         result.append({
             'corpus': cname,
             'is_global': False,
@@ -1253,7 +1151,8 @@ def build_workflow_tree_data(
             'stats': _summarize_units(corpus_units),
         })
 
-    assert_tree_monotonic(result)
+    if strict:
+        assert_tree_monotonic(result)
     return result
 
 

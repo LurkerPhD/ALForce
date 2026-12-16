@@ -587,21 +587,29 @@ def _merge_tree_units(
     active = snapshot.get('active_units') or []
     recent = snapshot.get('recent_units') or []
     active_keys = {u['unit_key'] for u in active}
-    if include_active:
-        seen_keys: set[tuple[Any, ...]] = set()
-        merged_units: list[dict[str, Any]] = []
-        for u in active + recent:
-            uid = u.get('id')
-            k: tuple[Any, ...] = (
-                ('id', int(uid))
-                if uid is not None
-                else ('key', u['unit_key'], int(u.get('attempt', 1)), str(u.get('started') or ''))
-            )
-            if k not in seen_keys:
-                seen_keys.add(k)
-                merged_units.append(u)
-    else:
-        merged_units = recent
+    if not include_active:
+        return recent, active_keys
+
+    def _dedup_key(u: dict[str, Any]) -> tuple[Any, ...]:
+        uid = u.get('id')
+        if uid is not None:
+            return ('id', int(uid))
+        return ('key', u['unit_key'], int(u.get('attempt', 1)), str(u.get('started') or ''))
+
+    active_by_key = {_dedup_key(u): u for u in active}
+    seen_keys: set[tuple[Any, ...]] = set()
+    merged_units: list[dict[str, Any]] = []
+    for u in recent:
+        k = _dedup_key(u)
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        merged_units.append(active_by_key.get(k, u))
+    for u in active:
+        k = _dedup_key(u)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            merged_units.append(u)
     return merged_units, active_keys
 
 
@@ -823,7 +831,19 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
     kind = str(item['kind'])
     data = item.get('data') or {}
 
-    if kind == 'corpus':
+    if kind == 'monotonic_violation':
+        viols = data.get('violations') if isinstance(data.get('violations'), list) else []
+        _add_pair('类型', 'Type', '时间单调性校验失败' if zh else 'Monotonic Time Violation', style='bold red')
+        _add_pair('异常数', 'Count', len(viols), style='bold bright_red')
+        for idx, v in enumerate(viols[:5], start=1):
+            _add_pair(
+                f'异常#{idx}',
+                f'Violation #{idx}',
+                f"{v.get('prev_ts', '?')} ({v.get('prev_unit_key', '')}) -> "
+                f"{v.get('curr_ts', '?')} ({v.get('curr_unit_key', '')})",
+                style='yellow',
+            )
+    elif kind == 'corpus':
         is_global = bool(data.get('is_global'))
         cname = ('全局队列' if zh else 'Global Queue') if is_global else str(data.get('corpus') or '-')
         if data.get('is_reentry'):
@@ -1097,11 +1117,17 @@ def _populate_workflow_tree(
     snapshot: dict[str, Any],
     *,
     lang: str,
+    strict: bool = True,
 ) -> None:
     """Populate a Textual ``Tree`` from projection data while keeping state."""
     merged_units, active_keys = _merge_tree_units(snapshot, include_active=True)
     corpora = snapshot.get('corpora')
-    groups = build_workflow_tree_data(merged_units, active_keys=active_keys, corpora=corpora)
+    groups = build_workflow_tree_data(
+        merged_units,
+        active_keys=active_keys,
+        corpora=corpora,
+        strict=strict,
+    )
 
     had_nodes = bool(tree.root.children)
     prev_key = (
@@ -1286,7 +1312,29 @@ def _populate_workflow_tree(
         for wf_node in grp['workflows']:
             _add_wf(c_node, wf_node, depth=1, key_prefix=g_key)
 
-    assert_rendered_tree_monotonic(tree)
+    violations = validate_rendered_tree_monotonic(tree)
+    if violations:
+        if strict:
+            assert_rendered_tree_monotonic(tree)
+        v = violations[0]
+        banner = (
+            f"[bold white on red]⚠ 时间单调性校验失败 ({len(violations)} 处): "
+            f"{v['prev_ts']} ({v['prev_unit_key']}) -> "
+            f"{v['curr_ts']} ({v['curr_unit_key']})[/bold white on red]"
+            if lang == 'zh'
+            else f"[bold white on red]! Monotonic time check failed ({len(violations)}): "
+            f"{v['prev_ts']} ({v['prev_unit_key']}) -> "
+            f"{v['curr_ts']} ({v['curr_unit_key']})[/bold white on red]"
+        )
+        tree.root.add_leaf(
+            Text.from_markup(banner),
+            data={
+                '_node_key': 'monotonic_violation',
+                'kind': 'monotonic_violation',
+                'data': {'violations': violations},
+            },
+            before=0,
+        )
 
     # Rebuild cached line indices synchronously so ``target._line`` is resolved
     # before ``move_cursor`` assigns ``cursor_line``.
@@ -1604,11 +1652,13 @@ class AlforceWatchApp(App[None]):
             self.query_one('#overview-tree', Tree),
             self.snapshot,
             lang=self.lang,
+            strict=False,
         )
         _populate_workflow_tree(
             self.query_one('#units-tree', Tree),
             self.snapshot,
             lang=self.lang,
+            strict=False,
         )
         self.query_one('#overview-progress', Static).update(_build_progress_text(self.snapshot, self.lang))
         self.query_one('#overview-corpus', Static).update(_build_corpus_text(self.snapshot, self.lang))

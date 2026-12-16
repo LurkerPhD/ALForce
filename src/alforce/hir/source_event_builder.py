@@ -2338,7 +2338,17 @@ def _normalize_expanded_source_items(
     def normalize_sequence(
         sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,
         following_width: int = 0, following_continues: bool = False,
+        *,
+        boundary_decided: bool = False,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
+        """Consume DAG items into normalized source items.
+
+        ``boundary_decided`` marks the per-branch recursive call made after the
+        enclosing cursor already ran the statement-flush, partial-boundary and
+        comma-boundary factoring collectively over every live branch.  Running
+        those steps again per branch would let one arm commit a line prefix the
+        sibling arm could not, breaking the shared cursor invariant.
+        """
         output: list[SourceItem] = []
         has_choice = any(isinstance(it, SourceChoice) for it in sequence)
         widths = remaining_physical_widths(sequence, following_width) if has_choice else ()
@@ -2485,17 +2495,18 @@ def _normalize_expanded_source_items(
                 position += 1
                 continue
             is_partial_choice = arena.implies(arena.true(), item.source_guard) is not Proof.YES
-            if is_partial_choice:
-                state, pre_flushed = flush_complete_fixed_state(state, position)
-                output.extend(pre_flushed)
-            remaining_width = widths[position]
-            state, partial_output = factor_partial_boundary(state, remaining_width, item)
-            output.extend(partial_output)
-            if not fixed_form or _first_fixed_line_continues_at(
-                sequence, position, fc, following_continues,
-            ):
-                state, boundary_output = factor_choice_boundary(state)
-                output.extend(boundary_output)
+            if not boundary_decided:
+                if is_partial_choice:
+                    state, pre_flushed = flush_complete_fixed_state(state, position)
+                    output.extend(pre_flushed)
+                remaining_width = widths[position]
+                state, partial_output = factor_partial_boundary(state, remaining_width, item)
+                output.extend(partial_output)
+                if not fixed_form or _first_fixed_line_continues_at(
+                    sequence, position, fc, following_continues,
+                ):
+                    state, boundary_output = factor_choice_boundary(state)
+                    output.extend(boundary_output)
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
@@ -2506,7 +2517,7 @@ def _normalize_expanded_source_items(
                         continue
                     child_items, child_state = normalize_sequence(
                         (item,), branch.state, widths[position + 1],
-                        after_continues)
+                        after_continues, boundary_decided=True)
                     branch_outputs.append(child_items)
                     branches.append(_NormalizationBranch(
                         branch.arm_id, branch.guard, child_state))

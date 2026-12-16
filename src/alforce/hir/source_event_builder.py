@@ -21,7 +21,7 @@ from alforce.hir.source_normalization import (
     _in_spans, block_comment_spans, comment_free_spans,
     line_has_comment_syntax,
 )
-from alforce.lexer.lexer import FortranLexer, TokenKind, is_omp_directive
+from alforce.lexer.lexer import FortranLexer, TokenKind, omp_directive
 from alforce.hir.source_model import (
     ArmID,
     ConditionalArmKind,
@@ -2265,13 +2265,26 @@ def _normalize_expanded_source_items(
             prefix = remaining if remaining.text else None
         return replace(state, normalizer=reset, pending_prefix=prefix), emitted
 
-    first_fixed_cont_cache: dict[tuple[int, int, str], bool | None] = {}
+    def state_pending_omp(cur_state: _NormalizationState) -> bool:
+        if not isinstance(cur_state, _NormalizationCursor):
+            return False
+        normalizer = cur_state.normalizer
+        if (not isinstance(normalizer, FixedFormNormalizerState)
+                or not normalizer.pending_lines):
+            return False
+        last = "".join(
+            tok.spelling for tok in normalizer.pending_lines[-1]
+        ).rstrip("\r\n")
+        return omp_directive(last) is not None
+
+    first_fixed_cont_cache: dict[tuple[int, int, str, bool], bool | None] = {}
     first_fixed_cont_seqs: dict[int, tuple[_NormalizationInputItem, ...]] = {}
 
     def _scan_first_fixed_continues(
         seq: tuple[_NormalizationInputItem, ...], start_pos: int, fc_mode: str,
+        prev_omp: bool = False,
     ) -> bool | None:
-        key = (id(seq), start_pos, fc_mode)
+        key = (id(seq), start_pos, fc_mode, prev_omp)
         if key in first_fixed_cont_cache:
             return first_fixed_cont_cache[key]
         first_fixed_cont_seqs[id(seq)] = seq
@@ -2283,7 +2296,8 @@ def _normalize_expanded_source_items(
             if isinstance(cur_item, SourceChoice):
                 arm_results = [
                     _scan_first_fixed_continues(
-                        cast(tuple[_NormalizationInputItem, ...], alt.items), 0, fc_mode)
+                        cast(tuple[_NormalizationInputItem, ...], alt.items), 0,
+                        fc_mode, prev_omp)
                     for alt in cur_item.alternatives
                 ]
                 if any(r is True for r in arm_results):
@@ -2321,8 +2335,13 @@ def _normalize_expanded_source_items(
                             break
                         if raw_line.strip() == "":
                             continue
-                        if raw_line[0] in "Cc*!" and not is_omp_directive(raw_line):
+                        omp_line = omp_directive(raw_line)
+                        if (omp_line is not None and omp_line[1]
+                                and not prev_omp):
+                            omp_line = None
+                        if raw_line[0] in "Cc*!" and omp_line is None:
                             continue
+                        prev_omp = omp_line is not None
                         expanded = _expand_fixed_form_tabs(raw_line, fc_mode)
                         decided = len(expanded) >= 6 and expanded[5] not in (" ", "0", "\t")
                         break
@@ -2337,10 +2356,13 @@ def _normalize_expanded_source_items(
                 # own column-6 field once six expanded columns precede the
                 # choice; what follows the choice cannot change the marker.
                 prefix = "".join(line_chunks)
+                omp_line = omp_directive(prefix) if prefix.strip() else None
+                if omp_line is not None and omp_line[1] and not prev_omp:
+                    omp_line = None
                 comment_line = (
                     bool(prefix.strip())
                     and prefix[0] in "Cc*!"
-                    and not is_omp_directive(prefix)
+                    and omp_line is None
                 )
                 if comment_line or _is_cpp_directive(prefix):
                     res = True
@@ -2356,9 +2378,9 @@ def _normalize_expanded_source_items(
 
     def _first_fixed_line_continues_at(
         seq: tuple[_NormalizationInputItem, ...], start_pos: int, fc_mode: str,
-        following_continues: bool = False,
+        following_continues: bool = False, prev_omp: bool = False,
     ) -> bool:
-        scanned = _scan_first_fixed_continues(seq, start_pos, fc_mode)
+        scanned = _scan_first_fixed_continues(seq, start_pos, fc_mode, prev_omp)
         return scanned if scanned is not None else following_continues
 
     def _pending_fixed_is_complete(
@@ -2376,8 +2398,10 @@ def _normalize_expanded_source_items(
             last_text = flushed[-1].text.rstrip("\r\n")
             if _is_inside_string(last_text) or _is_inside_hollerith(last_text):
                 return False
+        last_is_omp = bool(flushed) and omp_directive(
+            flushed[-1].text.rstrip("\r\n")) is not None
         return not _first_fixed_line_continues_at(
-            seq, start_pos, normalizer.fc, following_continues)
+            seq, start_pos, normalizer.fc, following_continues, last_is_omp)
 
     def _flush_complete_fixed(
         cursor: _NormalizationCursor,
@@ -2574,6 +2598,7 @@ def _normalize_expanded_source_items(
                 output.extend(partial_output)
                 if not fixed_form or _first_fixed_line_continues_at(
                     sequence, position, fc, following_continues,
+                    state_pending_omp(state),
                 ):
                     state, boundary_output = factor_choice_boundary(state)
                     output.extend(boundary_output)
@@ -2581,7 +2606,8 @@ def _normalize_expanded_source_items(
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
                 after_continues = _first_fixed_line_continues_at(
-                    sequence, position + 1, fc, following_continues)
+                    sequence, position + 1, fc, following_continues,
+                    state_pending_omp(state))
                 for branch in state.alternatives:
                     if arena.satisfiable(branch.guard) is Proof.NO:
                         continue
@@ -2608,7 +2634,8 @@ def _normalize_expanded_source_items(
                 else fc
             )
             after_continues = _first_fixed_line_continues_at(
-                sequence, position + 1, arm_fc, following_continues)
+                sequence, position + 1, arm_fc, following_continues,
+                state_pending_omp(state))
             alternatives: list[SourceAlternative] = []
             branches = []
             for alternative in item.alternatives:

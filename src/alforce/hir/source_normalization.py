@@ -12,7 +12,7 @@ from alforce.hir.semantic_values import GuardID
 from alforce.hir.source_model import (
     SourceEvent, SourceFile, SourceTextEvent, SourceToken)
 from alforce.lexer.lexer import (
-    STATEMENT_OPENING_KEYWORDS, FortranLexer, is_omp_directive)
+    STATEMENT_OPENING_KEYWORDS, FortranLexer, is_omp_directive, omp_directive)
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
 # A sentinelled compiler directive (OpenMP `!$omp`, `!dir$`, ...) is a
@@ -846,6 +846,18 @@ def _analyze_fixed_line(line: str, result: List[str]
     # marks the continuation in column 6 (`!$OMP PARALLEL` / `!$OMP$ PRIVATE`)
     # — unlike a cpp directive, which the C preprocessor consumes whole.
     is_omp = is_omp_directive(line)
+    # A sentinel line that CARRIES a continuation marker (`C$OMP& ...`,
+    # `C$OMP$ ...`) is a continuation of an OpenMP directive only when the
+    # logical line before it IS one; otherwise the compiler treats it as a
+    # comment and it must not attach to the preceding Fortran statement's
+    # column-6 continuation slot.
+    omp = omp_directive(line) if is_omp else None
+    if omp is not None and omp[1]:
+        prev_logical = next(
+            (prev for prev in reversed(result) if not _is_cpp_directive(prev)),
+            None)
+        if prev_logical is None or not is_omp_directive(prev_logical):
+            return None
     if len(line) < 7:
         line = line.ljust(7)
     prev_in_string = _is_inside_string(result[-1]) if result else False

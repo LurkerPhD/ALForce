@@ -181,6 +181,7 @@ def _is_proc_designator_actual(
         return False
     ref_a = builder.ref_id_for_node(aid)
     bref_a = resolved_refs.get(ref_a) if ref_a is not None else None
+    has_active_data_target = False
     if bref_a is not None:
         for tc in bref_a.targets.cases:
             if arena.satisfiable(arena.and_(guard, tc.guard)) is Proof.NO:
@@ -189,6 +190,15 @@ def _is_proc_designator_actual(
                 return True
             if any(a.is_procedure or a.is_external for a in arms_by_entity.get(tc.value, ())):
                 return True
+            has_active_data_target = True
+    if has_active_data_target:
+        return False
+    local_active_arms = [
+        a for a in decls_by_key.get((scope_id, aname), ())
+        if arena.satisfiable(arena.and_(guard, a.guard)) is not Proof.NO
+    ]
+    if local_active_arms and not any(a.is_procedure or a.is_external for a in local_active_arms):
+        return False
     if (scope_id, aname) in proc_units_by_parent_name:
         return True
     if (

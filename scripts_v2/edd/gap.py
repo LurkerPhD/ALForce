@@ -18,6 +18,7 @@ reproduced error cause, never the stem.
 
 import json
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 
 from .config import PROJECT_ROOT
@@ -26,6 +27,7 @@ from alcorpora.verify.log import Action
 
 
 GAP_EXTS = {'.f', '.f90', '.F', '.F90', '.for', '.f77'}
+GAP_COMPANION_EXTS = {'.inc', '.h', '.fh', '.fi'}
 
 
 def is_gap_test_path(rel: str, gap_prefix: str) -> bool:
@@ -38,6 +40,11 @@ def is_gap_test_path(rel: str, gap_prefix: str) -> bool:
         return True  # bare directory entry for a multi-file test
     if p.suffix.lower() in GAP_EXTS:
         return p.stem.startswith(gap_prefix)
+    if p.suffix.lower() in GAP_COMPANION_EXTS \
+            and p.stem.startswith(gap_prefix) \
+            and len(p.parts) >= 2 \
+            and p.parts[1] in ('e2e_single', 'codegen_check'):
+        return True
     if p.suffix.lower() == '.py':
         stem = p.stem[5:] if p.stem.startswith('test_') else p.stem
         return stem.startswith(gap_prefix)
@@ -76,6 +83,45 @@ def classify_gap_test_path(rel: str, gap_prefix: str):
             return ('e2e_single', p.stem, rel)
         return ('e2e_single', p.stem, rel)  # legacy single-file anywhere
     return (None, None, None)
+
+
+def collect_gap_commit_paths(
+    et_tests: dict[str, dict[str, str]],
+    untracked_test_paths: Iterable[str],
+    gap_prefix: str = 'gap_',
+) -> list[str]:
+    """Return all tests/ paths to commit for *et_tests*, including companion headers."""
+    paths = {cp for m in et_tests.values() for cp in m.values()}
+    single_dirs = {
+        Path(cp).parent
+        for fmt, m in et_tests.items()
+        if fmt in ('e2e_single', 'codegen_check')
+        for cp in m.values()
+    }
+    for rel in untracked_test_paths:
+        p = Path(rel)
+        if p.parent in single_dirs \
+                and p.suffix.lower() in GAP_COMPANION_EXTS \
+                and p.stem.startswith(gap_prefix):
+            paths.add(rel)
+    return sorted(paths)
+
+
+def find_unaccounted_test_paths(
+    et_tests: dict[str, dict[str, str]],
+    untracked_test_paths: Iterable[str],
+    gap_prefix: str = 'gap_',
+) -> list[str]:
+    """Return untracked tests/ paths that would not be committed by *et_tests*."""
+    covered = set(collect_gap_commit_paths(et_tests, untracked_test_paths, gap_prefix))
+    multi_dirs = {cp.rstrip('/') for cp in et_tests.get('e2e_multi', {}).values()}
+    multi_prefixes = tuple(f'{d}/' for d in multi_dirs)
+    unaccounted: list[str] = []
+    for rel in untracked_test_paths:
+        if rel in covered or rel.rstrip('/') in multi_dirs or rel.startswith(multi_prefixes):
+            continue
+        unaccounted.append(rel)
+    return sorted(unaccounted)
 
 
 def cleanup_invalid_tests(new_tests: set[str]) -> None:

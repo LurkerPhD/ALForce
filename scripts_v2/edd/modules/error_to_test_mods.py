@@ -353,8 +353,13 @@ def et_verify_fails(ctx) -> str:
 def et_commit(ctx) -> str:
     """Script-side commit of the gap test + todo_v2 registration."""
     root = PROJECT_ROOT
-    commit_paths = sorted({cp for m in ctx.et_tests.values()
-                           for cp in m.values()})
+    untracked_tests = (
+        git_status_all(root)['by_type']['untracked']['tests']['all']
+        if (root / '.git').exists()
+        else []
+    )
+    commit_paths = gap_mod.collect_gap_commit_paths(
+        ctx.et_tests, untracked_tests, gap_prefix(ctx))
     from git_utils import git_commit
     me = git_config_user_name(root)
     from .. import agent as agent_mod

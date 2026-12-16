@@ -206,16 +206,21 @@ def _cleanup_et_tests(root: Path, et_tests: dict[str, dict[str, str]]) -> None:
 
 
 def _gap_test_fortran_files_in(root: Path, fmt: str, cpath: str) -> list[Path]:
-    """Return all .f/.f90 sources for one extracted gap test under *root*."""
+    """Return all .f/.f90 sources and companion headers for one extracted gap test under *root*."""
     if fmt == 'e2e_multi':
         d = root / cpath.rstrip('/')
         if not d.is_dir():
             return []
-        return sorted(p for p in d.rglob('*') if p.suffix.lower() in _FORTRAN_EXTS)
+        exts = _FORTRAN_EXTS | gap_mod.GAP_COMPANION_EXTS
+        return sorted(p for p in d.rglob('*') if p.suffix.lower() in exts)
     p = root / cpath
-    if not p.exists():
-        return []
-    return [p] if p.suffix.lower() in _FORTRAN_EXTS else []
+    files = [p] if p.exists() and p.suffix.lower() in _FORTRAN_EXTS else []
+    if p.parent.is_dir():
+        for comp in sorted(p.parent.iterdir()):
+            if comp.is_file() and comp.suffix.lower() in gap_mod.GAP_COMPANION_EXTS \
+                    and comp.stem.startswith(p.stem):
+                files.append(comp)
+    return files
 
 
 def _load_cfg_safe(config_path: str) -> dict[str, Any] | None:
@@ -661,6 +666,18 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
 
+        unaccounted = gap_mod.find_unaccounted_test_paths(et_tests, changed, 'gap_')
+        if unaccounted:
+            msg = (
+                f'Unclassified untracked test files: {unaccounted[:10]} — '
+                f'name companion headers gap_<name>.inc/.h or use tests/e2e_multi/gap_<name>/'
+            )
+            log.action(msg, action=Action.FAIL)
+            _cleanup_untracked_tests(root, changed)
+            out = asdict(EtVerifyStructureResult(ok=False, reason=msg))
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
         # 4. Structural check (e2e_multi requires CMakeLists.txt + f2c_convert.txt)
         struct_ok = True
         struct_reasons: list[str] = []
@@ -954,7 +971,12 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 events.emit_unit_finish(sink, unit_key, status='failed', result=asdict(res))
                 return res
 
-            commit_paths = sorted({cp for m in inp.et_tests.values() for cp in m.values()})
+            untracked_tests = (
+                git_status_all(root)['by_type']['untracked']['tests']['all']
+                if (root / '.git').exists()
+                else []
+            )
+            commit_paths = gap_mod.collect_gap_commit_paths(inp.et_tests, untracked_tests, 'gap_')
             first_fmt = sorted(inp.et_tests)[0]
             first_test = sorted(inp.et_tests[first_fmt])[0]
             base_msg = et_mods.gap_commit_message(first_test)

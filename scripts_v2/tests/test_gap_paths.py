@@ -26,6 +26,13 @@ def test_is_gap_unit_py():
     assert gap.is_gap_test_path('tests/unit/test_other.py', 'gap_abc') is False
 
 
+def test_is_gap_companion_inc_and_header():
+    assert gap.is_gap_test_path('tests/e2e_single/gap_abc.inc', 'gap_')
+    assert gap.is_gap_test_path('tests/codegen_check/gap_abc.h', 'gap_')
+    assert not gap.is_gap_test_path('tests/e2e_single/other.inc', 'gap_')
+    assert not gap.is_gap_test_path('tests/unit/gap_abc.inc', 'gap_')
+
+
 def test_is_gap_bare_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(gap, 'PROJECT_ROOT', tmp_path)
     d = tmp_path / 'tests' / 'e2e_multi' / 'gap_abc'
@@ -137,3 +144,36 @@ def test_archive_ignores_other_entries(tmp_path):
 
 def test_archive_missing_tdd_log(tmp_path):
     assert gap.archive_et_reports(tmp_path, 'gap_abc') == []
+
+
+def test_collect_gap_commit_paths_includes_companion_headers():
+    et_tests = {'e2e_single': {'gap_foo': 'tests/e2e_single/gap_foo.F'}}
+    untracked = [
+        'tests/e2e_single/gap_foo.F',
+        'tests/e2e_single/gap_foo.inc',
+        'tests/e2e_single/gap_foo_extra.h',
+        'tests/e2e_single/unrelated.inc',
+        'tests/codegen_check/gap_other.inc',
+    ]
+    assert gap.collect_gap_commit_paths(et_tests, untracked, 'gap_') == [
+        'tests/e2e_single/gap_foo.F',
+        'tests/e2e_single/gap_foo.inc',
+        'tests/e2e_single/gap_foo_extra.h',
+    ]
+
+
+def test_find_unaccounted_test_paths():
+    et_tests = {
+        'e2e_single': {'gap_foo': 'tests/e2e_single/gap_foo.F'},
+        'e2e_multi': {'gap_bar': 'tests/e2e_multi/gap_bar/'},
+    }
+    untracked = [
+        'tests/e2e_single/gap_foo.F',
+        'tests/e2e_single/gap_foo.inc',
+        'tests/e2e_single/helper.inc',
+        'tests/e2e_multi/gap_bar/defs.inc',
+        'tests/e2e_multi/gap_bar/CMakeLists.txt',
+    ]
+    assert gap.find_unaccounted_test_paths(et_tests, untracked, 'gap_') == [
+        'tests/e2e_single/helper.inc',
+    ]

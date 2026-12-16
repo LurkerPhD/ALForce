@@ -63,3 +63,28 @@ def test_overwrites_existing_done_entry(tmp_project, monkeypatch):
     assert entries[0].fail_type == 'DIFF'             # fresh failure
     assert entries[0].stem == 'mis/foo'
     assert ctx.et_entry_id == 'gap_foo'               # et_verify_tdd lookup
+
+
+def test_commits_companion_inc_with_e2e_single(tmp_project, monkeypatch):
+    """Companion gap_*.inc headers alongside an e2e_single test are committed together."""
+    (tmp_project / '.git').mkdir(exist_ok=True)
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(et, 'PROJECT_ROOT', tmp_project)
+    monkeypatch.setattr(et, 'git_config_user_name', lambda *a: 'tester')
+    monkeypatch.setattr(et, 'git_status_all', lambda *a, **k: {
+        'by_type': {'untracked': {'tests': {'all': [
+            'tests/e2e_single/gap_foo.F',
+            'tests/e2e_single/gap_foo.inc',
+            'tests/e2e_single/ignored.inc',
+        ]}}}
+    })
+    monkeypatch.setattr(sys.modules['git_utils'], 'git_commit',
+                        lambda _root, paths, *_a, **_k: (recorded.append(list(paths)) or 0, 'ok'))
+    monkeypatch.setattr(et.gap_mod, 'archive_et_reports', lambda *a, **k: [])
+    ctx = FlowCtx(args=fake_args(), root=tmp_project,
+                  todo_path=tmp_project / '.alforce/state.db')
+    ctx.et_tests = {'e2e_single': {'gap_foo': 'tests/e2e_single/gap_foo.F'}}
+    ctx.stem = 'mis/foo'
+    ctx.fail_status = 'CPP_BUILD_FAIL'
+    assert et.et_commit(ctx) == NEXT
+    assert recorded == [['tests/e2e_single/gap_foo.F', 'tests/e2e_single/gap_foo.inc']]

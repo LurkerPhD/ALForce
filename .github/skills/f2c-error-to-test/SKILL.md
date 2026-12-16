@@ -374,5 +374,6 @@ consumer 都转 C++ 成功后,才允许被转成 C++。因此 **gap 提取绝不
 ## 白盒优先与防空转纪律 (White-box First)
 
 - **前 5 步必须先读抛出报错的 `src/alforce/` 源码**：拿到 `[parse]` / `[transpile]` / `[transpile-bisect]` 或 `error[...]` 消息后，先 `grep` 并阅读抛出该错误的源码逻辑与条件，再用单次轻量内存态探针（`parse_source_file` + 相关 pass）验证假设，随后直接手写 10–30 行最小用例。
-- **禁止在大文件上盲跑多轮子进程 `ddmin`**：不要用完整 `run_pipeline.py` 子进程对整文件做黑盒逐行二分，也不要在 `/tmp` 启动多套后台并发缩减脚本。
+- **禁止在大文件上盲跑多轮子进程 `ddmin` 或 Bash 循环批跑 `run_pipeline.py`**：不要用完整 `run_pipeline.py` 子进程在循环中对整文件或 `.inc` 切片做黑盒逐行扫表，也不要在 `/tmp` 启动多套后台并发缩减脚本；对生成 `.h`/`.cpp` 结构性问题，先定位发射点再做 2–3 次假设驱动的小步验证。
+- **伴随头文件命名规范**：`e2e_single` / `codegen_check` 若需 `#include` 辅助头文件，头文件必须同样以 `gap_` 前缀命名（如 `gap_<name>.inc` / `.h`），否则请放入 `tests/e2e_multi/gap_<name>/` 目录。
 - **非确定性快检**：若完全一致的输入连续两次结果不一致（时报错时不报），立即停止 `ddmin`，优先检查 `PYTHONHASHSEED`、无序 `set`/`dict` 遍历或求解器/arena 预算限制，并用确定的触发条件（或显式多 seed 单测）固化复现。

@@ -15,18 +15,38 @@ def build_external_contract_fwd_decl(
     plan: object,
     int_width: int,
     real_width: int,
+    valid_guard: object | None = None,
 ) -> str | None:
     """Build a private translation-unit prototype for an unresolved external."""
     from alforce.abi.calling import param_void_ptr_name
     from alforce.cpp_ir.emitter import emit_fwd_decl
     from alforce.hir.semantic_plans import CallPlan
+    from alforce.hir.semantic_values import GuardID
     from alforce.lowering.bound_guards import guarded_function
 
     assert isinstance(plan, CallPlan)
     arena = program.guard_arena()
-    cases = [(case.guard, _external_contract_fwd_function(
-        program, plan, case.value, case.guard, int_width, real_width)) for case in plan.variant.cases]
-    function = guarded_function(program, arena, plan.guard, cases)
+    eff_domain = valid_guard if isinstance(valid_guard, GuardID) else plan.guard
+    cases: list[tuple[GuardID, CppFunction | None]] = []
+    for case in plan.variant.cases:
+        case_guard = (
+            arena.and_(case.guard, eff_domain)
+            if eff_domain != plan.guard
+            else case.guard
+        )
+        if arena.satisfiable(case_guard) is Proof.NO:
+            continue
+        cases.append(
+            (
+                case_guard,
+                _external_contract_fwd_function(
+                    program, plan, case.value, case_guard, int_width, real_width
+                ),
+            )
+        )
+    if not cases:
+        return None
+    function = guarded_function(program, arena, eff_domain, cases)
     return emit_fwd_decl(function, param_void_ptr_name) if function is not None else None
 
 

@@ -1237,7 +1237,7 @@ class ScopeCollectPass(Pass):
                             ).error
                             dc.error("E_UNSUP", str(err))
                             continue
-                        rec = _collect_unit_node(builder, prog_idx, sf.file_id, node, dc)
+                        rec = _collect_unit_node(builder, prog_idx, node.origin.file_id, node, dc)
                         if rec is not None and rec.unit_kind == "Module":
                             g_new = builder.node_guard(rec.unit_node_id)
                             for prev in seen_modules.get(rec.name, ()):

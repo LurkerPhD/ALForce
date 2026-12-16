@@ -1946,14 +1946,24 @@ def _lower_bound_program_impl(
             for fn in blk.functions
             if isinstance(fn, CppFunction) and not fn.module_name
         }
-        not_file_im_g = arena.true()
-        unknown_file_im: set[GuardID] = set()
+        not_file_inv_g = arena.true()
+        unknown_file_inv: set[GuardID] = set()
         if program.invalid_subdomains:
-            from alforce.lowering.bound_stmt import _file_input_missing_info
-
-            not_file_im_g, unknown_file_im, _ = _file_input_missing_info(
-                program, arena, file_id
-            )
+            inv_parts: list[GuardID] = []
+            for rec in program.invalid_subdomains:
+                if rec.status not in (
+                    ConfigDomainStatus.INPUT_MISSING,
+                    ConfigDomainStatus.SOURCE_INVALID,
+                ):
+                    continue
+                if rec.scope_id.file_id not in tu_file_ids:
+                    continue
+                if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
+                    unknown_file_inv.add(rec.guard)
+                else:
+                    inv_parts.append(arena.not_(rec.guard))
+            if inv_parts:
+                not_file_inv_g = arena.and_(*inv_parts)
 
         def _c_decl_symbol(decl_str: str) -> str:
             if "F2C_ABI_PROC(" in decl_str:
@@ -1972,12 +1982,18 @@ def _lower_bound_program_impl(
         ]
         for operation in tu_calls:
             op_guard = operation.guard
-            if op_guard in unknown_file_im or (
-                not_file_im_g != arena.true()
-                and arena.satisfiable(arena.and_(op_guard, not_file_im_g)) is Proof.NO
-            ):
+            if op_guard in unknown_file_inv:
                 continue
-            declaration = build_external_contract_fwd_decl(program, operation, int_width, real_width)
+            eff_op_guard = (
+                arena.and_(op_guard, not_file_inv_g)
+                if not_file_inv_g != arena.true()
+                else op_guard
+            )
+            if arena.satisfiable(eff_op_guard) is Proof.NO:
+                continue
+            declaration = build_external_contract_fwd_decl(
+                program, operation, int_width, real_width, valid_guard=eff_op_guard
+            )
             if not declaration:
                 continue
             sym_key = _c_decl_symbol(declaration)
@@ -1994,9 +2010,9 @@ def _lower_bound_program_impl(
 
         for operation in tu_calls:
             op_guard = operation.guard
-            if op_guard in unknown_file_im or (
-                not_file_im_g != arena.true()
-                and arena.satisfiable(arena.and_(op_guard, not_file_im_g)) is Proof.NO
+            if op_guard in unknown_file_inv or (
+                not_file_inv_g != arena.true()
+                and arena.satisfiable(arena.and_(op_guard, not_file_inv_g)) is Proof.NO
             ):
                 continue
             for slot in operation.argument_slots:

@@ -95,6 +95,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     ScopeID,
     ScopeKind,
+    StorageKind,
     TypeID,
     UnlimitedPolymorphicTypeExpr,
 )
@@ -652,8 +653,14 @@ def _is_loop_invariant_end(
         return False
     if role.save:
         return False
-    if any(m.entity == target_eid for sp in program.storage_for_scope(target_eid.scope) for m in sp.members):
-        return False
+    for sp in program.storage_for_scope(target_eid.scope):
+        if not any(m.entity == target_eid for m in sp.members):
+            continue
+        # A single-member LOCAL plan is unaliased storage owned by this entity;
+        # shared plans (COMMON/EQUIVALENCE/CRAY_POINTEE/ENTRY_SHARED) or
+        # multi-member plans allow modification through another name.
+        if sp.storage_id.kind is not StorageKind.LOCAL or len(sp.members) != 1:
+            return False
     return not _cpp_expr_or_stmts_may_modify(body, end_expr.name)
 
 

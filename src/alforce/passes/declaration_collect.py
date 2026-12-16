@@ -30,6 +30,7 @@ from alforce.hir.semantic_builder import (
     StageToken,
     is_assignment_shaped_data_stmt,
     normalize_derived_type_spelling,
+    source_char_len_selector_arms,
     source_decl_dimension_arms,
     source_array_subscripts,
     source_field,
@@ -1408,6 +1409,11 @@ class DeclarationCollectPass(Pass):
                 decl_len_spec = False
                 decl_len_deferred = False
                 decl_len_expr_node: NodeID | None = None
+                # One entry per guarded LEN selector arm:
+                # (guard, value, name, inquiry, expr_node, deferred).
+                decl_len_port_arms: list[
+                    tuple[GuardID, int, str, bool, NodeID | None, bool]
+                ] | None = None
                 if var_type == "CHARACTER":
                     decl_len_deferred = source_scalar_bool(child, "length_deferred", False)
                     decl_len_val = source_scalar_int(child, "length", 0)
@@ -1417,22 +1423,40 @@ class DeclarationCollectPass(Pass):
                     ls_field = source_single_field(child, "length_selector")
                     if isinstance(ls_field, SourceTypeSelectorSyntax):
                         ls_expr = ls_field.expression
-                        if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items:
-                            len_part = ls_expr.items[0]
+                        port_arms = source_char_len_selector_arms(builder, ls_field, child_id)
+                        if isinstance(ls_expr, SourceSequenceValue) and len(ls_expr.items) >= 2:
+                            kind_part = ls_expr.items[1]
+                            if isinstance(kind_part, SourceChild) and kind_selector_node is None:
+                                kind_selector_node = kind_part.node_id
+                            elif isinstance(kind_part, SourceToken) and not kind_selector_token:
+                                kind_selector_token = kind_part.spelling.strip()
+                        if len(port_arms) > 1:
+                            decl_len_port_arms = []
+                            for _len_g, _len_item in port_arms:
+                                _lval = decl_len_val
+                                _lname = decl_len_name
+                                _linq = decl_len_inq
+                                _ldef = decl_len_deferred
+                                _lexpr: NodeID | None = None
+                                if isinstance(_len_item, SourceChild):
+                                    _lexpr = _len_item.node_id
+                                elif isinstance(_len_item, SourceToken):
+                                    _tok = _len_item.spelling.strip()
+                                    if _tok.isdigit():
+                                        _lval = int(_tok)
+                                    elif _tok == ":":
+                                        _ldef = True
+                                    elif _tok == "*":
+                                        _lval = -1
+                                decl_len_port_arms.append((_len_g, _lval, _lname, _linq, _lexpr, _ldef))
+                        else:
+                            len_part = port_arms[0][1]
                             if isinstance(len_part, SourceChild):
                                 decl_len_expr_node = len_part.node_id
                             elif isinstance(len_part, SourceToken) and len_part.spelling.strip().isdigit():
                                 decl_len_val = int(len_part.spelling.strip())
-                            if len(ls_expr.items) >= 2:
-                                kind_part = ls_expr.items[1]
-                                if isinstance(kind_part, SourceChild) and kind_selector_node is None:
-                                    kind_selector_node = kind_part.node_id
-                                elif isinstance(kind_part, SourceToken) and not kind_selector_token:
-                                    kind_selector_token = kind_part.spelling.strip()
-                        elif isinstance(ls_expr, SourceChild):
-                            decl_len_expr_node = ls_expr.node_id
-                        elif isinstance(ls_expr, SourceToken) and ls_expr.spelling.strip().isdigit():
-                            decl_len_val = int(ls_expr.spelling.strip())
+                            elif isinstance(len_part, SourceToken) and len_part.spelling.strip() == ":":
+                                decl_len_deferred = True
 
                 var_items = list(source_field(child, "variables"))
                 if (
@@ -1565,43 +1589,60 @@ class DeclarationCollectPass(Pass):
                     v_len_expr: NodeID | None = None
                     v_is_assumed = False
                     v_is_deferred = decl_len_deferred
+                    # One entry per guarded LEN selector arm:
+                    # (guard, value, name, inquiry, expr_node, assumed, deferred).
+                    v_len_arms: list[
+                        tuple[GuardID, int, str, bool, NodeID | None, bool, bool]
+                    ] | None = None
                     if var_type == "CHARACTER":
                         var_ls = source_single_field(var_node, "length_selector")
                         var_cl = source_scalar_int(var_node, "char_len", 0)
-                        if isinstance(var_ls, SourceTypeSelectorSyntax):
-                            v_ls_expr = var_ls.expression
-                            first = (
-                                v_ls_expr.items[0]
-                                if isinstance(v_ls_expr, SourceSequenceValue) and v_ls_expr.items
-                                else v_ls_expr
-                            )
+
+                        def _var_len_from_selector_item(
+                            first: object,
+                        ) -> tuple[int, str, bool, NodeID | None, bool, bool]:
+                            _vv = 0
+                            _vname = ""
+                            _vinq = False
+                            _vexpr: NodeID | None = None
+                            _vassumed = False
+                            _vdeferred = decl_len_deferred
                             if isinstance(first, SourceChild):
-                                v_len_expr = first.node_id
+                                _vexpr = first.node_id
                             elif isinstance(first, SourceToken) and first.spelling.strip() == ":":
-                                v_is_deferred = True
+                                _vdeferred = True
                             elif isinstance(first, SourceToken) and first.spelling.strip().isdigit():
-                                v_len_val = int(first.spelling.strip())
+                                _vv = int(first.spelling.strip())
                             elif (
                                 var_cl == -1
                                 or (isinstance(first, SourceToken) and first.spelling.strip() == "*")
                                 or isinstance(first, NoSourceValue)
                             ):
-                                v_is_assumed = True
-                        elif var_cl > 0 and (var_cl != decl_len_val or decl_len_val == 0):
-                            v_len_val = var_cl
-                        else:
-                            v_len_expr = decl_len_expr_node
-                            v_len_name = decl_len_name
-                            v_len_inq = decl_len_inq
-                            if decl_len_val > 0:
-                                v_len_val = decl_len_val
-                            elif decl_len_val == -1 or var_cl == -1:
-                                if v_len_expr is None and not v_len_name:
-                                    v_is_assumed = True
+                                _vassumed = True
+                            return (_vv, _vname, _vinq, _vexpr, _vassumed, _vdeferred)
+
+                        def _var_len_from_decl_arm(
+                            _dval: int,
+                            _dname: str,
+                            _dinq: bool,
+                            _dexpr: NodeID | None,
+                            _ddeferred: bool,
+                        ) -> tuple[int, str, bool, NodeID | None, bool, bool]:
+                            _vv = 0
+                            _vname = _dname
+                            _vinq = _dinq
+                            _vexpr = _dexpr
+                            _vassumed = False
+                            _vdeferred = _ddeferred
+                            if _dval > 0:
+                                _vv = _dval
+                            elif _dval == -1 or var_cl == -1:
+                                if _vexpr is None and not _vname:
+                                    _vassumed = True
                             elif (
                                 from_fn_hdr
-                                and v_len_expr is None
-                                and not v_len_name
+                                and _vexpr is None
+                                and not _vname
                                 and (
                                     unit.prefix_return_len_is_assumed
                                     or unit.prefix_return_len_node is not None
@@ -1609,13 +1650,56 @@ class DeclarationCollectPass(Pass):
                                 )
                             ):
                                 if unit.prefix_return_len_is_assumed:
-                                    v_is_assumed = True
+                                    _vassumed = True
                                 elif unit.prefix_return_len_node is not None:
-                                    v_len_expr = unit.prefix_return_len_node
+                                    _vexpr = unit.prefix_return_len_node
                                 elif unit.prefix_return_len > 0:
-                                    v_len_val = unit.prefix_return_len
-                            elif not decl_len_spec and v_len_expr is None and not v_len_name:
-                                v_len_val = 1
+                                    _vv = unit.prefix_return_len
+                            elif not decl_len_spec and _vexpr is None and not _vname:
+                                _vv = 1
+                            return (_vv, _vname, _vinq, _vexpr, _vassumed, _vdeferred)
+
+                        if isinstance(var_ls, SourceTypeSelectorSyntax):
+                            _port_arms = source_char_len_selector_arms(builder, var_ls, var_item.node_id)
+                            if len(_port_arms) > 1:
+                                v_len_arms = [
+                                    (_lg, *_var_len_from_selector_item(_litem))
+                                    for _lg, _litem in _port_arms
+                                ]
+                            else:
+                                (
+                                    v_len_val,
+                                    v_len_name,
+                                    v_len_inq,
+                                    v_len_expr,
+                                    v_is_assumed,
+                                    v_is_deferred,
+                                ) = _var_len_from_selector_item(_port_arms[0][1])
+                        elif var_cl > 0 and (var_cl != decl_len_val or decl_len_val == 0):
+                            v_len_val = var_cl
+                        elif decl_len_port_arms is not None:
+                            v_len_arms = [
+                                (
+                                    _lg,
+                                    *_var_len_from_decl_arm(_lv, _lnm, _liq, _lex, _ldf),
+                                )
+                                for _lg, _lv, _lnm, _liq, _lex, _ldf in decl_len_port_arms
+                            ]
+                        else:
+                            (
+                                v_len_val,
+                                v_len_name,
+                                v_len_inq,
+                                v_len_expr,
+                                v_is_assumed,
+                                v_is_deferred,
+                            ) = _var_len_from_decl_arm(
+                                decl_len_val,
+                                decl_len_name,
+                                decl_len_inq,
+                                decl_len_expr_node,
+                                decl_len_deferred,
+                            )
                     elif source_scalar_int(var_node, "char_len", 0) != 0:
                         err = builder.mark_unsupported(
                             CellKey(var_item.node_id, "R3", "char_len"),
@@ -1660,57 +1744,79 @@ class DeclarationCollectPass(Pass):
                     arena_v = builder.guard_arena()
                     eff_dim_arms2 = dim_arms if dim_arms else ((arena_v.true(), ()),)
                     _arm_specs = init_arms
+                    _len_arm_specs = (
+                        v_len_arms
+                        if v_len_arms is not None
+                        else [(
+                            arena_v.true(), v_len_val, v_len_name, v_len_inq,
+                            v_len_expr, v_is_assumed, v_is_deferred,
+                        )]
+                    )
                     _reg_ids2: list[MacroExpansionArmID] = []
                     _reg_guards2: list[GuardID] = []
                     _reg_external2: list[bool] = []
                     for _dim_guard, dim_specs in eff_dim_arms2:
                         for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in _arm_specs:
-                            _full_guard = arena_v.and_(
-                                decl_guard, builder.node_guard(var_item.node_id), _dim_guard,
-                                *(() if _arm_guard is None else (_arm_guard,)),
-                            )
-                            if arena_v.satisfiable(_full_guard) is Proof.NO:
-                                continue
-                            arm = CollectedDeclArm(
-                                entity_id=entity_id,
-                                scope_id=target_scope,
-                                var_name=var_name,
-                                guard=_full_guard,
-                                var_type=var_type,
-                                kind_value=kind_value,
-                                kind_name=kind_name,
-                                kind_selector_node=kind_selector_node,
-                                kind_selector_token=kind_selector_token,
-                                is_parameter=is_parameter,
-                                initializer_node=_arm_init,
-                                decl_node_id=child_id,
-                                origin=var_node.origin,
-                                char_len_value=v_len_val,
-                                char_len_name=v_len_name,
-                                char_len_inquiry=v_len_inq,
-                                char_len_expr_node=v_len_expr,
-                                char_len_is_assumed=v_is_assumed,
-                                dim_specs=dim_specs,
-                                intent=intent_val,
-                                is_optional=is_opt_attr,
-                                is_value=is_val_attr,
-                                is_from_function_header=from_fn_hdr,
-                                is_external="EXTERNAL" in attrs,
-                                is_procedure=is_proc_var,
-                                is_pointer="POINTER" in attrs,
-                                is_allocatable="ALLOCATABLE" in attrs,
-                                is_target="TARGET" in attrs,
-                                is_contiguous="CONTIGUOUS" in attrs,
-                                char_len_deferred=v_is_deferred,
-                                is_save="SAVE" in attrs,
-                                macro_arm_name=_macro_name,
-                                macro_arm_external=_macro_ext,
-                            )
-                            builder.add_decl_arm(arm)
-                            if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
-                                _reg_ids2.append(_arm_id)
-                                _reg_guards2.append(_full_guard)
-                                _reg_external2.append(_macro_ext)
+                            for (
+                                _len_guard, _lv_val, _lv_name, _lv_inq,
+                                _lv_expr, _lv_assumed, _lv_deferred,
+                            ) in _len_arm_specs:
+                                _full_guard = arena_v.and_(
+                                    decl_guard, builder.node_guard(var_item.node_id), _dim_guard,
+                                    _len_guard,
+                                    *(() if _arm_guard is None else (_arm_guard,)),
+                                )
+                                if arena_v.satisfiable(_full_guard) is Proof.NO:
+                                    continue
+                                arm = CollectedDeclArm(
+                                    entity_id=entity_id,
+                                    scope_id=target_scope,
+                                    var_name=var_name,
+                                    guard=_full_guard,
+                                    var_type=var_type,
+                                    kind_value=kind_value,
+                                    kind_name=kind_name,
+                                    kind_selector_node=kind_selector_node,
+                                    kind_selector_token=kind_selector_token,
+                                    is_parameter=is_parameter,
+                                    initializer_node=_arm_init,
+                                    decl_node_id=child_id,
+                                    origin=var_node.origin,
+                                    char_len_value=_lv_val,
+                                    char_len_name=_lv_name,
+                                    char_len_inquiry=_lv_inq,
+                                    char_len_expr_node=_lv_expr,
+                                    char_len_is_assumed=_lv_assumed,
+                                    dim_specs=dim_specs,
+                                    intent=intent_val,
+                                    is_optional=is_opt_attr,
+                                    is_value=is_val_attr,
+                                    is_from_function_header=from_fn_hdr,
+                                    is_external="EXTERNAL" in attrs,
+                                    is_procedure=is_proc_var,
+                                    is_pointer="POINTER" in attrs,
+                                    is_allocatable="ALLOCATABLE" in attrs,
+                                    is_target="TARGET" in attrs,
+                                    is_contiguous="CONTIGUOUS" in attrs,
+                                    char_len_deferred=_lv_deferred,
+                                    is_save="SAVE" in attrs,
+                                    macro_arm_name=_macro_name,
+                                    macro_arm_external=_macro_ext,
+                                )
+                                builder.add_decl_arm(arm)
+                                if (
+                                    _macro_name
+                                    and isinstance(_arm_id, MacroExpansionArmID)
+                                ):
+                                    if _arm_id in _reg_ids2:
+                                        _rgi = _reg_ids2.index(_arm_id)
+                                        _reg_guards2[_rgi] = arena_v.or_(
+                                            _reg_guards2[_rgi], _full_guard
+                                        )
+                                    else:
+                                        _reg_ids2.append(_arm_id)
+                                        _reg_guards2.append(_full_guard)
+                                        _reg_external2.append(_macro_ext)
                     if _reg_ids2 and len({a[2] for a in _arm_specs if a[2]}) == 1:
                         _register_macro_parameter_group(
                             builder, _reg_ids2, _reg_guards2, _reg_external2,

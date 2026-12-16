@@ -118,6 +118,7 @@ from alforce.hir.source_model import (
     SourceTextEvent,
     SourceToken,
     SourceTokenSlice,
+    SourceTypeSelectorSyntax,
     SourceUnitBodySyntax,
 )
 
@@ -1086,6 +1087,63 @@ def source_decl_dimension_arms(
         if not combos:
             break
     return tuple(combos)
+
+
+def source_char_len_selector_arms(
+    builder: SemanticBuilder,
+    selector: SourceTypeSelectorSyntax,
+    owner_node_id: NodeID,
+) -> tuple[tuple[GuardID, object], ...]:
+    """Expand a CHARACTER length selector into per-guard written LEN port items.
+
+    A guarded preprocessor macro at the length position reaches the source
+    layer as a ``SourceChoice`` whose alternatives spell the build-supplied
+    macro operand and its source-expanded sibling value.  The alternative's
+    guard is the guard under which that written length applies, so a consumer
+    must collect one declaration arm per returned choice rather than pick one
+    spelling.  Nested choices inside an expression node stay inside that node:
+    the constant evaluator walks them under the same guard, so only a choice
+    that owns the LEN port itself is expanded here.
+    """
+    arena = builder.guard_arena()
+    prog_idx = builder.node_program_index(owner_node_id)
+    owner_guard = builder.node_guard(owner_node_id)
+    expr = selector.expression
+    length_port = (
+        expr.items[0]
+        if isinstance(expr, SourceSequenceValue) and expr.items
+        else expr
+    )
+
+    def _live(g: GuardID) -> bool:
+        return arena.satisfiable(arena.and_(owner_guard, g)) is not Proof.NO
+
+    out: list[tuple[GuardID, object]] = []
+
+    def _expand(val: object, active_g: GuardID) -> None:
+        if isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                child = next(
+                    (it for it in alt.items if isinstance(it, SourceChild)), None
+                )
+                if child is not None and builder.has_source_node(child.node_id):
+                    arm_g = builder.node_guard(child.node_id)
+                else:
+                    arm_g = builder.remap_guard(alt.guard, prog_idx)
+                inter = arena.and_(active_g, arm_g)
+                if not _live(inter):
+                    continue
+                if len(alt.items) == 1:
+                    _expand(alt.items[0], inter)
+                else:
+                    out.append((inter, alt.items))
+            return
+        out.append((active_g, val))
+
+    _expand(length_port, arena.true())
+    if not out:
+        return ((arena.true(), length_port),)
+    return tuple(out)
 
 
 def _decode_triplet_items(

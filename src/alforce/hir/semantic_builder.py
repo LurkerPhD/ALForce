@@ -52,6 +52,7 @@ from alforce.hir.semantic_values import (
     CoverageState,
     EntityID,
     EntityKind,
+    ExpansionID,
     ExplicitCharacterLength,
     ExplicitKind,
     FileID,
@@ -2960,7 +2961,7 @@ class SemanticBuilder:
             for invocation in getattr(program, "macro_invocations", ()):
                 self._macro_operand_origins.add(invocation.invocation_origin)
         for prog_idx, program in enumerate(programs):
-            line_guards: dict[tuple[FileID, int], GuardID] = {}
+            line_guards: dict[tuple[FileID, ExpansionID, int], GuardID] = {}
             for sf in program.files:
                 self._file_source_forms[sf.file_id] = program.normalization.form
                 self._file_compilers[sf.file_id] = program.normalization.fc
@@ -3037,12 +3038,19 @@ class SemanticBuilder:
                                 pending_end = None
                         elif text:
                             ev_guard = self.remap_guard(ev.guard, prog_idx)
-                            if ev_guard != self._arena.true():
-                                for tok in payload.tokens:
-                                    if tok.spelling.strip():
-                                        line_guards[
-                                            (tok.origin.file_id, tok.origin.source_span.start_line)
-                                        ] = ev_guard
+                            for tok in payload.tokens:
+                                if tok.spelling.strip():
+                                    key = (
+                                        tok.origin.file_id,
+                                        tok.origin.expansion_id,
+                                        tok.origin.source_span.start_line,
+                                    )
+                                    prev = line_guards.get(key)
+                                    line_guards[key] = (
+                                        ev_guard
+                                        if prev is None
+                                        else self._arena.or_(prev, ev_guard)
+                                    )
             for node in program.nodes:
                 remapped = self.remap_guard(node.source_guard, prog_idx)
                 if (
@@ -3051,7 +3059,11 @@ class SemanticBuilder:
                     and node.origin.source_span.start_line > 0
                 ):
                     lguard = line_guards.get(
-                        (node.origin.file_id, node.origin.source_span.start_line)
+                        (
+                            node.origin.file_id,
+                            node.origin.expansion_id,
+                            node.origin.source_span.start_line,
+                        )
                     )
                     if lguard is not None and lguard != self._arena.true():
                         remapped = lguard

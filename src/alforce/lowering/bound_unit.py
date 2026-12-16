@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -60,6 +61,34 @@ from alforce.lowering.bound_stmt import (
     lower_scope_data_initializations,
     lower_scope_storage_bindings,
 )
+
+
+_CONDITIONAL_DIRECTIVE_RE = re.compile(r"^\s*#\s*(?:if|elif)\b(.*)$", re.IGNORECASE)
+_DEFINED_OPERAND_RE = re.compile(r"\bdefined\s*(?:\(\s*[A-Za-z_]\w*\s*\)|[A-Za-z_]\w*)")
+_IDENTIFIER_RE = re.compile(r"\b[A-Za-z_]\w*\b")
+_QUOTED_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
+_C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+
+
+def _value_referenced_macro_names(directive: str) -> set[str]:
+    """Macro names a ``#if``/``#elif`` directive reads as values.
+
+    ``#ifdef X`` / ``#ifndef X`` and ``defined(X)`` only test whether *X* is
+    defined in the C++ preprocessor.  Every other identifier in a condition is
+    evaluated as a macro value (0 when undefined).  Only the latter needs its
+    source ``#define`` replayed in the generated translation unit: replaying
+    a definedness-tested macro's own ``#define`` at file scope makes the
+    emitted ``#ifndef X`` guard false and hides the code that guard protects
+    (e.g. an include guard ``#ifndef H / #define H / ... / #endif`` whose arm
+    carries the procedure definitions).
+    """
+    match = _CONDITIONAL_DIRECTIVE_RE.match(directive)
+    if match is None:
+        return set()
+    expression = _C_COMMENT_RE.sub(" ", match.group(1))
+    expression = _QUOTED_LITERAL_RE.sub(" ", expression)
+    expression = _DEFINED_OPERAND_RE.sub(" ", expression)
+    return set(_IDENTIFIER_RE.findall(expression))
 
 
 def _procedure_symbol_key(fn: CppFunction) -> tuple[str, ...]:
@@ -509,10 +538,9 @@ def _lower_bound_program_impl(
         has_module_unit = False
 
         if not is_ext_file:
-            import re as _re_md
             _cond_macro_names: set[str] = set()
             for _aid_m, _dtext_m in program.arm_directives:
-                _cond_macro_names.update(_re_md.findall(r"\b[A-Za-z_]\w*\b", _dtext_m))
+                _cond_macro_names.update(_value_referenced_macro_names(_dtext_m))
             _emitted_macro_lines: list[str] = []
             _seen_md: set[tuple[tuple[str, ...], str]] = set()
             _open_conds: list[str] = []

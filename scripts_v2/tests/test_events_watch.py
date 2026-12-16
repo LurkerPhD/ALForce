@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'util'))
 import alforce_cli  # noqa: E402
 from agent_runner import HeartbeatInfo  # noqa: E402
 from edd import agent as edd_agent  # noqa: E402
-from edd import events, runner, state as st, store, todo_v2, watch, webprogress  # noqa: E402
+from edd import events, projection, runner, state as st, store, todo_v2, watch, webprogress  # noqa: E402
 from flow import run as flow_run  # noqa: E402
 from stream_parsers import StreamEvent  # noqa: E402
 
@@ -2238,3 +2238,153 @@ def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
             assert not app.is_running
 
     asyncio.run(_run())
+
+
+def test_projection_normalizes_runtime_phase_builds_out_of_build_stage(tmp_path: Path):
+    db_path = tmp_path / 'state.db'
+    wf_edd = 'EDD主流程-demo-1216_200000'
+    wf_bisect = 'Bisect-demo-1216_201000'
+    with store.Store(db_path) as s:
+        s.units.start(
+            'edd:sweep_build:demo:h1:1',
+            workflow_id=wf_edd,
+            run_id='r1',
+            corpus='demo',
+            stage='build',
+            kind='u_sweep_build_all_cpp',
+            started='2026-12-16 20:00:01',
+        )
+        s.units.finish('edd:sweep_build:demo:h1:1', status='completed', finished='2026-12-16 20:00:05')
+        s.units.start(
+            'edd:stage_pass:demo:build',
+            workflow_id=wf_edd,
+            run_id='r1',
+            corpus='demo',
+            stage='build',
+            kind='stage_gate',
+            started='2026-12-16 20:00:05',
+        )
+        s.units.finish('edd:stage_pass:demo:build', status='completed', finished='2026-12-16 20:00:05')
+
+        # Simulate legacy DB rows where runtime-phase builds were saved with stage='build'
+        for idx, (uk, kind, wf, ts) in enumerate((
+            ('edd:baseline_build:demo:h1:0', 'u_baseline_build', wf_edd, '2026-12-16 20:00:06'),
+            ('edd:stem_build:demo', 'u_stem_build', wf_edd, '2026-12-16 20:00:07'),
+            ('edd:stem_bench:demo', 'u_stem_bench_classify', wf_edd, '2026-12-16 20:00:08'),
+            ('bisect:batch_build:demo:1:h1', 'u_bisect_batch_build', wf_bisect, '2026-12-16 20:10:01'),
+        )):
+            raw_stage = 'runtime' if kind == 'u_stem_bench_classify' else 'build'
+            s.units.start(
+                uk,
+                workflow_id=wf,
+                run_id=f'r{idx + 2}',
+                corpus='demo',
+                stage=raw_stage,
+                kind=kind,
+                started=ts,
+            )
+            s.units.finish(uk, status='completed', finished=ts)
+
+    snap = projection.collect_snapshot(db_path, recent_units=20)
+    tree = projection.build_workflow_tree_data(
+        snap['recent_units'],
+        active_keys=set(),
+        corpora=snap['corpora'],
+    )
+
+    def _collect_kinds(entries: list[dict]) -> list[str]:
+        out: list[str] = []
+        for ent in entries:
+            if ent.get('type') == 'unit':
+                out.append(str(ent['unit'].get('kind') or ''))
+            elif ent.get('type') == 'workflow':
+                out.extend(_collect_kinds(ent['workflow'].get('entries') or []))
+        return out
+
+    stage_kinds: dict[str, list[str]] = {}
+    for seg in tree:
+        for st_grp in seg.get('stages') or []:
+            ks: list[str] = []
+            for wf_node in st_grp.get('workflows') or []:
+                ks.extend(_collect_kinds(wf_node.get('entries') or []))
+            stage_kinds.setdefault(st_grp['stage'], []).extend(ks)
+
+    assert sorted(stage_kinds['build']) == ['stage_gate', 'u_sweep_build_all_cpp']
+    assert sorted(stage_kinds['runtime']) == [
+        'u_baseline_build',
+        'u_bisect_batch_build',
+        'u_stem_bench_classify',
+        'u_stem_build',
+    ]
+
+
+def test_runtime_phase_build_activities_record_runtime_stage(tmp_path: Path, monkeypatch):
+    from orch import bisect_activities, edd_activities, edd_types, bisect_types
+
+    db_path = tmp_path / 'state.db'
+    with store.Store(db_path):
+        pass
+
+    log_dir = tmp_path / 'f2c_log'
+    fake_ctx = SimpleNamespace(
+        args=SimpleNamespace(jobs=1),
+        build_curr=tmp_path / 'curr',
+        cpp_candidates=tmp_path / 'cpp_candidates',
+        log_dir=log_dir,
+        stem_status={'sub/a.f': st.STATE_TODO},
+        fflags='',
+        cxxflags='',
+        incr=True,
+        bl_n_pass=0,
+        clean=set(),
+        batch_queue=[(['sub/a.f'], 1, None)],
+        bisect_log_seq=0,
+        bisect_log_dir=tmp_path / 'bisect_logs',
+        cur_converted=set(),
+    )
+
+    monkeypatch.setattr(edd_activities, '_build_ctx', lambda **k: (fake_ctx, tmp_path, db_path, 'demo'))
+    monkeypatch.setattr(edd_activities.edd_mods, 'bl_setup', lambda ctx: None)
+    monkeypatch.setattr(bisect_activities, '_build_ctx', lambda **k: (fake_ctx, 'demo', db_path))
+    monkeypatch.setattr(bisect_activities, '_build_mixed_only', lambda *a, **k: (True, ''))
+    monkeypatch.setattr(bisect_activities, '_persist_bisect_state', lambda *a, **k: None)
+
+    edd_activities.u_baseline_build(
+        edd_types.BaselineBuildInput(
+            config_path=str(tmp_path / 'cfg.json'),
+            repo_root=str(tmp_path),
+            db_path=str(db_path),
+            corpus='demo',
+            dry_run=True,
+        )
+    )
+    edd_activities.u_stem_build(
+        edd_types.StemBuildInput(
+            config_path=str(tmp_path / 'cfg.json'),
+            repo_root=str(tmp_path),
+            db_path=str(db_path),
+            corpus='demo',
+            key='sub/a.f',
+            stem='a',
+            dry_run=True,
+        )
+    )
+    bisect_activities.u_bisect_batch_build(
+        bisect_types.BisectBatchBuildInput(
+            config_path=str(tmp_path / 'cfg.json'),
+            repo_root=str(tmp_path),
+            db_path=str(db_path),
+            corpus='demo',
+            dry_run=True,
+        )
+    )
+
+    with store.Store(db_path) as s:
+        rows = s.conn.execute(
+            "SELECT kind, stage FROM units WHERE corpus = 'demo' ORDER BY id ASC"
+        ).fetchall()
+    assert [(r['kind'], r['stage']) for r in rows] == [
+        ('u_baseline_build', 'runtime'),
+        ('u_stem_build', 'runtime'),
+        ('u_bisect_batch_build', 'runtime'),
+    ]

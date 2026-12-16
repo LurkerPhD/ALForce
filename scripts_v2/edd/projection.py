@@ -18,6 +18,25 @@ from . import pricing, store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
+_RUNTIME_BUILD_KINDS = frozenset({
+    'u_stem_build',
+    'u_baseline_build',
+    'u_bisect_batch_build',
+})
+_RUNTIME_BUILD_PREFIXES = (
+    'edd:stem_build:',
+    'edd:baseline_build:',
+    'bisect:batch_build:',
+)
+
+
+def _effective_stage_for_unit(u: dict[str, Any]) -> str:
+    """Normalize runtime-phase mixed/baseline/batch builds into ``runtime``."""
+    kind = str(u.get('kind') or '').strip()
+    unit_key = str(u.get('unit_key') or '').strip()
+    if kind in _RUNTIME_BUILD_KINDS or unit_key.startswith(_RUNTIME_BUILD_PREFIXES):
+        return 'runtime'
+    return str(u.get('stage') or '').strip()
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -998,7 +1017,7 @@ def build_workflow_tree_data(
         stage_buckets: dict[str, list[dict[str, Any]]] = {}
         other_units: list[dict[str, Any]] = []
         for u in seg_units:
-            stage = str(u.get('stage') or '').strip()
+            stage = _effective_stage_for_unit(u)
             if stage in STAGE_ORDER:
                 stage_buckets.setdefault(stage, []).append(u)
             else:

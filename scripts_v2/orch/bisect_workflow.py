@@ -531,7 +531,7 @@ class BisectWorkflow:
                     )
 
                 # Unit 6: u_bisect_batch_build
-                self._current_stage = 'build'
+                self._current_stage = 'runtime'
                 bbuild_res = await self._run_act(
                     ACT_BISECT_BATCH_BUILD,
                     BisectBatchBuildInput(

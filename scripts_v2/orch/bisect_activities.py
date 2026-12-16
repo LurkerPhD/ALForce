@@ -807,7 +807,7 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         db_path=db_p,
         repo_root=root,
         corpus=corpus,
-        stage='build',
+        stage='runtime',
     )
     d = res.data
     return BisectBatchBuildResult(

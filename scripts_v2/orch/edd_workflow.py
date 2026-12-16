@@ -880,7 +880,7 @@ class EddWorkflow:
 
             if self._is_baseline:
                 # Unit 10: u_baseline_build
-                self._current_stage = 'build'
+                self._current_stage = 'runtime'
                 bl_build = await self._run_act(
                     ACT_BASELINE_BUILD,
                     BaselineBuildInput(
@@ -985,7 +985,7 @@ class EddWorkflow:
                 return ctrl
 
             # Unit 13: u_stem_build (separated from benchmark)
-            self._current_stage = 'build'
+            self._current_stage = 'runtime'
             stem_fix_round = fix_round_by_key.get(sel_res.key, 0)
             build_res = await self._run_act(
                 ACT_STEM_BUILD,

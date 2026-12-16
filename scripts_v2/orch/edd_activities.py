@@ -1005,7 +1005,7 @@ def u_baseline_build(inp: BaselineBuildInput) -> BaselineBuildResult:
         repo_root=_root,
         skip_if_completed=False,
         corpus=corpus,
-        stage='build',
+        stage='runtime',
     )
     payload = dict(res.data or {})
     return BaselineBuildResult(
@@ -1236,7 +1236,7 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
         repo_root=root,
         skip_if_completed=False,
         corpus=corpus,
-        stage='build',
+        stage='runtime',
     )
     payload = dict(res.data or {})
     return StemBuildResult(

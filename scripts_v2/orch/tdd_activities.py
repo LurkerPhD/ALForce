@@ -23,6 +23,7 @@ Resolves conflicts C1 and C4 from ``docs/ignore/ctx-migration-table.md``:
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -730,8 +731,31 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             for e in s.todo.list_all()
             if e.status == 'open'
         }
+        def _rejects_fix(cfg_results) -> bool:
+            # A finished configuration already decides the gate when the
+            # focused entry still fails in it, or a test that was not open
+            # (in that configuration) fails: the loop below would report
+            # exactly that, and the configurations still to run cannot undo
+            # it.  A failure the entry list already carried stays ignored,
+            # as it is below.  SKIP (blacklisted) is not a failure.
+            for r in cfg_results:
+                if r.status in ('PASS', 'SKIP', 'NOT_FOUND'):
+                    continue
+                if r.test == inp.entry_id:
+                    return True
+                prev = before_open.get(r.test)
+                if prev is None or r.config not in prev[0]:
+                    return True
+                if not prev[0] and prev[1] == 'OTHER':
+                    return True
+            return False
+
+        fullreg_kw: dict[str, Any] = {'jobs': inp.jobs, 'todo_path': dpath}
+        if 'stop_after_config' in inspect.signature(
+                verify.run_full_regression).parameters:
+            fullreg_kw['stop_after_config'] = _rejects_fix
         with verify.capture_stats() as stats:
-            ret = verify.run_full_regression(jobs=inp.jobs, todo_path=dpath)
+            ret = verify.run_full_regression(**fullreg_kw)
 
         newly_broken: list[str] = []
         pending: list[str] = []
@@ -755,14 +779,14 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             # Only commit_src may close this entry durably.
             _reopen_entry(s, inp.entry_id)
         reason = ''
-        if ret is False:
-            reason = 'full regression returned False'
-        elif pending:
+        if pending:
             reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
         elif newly_broken:
             reason = f'full regression broke other test(s): {", ".join(newly_broken[:5])}'
         elif cur is None or cur.status != 'done':
             reason = 'entry not verified by full regression'
+        elif ret is False:
+            reason = 'full regression returned False'
         passed = not reason
 
         count_kw = {k: stats[k] for k in _VERIFY_COUNT_KEYS if k in stats}

@@ -281,7 +281,8 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
     return ok
 
 
-def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) -> None:
+def run_full_regression(jobs: int | None = None, todo_path: Path | None = None,
+                        stop_after_config=None) -> bool:
     """Run the FULL suite on all 4 configs and reconcile the todo table.
 
     This is deliberately a side-effect-only step: it runs every test, then
@@ -291,12 +292,35 @@ def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) 
     post-sync status from the todo table to decide whether the fix is accepted.
     A fix that failed simply stays open and is picked up again on the next
     loop.
+
+    ``stop_after_config`` — optional ``(results) -> bool`` asked after the unit
+    tests and after each configuration; a true answer ends the run early
+    (the gate has already seen what it needs to reject the fix).  The todo
+    table is then merged incrementally — an unrun configuration has no result
+    and must not be read as a pass — and ``False`` is returned.  ``True`` means
+    every configuration ran.
     """
     log.action("full suite (all tests × 4 configs) ...", action=Action.INFO)
-    results = _run_all(None, jobs=jobs)
+    stopped_early = False
+    run_kw: dict = {}
+    if stop_after_config is not None:
+        def _stop(cfg_results) -> bool:
+            nonlocal stopped_early
+            if stop_after_config(cfg_results):
+                stopped_early = True
+                log.action("fail-fast: stopping the full regression at the "
+                           "first configuration that already rejects the fix",
+                           action=Action.WARN)
+            return stopped_early
+        run_kw['stop_after_config'] = _stop
+    results = _run_all(None, jobs=jobs, **run_kw)
     _record_stats(summarize_results(results))
-    sync_todo_v2_from_results(results, todo_path=todo_path)
+    if stopped_early:
+        sync_todo_v2_incremental(results, todo_path=todo_path)
+    else:
+        sync_todo_v2_from_results(results, todo_path=todo_path)
     log.raw(f"    {count.test_summary(results)}")
+    return not stopped_early
 
 
 def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:

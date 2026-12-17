@@ -3,6 +3,7 @@ commit.  Uses the low-level helpers from scripts/util/git_utils.py (unchanged).
 """
 
 
+import shutil
 from pathlib import Path
 
 
@@ -119,6 +120,43 @@ def check_critical_clean(root: Path, *,
     if build_prefix:
         critical.append(build_prefix)
     return git_dirty(root, critical)
+
+
+def remove_untracked(root: Path, rel_paths, under: str) -> list[str]:
+    """Delete the UNTRACKED *rel_paths* that live under *root*/*under*.
+
+    ``verify(..., rollback_dir='src')`` is ``git checkout -- src/``, which
+    restores tracked files and leaves every untracked one where the agent put
+    it.  A rejected attempt therefore kept its stray files (a symlinked
+    package, copied headers), and the NEXT attempt failed on that debris
+    instead of on its own work.  The caller passes git's own untracked list,
+    so a tracked file can never be named here; a path that is not inside
+    *under* is refused outright.  Returns the removed paths.
+    """
+    base = (root / under).resolve()
+    removed: list[str] = []
+    for rel in sorted(set(rel_paths), reverse=True):
+        p = root / rel.rstrip('/')
+        # resolve the PARENT only: the entry itself may be a symlink, and
+        # following it would test (and delete) its target's location.
+        try:
+            p.parent.resolve().relative_to(base)
+        except ValueError:
+            log.action(f'Not removing {rel}: outside {under}/', action=Action.WARN)
+            continue
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            elif p.is_symlink() or p.exists():
+                p.unlink()
+            else:
+                continue
+        except OSError as exc:
+            log.action(f'Could not remove {rel}: {exc}', action=Action.WARN)
+            continue
+        removed.append(rel)
+        log.raw(f'    cleaned: {rel}')
+    return removed
 
 
 def verify(condition: bool, fail_msg: str, root: Path,

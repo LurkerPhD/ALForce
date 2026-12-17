@@ -14,7 +14,7 @@ from ..config import PROJECT_ROOT
 from ..fix import (et_task_prompt, _find_src_file,
                    _run_tdd)
 from ..gitguard import (
-    corpus_guard_paths, git_status_all, verify as gverify)
+    corpus_guard_paths, git_status_all, remove_untracked, verify as gverify)
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 
@@ -251,6 +251,9 @@ def et_verify_a(ctx) -> str:
     if not ok:
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(root)['by_type']['untracked']['tests']['all']))
+        # ``gverify(..., 'src')`` restored the tracked files only; what the
+        # agent ADDED under src/ would fail the next attempt, so drop it.
+        remove_untracked(root, t['untracked']['src']['all'], 'src')
         return RETRY
     return NEXT
 

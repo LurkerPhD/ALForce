@@ -1475,3 +1475,87 @@ def test_tdd_workflow_drops_stale_supervisor_hint_on_retry_and_passes_regression
     assert 'initial hint only for round 1' not in seen_prompts[1]
     assert 'other_case' in seen_prompts[1]
 
+
+
+def test_full_regression_fail_fast_decisions(tmp_path, monkeypatch):
+    """The gate stops after the first configuration that already rejects the fix.
+
+    It must reject on the focused entry still failing, on a test that was not
+    open in that configuration, and on a brand-new failure -- and must NOT
+    reject on a failure the entry list already carried, or a blacklisted SKIP.
+    """
+    from edd import verify as verify_mod
+    from orch import tdd_activities
+
+    repo = _init_tdd_repo(tmp_path / 'ff_repo')
+    db = tmp_path / 'ff.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single',
+                          configs=['i4_ifort'], fail_type='DIFF'),
+        ], updated='t0')
+
+    decisions: list[bool] = []
+
+    def _res(test, fc, status):
+        return runner_mod.RunResult(test=test, fc=fc, int8=False, status=status)
+
+    def _fake(*, jobs=None, todo_path=None, stop_after_config=None):
+        assert stop_after_config is not None
+        decisions.extend([
+            stop_after_config([_res('other_test', 'ifort', 'DIFF')]),      # carried
+            stop_after_config([_res('other_test', 'gfortran', 'DIFF')]),   # new config
+            stop_after_config([_res('gap_target', 'ifort', 'DIFF')]),      # the entry
+            stop_after_config([_res('brand_new', 'ifort', 'DIFF')]),       # new test
+            stop_after_config([_res('other_test', 'gfortran', 'SKIP')]),   # blacklisted
+            stop_after_config([_res('other_test', 'ifort', 'PASS')]),
+        ])
+        with Store(todo_path) as s:
+            s.todo.mark_done('gap_target')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake)
+    res = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo), db_path=str(db),
+        src_worktree_hash='s', tests_worktree_hash='t',
+    ))
+    assert decisions == [False, True, True, True, False, False]
+    assert res.passed is True
+
+
+def test_run_full_regression_stops_early_and_merges_incrementally(monkeypatch):
+    """An early stop merges what ran incrementally and reports it with False.
+
+    An unrun configuration has no result; reading its absence as a pass (the
+    full-suite sync) would close entries nothing verified.
+    """
+    from edd import verify as verify_mod
+
+    seen: list[str] = []
+    ran = [runner_mod.RunResult(test='t1', fc='ifort', int8=False, status='DIFF')]
+
+    def _fake_run_all(tests, jobs=None, stop_after_config=None):
+        assert tests is None
+        seen.append('stop' if stop_after_config(ran) else 'go')
+        return ran
+
+    monkeypatch.setattr(verify_mod, '_run_all', _fake_run_all)
+    monkeypatch.setattr(verify_mod, 'sync_todo_v2_incremental',
+                        lambda results, todo_path=None: seen.append('incremental'))
+    monkeypatch.setattr(verify_mod, 'sync_todo_v2_from_results',
+                        lambda results, todo_path=None: seen.append('full'))
+
+    assert verify_mod.run_full_regression(stop_after_config=lambda r: True) is False
+    assert seen == ['stop', 'incremental']
+
+    seen.clear()
+    assert verify_mod.run_full_regression(stop_after_config=lambda r: False) is True
+    assert seen == ['go', 'full']
+
+    seen.clear()
+    monkeypatch.setattr(verify_mod, '_run_all',
+                        lambda tests, jobs=None: ran)
+    assert verify_mod.run_full_regression() is True
+    assert seen == ['full']

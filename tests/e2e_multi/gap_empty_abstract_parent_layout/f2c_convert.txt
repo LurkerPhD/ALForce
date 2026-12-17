@@ -1,0 +1,9 @@
+# gap_empty_abstract_parent_layout
+#
+# Only conv_use.f90 is converted.  mod_damping.f90 (the type-defining module)
+# and driver.f90 stay native Fortran, mirroring the EDD layering (a MODULE
+# producer stays Fortran while its consumer is converted) and the dftd4 prod
+# cycle where test/unit/test_periodic.f90 was converted while
+# src/dftd4/damping.f90 (damping_param) and src/dftd4/damping/rational.f90
+# (rational_damping_param) remained native.
+conv_use.f90

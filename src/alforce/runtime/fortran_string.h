@@ -1497,6 +1497,11 @@ template<size_t N> struct is_fstring_like<fstring<N>> : std::true_type {};
 template<> struct is_fstring_like<fstring_view> : std::true_type {};
 template<> struct is_fstring_like<fstring_dyn> : std::true_type {};
 template<typename S> struct is_fstring_like<substr_proxy<S>> : std::true_type {};
+// The DEFERRED-LENGTH allocatable descriptor is a CHARACTER value as well:
+// its type parameters are its runtime LENGTH and it exposes the same
+// data()/size() surface (``fortran_char`` is only forward-declared here; the
+// specialization is still well-formed over the incomplete type).
+template<> struct is_fstring_like<fortran_char> : std::true_type {};
 template<typename T>
 inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
 

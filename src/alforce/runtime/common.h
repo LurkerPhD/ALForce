@@ -2741,12 +2741,6 @@ inline std::string transfer_bits(const T& v) {
 // its characters, exactly as above.
 inline std::string transfer_bits(const std::string& v) { return v; }
 
-// The DEFERRED-LENGTH descriptor: its value is the characters it designates.
-inline std::string transfer_bits(const fortran_char& v) {
-    if (!v.data()) return std::string();
-    return std::string(static_cast<const char*>(v.data()), v.size());
-}
-
 // A CHARACTER LITERAL: N-1 characters (the bracket carries a terminating NUL).
 template<std::size_t N>
 inline std::string transfer_bits(const char (&v)[N]) {

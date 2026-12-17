@@ -425,7 +425,16 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
             # are never re-run.
             ctx.cur_converted = None
             _ensure_deps_and_line_counts(ctx)
-            if not ctx.batch_queue and not ctx.layer_queue and ctx.suspect:
+            queued = {k for b, _, _ in ctx.batch_queue for k in b} | {
+                k for _, keys in ctx.layer_queue for k in keys
+            }
+            unresolved_suspects = [
+                k for k in ctx.suspect if k not in ctx.clean and k not in ctx.bad
+            ]
+            if any(k not in queued for k in unresolved_suspects) or (
+                not ctx.batch_queue and not ctx.layer_queue and ctx.suspect
+            ):
+                ctx.batch_queue = []
                 ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
             _persist_bisect_state(s, corpus, ctx)
             return BisectPrepareResult(
@@ -1050,6 +1059,7 @@ def u_bisect_batch_bench_classify(
                         f'{len(batch)} stem(s) — not bisectable: {global_error[:200]}',
                         action=Action.ERROR,
                     )
+                    ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
                     _persist_bisect_state(s, corpus, ctx)
                     return asdict(
                         BisectBatchBenchClassifyResult(
@@ -1078,6 +1088,7 @@ def u_bisect_batch_bench_classify(
                         f'.cpp build artifact: {", ".join(missing[:5])}'
                     )
                     log.action(msg, action=Action.ERROR)
+                    ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
                     _persist_bisect_state(s, corpus, ctx)
                     return asdict(
                         BisectBatchBenchClassifyResult(

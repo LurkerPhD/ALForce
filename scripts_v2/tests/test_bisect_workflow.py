@@ -960,3 +960,94 @@ def test_find_bad_apples_main_defaults_to_temporal(tmp_path, monkeypatch, rc):
         find_bad_apples.main()
     assert exc.value.code == rc
     assert seen == [str(cfg)]
+
+
+def test_bisect_false_clean_preserves_batch_and_resume_heals_orphaned_suspect(
+    tmp_path, monkeypatch, temporal_server
+):
+    """FALSE_CLEAN keeps the failed batch queued, and resume heals any orphaned suspects."""
+    stems = ['src/a.f90', 'src/b.f90', 'src/c.f90']
+    repo, cfg_path, db_path = _init_bisect_repo(tmp_path / 'repo', stems)
+    builder = _FakeBuilder()
+    monkeypatch.setattr(builder, '_stem_compiled_as_cpp', lambda *_a, **_kw: False)
+    _patch_synthetic_corpus(
+        monkeypatch,
+        stems=stems,
+        builder=builder,
+        bad_bench_stems={'src/a.f90'},
+    )
+
+    async def _run() -> BisectWorkflowResult:
+        client = await connect_client(temporal_server)
+        tq = f'bisect-fc-{os.getpid()}-{_free_port()}'
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            async with Worker(
+                client,
+                task_queue=tq,
+                workflows=[BISECT_WORKFLOW],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
+                activity_executor=executor,
+            ):
+                handle = await start_workflow(
+                    client,
+                    BisectWorkflow.run,
+                    BisectWorkflowInput(
+                        config_path=str(cfg_path),
+                        repo_root=str(repo),
+                        db_path=str(db_path),
+                        corpus='demo',
+                        mode='release',
+                        batch_size=3,
+                    ),
+                    workflow_id=f'wf-bisect-fc-{_free_port()}',
+                    task_queue=tq,
+                )
+                return await handle.result()
+
+    res = asyncio.run(_run())
+    assert res.status == WorkflowStatus.FAILED.value
+
+    with Store(db_path) as s:
+        bstate = s.bisect.load('demo')
+        assert bstate is not None
+        queued_after_fc = {k for b, _, _ in bstate['batch_queue'] for k in b}
+        assert 'src/b.f90' in queued_after_fc, 'aborted batch must stay on batch_queue'
+
+        # Also simulate an orphaned suspect (like pre-fix FALSE_CLEAN DB state)
+        # where batch_queue has another batch while 'src/b.f90' is missing from both queues.
+        s.bisect.save(
+            'demo',
+            {
+                'suspect': ['src/a.f90', 'src/b.f90'],
+                'clean': {'src/c.f90'},
+                'bad': set(),
+                'batch_queue': [(['src/a.f90'], 1, None)],
+                'layer_queue': [],
+                'cur_converted': None,
+                'bisect_log_seq': 2,
+                'timeout_retried': set(),
+            },
+        )
+
+    from orch.bisect_activities import u_bisect_prepare
+    from orch.bisect_types import BisectPrepareInput
+
+    prep = u_bisect_prepare(
+        BisectPrepareInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            resume=True,
+            batch_size=3,
+        )
+    )
+    assert prep.ok is True and prep.has_work is True
+    with Store(db_path) as s:
+        healed = s.bisect.load('demo')
+        assert healed is not None
+        assert healed['clean'] == {'src/c.f90'}
+        queued = {k for b, _, _ in healed['batch_queue'] for k in b} | {
+            k for _, ks in healed['layer_queue'] for k in ks
+        }
+        assert queued == {'src/a.f90', 'src/b.f90'}

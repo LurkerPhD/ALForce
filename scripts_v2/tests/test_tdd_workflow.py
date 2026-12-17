@@ -1559,3 +1559,94 @@ def test_run_full_regression_stops_early_and_merges_incrementally(monkeypatch):
                         lambda tests, jobs=None: ran)
     assert verify_mod.run_full_regression() is True
     assert seen == ['full']
+
+
+def test_tdd_workflow_prunes_completed_siblings_from_ignored_open_ids(
+    tmp_path, monkeypatch, temporal_server,
+):
+    """Completed entries must be dropped from ignored_open_ids so later iterations catch regressions against them."""
+    repo = _init_tdd_repo(tmp_path / 'prune_ignored_repo')
+    db_path = tmp_path / 'prune_ignored.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_alpha', status='open', kind='e2e_single',
+                          fail_type='DIFF', configs=['i4_gfortran']),
+            todo_v2.Entry(id='gap_beta', status='open', kind='e2e_single',
+                          fail_type='DIFF', configs=['i4_gfortran']),
+        ])
+
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['gap_alpha', 'gap_beta'])
+    monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: 'test-agent')
+
+    seen_ignored_per_call: list[tuple[str, list[str]]] = []
+
+    def fake_agent(prompt, label, root_, **kw):
+        eid = label.split('tdd fix ', 1)[1].strip()
+        (Path(root_) / 'src' / 'passes' / 'a.py').write_text(f'# {eid} {len(seen_ignored_per_call)}\n', encoding='utf-8')
+        _write_report(Path(root_), eid)
+        return 0
+
+    fullreg_n = {'n': 0}
+
+    def fake_fullreg(**kw):
+        fullreg_n['n'] += 1
+        with Store(db_path) as s:
+            if fullreg_n['n'] == 1:
+                s.todo.mark_done('gap_alpha')
+            elif fullreg_n['n'] == 2:
+                # Fixing gap_beta broke already-completed gap_alpha.
+                s.todo.mark_done('gap_beta')
+                s.todo.upsert(todo_v2.Entry(
+                    id='gap_alpha', status='open', kind='e2e_single',
+                    fail_type='DIFF', configs=['i4_gfortran'],
+                ))
+            else:
+                s.todo.mark_done('gap_alpha')
+                s.todo.mark_done('gap_beta')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent)
+    monkeypatch.setattr(verify, 'verify_regression', lambda entry, **kw: True)
+    monkeypatch.setattr(verify, 'run_full_regression', fake_fullreg)
+
+    orig_fullreg = u_tdd_full_regression
+
+    @activity.defn(name='u_tdd_full_regression')
+    def wrapped_fullreg(inp: TddFullRegInput) -> TddVerifyResult:
+        seen_ignored_per_call.append((inp.entry_id, list(inp.ignored_open_ids)))
+        return orig_fullreg(inp)
+
+    acts = [
+        u_tdd_select_entry,
+        u_tdd_agent_fix,
+        u_tdd_repair_test,
+        u_tdd_git_guard,
+        u_tdd_targeted_verify,
+        wrapped_fullreg,
+        u_tdd_commit_src,
+    ]
+    tq = f'tq-prune-ignored-{os.getpid()}'
+    wf_input = TddWorkflowInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        max_iterations=6,
+        deterministic_max_attempts=1,
+        ignored_open_ids=['gap_alpha', 'gap_beta'],
+    )
+    res = asyncio.run(
+        _run_wf(
+            temporal_server,
+            wf_input,
+            acts,
+            wf_id=f'test-prune-ignored-{int(time.time() * 1000)}',
+            task_queue=tq,
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    # Iteration 1 (gap_alpha): gap_beta still ignored; iteration 2 (gap_beta): gap_alpha pruned!
+    assert seen_ignored_per_call[0] == ('gap_alpha', ['gap_beta'])
+    assert seen_ignored_per_call[1] == ('gap_beta', [])
+    with Store(db_path) as s:
+        assert [e.id for e in s.todo.list_all() if e.status == 'open'] == []
+

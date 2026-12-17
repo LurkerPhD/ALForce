@@ -70,6 +70,7 @@ from edd import todo_v2
 from edd import verify as verify_mod
 from edd.gitguard import corpus_guard_paths, git_status_all, remove_untracked, verify as gverify
 from edd.modules import error_to_test_mods as et_mods
+from edd.modules import tdd_mods
 
 from .ctx_shim import CtxShim, WorkflowConfig
 from .fix_types import (
@@ -1253,15 +1254,42 @@ def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
                 events.emit_unit_finish(sink, unit_key, status='completed', result=out)
                 return out
 
-        entry = s.todo.get(inp.et_entry_id)
+        check_ids = list(inp.et_entry_ids) or ([inp.et_entry_id] if inp.et_entry_id else [])
+        for eid in check_ids:
+            entry = s.todo.get(eid)
+            done = entry is not None and entry.status == 'done'
+            if not done:
+                st_val = entry.status if entry is not None else 'missing'
+                out = asdict(EtVerifyTddResult(
+                    ok=False,
+                    fix_outcome='retry',
+                    reason=f'todo entry {eid} not marked done (status={st_val})',
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
 
-        done = entry is not None and entry.status == 'done'
-        if not done:
-            st_val = entry.status if entry is not None else 'missing'
+        tests_root = (root / 'tests') if (root / 'tests').is_dir() else None
+        all_entries = s.todo.list_all()
+        remaining_open = [
+            e.id
+            for e in tdd_mods.dispatchable_open_entries(all_entries, tests_root=tests_root)
+            if e.kind != 'requirement'
+        ]
+        if remaining_open:
             out = asdict(EtVerifyTddResult(
                 ok=False,
                 fix_outcome='retry',
-                reason=f'todo entry {inp.et_entry_id} not marked done (status={st_val})',
+                reason=f'remaining open todo entries not drained: {", ".join(remaining_open[:5])}',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
+        remaining_pending = [e.id for e in all_entries if e.status == 'pending']
+        if remaining_pending:
+            out = asdict(EtVerifyTddResult(
+                ok=False,
+                fix_outcome='retry',
+                reason=f'remaining pending todo entries: {", ".join(remaining_pending[:5])}',
             ))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out

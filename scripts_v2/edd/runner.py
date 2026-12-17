@@ -317,38 +317,50 @@ def pytest_test_file(name: str) -> Path | None:
     return None
 
 
-def discover_tests() -> list[str]:
+def discover_tests(tests_root: Path | None = None) -> list[str]:
     """Discover all test kinds: e2e_single, e2e_multi, codegen_check,
     e2e_gen, unit (pytest test_*.py) and runtime (tests/runtime/*.cpp)."""
+    base = Path(tests_root).resolve() if tests_root is not None else TEST_DIR
+    single_dir = base / 'e2e_single' if tests_root is not None else SINGLE_DIR
+    codegen_dir = base / 'codegen_check' if tests_root is not None else CODEGEN_CHECK_DIR
+    multi_dir = base / 'e2e_multi' if tests_root is not None else MULTI_DIR
+    multi_check_dir = base / 'codegen_check_multi' if tests_root is not None else MULTI_CHECK_DIR
+    gen_dir = base / 'e2e_gen' if tests_root is not None else GEN_DIR_TESTS
+    runtime_dir = base / 'runtime' if tests_root is not None else RUNTIME_DIR
+    if tests_root is None or base == DEFAULT_TEST_DIR.resolve():
+        unit_dirs = pytest_test_dirs()
+    else:
+        unit_dirs = [base / 'unit']
+
     tests: set[str] = set()
-    for d in (SINGLE_DIR, CODEGEN_CHECK_DIR):
+    for d in (single_dir, codegen_dir):
         if not d.is_dir():
             continue
         for entry in d.iterdir():
             if entry.suffix.lower() in FORTRAN_EXTS:
                 tests.add(entry.stem)
-    if MULTI_DIR.is_dir():
-        for entry in MULTI_DIR.iterdir():
+    if multi_dir.is_dir():
+        for entry in multi_dir.iterdir():
             if entry.is_dir() and (entry / 'CMakeLists.txt').exists():
                 tests.add(entry.name)
-    if MULTI_CHECK_DIR.is_dir():
+    if multi_check_dir.is_dir():
         # Multi-file codegen checks: one directory per check holding an
         # f2c_check.txt.  Registered the same way e2e_multi is — the
         # directory name IS the test name, and tests/CMakeLists.txt scans
         # the same directories, so neither side keeps a drifting list.
-        for entry in MULTI_CHECK_DIR.iterdir():
+        for entry in multi_check_dir.iterdir():
             if entry.is_dir() and (entry / 'f2c_check.txt').is_file():
                 tests.add(entry.name)
-    if GEN_DIR_TESTS.is_dir():
+    if gen_dir.is_dir():
         # One directory per test, its NAME being the test name — the same
         # convention e2e_multi uses, and the same one tests/CMakeLists.txt
         # scans, so neither side keeps a list that can drift from the other.
         # A test is a directory holding both halves of the pair.
-        for entry in GEN_DIR_TESTS.iterdir():
+        for entry in gen_dir.iterdir():
             if entry.is_dir() and (entry / 'gen.py').is_file() \
                     and (entry / 'check.py').is_file():
                 tests.add(entry.name)
-    for unit_dir in pytest_test_dirs():
+    for unit_dir in unit_dirs:
         # Guarded like every other kind: a tree need not carry all of them
         # (``--dir`` may point at a tree holding only the kind being worked
         # on), and an unguarded iterdir is a traceback, not an empty kind.
@@ -358,8 +370,8 @@ def discover_tests() -> list[str]:
             if entry.suffix == '.py' and entry.name.startswith('test_') \
                     and entry.name != 'conftest.py':
                 tests.add(entry.stem)
-    if RUNTIME_DIR.is_dir():
-        for entry in RUNTIME_DIR.glob('*.cpp'):
+    if runtime_dir.is_dir():
+        for entry in runtime_dir.glob('*.cpp'):
             tests.add(entry.stem)
     return sorted(tests)
 
@@ -424,7 +436,7 @@ def classify_test(name: str) -> str:
 
 
 
-def load_blacklist() -> dict[str, set[str]]:
+def load_blacklist(tests_root: Path | None = None) -> dict[str, set[str]]:
     """Load blacklist.json, merging the ``common`` group into both compiler
     groups.
 
@@ -435,9 +447,10 @@ def load_blacklist() -> dict[str, set[str]]:
     common semantics; ``common`` is kept as its own key too (the full-table
     sync uses the union across groups to mark a test blacklisted anywhere).
     """
-    if not BLACKLIST_PATH.exists():
+    bl_path = (Path(tests_root) / 'blacklist.json') if tests_root is not None else BLACKLIST_PATH
+    if not bl_path.exists():
         return {}
-    bl = {k: set(v) for k, v in json.load(BLACKLIST_PATH.open()).items()}
+    bl = {k: set(v) for k, v in json.load(bl_path.open()).items()}
     common = bl.pop('common', set())
     for fc in ('gfortran', 'ifort'):
         bl.setdefault(fc, set()).update(common)

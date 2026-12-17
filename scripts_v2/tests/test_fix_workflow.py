@@ -55,6 +55,7 @@ from edd import lock as lock_mod  # noqa: E402
 from edd import reconcile as reconcile_mod  # noqa: E402
 from edd import report as report_mod  # noqa: E402
 from edd import state as st  # noqa: E402
+from edd import todo_v2  # noqa: E402
 from edd import verify as verify_mod  # noqa: E402
 from edd.store import Store  # noqa: E402
 from git_utils import git_commit, git_head  # noqa: E402
@@ -74,12 +75,14 @@ from orch.fix_activities import (  # noqa: E402
     u_et_check_extracted,
     u_et_verify_fortran_safe,
     u_et_verify_structure,
+    u_et_verify_tdd,
     u_fix_finalize_stem,
 )
 from orch.fix_types import (  # noqa: E402
     EtCheckExtractedInput,
     EtVerifyFortranSafeInput,
     EtVerifyStructureInput,
+    EtVerifyTddInput,
     FixFinalizeStemInput,
     FixWorkflowInput,
     FixWorkflowResult,
@@ -1509,3 +1512,130 @@ def test_et_verify_structure_preserves_scripts_v2_and_script_authored_commits(
     assert git_head(repo) == expected_head
     assert src_f.read_text(encoding='utf-8') == '// fixed runtime\n'
     assert res.test_names == ['gap_next_bug']
+
+
+def test_fix_workflow_tdd_drains_preexisting_open_todo_before_exit(temporal_server, tmp_path, monkeypatch):
+    """FixWorkflow's TddWorkflow child must drain every dispatchable open todo entry before exiting."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    corpus = 'demo'
+    key = 'mis/foo.f'
+
+    pre = repo / 'tests' / 'e2e_single' / 'gap_preexisting.f'
+    pre.parent.mkdir(parents=True, exist_ok=True)
+    pre.write_text('      PROGRAM PRE\n      PRINT *, 1\n      END\n', encoding='utf-8')
+    rc, out = git_commit(repo, ['tests/e2e_single/gap_preexisting.f'], 'gap: preexisting')
+    assert rc == 0, out
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+        s.todo.replace_all([
+            todo_v2.Entry(
+                id='gap_preexisting',
+                status='open',
+                kind='e2e_single',
+                fail_type='DIFF',
+                configs=['i4_gfortran'],
+            ),
+        ], updated='seed')
+
+    tdd_entries_seen: list[str] = []
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        root_cwd = Path(cwd)
+        if desc.startswith('error-to-test'):
+            gap = root_cwd / 'tests' / 'e2e_single' / 'gap_demo_new.f'
+            gap.write_text('      PROGRAM DEMO\n      PRINT *, 2\n      END\n', encoding='utf-8')
+            return 0
+        entry_id = desc.split('tdd fix ', 1)[1].strip()
+        tdd_entries_seen.append(entry_id)
+        src_f = root_cwd / 'src' / 'passes' / 'a.py'
+        src_f.write_text(f'# fixed {entry_id}\n', encoding='utf-8')
+        _write_tdd_report(root_cwd, entry_id, conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_full_reg(*, jobs=None, todo_path=None):
+        with Store(todo_path) as s:
+            if tdd_entries_seen:
+                s.todo.mark_done(tdd_entries_seen[-1])
+        return True
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', fake_full_reg)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        stem='foo.f',
+        fail_status=st.STATE_DIFF,
+        fail_details='output mismatch in foo',
+        agent='claude',
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-drain-{os.getpid()}',
+            task_queue=f'tq-fix-drain-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+    assert set(tdd_entries_seen) == {'gap_preexisting', 'gap_demo_new'}
+    with Store(db_path) as s:
+        assert [e.id for e in s.todo.list_all() if e.status == 'open'] == []
+
+
+def test_et_verify_tdd_rejects_remaining_open_todo(tmp_path):
+    """u_et_verify_tdd must fail cleanly if another dispatchable open entry remains."""
+    repo, _cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+
+    gap_done = repo / 'tests' / 'e2e_single' / 'gap_done.f'
+    gap_left = repo / 'tests' / 'e2e_single' / 'gap_leftover.f'
+    gap_done.parent.mkdir(parents=True, exist_ok=True)
+    gap_done.write_text('      PROGRAM D\n      END\n', encoding='utf-8')
+    gap_left.write_text('      PROGRAM L\n      END\n', encoding='utf-8')
+
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_done', status='done', kind='e2e_single'),
+            todo_v2.Entry(
+                id='gap_leftover',
+                status='open',
+                kind='e2e_single',
+                fail_type='DIFF',
+                configs=['i4_gfortran'],
+            ),
+        ], updated='seed')
+
+    res = u_et_verify_tdd(
+        EtVerifyTddInput(
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            key='mis/foo.f',
+            et_entry_id='gap_done',
+            et_entry_ids=['gap_done'],
+            fix_round=1,
+        )
+    )
+
+    assert res.ok is False
+    assert res.fix_outcome == 'retry'
+    assert 'gap_leftover' in res.reason

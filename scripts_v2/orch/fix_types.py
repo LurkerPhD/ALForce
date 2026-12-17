@@ -283,6 +283,7 @@ class EtVerifyTddInput:
     corpus: str = ''
     key: str = ''
     et_entry_id: str = ''
+    et_entry_ids: list[str] = field(default_factory=list)
     fix_round: int = 1
     parent_workflow_id: str = ''
     parent_unit_key: str = ''

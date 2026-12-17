@@ -204,7 +204,8 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
                 events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
                 return res
         else:
-            entry = tdd_mods._dispatchable_open(entries)
+            tests_root = (root / 'tests') if (root / 'tests').is_dir() else None
+            entry = tdd_mods._dispatchable_open(entries, tests_root=tests_root)
             if entry is None:
                 res = TddSelectResult(
                     has_entry=False,

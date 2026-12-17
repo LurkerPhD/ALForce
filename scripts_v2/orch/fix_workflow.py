@@ -603,13 +603,16 @@ class FixWorkflow:
                 )
 
             target_entries = et_entry_ids or ([et_entry_id] if et_entry_id else [])
-            for idx, entry_id in enumerate(target_entries):
-                self._et_entry_id = entry_id
-                # Child Workflow: TddWorkflow (focus_entry_id=entry_id)
+            primary_entry = target_entries[0] if target_entries else et_entry_id
+            if target_entries:
+                self._et_entry_id = primary_entry
+                # Child Workflow: TddWorkflow in drain-all mode (focus_entry_id='')
+                # so extracted entries and any remaining/regression open todo entries
+                # are all resolved before FixWorkflow exits.
                 child_wf_id = child_tdd_workflow_id(
                     info.workflow_id,
                     corpus=eff_corpus,
-                    entry_id=entry_id,
+                    entry_id=primary_entry,
                     fix_round=inp.fix_round,
                 )
                 self._child_workflow_id = child_wf_id
@@ -619,7 +622,7 @@ class FixWorkflow:
                     db_path=inp.db_path,
                     agent=inp.agent,
                     max_iterations=inp.max_tdd_iterations,
-                    focus_entry_id=entry_id,
+                    focus_entry_id='',
                     dry_run=inp.dry_run,
                     jobs=inp.jobs,
                     verify_timeout=verify_timeout,
@@ -630,7 +633,7 @@ class FixWorkflow:
                     parent_workflow_id=info.workflow_id,
                     corpus=eff_corpus,
                     stage=eff_stage,
-                    ignored_open_ids=list(target_entries[idx + 1:]),
+                    ignored_open_ids=list(target_entries),
                 )
                 child_handle = await workflow.start_child_workflow(
                     'TddWorkflow',
@@ -702,7 +705,8 @@ class FixWorkflow:
                         db_path=inp.db_path,
                         corpus=eff_corpus,
                         key=inp.key,
-                        et_entry_id=entry_id,
+                        et_entry_id=primary_entry,
+                        et_entry_ids=list(target_entries),
                         fix_round=inp.fix_round,
                         parent_workflow_id=inp.parent_workflow_id,
                         parent_unit_key=inp.parent_unit_key,
@@ -724,7 +728,7 @@ class FixWorkflow:
                         reason=vtdd_res.reason or 'et_verify_tdd failed',
                     )
 
-            self._et_entry_id = target_entries[0] if target_entries else et_entry_id
+            self._et_entry_id = primary_entry
 
             # Unit 9: u_reconvert_candidates
             reconv_res = await self._run_act(

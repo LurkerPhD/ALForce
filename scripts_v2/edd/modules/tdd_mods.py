@@ -4,6 +4,10 @@ ordering of these names — reorder/replace to change the flow.
 """
 
 
+from __future__ import annotations
+
+from pathlib import Path
+
 from git_utils import git_config_user_name, git_head
 
 from .. import agent as agent_mod
@@ -21,7 +25,73 @@ from ..tdd import build_task, commit_src as _commit_src, git_guard_check, \
     tests_snapshot, new_test_files
 
 # ── conditions / selectors (for Loop / Branch nodes) ──────────
-def _dispatchable_open(entries) -> todo_v2.Entry | None:
+def _call_with_optional_tests_root(fn, tests_root: Path | None):
+    """Invoke *fn* passing ``tests_root`` when provided and accepted (keeps 0-arg test mocks working)."""
+    if tests_root is not None:
+        import inspect
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and 'tests_root' in sig.parameters:
+            return fn(tests_root=tests_root)
+    return fn()
+
+
+def dispatchable_open_entries(
+    entries,
+    *,
+    tests_root: Path | None = None,
+) -> list[todo_v2.Entry]:
+    """Return all open entries eligible for TDD dispatch in queue order.
+
+    Excludes ``FORTRAN_BUILD_FAIL``, entries whose test no longer exists, and
+    entries whose every remaining failing config is blacklisted.
+    """
+    known = set(_call_with_optional_tests_root(runner.discover_tests, tests_root))
+    blacklist = _call_with_optional_tests_root(runner.load_blacklist, tests_root)
+    # Per-config blacklist: a config's compiler group is the authority on
+    # whether THAT config of THIS test is untouchable.  A test listed under
+    # 'gfortran' is SKIPped on gfortran configs; under 'ifort' on ifort
+    # configs.  An entry is only undispatchable when EVERY remaining
+    # failing config's compiler blacklist contains the test — a real DIFF
+    # on a non-blacklisted config must still reach the agent.  (The
+    # historical union-of-all-groups check wrongly skipped entries that
+    # were blacklisted on one compiler while genuinely failing on another.)
+    bl = blacklist or {}
+    bl_by_compiler = {
+        fc: set(group) for fc, group in bl.items()
+        if fc in ('gfortran', 'ifort')}
+    bl_i4 = set(bl.get('i4', ()))
+    bl_i8 = set(bl.get('i8', ()))
+    out: list[todo_v2.Entry] = []
+    for e in entries:
+        if e.status == 'open' \
+                and e.fail_type != runner.FORTRAN_BUILD_FAIL \
+                and (e.kind not in todo_v2.MANAGED_KINDS
+                     or (e.test or e.id) in known):
+            test = e.test or e.id
+            # A config is unreachable when its compiler's or width's
+            # blacklist group lists this test.  Skip only when EVERY remaining
+            # failing config is unreachable — otherwise the entry is fixable
+            # and must be dispatched (regressions included).
+            unreachable = [
+                cfg for cfg in e.configs
+                if test in bl_by_compiler.get(_compiler(cfg), set())
+                or (cfg.startswith('i4_') and test in bl_i4)
+                or (cfg.startswith('i8_') and test in bl_i8)
+            ]
+            if e.configs and len(unreachable) == len(e.configs):
+                continue
+            out.append(e)
+    return out
+
+
+def _dispatchable_open(
+    entries,
+    *,
+    tests_root: Path | None = None,
+) -> todo_v2.Entry | None:
     """First open entry the TDD loop may dispatch.
 
     Two entry classes can never be fixed by a src/ change and must never
@@ -44,42 +114,8 @@ def _dispatchable_open(entries) -> todo_v2.Entry | None:
       Human-managed kinds (requirement) are never checked against the
       suite; their test field is not a discoverable test name.
     """
-    known = set(runner.discover_tests())
-    blacklist = runner.load_blacklist()
-    # Per-config blacklist: a config's compiler group is the authority on
-    # whether THAT config of THIS test is untouchable.  A test listed under
-    # 'gfortran' is SKIPped on gfortran configs; under 'ifort' on ifort
-    # configs.  An entry is only undispatchable when EVERY remaining
-    # failing config's compiler blacklist contains the test — a real DIFF
-    # on a non-blacklisted config must still reach the agent.  (The
-    # historical union-of-all-groups check wrongly skipped entries that
-    # were blacklisted on one compiler while genuinely failing on another.)
-    bl = blacklist or {}
-    bl_by_compiler = {
-        fc: set(group) for fc, group in bl.items()
-        if fc in ('gfortran', 'ifort')}
-    bl_i4 = set(bl.get('i4', ()))
-    bl_i8 = set(bl.get('i8', ()))
-    for e in entries:
-        if e.status == 'open' \
-                and e.fail_type != runner.FORTRAN_BUILD_FAIL \
-                and (e.kind not in todo_v2.MANAGED_KINDS
-                     or (e.test or e.id) in known):
-            test = e.test or e.id
-            # A config is unreachable when its compiler's or width's
-            # blacklist group lists this test.  Skip only when EVERY remaining
-            # failing config is unreachable — otherwise the entry is fixable
-            # and must be dispatched (regressions included).
-            unreachable = [
-                cfg for cfg in e.configs
-                if test in bl_by_compiler.get(_compiler(cfg), set())
-                or (cfg.startswith('i4_') and test in bl_i4)
-                or (cfg.startswith('i8_') and test in bl_i8)
-            ]
-            if e.configs and len(unreachable) == len(e.configs):
-                continue
-            return e
-    return None
+    ready = dispatchable_open_entries(entries, tests_root=tests_root)
+    return ready[0] if ready else None
 
 
 def _compiler(cfg: str) -> str:

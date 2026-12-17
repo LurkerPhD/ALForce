@@ -53,6 +53,24 @@ def _next_retbuf_idx() -> int:
     return idx
 
 
+def _deref_descriptor_ref(expr: CppExpression, name: str) -> CppExpression:
+    """Rewrite every reference to *name* in *expr* as ``*name``.
+
+    Used when a hoisted descriptor slot is kept in a ``std::optional``: the
+    optional is constructed inside the presence guard, and every consumer of
+    the slot in the same guard must read the contained descriptor through the
+    optional's ``operator*``.
+    """
+    from alforce.cpp_ir.expressions import CppF2CArg as _CppF2CArg
+    from alforce.cpp_ir.expressions import CppVariableRef as _CppVariableRef
+
+    if isinstance(expr, _CppVariableRef) and expr.name == name and not expr.module_name:
+        return CppUnaryOp(op="*", operand=expr)
+    if isinstance(expr, _CppF2CArg) and expr.inner is not None:
+        return replace(expr, inner=_deref_descriptor_ref(expr.inner, name))
+    return expr
+
+
 def lower_bound_stmt_func_decl(
     program: BoundProgram,
     arena: GuardArena,
@@ -1978,9 +1996,25 @@ def _slot_parts(
                             )
                         )
                     )
+                # A factory-built descriptor temporary is hoisted by VALUE
+                # only when a plain copy is harmless.  ``from_strides``/
+                # ``from_span`` associate the descriptor with the actual's
+                # storage, and a descriptor's copy assignment is Fortran
+                # intrinsic assignment — a deep copy into fresh storage
+                # (F2018 10.2.1.3) — so the hoisted ``_descriptor =
+                # from_strides(...)`` ran the callee's writes into a private
+                # copy instead of the actual.  Keep the slot as a hoisted
+                # ``std::optional`` and let the guard's assignment CONSTRUCT
+                # the descriptor in place (the same pattern the
+                # OPTIONAL_FORWARD branch above uses): assigning to an empty
+                # optional constructs its value instead of invoking the
+                # deep-copy assignment operator, so the descriptor keeps its
+                # association with the actual's storage.  The call-site
+                # argument expression is rewritten to dereference the optional.
                 elif (
                     isinstance(_bst, CppVarDecl)
                     and _bst.name == slot + "_descriptor"
+                    and _bst.init_expr is not None
                     and isinstance(_bst.init_expr, CppFunctionCall)
                     and "::" in _bst.init_expr.name
                 ):
@@ -1988,7 +2022,7 @@ def _slot_parts(
                     _opt_decls.append(
                         CppVarDecl(
                             name=_bst.name,
-                            type=CppNamedType(name=_desc_t_opt),
+                            type=CppTemplateType(kind="optional", name=f"std::optional<{_desc_t_opt}>"),
                             init_expr=_CIL_opt(elements=[]),
                         )
                     )
@@ -2001,6 +2035,7 @@ def _slot_parts(
                             )
                         )
                     )
+                    out_arg = _deref_descriptor_ref(out_arg, _bst.name)
                 else:
                     _hoisted_before.append(_bst)
             _opt_then: list[CppStatement] = [

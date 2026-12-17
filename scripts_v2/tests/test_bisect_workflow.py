@@ -72,7 +72,8 @@ from orch.client import (  # noqa: E402
 )
 from orch.fix_types import FixWorkflowInput, FixWorkflowResult  # noqa: E402
 from orch.signals import WorkflowStatus  # noqa: E402
-from orch.unit import u_reconcile_crash  # noqa: E402
+from orch.unit import u_reconcile_crash, u_wf_lifecycle  # noqa: E402
+from util import check_tree_monotonic  # noqa: E402
 
 
 # ── Helpers & Fixtures ───────────────────────────────────────────────────
@@ -162,7 +163,6 @@ def _init_bisect_repo(
             {k: initial_state for k in stems},
             target_dir=str(target_dir),
         )
-        s.export_f2c_state('demo', target_dir / 'f2c_state.json')
 
     (repo / '.gitignore').write_text(
         'build_*/\n.alforce/\ncorpus_src/\ndemo_corpus.json\n',
@@ -363,9 +363,8 @@ def temporal_server():
 
 # ── Test 1: Store.bisect persistence round-trip & schema upgrade ─────────
 
-def test_store_bisect_roundtrip_and_ckpt_export(tmp_path):
+def test_store_bisect_roundtrip(tmp_path):
     db_path = tmp_path / 'state.db'
-    ckpt_path = tmp_path / 'bisect_ckpt.json'
 
     original = {
         'clean': {'src/a.f90', 'src/b.f90'},
@@ -391,7 +390,7 @@ def test_store_bisect_roundtrip_and_ckpt_export(tmp_path):
 
     with Store(db_path) as s:
         assert s.bisect.load('demo') is None
-        s.bisect.save('demo', original, ckpt_path=ckpt_path, updated='2026-12-12 12:00:00')
+        s.bisect.save('demo', original, updated='2026-12-12 12:00:00')
 
         loaded = s.bisect.load('demo')
         assert loaded is not None
@@ -410,15 +409,6 @@ def test_store_bisect_roundtrip_and_ckpt_export(tmp_path):
         assert loaded['bisect_log_seq'] == 7
         assert loaded['all_cpp_probe_passed'] is True
         assert loaded['updated'] == '2026-12-12 12:00:00'
-
-        # Verify atomic bisect_ckpt.json export
-        assert ckpt_path.is_file()
-        exported = json.loads(ckpt_path.read_text(encoding='utf-8'))
-        assert exported['clean'] == ['src/a.f90', 'src/b.f90']
-        assert exported['suspect'] == ['src/c.f90', 'src/d.f90']
-        assert exported['bad'] == ['src/e.f90']
-        assert exported['log_seq'] == 7
-        assert exported['cur_converted'] == ['src/a.f90', 'src/c.f90']
 
         # Verify cur_converted=None round-trips as None (not empty set)
         s.bisect.save('demo', {**original, 'cur_converted': None})
@@ -475,7 +465,7 @@ def test_bisect_workflow_happy_path_isolates_bad_stem(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -497,6 +487,7 @@ def test_bisect_workflow_happy_path_isolates_bad_stem(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.COMPLETED.value
     assert res.exit_code == 0
     assert res.bad_stems == ['src/c.f90']
@@ -584,7 +575,7 @@ def test_bisect_workflow_fix_child_workflow_repairs_bad_stem(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW, _StubFixWorkflow],
-                activities=[u_reconcile_crash, _u_stub_apply_fix, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, _u_stub_apply_fix, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -605,6 +596,7 @@ def test_bisect_workflow_fix_child_workflow_repairs_bad_stem(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.COMPLETED.value
     assert res.exit_code == 0
     assert _STUB_FIX_STATE['fixed_keys'] == ['src/b.f90']
@@ -649,7 +641,7 @@ def test_bisect_workflow_graceful_stop_and_resume(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 # Run 1: stop mid-batch-1 -> finishes batch 1 and pauses cleanly
@@ -697,6 +689,7 @@ def test_bisect_workflow_graceful_stop_and_resume(
                 return res1, res2
 
     res1, res2 = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res1.status == WorkflowStatus.PAUSED.value
     assert res1.exit_code == PAUSE_EXIT_CODE
     assert res1.batches_processed == 1
@@ -736,7 +729,7 @@ def test_bisect_workflow_global_fail_aborts_cleanly(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -756,6 +749,7 @@ def test_bisect_workflow_global_fail_aborts_cleanly(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.FAILED.value
     assert res.exit_code == 1
     assert 'unrelated_xyz.f' in res.reason
@@ -782,7 +776,7 @@ def test_bisect_workflow_agent_failed_exits_75(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW, _FailingAgentFixWorkflow],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -803,6 +797,7 @@ def test_bisect_workflow_agent_failed_exits_75(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.FAILED.value
     assert res.exit_code == AGENT_EXIT_CODE
 
@@ -832,7 +827,7 @@ def test_bisect_workflow_continue_as_new_preserves_progress(
                 client,
                 task_queue=tq,
                 workflows=[BISECT_WORKFLOW],
-                activities=[u_reconcile_crash, *BISECT_ACTIVITIES],
+                activities=[u_reconcile_crash, u_wf_lifecycle, *BISECT_ACTIVITIES],
                 activity_executor=executor,
             ):
                 handle = await start_workflow(
@@ -853,6 +848,7 @@ def test_bisect_workflow_continue_as_new_preserves_progress(
                 return await handle.result()
 
     res = asyncio.run(_run())
+    assert check_tree_monotonic.check_db(db_path) == []
     assert res.status == WorkflowStatus.COMPLETED.value
     assert res.exit_code == 0
     assert res.bad_stems == ['src/c.f90']

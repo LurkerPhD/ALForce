@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeAlias, cast
 
 from alforce.ast_nodes import ASTNode
-from alforce.hir.guards import GuardArena
+from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_values import GuardID, NodeID, OriginID, SourceID
 from alforce.hir.source_model import (
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, NoSourceDiagnostic,
@@ -231,6 +231,7 @@ def _parse_with_unit_kernel(
                 choice_factory=_make_choice,
                 source_file=source_path,
                 slot_sink=_slot_sink,
+                guard_arena=arena,
             )
             if not isinstance(units, tuple):
                 units = tuple(units) if isinstance(units, list) else (units,)
@@ -240,31 +241,180 @@ def _parse_with_unit_kernel(
                 native_type_selector_slots=tuple(type_selector_slots),
                 native_expression_list_slots=tuple(expr_list_slots),
             )
-        top_choice = next((it for it in dag.items if isinstance(it, SourceChoice)), None)
-        top_key = top_choice.continuation_key if top_choice is not None else ("program-file", source_path)
-        top_arm_ids = {arm.arm_id for arm in top_choice.alternatives} if top_choice is not None else set()
-        alts = []
-        for comp in completed:
-            comp_result = comp.result
-            assert comp_result is not None
-            comp_arm_path = (
-                tuple(
-                    (e.arm_id, e.guard)
-                    for e in comp.source_paths[0]
-                    if not top_arm_ids or e.arm_id in top_arm_ids
+        def _collect_dag_choices(items: tuple[Any, ...]) -> list[SourceChoice]:
+            found: list[SourceChoice] = []
+            for item in items:
+                if not isinstance(item, SourceChoice):
+                    continue
+                found.append(item)
+                for alt in item.alternatives:
+                    found.extend(_collect_dag_choices(alt.items))
+            return found
+
+        def _choice_arms(
+            choice: SourceChoice,
+        ) -> tuple[tuple[SourceAlternativeID, GuardID], ...]:
+            arms: list[tuple[SourceAlternativeID, GuardID]] = [
+                (arm.arm_id, arm.guard) for arm in choice.alternatives
+            ]
+            if (choice.alternatives
+                    and isinstance(choice.alternatives[0].arm_id, ArmID)):
+                imp_guard = arena.not_(choice.source_guard)
+                if arena.satisfiable(imp_guard) is not Proof.NO:
+                    arms.append((
+                        ArmID.implicit_else(choice.alternatives[0].arm_id.conditional_origin),
+                        imp_guard,
+                    ))
+            return tuple(arms)
+
+        all_dag_choices = _collect_dag_choices(dag.items)
+
+        def _find_splitting_choice(
+            branches: list[tuple[Any, tuple[tuple[SourceArmPathEntry, ...], ...]]],
+        ) -> tuple[SourceChoice, dict[SourceAlternativeID, list[tuple[Any, tuple[tuple[SourceArmPathEntry, ...], ...]]]], set[SourceAlternativeID]] | None:
+            def _partition_with_choice(
+                choice: SourceChoice,
+                *,
+                require_leading: bool,
+            ) -> tuple[dict[SourceAlternativeID, list[tuple[Any, tuple[tuple[SourceArmPathEntry, ...], ...]]]], set[SourceAlternativeID], int] | None:
+                arms = _choice_arms(choice)
+                arm_guard_by_id = dict(arms)
+                arm_id_set = set(arm_guard_by_id)
+                buckets: dict[SourceAlternativeID, list[tuple[Any, tuple[tuple[SourceArmPathEntry, ...], ...]]]] = {}
+                earliest_index = 1 << 30
+                for comp, rem_paths in branches:
+                    if not rem_paths:
+                        return None
+                    matched_indices = [
+                        i
+                        for path in rem_paths
+                        for i, entry in enumerate(path)
+                        if entry.arm_id in arm_id_set
+                    ]
+                    if require_leading:
+                        matching_ids = {
+                            path[0].arm_id
+                            for path in rem_paths
+                            if path and path[0].arm_id in arm_id_set
+                        }
+                        if not matching_ids or len(matching_ids) != 1:
+                            return None
+                        earliest_index = 0
+                    else:
+                        matching_ids = {
+                            entry.arm_id
+                            for path in rem_paths
+                            for entry in path
+                            if entry.arm_id in arm_id_set
+                        }
+                        if len(matching_ids) != 1:
+                            return None
+                        if matched_indices:
+                            earliest_index = min(earliest_index, min(matched_indices))
+                    arm_id = next(iter(matching_ids))
+                    if arena.satisfiable(arena.and_(comp.active_guard, arm_guard_by_id[arm_id])) is Proof.NO:
+                        return None
+                    stripped_paths = tuple(dict.fromkeys(
+                        tuple(entry for entry in path if entry.arm_id not in arm_id_set)
+                        for path in rem_paths
+                    ))
+                    buckets.setdefault(arm_id, []).append((comp, stripped_paths))
+                if len(buckets) < 2:
+                    return None
+                return buckets, arm_id_set, earliest_index
+
+            for choice in all_dag_choices:
+                res = _partition_with_choice(choice, require_leading=True)
+                if res is not None:
+                    buckets, arm_id_set, _ = res
+                    return choice, buckets, arm_id_set
+
+            best: tuple[int, SourceChoice, dict[SourceAlternativeID, list[tuple[Any, tuple[tuple[SourceArmPathEntry, ...], ...]]]], set[SourceAlternativeID]] | None = None
+            for choice in all_dag_choices:
+                res = _partition_with_choice(choice, require_leading=False)
+                if res is not None:
+                    buckets, arm_id_set, idx = res
+                    if best is None or idx < best[0]:
+                        best = (idx, choice, buckets, arm_id_set)
+            if best is not None:
+                _, choice, buckets, arm_id_set = best
+                return choice, buckets, arm_id_set
+            return None
+
+        def _normalize_units(proj: Any) -> tuple[GuardedSyntaxItem, ...]:
+            if isinstance(proj, tuple):
+                return proj
+            if isinstance(proj, list):
+                return tuple(proj)
+            return (proj,)
+
+        def _build_choice_tree(
+            branches: list[tuple[Any, tuple[tuple[SourceArmPathEntry, ...], ...]]],
+            inherited_guard: GuardID,
+            outer_arm_path: tuple[tuple[SourceAlternativeID, GuardID], ...],
+        ) -> tuple[GuardedSyntaxItem, ...]:
+            if len(branches) == 1:
+                comp, _ = branches[0]
+                comp_result = comp.result
+                assert comp_result is not None
+                return _normalize_units(project_guarded_syntax(
+                    comp_result, choice_factory=_make_choice, source_file=source_path,
+                    slot_sink=_slot_sink, active_guard=comp.active_guard,
+                    active_arm_path=outer_arm_path, guard_arena=arena,
+                ))
+
+            split = _find_splitting_choice(branches)
+            if split is not None:
+                split_choice, buckets, _arm_id_set = split
+                alts: list[GuardedSyntaxAlternative] = []
+                for arm_id, arm_guard in _choice_arms(split_choice):
+                    arm_branches = buckets.get(arm_id)
+                    if not arm_branches:
+                        continue
+                    child_guard = arena.and_(inherited_guard, arm_guard)
+                    child_arm_path = (*outer_arm_path, (arm_id, arm_guard))
+                    child_items = _build_choice_tree(arm_branches, child_guard, child_arm_path)
+                    alts.append(GuardedSyntaxAlternative(arm_guard, child_items))
+                return (GuardedSyntaxChoice(split_choice.continuation_key, tuple(alts)),)
+
+            top_choice = next(
+                (it for it in dag.items if isinstance(it, SourceChoice)), None)
+            top_key = top_choice.continuation_key if top_choice is not None else ("program-file", source_path)
+            top_arm_ids: set[SourceAlternativeID] = (
+                {arm.arm_id for arm in top_choice.alternatives}
+                if top_choice is not None else set()
+            )
+            if (top_choice is not None and top_choice.alternatives
+                    and isinstance(top_choice.alternatives[0].arm_id, ArmID)
+                    and arena.satisfiable(arena.not_(top_choice.source_guard)) is not Proof.NO):
+                top_arm_ids.add(ArmID.implicit_else(top_choice.alternatives[0].arm_id.conditional_origin))
+            fallback_alts: list[GuardedSyntaxAlternative] = []
+            for comp, _rem_paths in branches:
+                comp_result = comp.result
+                assert comp_result is not None
+                comp_arm_path = (
+                    tuple(
+                        (e.arm_id, e.guard)
+                        for e in comp.source_paths[0]
+                        if not top_arm_ids or e.arm_id in top_arm_ids
+                    )
+                    if comp.source_paths else ()
                 )
-                if comp.source_paths else ()
-            )
-            comp_units = project_guarded_syntax(
-                comp_result, choice_factory=_make_choice, source_file=source_path,
-                slot_sink=_slot_sink, active_guard=comp.active_guard,
-                active_arm_path=comp_arm_path,
-            )
-            if not isinstance(comp_units, tuple):
-                comp_units = tuple(comp_units) if isinstance(comp_units, list) else (comp_units,)
-            alts.append(GuardedSyntaxAlternative(comp.active_guard, comp_units))
+                comp_units = _normalize_units(project_guarded_syntax(
+                    comp_result, choice_factory=_make_choice, source_file=source_path,
+                    slot_sink=_slot_sink, active_guard=comp.active_guard,
+                    active_arm_path=(*outer_arm_path, *comp_arm_path), guard_arena=arena,
+                ))
+                fallback_alts.append(GuardedSyntaxAlternative(comp.active_guard, comp_units))
+            return (GuardedSyntaxChoice(top_key, tuple(fallback_alts)),)
+
+        root_items = _build_choice_tree(
+            [(comp, comp.source_paths) for comp in completed],
+            arena.true(),
+            (),
+        )
         return GuardedSyntaxProgram(
-            dag.source_id, (GuardedSyntaxChoice(top_key, tuple(alts)),), arena.snapshot(),
+            dag.source_id, root_items, arena.snapshot(),
             native_expression_slots=tuple(expr_slots),
             native_type_selector_slots=tuple(type_selector_slots),
             native_expression_list_slots=tuple(expr_list_slots),

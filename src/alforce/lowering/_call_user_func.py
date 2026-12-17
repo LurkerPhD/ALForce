@@ -34,7 +34,7 @@ def lower_bound_user_func_call(
     non_ptr_shadows: frozenset[str] = frozenset(),
 ) -> CppExpression:
     from alforce.abi.names import char_value_fn_name
-    from alforce.lowering.bound_call import _call_parts
+    from alforce.lowering.bound_call import _call_parts, _call_valid_domain
     from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
     from alforce.cpp_ir.expressions import (CppF2CAbiCall, CppF2CArg, CppFunctionCall, CppIifeExpr,
                                         CppIndirectCall, CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref, CppStringLiteral, CppTemplateInstantiation, CppVariableRef)
@@ -56,7 +56,8 @@ def lower_bound_user_func_call(
                                   fstring_dyn_type_name, fstring_type_name)
     assert isinstance(plan, CallPlan)
     if _selected_variant is None and len(plan.variant.cases) > 1:
-        base_domain = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
+        raw_base = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
+        base_domain = _call_valid_domain(program, arena, plan, raw_base)
         returns: list[tuple[GuardID, list[CppStatement]]] = []
         for variant_case in plan.variant.cases:
             vg = arena.and_(base_domain, variant_case.guard)
@@ -73,7 +74,11 @@ def lower_bound_user_func_call(
                 return first_vr.value_expr
         return CppIifeExpr(stmts=guarded_statements(program, arena, base_domain, returns))
     from alforce.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none
-    domain = _selected_guard if isinstance(_selected_guard, GuardID) else plan.guard
+    domain = (
+        _selected_guard
+        if isinstance(_selected_guard, GuardID)
+        else _call_valid_domain(program, arena, plan, plan.guard)
+    )
     variant = _selected_variant or guarded_case_value(plan.variant, domain, arena)
     if not isinstance(variant, CallVariant):
         raise ValueError("invalid selected function call variant")

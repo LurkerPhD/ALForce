@@ -174,7 +174,9 @@ def _is_unpadded_cpp_str_expr(expr: CppExpression | None) -> bool:
     if isinstance(expr, CppBinaryOp) and expr.op == " + ":
         return True
     if isinstance(expr, CppFunctionCall):
-        return expr.name.endswith(("::trim", "::repeat", "::char_", "::achar", "char_", "achar"))
+        return expr.name in ("std::string",) or expr.name.endswith(
+            ("::trim", "::repeat", "::char_", "::achar", "char_", "achar")
+        )
     return False
 
 
@@ -224,21 +226,17 @@ def _lower_literal_node(
         return CppLiteral(value=_format_real_value(raw_value, width), lit_type="DOUBLE")
 
     if lit_type in ("CHARACTER", "STRING"):
-        from alforce.type_mapping import character_literal_payload
-
         cpp_value = literal_to_cpp("CHARACTER", raw_value)
         if cpp_value is None:
             raise ValueError(f"cannot lower CHARACTER literal value {raw_value!r}")
-        payload = character_literal_payload(raw_value)
-        if payload is None:
-            payload = str(raw_value)
-        if "\x00" in payload:
+        lit_node = CppStringLiteral(value=cpp_value)
+        if lit_node.has_embedded_nul():
             return CppFunctionCall(
                 name="std::string",
-                args=[CppStringLiteral(value=cpp_value), CppLiteral(value=str(len(payload.encode("utf-8"))))],
+                args=[lit_node, CppLiteral(value=str(lit_node.byte_length()))],
                 is_intrinsic=True,
             )
-        return CppStringLiteral(value=cpp_value)
+        return lit_node
 
     if lit_type == "REAL":
         width = kw if kw is not None else real_width

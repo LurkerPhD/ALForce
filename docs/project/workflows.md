@@ -19,14 +19,13 @@
 原有 `edd/modules/` 业务模块由细粒度 unit activity 通过 `CtxShim` 调用，
 `edd/mod.py::run_flow` 仅保留作业务模块单测的遗留辅助函数。
 
-### 1.1 状态真源与只读导出
+### 1.1 状态真源与只读查询
 
 | 存储 | 唯一职责 | 说明 |
 |---|---|---|
 | git (`src/`, `tests/`) | 源码与测试内容；每次提交带 `ALForce-Unit: <unit_key>` trailer | 启动崩溃对账时用于补写未落库的完成记录 |
 | `<repo>/.alforce/state.db` | **全部非 git 领域状态的唯一真源**（SQLite WAL）：`corpus`、`stems`、`todo`、`units`、`events`、`bisect_state` | 事务内同时更新领域状态与 `units` 完成记录 |
 | Temporal history (`temporal.db`) | 进程崩溃恢复窗口内的执行位置与重试计数 | workflow 薄、不存领域状态；EDD 每 stem 后 `continue_as_new` |
-| `todo_v2.yml` / `<target>/f2c_state.json` | 事务提交后原子导出的**只读视图**（供人工、agent 与外部工具读取） | **禁止手工编辑，永远不读回**；可用 `alforce_cli.py db check\|export` 校验或重导出 |
 
 ### 1.2 统一 CLI (`scripts_v2/alforce_cli.py`) 与实时观测
 
@@ -36,11 +35,26 @@ python3 scripts_v2/alforce_cli.py worker                  # 启动 ALForce Tempo
 python3 scripts_v2/alforce_cli.py run <edd|tdd|fix|bisect> -c <cfg> [--wait]
 python3 scripts_v2/alforce_cli.py resume <edd|tdd|fix|bisect> -c <cfg> [--wait]
 python3 scripts_v2/alforce_cli.py stop                    # 优雅停止：发 request_stop 信号，当前单元跑完后以退出码 76 结束
-python3 scripts_v2/alforce_cli.py abort                   # 强制中止：取消当前 activity，清理进程组，存补丁并回滚工作区
+python3 scripts_v2/alforce_cli.py abort                   # 强制中止：取消当前 activity，清理进程组，存补丁并仅回滚当前单元负责的改动
 python3 scripts_v2/alforce_cli.py status [--json]         # 从 state.db 输出一次性快照
 python3 scripts_v2/alforce_cli.py watch                   # 只读 Rich Live 实时看板（单元栈、agent 工具流、构建/测试进度）
-python3 scripts_v2/alforce_cli.py db import|export|check  # 领域库导入、原子导出与一致性校验
+python3 scripts_v2/alforce_cli.py db init                 # 已备份并移走旧库后，新建空库，记录当前 HEAD 作为对账起点
+python3 scripts_v2/alforce_cli.py db check                # 领域库一致性校验
 ```
+
+`run` 和 `resume` 默认传递 CLI 所属仓库的绝对路径，以便顶层工作流记录进入和退出事件。显式指定的 `--repo-root` 和 `--db` 优先。
+
+后台运行时，另开终端执行 `python3 scripts_v2/alforce_cli.py schedule <workflow_id> <run_id>`。
+从启动输出复制两个标识。命令立即采样，此后每 300 秒复查，直到指定运行结束或按 Ctrl-C。
+同一运行只允许一个巡检进程。用 `--once` 单次检查。输出同步追加到
+`.alforce/patrol/<run_id>.jsonl`。Temporal 状态按运行查询，活动单元、心跳、
+提交和 Todo 为当前仓库全局快照，包含子流程。连续无产出提醒需结合大型构建、
+全量回归及日志人工核查。巡检不会启停工作流，也不会唤醒聊天会话。
+
+测试发现与失败派发分开记录。新发现但没有实测结果的用例为 `pending`（未验证），
+不参与修复派发。失败项为 `open`，通过项为 `done`，公共黑名单项为 `skip`。
+部分测试仅更新本轮覆盖的结果。全量回归后仍有 `pending` 时禁止放行，
+推进前同时核对 `open=0` 和 `pending=0` 及四配置回归记录。
 
 ### 1.3 细粒度单元检查点与崩溃对账
 
@@ -49,13 +63,22 @@ python3 scripts_v2/alforce_cli.py db import|export|check  # 领域库导入、�
 agent 调用、构建、基准、单测、全量回归、重转与提交拆分为独立 unit activity：
 
 - **幂等跳过**：每个单元进入前查 `state.db` 的 `units` 表，命中已完成记录直接返回缓存结果，崩溃重启后已完成单元重复执行次数为 0。
-- **落盘顺序**：写产物 → `git commit`（带 `ALForce-Unit` trailer）→ `Store.tx()` 同事务写领域状态 + `units` 完成记录 + 原子导出只读视图。
-- **启动对账 (`u_reconcile_crash`)**：清理遗留孤儿 agent 进程组（按 `units.agent_pgid`）→ 将脏工作区存为 `.alforce/salvage/<unit_key>-<ts>.patch` 并回滚 → 扫描 `git log` 中带 `ALForce-Unit` trailer 但未入库的提交补写 `units` 记录 → 校验 `cpp_candidates/_pipeline_done` 哨兵。
+- **落盘顺序**：写产物 → `git commit`（带 `ALForce-Unit` trailer）→ `Store.tx()` 同事务写领域状态 + `units` 完成记录。
+- **启动对账 (`u_reconcile_crash`)**：清理遗留孤儿 agent 进程组（按 `units.agent_pgid`）→ 仅对孤儿单元保存补丁并按下述范围回滚 → 扫描 `git log` 中带 `ALForce-Unit` trailer 但未入库的提交补写 `units` 记录 → 校验 `cpp_candidates/_pipeline_done` 哨兵。
 - **模块信号（业务模块内部约定）**：`NEXT`（继续）、`ABORT`（失败，退出码 1）、`EXIT`（正常提前结束，退出码 0）、`RETRY`（重试当前循环体）、`AGENT_FAILED`（agent 调用失败，退出码 75）、`PAUSED`（响应停止信号，退出码 76）。
+
+取消和崩溃对账只能恢复 agent 启动前干净、已跟踪且属于该单元的文件。
+提炼用例和修复测试限于 `tests/`，修复转译器限于 `src/`。保留已有改动与新增文件。
+若缺少启动快照、单元归属不明或 HEAD 已变化，只保存补丁。没有孤儿单元时不回滚。
+
+转换阶段派发 Fix 前和提炼未产生用例时复核最新失败及产物。过期目标返回 EDD
+重扫，不能凭空生成用例。重转译后也要重新扫描。扫描时仅当产物有效且流水线未报告失败，才将旧失败标记改回 TODO。转换出口依据当前库中的
+`F2C_FAIL` 判定，不改写 stem 或重试次数。重试预算在编排入口确定，显式参数优先，
+否则读取配置，缺省为 3。显式语料名与构建目录名使用相同的规范化规则。
 
 ### 1.4 状态机 (stem 状态)
 
-三条流水线共享同一套 stem 状态(`edd/state.py`),持久化在 `state.db` 的 `stems` 表并原子导出为 `<target>/f2c_state.json`:
+三条流水线共享同一套 stem 状态(`edd/state.py`),持久化在 `state.db` 的 `stems` 表:
 
 ```
 PASS  — 该 stem 的 .cpp 已通过构建+基准
@@ -90,7 +113,7 @@ EddContext (edd):       cfg, args, stem_status, build_curr/build_latest,
 
 ## 2. 内循环: TDD 修复 (`tdd_loop.py`)
 
-**作用**: 修复 `src/` 本身。每个 todo_v2.yml 中的 open 条目,通过固定的
+**作用**: 修复 `src/` 本身。每个 todo 表 中的 open 条目,通过固定的
 agent 序列(任务书 → 报告契约 → git 守门 → 回归 → 全量套件闸门 → done →
 提交)被修复。**单条目尝试次数无上限** — 条目一直保持 open 直到验证通过,
 绝不因尝试次数耗尽而跳过。
@@ -111,7 +134,7 @@ if --commit:
     # 人工补录: 校验报告契约 + 条目须 done, 然后只提交 src/
     return commit_entry()      # 0=成功, 2=契约/状态违规, 1=提交失败
 if --reopen:
-    mark_reopen(todo_v2.yml, ID)
+    mark_reopen(todo 表, ID)
     return
 
 parse 参数
@@ -124,7 +147,7 @@ return 0 若 sig != ABORT 否则 1
 ### 2.2 流程定义 (`tdd_flow`)
 
 ```text
-todo_parse                                  # 校验 todo_v2.yml 格式
+todo_parse                                  # 读取并校验 todo 表
 loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
     todo_next_entry                         # 取第一个可分发的 open 条目;
                                             #   不可分发: FORTRAN_BUILD_FAIL /
@@ -141,7 +164,7 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
     branch[verify_kind, selector=entry_kind]:
         unit    → unit_pytest               # pytest tests/unit/<id>.py 须通过
         default → verify_regression         # 该测试全 4 配置(ifort+gfortran × i4+i8)全 PASS
-    verify_full_regression                  # 全量套件 × 4 配置, 增量同步 todo_v2.yml
+    verify_full_regression                  # 全量套件 × 4 配置, 同步 todo 表
                                             #   (PASS→done, 失败→保持 open)
     commit_src                              # 提交 src/ 修复; 失败仅警告, 不回滚条目
 ```
@@ -150,7 +173,7 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
 
 ```text
                         ┌──────────────────────────┐
-                        │  todo_v2.yml 还有 open 条目? │
+                        │  todo 表 还有 open 条目? │
                         └─────────────┬────────────┘
                                       │ 有
                                       ▼
@@ -195,7 +218,7 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                        ▼
                      ┌────────────────────────────────┐
                      │ verify_full_regression: 全量套件  │
-                     │   × 4 配置, 增量同步 todo_v2.yml   │
+                     │   × 4 配置, 同步 todo 表   │
                      └────────────────────────────────┘
                        │
                        ▼
@@ -203,7 +226,7 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                      │ commit_src: 提交 src/ 修复        │
                      └────────────────────────────────┘
                        │
-                       └───────► 回到循环顶, 重新读 todo_v2.yml
+                       └───────► 回到循环顶, 重新读 todo 表
 ```
 
 ### 2.4 临时探针与 gap 入库的边界
@@ -227,12 +250,12 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
 
 ### 2.5 关键规则
 
-- **唯一结束条件**是 todo_v2.yml 没有 open 条目;每次迭代都**重新读取**
+- **唯一结束条件**是 todo 表 没有 open 条目;每次迭代都**重新读取**
   文件(无状态快照)。
 - `max_iterations` 只是表不收缩时的防死循环保险丝,**不是**单条目尝试上限。
 - **提交独立于 done**: 提交失败/跳过不会把条目回滚到 open(外部 harness
   可能接管提交)。
-- **agent 是受限工人**: git 提交与 todo_v2.yml 变更一律由脚本执行,agent
+- **agent 是受限工人**: git 提交与 todo 表 变更一律由脚本执行,agent
   不允许提交(`git_guard_check`)。普通修复只允许改 `src/`;不得修改、删除
   或新增 `tests/` 下任何文件(本轮新增的 `tests/` 文件会停机并保留待人工处置)。
 - `--commit` 是人工补录路径: 校验报告契约 + 条目状态 = done 后,只提交 src/。
@@ -302,7 +325,7 @@ if sig == ABORT: 退出码 1
   stem 重试链之间以及 bisect 的每个 batch 之后）。
 - **强制中止**：运行 `python3 scripts_v2/alforce_cli.py abort` 发送 `abort` 信号并取消当前
   activity：通过心跳送达取消 → 对 agent 进程组先发 SIGTERM、10 s 后 SIGKILL →
-  把未提交改动存为 `.alforce/salvage/*.patch` 并回滚工作区 → workflow 以 `ABORTED` 结束。
+  保存补丁至 `.alforce/salvage/` 并按单元范围回滚 → workflow 以 `ABORTED` 结束。
 - **恢复续跑**：运行 `python3 scripts_v2/alforce_cli.py resume edd -c <配置>` 或
   `python3 scripts_v2/edd_loop.py resume -c <配置> [--fix]` 启动新的 workflow run。
   启动先执行 `u_reconcile_crash` 对账，随后按 `state.db` 的 `units` 表跳过已完成的单元
@@ -421,10 +444,10 @@ loop[extract_loop, cond=not_et_done, max_iter=max_verify_retries]:
     et_verify_structure      # e2e_multi 需 CMakeLists/f2c_convert.txt
     et_verify_fortran_safe   # 硬守门: .f 源码不得含 /* (破坏 gfortran -cpp 预处理)
     et_verify_fails   # gap 测试必须在 alforce 上 FAIL; Fortran 参考必须能构建运行
-    et_commit         # 脚本侧提交 gap 测试 + 注册 todo_v2.yml 条目(open)
+    et_commit         # 脚本侧提交 gap 测试 + 注册 todo 表 条目(open)
                       #   → et_done = True
 et_check_extracted    # 抽取失败: 清理, stem 保持 WIP, RETRY
-et_tdd               # 调 tdd_loop.py 清空 todo_v2.yml 全部 open 条目
+et_tdd               # 调 tdd_loop.py 清空 todo 表 全部 open 条目
                      #   (§2 的 tdd_flow; 只修 src/, 不收录变体测试)
 et_verify_tdd        # tests/ 未被改动 + todo 条目已 done, 否则 RETRY
 edd_reconvert        # src/ 在修复期间变化时: 重跑 f2c 转换全部 PASS+WIP stems
@@ -611,7 +634,7 @@ python3 scripts_v2/test.py run --suite core
    ▼
 fix 子流程 (error_to_test_mods.fix_flow)
    │  ① error-to-test agent 提取最小 gap 测试 → 脚本侧验证+提交
-   │  ② 注册 todo_v2.yml open 条目
+   │  ② 注册 todo 表 open 条目
    ▼
 内循环 TDD (tdd_loop.py, 修 src/)
    │  修好 gap 测试对应的 bug, 全量回归, 提交 fix

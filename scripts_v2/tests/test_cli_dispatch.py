@@ -1,5 +1,5 @@
 """CLI dispatch tests: bare ``test.py`` defaults to ``run`` (the former
-``update`` behavior — every run syncs todo_v2.yml)."""
+``update`` behavior — every run syncs .alforce/state.db)."""
 import importlib.util
 import sys
 from pathlib import Path

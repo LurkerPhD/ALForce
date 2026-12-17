@@ -33,6 +33,7 @@ from alforce.hir.semantic_values import (
 )
 from alforce.hir.source_model import (
     SourceChild,
+    SourceChoice,
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
@@ -72,9 +73,6 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
     def _resolve_param_eids(
         self, scope_id: ScopeID, low: str, active_guard: GuardID
     ) -> list[tuple[GuardID, EntityID]]:
-        dep_eid = self.param_entities_by_key.get((scope_id, low))
-        if dep_eid is not None:
-            return [(active_guard, dep_eid)]
         resolved = self.builder.resolve_name_in_scope(scope_id, low, active_guard)
         return [(c.guard, c.entity_id) for c in resolved.cases]
 
@@ -248,21 +246,20 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                     ):
                         out_il.append((tg, tl, (*tprov, arm.origin)))
                 return out_il
-            dep_eid = self.param_entities_by_key.get((scope_id, arm.char_len_name))
-            if dep_eid is not None:
+            out_nl: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
+            for c_guard, dep_eid in self._resolve_param_eids(scope_id, arm.char_len_name, inter):
                 pv = self.builder.param_value(dep_eid)
-                if pv is not None:
-                    out_nl: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
-                    for pc in pv.cases:
-                        ig = self.arena.and_(inter, pc.guard)
-                        if (
-                            self.arena.satisfiable(ig) is not Proof.NO
-                            and isinstance(pc.value, int)
-                            and not isinstance(pc.value, bool)
-                        ):
-                            out_nl.append((ig, max(0, pc.value), (*pc.provenance, arm.origin)))
-                    return out_nl
-            return []
+                if pv is None:
+                    continue
+                for pc in pv.cases:
+                    ig = self.arena.and_(c_guard, pc.guard)
+                    if (
+                        self.arena.satisfiable(ig) is not Proof.NO
+                        and isinstance(pc.value, int)
+                        and not isinstance(pc.value, bool)
+                    ):
+                        out_nl.append((ig, max(0, pc.value), (*pc.provenance, arm.origin)))
+            return out_nl
         if arm.char_len_value > 0:
             return [(inter, arm.char_len_value, (arm.origin,))]
         return [(inter, 1, (arm.origin,))]
@@ -556,6 +553,31 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                     body_ids[0], scope_id, active_guard, local_types=merged_locals
                 )
             return []
+        def _infer_operand_field(
+            val: object,
+        ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+            if isinstance(val, SourceChild):
+                return self.infer_expr_type_under_guard(
+                    val.node_id, scope_id, active_guard, local_types=local_types
+                )
+            if isinstance(val, SourceChoice):
+                out_c: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for alt in val.alternatives:
+                    for it in alt.items:
+                        if isinstance(it, SourceChild):
+                            alt_g = self.arena.and_(active_guard, self.builder.node_guard(it.node_id))
+                            if self.arena.satisfiable(alt_g) is Proof.NO:
+                                continue
+                            out_c.extend(
+                                self.infer_expr_type_under_guard(
+                                    it.node_id, scope_id, alt_g, local_types=local_types
+                                )
+                            )
+                        elif isinstance(it, SourceChoice):
+                            out_c.extend(_infer_operand_field(it))
+                return out_c
+            return []
+
         if tag == "UnaryOp":
             solved_u = self.builder.solved_expr(node_id)
             if solved_u is not None and solved_u.guarded_type is not None:
@@ -567,12 +589,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                 ]
             if solved_u is not None and isinstance(solved_u.type_expr, IntrinsicTypeExpr):
                 return [(active_guard, solved_u.type_expr, (node.origin,))]
-            op_child = source_single_field(node, "operand")
-            if isinstance(op_child, SourceChild):
-                return self.infer_expr_type_under_guard(
-                    op_child.node_id, scope_id, active_guard, local_types=local_types
-                )
-            return []
+            return _infer_operand_field(source_single_field(node, "operand"))
         if tag in ("MemberAccess", "MemberArrayRef"):
             solved_m = self.builder.solved_expr(node_id)
             if solved_m is not None and isinstance(solved_m.type_expr, IntrinsicTypeExpr):
@@ -602,12 +619,10 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             if solved_b is not None and isinstance(solved_b.type_expr, IntrinsicTypeExpr):
                 return [(active_guard, solved_b.type_expr, (node.origin,))]
             op = source_scalar_str(node, "op").strip().upper()
-            lc = source_single_field(node, "left")
-            rc = source_single_field(node, "right")
-            if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
+            lts = _infer_operand_field(source_single_field(node, "left"))
+            rts = _infer_operand_field(source_single_field(node, "right"))
+            if not lts or not rts:
                 return []
-            lts = self.infer_expr_type_under_guard(lc.node_id, scope_id, active_guard, local_types=local_types)
-            rts = self.infer_expr_type_under_guard(rc.node_id, scope_id, active_guard, local_types=local_types)
             out_bt: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for lg, lt, lp in lts:
                 for rg, rt, rp in rts:

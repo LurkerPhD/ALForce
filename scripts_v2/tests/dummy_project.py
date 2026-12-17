@@ -215,14 +215,14 @@ def generate_dummy_project(
     (root / "dummy_faults.json").write_text(
         json.dumps({"bad": bad_stems or []}))
 
-    state = {
-        "stem_status": {
-            f"Source/{Path(f['source_path']).name}": "TODO"
+    from edd import state as st
+    st.save_state(
+        root / "f2c_state.json",
+        {
+            f"Source/{Path(f['source_path']).name}": st.STATE_TODO
             for f in files
         },
-        "updated": "dummy",
-    }
-    (root / "f2c_state.json").write_text(json.dumps(state, indent=2))
+    )
 
     # An ALREADY-READY origin: the flow reuses it instead of building, so it
     # has to satisfy the whole contract by itself, executable included.

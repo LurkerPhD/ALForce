@@ -79,31 +79,26 @@ from .edd_types import (
     SweepBuildInput,
     SweepBuildResult,
 )
+from .bisect_types import BisectWorkflowInput, BisectWorkflowResult
 from .fix_types import FixWorkflowInput, FixWorkflowResult
 from .signals import (
+    ACT_WF_LIFECYCLE,
     AbortPayload,
     QUERY_STATUS,
     SIGNAL_ABORT,
     SIGNAL_REQUEST_STOP,
     StopPayload,
+    WorkflowLifecycleInput,
     WorkflowStatus,
+    stage_for_fail_status,
 )
+from .wf_ids import child_bisect_workflow_id, child_fix_workflow_id
 
 T = TypeVar('T')
 
 AGENT_EXIT_CODE = 75
 PAUSE_EXIT_CODE = 76
 BASELINE_KEY = 'baseline/baseline'
-
-
-def _safe_id_part(text: str) -> str:
-    out = []
-    for ch in text:
-        if ch.isalnum() or ch in ('-', '_', '.'):
-            out.append(ch)
-        else:
-            out.append('_')
-    return ''.join(out).strip('_') or 'stem'
 
 
 @workflow.defn(name='EddWorkflow')
@@ -125,6 +120,8 @@ class EddWorkflow:
         self._abort_reason: str = ''
         self._active_handle: workflow.ActivityHandle[Any] | None = None
         self._active_child: workflow.ChildWorkflowHandle[Any, Any] | None = None
+        self._current_stage: str = 'setup'
+        self._continued: bool = False
 
     async def _forward_child_signal(
         self,
@@ -231,12 +228,17 @@ class EddWorkflow:
         log_path: str,
         fix_round: int,
         max_fix_attempts: int,
+        parent_unit_key: str = '',
     ) -> FixWorkflowResult:
         info = workflow.info()
-        safe_k = _safe_id_part(key)
-        child_wf_id = (
-            f'{info.workflow_id}-fix-{phase}-{safe_k}'
-            f'-r{fix_round}-c{inp.continue_count}'
+        eff_stage = stage_for_fail_status(fail_status, phase=phase)
+        child_wf_id = child_fix_workflow_id(
+            info.workflow_id,
+            corpus=corpus,
+            phase=eff_stage or phase,
+            stem_or_key=stem or key,
+            fix_round=fix_round,
+            continue_count=inp.continue_count,
         )
         self._child_workflow_id = child_wf_id
         self._current_unit = 'FixWorkflow'
@@ -244,7 +246,6 @@ class EddWorkflow:
             config_path=inp.config_path,
             repo_root=inp.repo_root,
             db_path=inp.db_path,
-            todo_path=inp.todo_path,
             corpus=corpus,
             key=key,
             stem=stem,
@@ -266,12 +267,87 @@ class EddWorkflow:
             heartbeat_interval=inp.heartbeat_interval,
             heartbeat_timeout=inp.heartbeat_timeout,
             deterministic_max_attempts=inp.deterministic_max_attempts,
+            parent_workflow_id=info.workflow_id,
+            parent_unit_key=parent_unit_key,
+            stage=eff_stage,
         )
         child_handle = await workflow.start_child_workflow(
             'FixWorkflow',
             fix_input,
             id=child_wf_id,
             result_type=FixWorkflowResult,
+            cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
+        )
+        self._active_child = child_handle
+        if self._abort_requested and not child_handle.done():
+            asyncio.create_task(
+                self._forward_child_signal(
+                    child_handle,
+                    SIGNAL_ABORT,
+                    AbortPayload(reason=self._abort_reason),
+                )
+            )
+            child_handle.cancel()
+        elif self._stop_requested and not child_handle.done():
+            asyncio.create_task(
+                self._forward_child_signal(
+                    child_handle,
+                    SIGNAL_REQUEST_STOP,
+                    StopPayload(reason=self._stop_reason),
+                )
+            )
+
+        try:
+            return await child_handle
+        finally:
+            self._active_child = None
+            self._current_unit = ''
+
+    async def _run_bisect_child(
+        self,
+        inp: EddWorkflowInput,
+        *,
+        corpus: str,
+    ) -> BisectWorkflowResult:
+        info = workflow.info()
+        child_wf_id = child_bisect_workflow_id(
+            info.workflow_id,
+            corpus=corpus,
+            fix=inp.fix,
+        )
+        self._child_workflow_id = child_wf_id
+        self._current_unit = 'BisectWorkflow'
+        bisect_input = BisectWorkflowInput(
+            config_path=inp.config_path,
+            repo_root=inp.repo_root,
+            db_path=inp.db_path,
+            corpus=corpus,
+            mode=inp.mode,
+            agent=inp.agent,
+            fix=inp.fix,
+            resume=(inp.action == 'resume'),
+            all_cpp=True,
+            batch_size=max(1, int(inp.bisect_batches)),
+            dry_run=inp.dry_run,
+            jobs=inp.jobs,
+            strategy=inp.strategy,
+            max_verify_retries=inp.max_verify_retries,
+            max_fix_attempts=inp.max_fix_attempts,
+            max_tdd_iterations=inp.max_tdd_iterations,
+            build_timeout=inp.build_timeout,
+            bench_timeout=inp.bench_timeout,
+            agent_timeout=inp.agent_timeout,
+            heartbeat_interval=inp.heartbeat_interval,
+            heartbeat_timeout=inp.heartbeat_timeout,
+            deterministic_max_attempts=inp.deterministic_max_attempts,
+            parent_workflow_id=info.workflow_id,
+            embedded_in_edd=True,
+        )
+        child_handle = await workflow.start_child_workflow(
+            'BisectWorkflow',
+            bisect_input,
+            id=child_wf_id,
+            result_type=BisectWorkflowResult,
             cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
         )
         self._active_child = child_handle
@@ -369,7 +445,6 @@ class EddWorkflow:
             config_path=inp.config_path,
             repo_root=inp.repo_root,
             db_path=inp.db_path,
-            todo_path=inp.todo_path,
             corpus=corpus,
             action='resume',
             mode=inp.mode,
@@ -381,6 +456,8 @@ class EddWorkflow:
             fresh=False,
             dry_run=inp.dry_run,
             sweep_benchmark=inp.sweep_benchmark,
+            runtime_mode=inp.runtime_mode,
+            bisect_batches=inp.bisect_batches,
             jobs=inp.jobs,
             max_verify_retries=inp.max_verify_retries,
             max_fix_attempts=inp.max_fix_attempts,
@@ -422,6 +499,60 @@ class EddWorkflow:
 
     @workflow.run
     async def run(self, inp: EddWorkflowInput) -> EddWorkflowResult:
+        info = workflow.info()
+        det_attempts = max(1, int(inp.deterministic_max_attempts))
+        track_lifecycle = getattr(info, 'parent', None) is None and bool(inp.repo_root or inp.db_path)
+        self._current_stage = (
+            'runtime' if (inp.setup_done and not inp.is_baseline) else (
+                'build' if inp.setup_done else 'setup'
+            )
+        )
+        self._continued = False
+        res: EddWorkflowResult | None = None
+        err_reason = ''
+        try:
+            res = await self._run_inner(inp)
+            return res
+        except CancelledError as exc:
+            err_reason = str(exc) or self._abort_reason or 'cancelled'
+            raise
+        except Exception as exc:
+            err_reason = str(exc) or type(exc).__name__
+            raise
+        finally:
+            if track_lifecycle and not self._continued:
+                try:
+                    st_val = (
+                        res.status.lower()
+                        if res is not None
+                        else ('aborted' if self._abort_requested else 'failed')
+                    )
+                    reason = res.reason if res is not None else err_reason
+                    code = int(res.exit_code) if res is not None else 1
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='exit',
+                            workflow_type='edd',
+                            corpus=inp.corpus,
+                            stage=self._current_stage,
+                            action=inp.action,
+                            agent=inp.agent,
+                            status=st_val,
+                            reason=reason,
+                            exit_code=code,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                except BaseException:
+                    pass
+
+    async def _run_inner(self, inp: EddWorkflowInput) -> EddWorkflowResult:
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         build_timeout = float(inp.build_timeout) if inp.build_timeout > 0 else 3600.0
         bench_timeout = float(inp.bench_timeout) if inp.bench_timeout > 0 else 1800.0
@@ -434,6 +565,7 @@ class EddWorkflow:
         fix_round_by_key: dict[str, int] = dict(inp.fix_round_by_key)
 
         try:
+            conv_unit_key = ''
             # ── Fresh start: crash reconcile + Setup + Phase ① + Phase ② + Load state
             if not inp.setup_done:
                 ctrl = self._check_control()
@@ -452,9 +584,27 @@ class EddWorkflow:
                         start_to_close_s=120.0,
                         max_attempts=det_attempts,
                     )
-                    ctrl = self._check_control()
-                    if ctrl is not None:
-                        return ctrl
+                if getattr(workflow.info(), 'parent', None) is None and (inp.repo_root or inp.db_path):
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='enter',
+                            workflow_type='edd',
+                            corpus=corpus,
+                            stage='setup',
+                            action=inp.action,
+                            agent=inp.agent,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                ctrl = self._check_control()
+                if ctrl is not None:
+                    return ctrl
 
                 # Unit 1: u_edd_preflight
                 pre_res = await self._run_act(
@@ -541,6 +691,7 @@ class EddWorkflow:
                     return ctrl
 
                 # Unit 4: u_convert_candidates
+                self._current_stage = 'convert'
                 conv_res = await self._run_act(
                     ACT_CONVERT_CANDIDATES,
                     ConvertCandidatesInput(
@@ -565,6 +716,7 @@ class EddWorkflow:
                         exit_code=1,
                         reason=conv_res.reason or 'convert_candidates failed',
                     )
+                conv_unit_key = conv_res.unit_key
                 ctrl = self._check_control()
                 if ctrl is not None:
                     return ctrl
@@ -572,6 +724,7 @@ class EddWorkflow:
                 # ── Phase ①: F2C_FAIL repair (when --fix) ────────────────
                 if inp.fix:
                     prev_pending_keys: set[str] | None = None
+                    prev_made_progress = False
                     while True:
                         ctrl = self._check_control()
                         if ctrl is not None:
@@ -596,10 +749,15 @@ class EddWorkflow:
                         if not scan_res.enabled or not scan_res.pending:
                             break
                         cur_keys = {item.key for item in scan_res.pending}
-                        if prev_pending_keys is not None and cur_keys == prev_pending_keys:
+                        if (
+                            prev_pending_keys is not None
+                            and cur_keys == prev_pending_keys
+                            and not prev_made_progress
+                        ):
                             break
                         prev_pending_keys = cur_keys
 
+                        made_progress = False
                         for item in scan_res.pending:
                             ctrl = self._check_control()
                             if ctrl is not None:
@@ -618,10 +776,18 @@ class EddWorkflow:
                                 log_path=item.log_path,
                                 fix_round=rnd,
                                 max_fix_attempts=inp.max_fix_attempts,
+                                parent_unit_key=conv_unit_key,
                             )
                             term = self._check_fix_child_terminal(fix_res)
                             if term is not None:
                                 return term
+                            if fix_res.fix_outcome == 'stale':
+                                # Rescan without treating an unchanged queue as progress.
+                                break
+                            if fix_res.reconverted or fix_res.fix_outcome == 'done':
+                                made_progress = True
+                                break
+                        prev_made_progress = made_progress
 
                 ctrl = self._check_control()
                 if ctrl is not None:
@@ -653,6 +819,7 @@ class EddWorkflow:
                     return ctrl
 
                 # ── Phase ②: BUILD_FAIL sweep (when --fix, C8 in-memory) ─
+                self._current_stage = 'build'
                 if inp.fix:
                     prev_sweep_sig = ''
                     sweep_round = 0
@@ -691,6 +858,7 @@ class EddWorkflow:
                             if ctrl is not None:
                                 return ctrl
                             # Unit 8: u_sweep_bench_all_cpp
+                            self._current_stage = 'runtime'
                             sbench_res = await self._run_act(
                                 ACT_SWEEP_BENCH_ALL_CPP,
                                 SweepBenchInput(
@@ -715,11 +883,13 @@ class EddWorkflow:
                             sweep_fail_details = sbench_res.fail_details
                             sweep_sig = sbench_res.failure_sig
                             sweep_log_path = sbench_res.log_path or sb_res.log_path
+                            sweep_parent_unit_key = sbench_res.unit_key
                         else:
                             sweep_fail_status = sb_res.fail_status or 'BUILD_FAIL'
                             sweep_fail_details = sb_res.fail_details
                             sweep_sig = sb_res.failure_sig
                             sweep_log_path = sb_res.log_path
+                            sweep_parent_unit_key = sb_res.unit_key
 
                         if sweep_sig and sweep_sig == prev_sweep_sig:
                             break
@@ -741,6 +911,7 @@ class EddWorkflow:
                             log_path=sweep_log_path,
                             fix_round=sweep_round,
                             max_fix_attempts=max(inp.max_fix_attempts, sweep_round + 1),
+                            parent_unit_key=sweep_parent_unit_key,
                         )
                         term = self._check_fix_child_terminal(fix_res)
                         if term is not None:
@@ -777,13 +948,16 @@ class EddWorkflow:
                     )
                 self._is_baseline = bool(load_res.is_baseline)
 
-            # ── Main branch: Baseline vs Per-Stem (one unit per run, continue_as_new)
+            # ── Main branch: Baseline vs Bisect vs Per-Stem
             ctrl = self._check_control()
             if ctrl is not None:
                 return ctrl
 
-            if self._is_baseline:
+            runtime_mode = (inp.runtime_mode or 'bisect').strip().lower()
+
+            if (inp.action == 'allcpp' or runtime_mode != 'bisect') and self._is_baseline:
                 # Unit 10: u_baseline_build
+                self._current_stage = 'runtime'
                 bl_build = await self._run_act(
                     ACT_BASELINE_BUILD,
                     BaselineBuildInput(
@@ -806,6 +980,7 @@ class EddWorkflow:
                     return ctrl
 
                 # Unit 11: u_baseline_bench_apply
+                self._current_stage = 'runtime'
                 bl_apply = await self._run_act(
                     ACT_BASELINE_BENCH_APPLY,
                     BaselineBenchApplyInput(
@@ -844,6 +1019,7 @@ class EddWorkflow:
                 if ctrl is not None:
                     return ctrl
 
+                self._continued = True
                 workflow.continue_as_new(
                     self._next_continue_input(
                         inp,
@@ -852,6 +1028,34 @@ class EddWorkflow:
                         n_processed=self._n_processed,
                         fix_round_by_key=fix_round_by_key,
                     )
+                )
+
+            if runtime_mode == 'bisect' and inp.action != 'allcpp':
+                self._current_stage = 'runtime'
+                b_res = await self._run_bisect_child(inp, corpus=corpus)
+                if b_res.status == WorkflowStatus.ABORTED.value or self._abort_requested:
+                    return self._finish(
+                        WorkflowStatus.ABORTED,
+                        exit_code=1,
+                        reason=b_res.reason or self._abort_reason or 'aborted during BisectWorkflow',
+                    )
+                if b_res.status == WorkflowStatus.PAUSED.value or self._stop_requested:
+                    return self._finish(
+                        WorkflowStatus.PAUSED,
+                        exit_code=PAUSE_EXIT_CODE,
+                        reason=b_res.reason or self._stop_reason or 'paused during BisectWorkflow',
+                    )
+                if b_res.status == WorkflowStatus.FAILED.value or b_res.exit_code != 0:
+                    return self._finish(
+                        WorkflowStatus.FAILED,
+                        exit_code=b_res.exit_code or 1,
+                        reason=b_res.reason or 'child BisectWorkflow failed',
+                    )
+                await self._run_summary(inp, corpus, det_attempts)
+                return self._finish(
+                    WorkflowStatus.COMPLETED,
+                    exit_code=0,
+                    reason='runtime bisection complete',
                 )
 
             # ── Per-stem branch ──────────────────────────────────────────
@@ -886,6 +1090,7 @@ class EddWorkflow:
                 return ctrl
 
             # Unit 13: u_stem_build (separated from benchmark)
+            self._current_stage = 'runtime'
             stem_fix_round = fix_round_by_key.get(sel_res.key, 0)
             build_res = await self._run_act(
                 ACT_STEM_BUILD,
@@ -914,30 +1119,39 @@ class EddWorkflow:
             if ctrl is not None:
                 return ctrl
 
-            # Unit 14: u_stem_bench_classify
-            bench_res = await self._run_act(
-                ACT_STEM_BENCH_CLASSIFY,
-                StemBenchClassifyInput(
-                    config_path=inp.config_path,
-                    repo_root=inp.repo_root,
-                    db_path=inp.db_path,
-                    corpus=corpus,
-                    key=sel_res.key,
-                    stem=sel_res.stem,
-                    candidate_fp=sel_res.candidate_fp,
-                    fix_round=stem_fix_round,
-                    build_ok=build_res.build_ok,
+            # Unit 14: u_stem_bench_classify (only run runtime verification if build succeeded)
+            self._current_stage = 'runtime'
+            if build_res.build_ok:
+                bench_res = await self._run_act(
+                    ACT_STEM_BENCH_CLASSIFY,
+                    StemBenchClassifyInput(
+                        config_path=inp.config_path,
+                        repo_root=inp.repo_root,
+                        db_path=inp.db_path,
+                        corpus=corpus,
+                        key=sel_res.key,
+                        stem=sel_res.stem,
+                        candidate_fp=sel_res.candidate_fp,
+                        fix_round=stem_fix_round,
+                        build_ok=build_res.build_ok,
+                        log_path=build_res.log_path,
+                        mode=inp.mode,
+                        strategy=inp.strategy,
+                        bench_timeout=bench_timeout,
+                        dry_run=inp.dry_run,
+                    ),
+                    StemBenchClassifyResult,
+                    start_to_close_s=bench_timeout + 60.0,
+                    heartbeat_timeout_s=hb_timeout,
+                    max_attempts=det_attempts,
+                )
+            else:
+                bench_res = StemBenchClassifyResult(
+                    stem_result='BUILD_FAIL',
+                    fail_details=build_res.fail_details,
                     log_path=build_res.log_path,
-                    mode=inp.mode,
-                    strategy=inp.strategy,
-                    bench_timeout=bench_timeout,
-                    dry_run=inp.dry_run,
-                ),
-                StemBenchClassifyResult,
-                start_to_close_s=bench_timeout + 60.0,
-                heartbeat_timeout_s=hb_timeout,
-                max_attempts=det_attempts,
-            )
+                    bench_elapsed=0.0,
+                )
             self._n_processed += 1
 
             ctrl = self._check_control()
@@ -1016,6 +1230,7 @@ class EddWorkflow:
                         log_path=rec_res.log_path,
                         fix_round=rnd,
                         max_fix_attempts=inp.max_fix_attempts,
+                        parent_unit_key=(build_res.unit_key if not build_res.build_ok else bench_res.unit_key),
                     )
                     term = self._check_fix_child_terminal(fix_res)
                     if term is not None:
@@ -1061,6 +1276,7 @@ class EddWorkflow:
                     )
 
             # Bounded history: continue_as_new after every completed stem
+            self._continued = True
             workflow.continue_as_new(
                 self._next_continue_input(
                     inp,

@@ -107,23 +107,29 @@ def _coerce(value: str) -> StemState:
         return value                            # unknown passthrough (baseline etc.)
 
 
-def load_state(state_path: Path) -> dict[str, str]:
-    """Read stem_status from the domain store (synced with f2c_state.json).
+def _corpus_for_state_path(s: store.Store, state_path: Path) -> str:
+    """Resolve the corpus key in *s* for *state_path*, matching ``target_dir`` first."""
+    target = str(state_path.resolve().parent)
+    for row in s.corpus.list_all():
+        tdir = row.get('target_dir') or ''
+        if tdir and str(Path(tdir).resolve()) == target:
+            return str(row['name'])
+    return store.corpus_name_for_state_path(state_path)
 
-    Missing file → empty dict.  Filters the virtual baseline key and
-    normalizes legacy 'FAIL'.
+
+def load_state(state_path: Path) -> dict[str, str]:
+    """Read stem_status from the domain store.
+
+    Filters the virtual baseline key and normalizes legacy 'FAIL'.
     """
     state_path = Path(state_path)
-    if not state_path.exists():
-        return {}
     if state_path.name == STATE_FILE:
         s = store.get_store(store.db_path_for_artifact(state_path))
-        corpus = store.corpus_name_for_state_path(state_path)
-        if store.file_matches_last_export(state_path) and s.corpus.get(corpus) is not None:
-            raw = s.stems.get_all(corpus)
-        else:
-            raw = s.import_f2c_state(state_path, corpus=corpus)
+        corpus = _corpus_for_state_path(s, state_path)
+        raw = s.stems.get_all(corpus)
     else:
+        if not state_path.exists():
+            return {}
         raw = json.loads(state_path.read_text(encoding='utf-8')).get('stem_status', {})
     return {k: _coerce(v) for k, v in raw.items()
             if k != BASELINE_KEY}
@@ -137,7 +143,7 @@ def save_state(state_path: Path, stem_status: dict[str, str]) -> None:
     state_path = Path(state_path)
     if state_path.name == STATE_FILE:
         s = store.get_store(store.db_path_for_artifact(state_path))
-        corpus = store.corpus_name_for_state_path(state_path)
+        corpus = _corpus_for_state_path(s, state_path)
         s.stems.replace_all(
             corpus,
             stem_status,
@@ -145,7 +151,6 @@ def save_state(state_path: Path, stem_status: dict[str, str]) -> None:
             target_dir=str(state_path.resolve().parent),
             preserve_fix_attempts=True,
         )
-        s.export_f2c_state(corpus, state_path)
     else:
         state = {'stem_status': stem_status,
                  'updated': log.now_str()}

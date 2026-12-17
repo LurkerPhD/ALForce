@@ -15,7 +15,7 @@ from alforce.hir.semantic_builder import (
     StageToken,
     is_assignment_shaped_data_stmt,
     source_array_subscripts,
-    source_decl_dimensions,
+    source_decl_dimension_arms,
     source_field,
     source_implied_do_all_parts,
     source_scalar_bool,
@@ -303,6 +303,8 @@ def _collect_designators_in_node(
         return
 
     if node.kind is SourceNodeKind.DESIGNATOR:
+        if builder.is_macro_operand(node_id):
+            return
         if source_field(node, "subscripts"):
             err = builder.mark_unsupported(
                 CellKey(node_id, "R3", "subscript"),
@@ -783,17 +785,18 @@ class ImplicitEntityPass(Pass):
                                 seen_nodes,
                                 known_names=known_names,
                             )
-                            for dspec in source_decl_dimensions(vnode, child):
-                                for cid in (dspec.lower_node, dspec.upper_node):
-                                    if cid is not None:
-                                        _collect_designators_in_node(
-                                            builder,
-                                            cid,
-                                            dc,
-                                            designators,
-                                            seen_nodes,
-                                            known_names=known_names,
-                                        )
+                            for _dim_g, dim_specs_arm in source_decl_dimension_arms(builder, vnode, child):
+                                for dspec in dim_specs_arm:
+                                    for cid in (dspec.lower_node, dspec.upper_node):
+                                        if cid is not None:
+                                            _collect_designators_in_node(
+                                                builder,
+                                                cid,
+                                                dc,
+                                                designators,
+                                                seen_nodes,
+                                                known_names=known_names,
+                                            )
                             init_v = source_single_field(vnode, "initial_value")
                             if isinstance(init_v, SourceChild):
                                 _collect_designators_in_node(
@@ -1009,7 +1012,7 @@ class ImplicitEntityPass(Pass):
                     tag == "FunctionCall"
                     and not explicit_intrinsic
                     and (
-                        builder.resolve_procedure_unit(call_scope, name) is not None
+                        builder.find_interface_proc(call_scope, name) is not None
                         or any(
                             tc.entity_id.kind is EntityKind.PROCEDURE
                             and not any(

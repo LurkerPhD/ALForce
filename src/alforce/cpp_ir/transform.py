@@ -63,6 +63,17 @@ def as_string_literal(expr: CppExpression) -> Optional[CppStringLiteral]:
     return None
 
 
+def _wrap_string_literal_for_concat(lit: CppStringLiteral) -> CppFunctionCall:
+    """Wrap a C++ string literal in ``std::string(...)`` preserving embedded NULs."""
+    if lit.has_embedded_nul():
+        return CppFunctionCall(
+            name="std::string",
+            args=[lit, CppLiteral(value=str(lit.byte_length()))],
+            is_intrinsic=True,
+        )
+    return CppFunctionCall(name="std::string", args=[lit])
+
+
 def constant_fold_string_concat(
     left: CppExpression, right: CppExpression, op: str
 ) -> Optional[CppExpression]:
@@ -76,14 +87,18 @@ def constant_fold_string_concat(
     if l_lit is not None and r_lit is not None:
         l_val = l_lit.interior()
         r_val = r_lit.interior()
-        return CppStringLiteral(value=f'"{l_val}{r_val}"')
+        folded = CppStringLiteral(value=f'"{l_val}{r_val}"')
+        if folded.byte_length() == l_lit.byte_length() + r_lit.byte_length():
+            if folded.has_embedded_nul():
+                return _wrap_string_literal_for_concat(folded)
+            return folded
 
     wrapped_left: CppExpression = left
     wrapped_right: CppExpression = right
     if l_lit is not None:
-        wrapped_left = CppFunctionCall(name="std::string", args=[left])
+        wrapped_left = _wrap_string_literal_for_concat(l_lit)
     if r_lit is not None:
-        wrapped_right = CppFunctionCall(name="std::string", args=[right])
+        wrapped_right = _wrap_string_literal_for_concat(r_lit)
 
     if wrapped_left is not left or wrapped_right is not right:
         return CppBinaryOp(left=wrapped_left, op=" + ", right=wrapped_right)

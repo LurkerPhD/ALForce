@@ -78,6 +78,7 @@ from orch.fix_types import (  # noqa: E402
     FixWorkflowInput,
     FixWorkflowResult,
 )
+from util import check_tree_monotonic  # noqa: E402
 from orch.fix_workflow import AGENT_EXIT_CODE, PAUSE_EXIT_CODE, FixWorkflow  # noqa: E402
 from orch.signals import UnitStatus, WorkflowStatus  # noqa: E402
 from orch.tdd_activities import TDD_ACTIVITIES  # noqa: E402
@@ -86,6 +87,7 @@ from orch.unit import (  # noqa: E402
     append_unit_trailer,
     find_commits_with_unit_trailer,
     reconcile_crash,
+    u_wf_lifecycle,
 )
 from orch.worker import default_activities, default_workflows  # noqa: E402
 
@@ -154,7 +156,7 @@ def _init_fix_repo(repo: Path) -> tuple[Path, Path]:
     )
 
     (repo / '.gitignore').write_text(
-        'build_*/\n.alforce/\ntdd_log/\nedd_log/\ndemo_corpus.json\ntodo_v2.yml\n',
+        'build_*/\n.alforce/\ntdd_log/\nedd_log/\ndemo_corpus.json\n',
         encoding='utf-8',
     )
 
@@ -228,7 +230,7 @@ async def _run_fix_wf(
 ) -> FixWorkflowResult:
     client = await connect_client(address)
     executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix='fix-test')
-    act_list = activities if activities is not None else [*FIX_ACTIVITIES, *TDD_ACTIVITIES]
+    act_list = activities if activities is not None else [u_wf_lifecycle, *FIX_ACTIVITIES, *TDD_ACTIVITIES]
     worker = Worker(
         client,
         task_queue=task_queue,
@@ -248,10 +250,26 @@ async def _run_fix_wf(
             await on_started(client, handle)
         result = await handle.result()
     executor.shutdown(wait=False)
+    db_candidate = (
+        Path(wf_input.db_path)
+        if wf_input.db_path
+        else (Path(wf_input.repo_root) / '.alforce' / 'state.db' if wf_input.repo_root else None)
+    )
+    if db_candidate is not None and db_candidate.is_file():
+        assert check_tree_monotonic.check_db(db_candidate) == []
     return result
 
 
 # ── 1. Happy path end-to-end ─────────────────────────────────────────────
+
+def _passing_full_regression(*, jobs=None, todo_path=None):
+    """Simulate successful reconciliation in the selected domain store."""
+    with Store(todo_path) as s:
+        for entry in s.todo.list_all():
+            if entry.status == 'open':
+                s.todo.mark_done(entry.id)
+    return True
+
 
 def test_fix_workflow_happy_path_end_to_end(temporal_server, tmp_path, monkeypatch):
     """Full E2E: u_fix_begin -> u_et_agent -> 3 verifies -> u_et_commit_gap
@@ -260,7 +278,6 @@ def test_fix_workflow_happy_path_end_to_end(temporal_server, tmp_path, monkeypat
     change) -> u_fix_finalize_stem."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/foo.f'
 
@@ -294,14 +311,13 @@ def test_fix_workflow_happy_path_end_to_end(temporal_server, tmp_path, monkeypat
     monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
-    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _passing_full_regression)
     monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
 
     inp = FixWorkflowInput(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='foo.f',
@@ -347,7 +363,6 @@ def test_fix_workflow_extract_loop_verify_retry_c3(temporal_server, tmp_path, mo
     verify_attempt=1 then verify_attempt=2 (with retry prompt note)."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/bar.f'
 
@@ -383,14 +398,13 @@ def test_fix_workflow_extract_loop_verify_retry_c3(temporal_server, tmp_path, mo
     monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
-    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _passing_full_regression)
     monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
 
     inp = FixWorkflowInput(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='bar.f',
@@ -524,7 +538,6 @@ def test_fix_workflow_stop_after_commit_gap_and_resume_skips_extraction(
     resuming launches TddWorkflow with 0 duplicate et_agent or git commits."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/pause_gap.f'
 
@@ -569,14 +582,13 @@ def test_fix_workflow_stop_after_commit_gap_and_resume_skips_extraction(
     monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
-    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _passing_full_regression)
     monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
 
     inp = FixWorkflowInput(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='pause_gap.f',
@@ -632,7 +644,6 @@ def test_fix_workflow_forwards_request_stop_to_running_tdd_child(
     is forwarded to the child so both pause cleanly."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/fwd_stop.f'
 
@@ -665,7 +676,6 @@ def test_fix_workflow_forwards_request_stop_to_running_tdd_child(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='fwd_stop.f',
@@ -704,7 +714,6 @@ def test_fix_workflow_crash_window_backfill_skips_gap_commit(
     and git commit, registers todo, and completes via TddWorkflow."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/crash_gap.f'
     fix_round = 1
@@ -752,14 +761,13 @@ def test_fix_workflow_crash_window_backfill_skips_gap_commit(
     monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
     monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
     monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
-    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _passing_full_regression)
     monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
 
     inp = FixWorkflowInput(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='crash_gap.f',
@@ -794,7 +802,6 @@ def test_fix_workflow_skips_reconvert_when_src_tree_hash_unchanged(
     unchanged and u_reconvert_candidates skips reconversion."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/noop_src.f'
 
@@ -818,14 +825,13 @@ def test_fix_workflow_skips_reconvert_when_src_tree_hash_unchanged(
     monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
     monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
-    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda jobs=16, todo_path=None: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _passing_full_regression)
     monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda *a, **kw: reconvert_calls.append('x') or True)
 
     inp = FixWorkflowInput(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='noop_src.f',
@@ -965,7 +971,6 @@ def test_fix_workflow_abort_cancels_running_tdd_child(
     the child and exits with WorkflowStatus.ABORTED."""
     repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
     db_path = repo / '.alforce' / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
     corpus = 'demo'
     key = 'mis/abort_child.f'
 
@@ -1004,7 +1009,6 @@ def test_fix_workflow_abort_cancels_running_tdd_child(
         config_path=str(corpus_cfg),
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         corpus=corpus,
         key=key,
         stem='abort_child.f',
@@ -1033,3 +1037,169 @@ def test_fix_workflow_abort_cancels_running_tdd_child(
     assert res.fix_outcome == 'aborted'
     assert res.exit_code == 1
 
+
+def test_fix_workflow_resolves_corpus_without_default_split(
+    temporal_server, tmp_path, monkeypatch
+):
+    """FixWorkflow started with corpus='' resolves corpus from config_path and
+    propagates it to all downstream units and todo rows (never 'default')."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    key = 'mis/no_default.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status('demo', key, st.STATE_DIFF)
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        if desc.startswith('error-to-test'):
+            gap = Path(cwd) / 'tests' / 'e2e_single' / 'gap_no_default.f'
+            gap.parent.mkdir(parents=True, exist_ok=True)
+            gap.write_text('      PROGRAM A\n      END\n', encoding='utf-8')
+            return 0
+        src = Path(cwd) / 'src' / 'passes' / 'a.py'
+        src.write_text('OK = True\n', encoding='utf-8')
+        _write_tdd_report(Path(cwd), 'gap_no_default', conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _passing_full_regression)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='',
+        key=key,
+        stem='no_default.f',
+        fail_status=st.STATE_DIFF,
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-no-default-{os.getpid()}',
+            task_queue=f'tq-fix-no-default-{os.getpid()}',
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+
+    with Store(db_path) as s:
+        unit_rows = s.conn.execute('SELECT unit_key, corpus FROM units').fetchall()
+        todo_rows = s.conn.execute('SELECT id, corpus FROM todo').fetchall()
+
+    assert unit_rows
+    assert all(
+        r['corpus'] not in ('default', '') and not str(r['corpus']).startswith('build_')
+        for r in unit_rows
+    ), unit_rows
+    assert all(
+        r['corpus'] not in ('default', '') and not str(r['corpus']).startswith('build_')
+        for r in todo_rows
+    ), todo_rows
+
+
+def test_cli_build_inputs_resolve_corpus_and_stage(tmp_path):
+    """_build_fix_input resolves corpus from --config when --corpus is omitted,
+    and _build_tdd_input forwards --corpus and --stage."""
+    from orch.cli import build_parser, _build_fix_input, _build_tdd_input
+
+    cfg = tmp_path / 'f2c_sample.json'
+    cfg.write_text(json.dumps({'target_dir': 'build_sample'}), encoding='utf-8')
+    ap = build_parser()
+
+    fix_args = ap.parse_args(['run', 'fix', '--config', str(cfg), '--key', 'a.f90'])
+    fix_inp = _build_fix_input(fix_args)
+    assert fix_inp.corpus == 'sample'
+    assert fix_inp.corpus != 'default' and fix_inp.corpus != ''
+
+    tdd_args = ap.parse_args([
+        'run', 'tdd', '--entry', 'gap_x', '--corpus', 'sample', '--stage', 'build',
+        '--supervisor-hint', 'check guards.py first',
+    ])
+    tdd_inp = _build_tdd_input(tdd_args)
+    assert tdd_inp.corpus == 'sample'
+    assert tdd_inp.stage == 'build'
+    assert tdd_inp.supervisor_hint == 'check guards.py first'
+
+    fix_hint_args = ap.parse_args([
+        'run', 'fix', '--config', str(cfg), '--key', 'a.f90',
+        '--supervisor-hint', 'inspect test_read.F directly',
+    ])
+    assert _build_fix_input(fix_hint_args).supervisor_hint == 'inspect test_read.F directly'
+
+
+def test_supervisor_hint_injected_into_et_and_tdd_prompts(tmp_path, monkeypatch):
+    from orch import fix_activities, tdd_activities
+    from orch.tdd_types import TddFixInput
+    from edd import agent as agent_mod, todo_v2
+
+    long_summary = 'E' * 500
+    et_prompt = fix_activities._build_et_prompt(
+        tmp_path,
+        stem='test_read',
+        subdir='nf_test',
+        fail_summary=long_summary,
+        src_file='nf_test/test_read.F',
+        build_log='build/pipeline.log',
+        baseline=False,
+        verify_attempt=1,
+        supervisor_hint='Read source_program_builder.py first; do not ddmin',
+    )
+    assert et_prompt.startswith('## Supervisor 干预与定位提示\nRead source_program_builder.py first; do not ddmin\n\n')
+    assert long_summary in et_prompt
+
+    # Also verify baseline template formats cleanly against configs/config.json.
+    et_base = fix_activities._build_et_prompt(
+        tmp_path,
+        stem='baseline',
+        subdir='baseline',
+        fail_summary='link error',
+        src_file='',
+        build_log='build/baseline.log',
+        baseline=True,
+        verify_attempt=1,
+        supervisor_hint='Check linker logs first',
+    )
+    assert 'Check linker logs first' in et_base
+
+    # TddFixInput.supervisor_hint is prepended to tdd prompt before calling agent_mod.run
+    repo = tmp_path / 'tdd_hint_repo'
+    repo.mkdir()
+    db = tmp_path / 'tdd_hint.db'
+    with Store(db) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_h', status='open', kind='unit')], updated='t0')
+    seen_prompts: list[str] = []
+    monkeypatch.setattr(tdd_activities.tdd_mod, 'build_task', lambda entry, r: f'TASK:{entry.id}')
+    monkeypatch.setattr(agent_mod, 'run', lambda prompt, *a, **kw: (seen_prompts.append(prompt) or 0))
+    monkeypatch.setattr(
+        tdd_activities.report_mod,
+        'validate_report_file',
+        lambda *a, **kw: (
+            {
+                'schema_version': 1, 'id': 'gap_h', 'conclusion': 'fixed',
+                'root_cause': 'ok', 'files_changed': ['src/x.py'], 'verification': [],
+            },
+            [],
+        ),
+    )
+    res = tdd_activities.u_tdd_agent_fix(TddFixInput(
+        repo_root=str(repo),
+        db_path=str(db),
+        entry_id='gap_h',
+        attempt=1,
+        supervisor_hint='Focus on guards.py line 300',
+    ))
+    assert res.outcome == 'next'
+    assert seen_prompts == ['## Supervisor 干预与定位提示\nFocus on guards.py line 300\n\nTASK:gap_h']

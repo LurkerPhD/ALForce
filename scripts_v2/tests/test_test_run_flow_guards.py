@@ -1,4 +1,4 @@
-"""Flow guard-rails for ``test.py run`` → todo_v2.yml reconciliation.
+"""Flow guard-rails for ``test.py run`` → .alforce/state.db reconciliation.
 
 These tests drive the REAL ``apply_incremental_results`` /
 ``sync_with_results`` with DUMMY results (no real compile — statuses are

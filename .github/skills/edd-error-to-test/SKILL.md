@@ -697,3 +697,10 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
 ## 临时文件约束 (Temp-file constraint)
 
 任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。
+
+## 白盒优先与防空转纪律 (White-box First)
+
+- **前 5 步先读报错源码**：对 `F2C_FAIL` 或可复现编译/转译错误，优先读取 `.f2c_work/parse.json`、`generate.json` 与 `src/alforce/` 中抛出对应诊断的源码，配合单次内存探针确认触发条件，再按语义手写最小复现。
+- **禁止盲跑多轮黑盒 `ddmin` 或 Bash 循环批跑 `run_pipeline.py`**：禁止未先定位发射逻辑就在大文件（尤其是语料原 `.F`/`.inc` 切片）上用双层/批量循环串行反复调用 `run_pipeline.py` 做黑盒扫表，也禁止在 `/tmp` 堆砌后台并发缩减脚本；对 `BUILD_FAIL` 等生成代码结构性问题，应先对照生成 `.h`/`.cpp` 定位对应 `src/alforce/` 发射点，再以 2–3 次假设驱动的小步验证收口。
+- **伴随头文件命名规范**：`e2e_single` / `codegen_check` 若需 `#include` 辅助头文件，头文件必须同样以 `gap_` 前缀命名（如 `gap_<name>.inc` / `.h`），否则请放入 `tests/e2e_multi/gap_<name>/` 目录，避免被校验器拒绝或遗漏提交。
+- **遇到非确定性立即排查 `PYTHONHASHSEED` / 预算**：同输入结果飘移时立刻停下 `ddmin`，直接核对 hash seed、遍历顺序或 solver 预算并固化复现条件。

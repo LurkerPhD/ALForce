@@ -118,10 +118,10 @@ def test_without_fix_flag_the_state_is_byte_identical(tmp_path, monkeypatch):
     """No --fix → the module is a no-op: it does not even read the state
     table, so a verification run's bytes cannot move."""
     ctx = _Ctx(tmp_path, TWO_FAIL, fix=False)
-    before = ctx.state_path.read_bytes()
+    before = st.load_state(ctx.state_path)
     assert _run(ctx, monkeypatch) == NEXT
     assert ctx.calls == []
-    assert ctx.state_path.read_bytes() == before
+    assert st.load_state(ctx.state_path) == before
 
 
 def test_f2c_fail_removed_from_trigger_states_disables_the_loop(
@@ -188,10 +188,10 @@ def test_exhausted_attempt_budget_is_not_re_tried(tmp_path, monkeypatch):
 def test_nothing_to_do_when_no_stem_failed_conversion(tmp_path, monkeypatch):
     ctx = _Ctx(tmp_path, {'Source/C.f90': st.STATE_PASS,
                           'Source/D.f90': st.STATE_TODO})
-    before = ctx.state_path.read_bytes()
+    before = st.load_state(ctx.state_path)
     assert _run(ctx, monkeypatch) == NEXT
     assert ctx.calls == []
-    assert ctx.state_path.read_bytes() == before
+    assert st.load_state(ctx.state_path) == before
 
 
 # ── the error text the agent needs ────────────────────────────
@@ -314,3 +314,251 @@ def test_stems_converted_by_earlier_fix_in_same_round_are_skipped(
 
     assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
     assert called == ['src/a.F90']
+
+
+def test_conversion_failed_matches_absolute_log_paths_and_rejects_fallback_stubs(tmp_path):
+    """conversion_failed() must match [FAIL] /abs/path/nf_test/util.F against
+    relative key 'nf_test/util.F', and translated() must reject '// Fallback stub' files."""
+    cand = tmp_path / 'cpp_candidates'
+    (cand / 'nf_test').mkdir(parents=True)
+    (cand / 'other_dir').mkdir(parents=True)
+    (cand / 'nf_test' / 'util.cpp').write_text(
+        '// Fallback stub for unconverted Fortran file: util.F\n',
+        encoding='utf-8',
+    )
+    (cand / 'nf_test' / 'ok.cpp').write_text(
+        '#include "runtime/common.h"\nvoid ok() {}\n',
+        encoding='utf-8',
+    )
+    (cand / 'other_dir' / 'util.cpp').write_text(
+        '#include "runtime/common.h"\nvoid util() {}\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'pipeline.log').write_text(
+        '  [FAIL] /abs/corpus/nf_test/util.F\n',
+        encoding='utf-8',
+    )
+
+    assert f2c_mod.conversion_failed(cand, 'nf_test/util.F') is True
+    assert f2c_mod.conversion_failed(cand, 'other_dir/util.F') is False
+    assert f2c_mod.conversion_failed(cand, 'nf_test/ok.F') is False
+
+    assert f2c_mod.translated(cand, 'nf_test/util.F') is False
+    assert f2c_mod.translated(cand, 'nf_test/ok.F') is True
+    assert f2c_mod.translated(cand, 'other_dir/util.F') is True
+
+    assert f2c_mod.converted(cand, 'nf_test/util.F') is False
+    assert f2c_mod.converted(cand, 'nf_test/ok.F') is True
+    assert f2c_mod.converted(cand, 'other_dir/util.F') is True
+
+
+def test_triage_f2c_failures_three_tiers_and_scan_priority(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from edd import config, store
+    from orch import edd_activities
+    from orch.edd_types import F2cScanPendingInput
+
+    # ── Tier 1: parse.json failures prioritized without invoking bisect ──
+    cand1 = tmp_path / 't1' / 'cpp_candidates'
+    work1 = cand1 / '.f2c_work'
+    work1.mkdir(parents=True)
+    (work1 / 'parse.json').write_text(json.dumps({
+        'step': 'parse',
+        'files': [
+            {'source_path': '/repo/examples/pres.F', 'status': 'ok', 'errors': []},
+            {'source_path': '/repo/nf_test/bad_parse.F', 'status': 'error', 'errors': ['bad token-DAG arm']},
+        ],
+    }))
+    (work1 / 'generate.json').write_text(json.dumps({
+        'files': [],
+        'diagnostics': [{'severity': 'error', 'code': 'E_UNBOUND', 'message': 'unbound x', 'file': ''}],
+    }))
+    bisect_calls = []
+    keys1 = ['examples/pres.F', 'nf_test/bad_parse.F']
+    ord1, det1 = f2c_mod.triage_f2c_failures(
+        cand1, keys1, bisect_fn=lambda *a, **kw: bisect_calls.append(1) or ([], {}),
+    )
+    assert ord1[0] == 'nf_test/bad_parse.F'
+    assert ord1 == ['nf_test/bad_parse.F', 'examples/pres.F']
+    assert '[parse] bad token-DAG arm' in det1['nf_test/bad_parse.F']
+    assert bisect_calls == []
+
+    # ── Tier 2: generate.json attributed error diagnostics prioritized ──
+    cand2 = tmp_path / 't2' / 'cpp_candidates'
+    work2 = cand2 / '.f2c_work'
+    work2.mkdir(parents=True)
+    (work2 / 'parse.json').write_text(json.dumps({
+        'step': 'parse',
+        'files': [
+            {'source_path': '/repo/examples/pres.F', 'status': 'ok'},
+            {'source_path': '/repo/nf_test/poison.F', 'status': 'ok'},
+        ],
+    }))
+    (work2 / 'generate.json').write_text(json.dumps({
+        'files': [],
+        'diagnostics': [
+            {'severity': 'error', 'code': 'E_UNBOUND', 'message': 'unbound y', 'file': '/repo/nf_test/poison.F'},
+        ],
+    }))
+    ord2, det2 = f2c_mod.triage_f2c_failures(
+        cand2, ['examples/pres.F', 'nf_test/poison.F'],
+        bisect_fn=lambda *a, **kw: bisect_calls.append(2) or ([], {}),
+    )
+    assert ord2 == ['nf_test/poison.F', 'examples/pres.F']
+    assert '[transpile] error[E_UNBOUND]: unbound y' in det2['nf_test/poison.F']
+    assert bisect_calls == []
+
+    # ── Tier 3: batch poisoning with file='' invokes bounded bisect and isolates culprit ──
+    cand3 = tmp_path / 't3' / 'cpp_candidates'
+    work3 = cand3 / '.f2c_work'
+    work3.mkdir(parents=True)
+    (work3 / 'parse.json').write_text(json.dumps({
+        'step': 'parse',
+        'files': [
+            {'source_path': '/repo/examples/a.F', 'status': 'ok'},
+            {'source_path': '/repo/examples/b.F', 'status': 'ok'},
+            {'source_path': '/repo/nf_test/test_read.F', 'status': 'ok'},
+            {'source_path': '/repo/nf_test/test_write.F', 'status': 'ok'},
+        ],
+    }))
+    (work3 / 'generate.json').write_text(json.dumps({
+        'files': [],
+        'diagnostics': [
+            {'severity': 'error', 'code': 'E_UNBOUND', 'message': "unbound reference 'ndims'", 'file': ''},
+        ],
+    }))
+    log3 = tmp_path / 't3' / 'pipeline.log'
+    log3.write_text(
+        '# alforce pipeline log\n'
+        '# command: python3 scripts_v2/run_pipeline.py --to-step transpile --fc gfortran '
+        '--output-dir /old/out --force /repo/examples/a.F /repo/examples/b.F\n'
+        '  [WARN] /repo/examples/a.F: no output from pipeline\n'
+        '  [FAIL] examples/a.cpp — generator error, no .cpp produced\n'
+    )
+    monkeypatch.setattr(
+        f2c_mod,
+        '_probe_transpile_subset',
+        lambda _cmd, srcs, **kw: (
+            ('/repo/nf_test/test_read.F' in srcs, "error[E_UNBOUND]: unbound reference 'ndims'")
+            if '/repo/nf_test/test_read.F' in srcs
+            else (False, '')
+        ),
+    )
+    db3 = tmp_path / 't3' / 'state.db'
+    keys3 = ['examples/a.F', 'examples/b.F', 'nf_test/test_read.F', 'nf_test/test_write.F']
+    with store.Store(db3) as s:
+        for k in keys3:
+            s.stems.set_status('demo', k, 'F2C_FAIL')
+        # Give innocent file more attempts? Wait: verify max_fix_attempts filtering keeps only eligible.
+        s.stems.set_fix_attempt('demo', 'examples/b.F', 5)
+    ctx3 = SimpleNamespace(
+        cpp_candidates=cand3,
+        tuning=config.Tuning(max_fix_attempts=3),
+    )
+    monkeypatch.setattr(edd_activities, '_build_ctx', lambda **kw: (ctx3, tmp_path / 't3', db3, 'demo'))
+    scan = edd_activities.u_f2c_scan_pending(F2cScanPendingInput())
+    assert [p.key for p in scan.pending] == [
+        'nf_test/test_read.F',
+        'examples/a.F',
+        'nf_test/test_write.F',
+    ]
+    assert "[transpile-bisect] error[E_UNBOUND]: unbound reference 'ndims'" in scan.pending[0].fail_details
+
+
+def test_run_pipeline_exit_on_error_handling(tmp_path, monkeypatch):
+    """run_pipeline(..., exit_on_error=False) returns log_path on in-pipeline crashes."""
+    import importlib.util
+    import pytest
+
+    cp_path = Path(__file__).resolve().parents[2] / '.github/skills/convert/scripts/convert_project.py'
+    spec = importlib.util.spec_from_file_location('convert_project_under_test', cp_path)
+    assert spec and spec.loader
+    cp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp_mod)
+
+    src = tmp_path / 'a.f90'
+    src.write_text('end program\n')
+    out_dir = tmp_path / 'cpp_candidates'
+    cfg = {'fc': 'gfortran', 'include_dirs': []}
+
+    # 1) rc=1 with Traceback / [F2C_ERROR] + exit_on_error=False -> returns log_path
+    def _crash_stream(_cmd, logf, _timeout):
+        logf.write(
+            'Traceback (most recent call last):\n'
+            '  File "src/alforce/lowering/bound_expr.py", line 593, in lower_bound_expr\n'
+            '    assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)\n'
+            'AssertionError\n'
+            '  [F2C_ERROR] Pipeline crashed:\n'
+        )
+        return 1
+
+    monkeypatch.setattr(cp_mod, '_stream_subprocess', _crash_stream)
+    res = cp_mod.run_pipeline([src], out_dir, cfg, exit_on_error=False)
+    assert res == out_dir.parent / 'pipeline.log'
+    assert res.exists()
+
+    # 2) Same failure with default exit_on_error=True raises SystemExit(1)
+    with pytest.raises(SystemExit) as sysexc:
+        cp_mod.run_pipeline([src], out_dir, cfg)
+    assert sysexc.value.code == 1
+
+    # 3) Timeout (rc=-1) raises RuntimeError even with exit_on_error=False
+    monkeypatch.setattr(cp_mod, '_stream_subprocess', lambda *_a, **_kw: -1)
+    with pytest.raises(RuntimeError, match='killed/timed out'):
+        cp_mod.run_pipeline([src], out_dir, cfg, exit_on_error=False)
+
+    # 4) Pre-discover CLI error (rc=2 with no Traceback/[F2C_ERROR]/.f2c_work) raises RuntimeError
+    monkeypatch.setattr(cp_mod, '_stream_subprocess', lambda _cmd, logf, _t: logf.write('usage error\n') or 2)
+    with pytest.raises(RuntimeError, match='failed before transpilation'):
+        cp_mod.run_pipeline([src], out_dir, cfg, exit_on_error=False)
+
+
+def test_parse_pipeline_crash_and_triage_interleaved(tmp_path):
+    """_parse_pipeline_crash ignores post-traceback stdout noise and feeds Tier-3 triage."""
+    log_path = tmp_path / 'pipeline.log'
+    log_path.write_text(
+        '# command: python3 scripts_v2/run_pipeline.py --to-step transpile --fc gfortran '
+        '--output-dir /old/out --force /repo/a.F /repo/b.F\n'
+        'Traceback (most recent call last):\n'
+        '  File "/repo/src/alforce/lowering/bound_expr.py", line 593, in lower_bound_expr\n'
+        '    assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)\n'
+        '           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n'
+        'AssertionError\n'
+        '  [F2C_ERROR] Pipeline crashed: \n'
+        '[DONE] parse\n'
+        '[RUN ] fallback (in-process)\n'
+        '# return code: 1\n'
+    )
+    summary = f2c_mod._parse_pipeline_crash(log_path)
+    assert 'bound_expr.py' in summary
+    assert 'line 593' in summary
+    assert 'AssertionError' in summary
+    assert 'assert isinstance(lc, SourceChild)' in summary
+
+    # Empty generate.json / no generate.json + crash log -> Tier-3 bisect fires when t1 is empty
+    cand = tmp_path / 'cpp_candidates'
+    work = cand / '.f2c_work'
+    work.mkdir(parents=True)
+    (work / 'parse.json').write_text('{"step":"parse","files":[{"source_path":"/repo/a.F","status":"ok"},{"source_path":"/repo/b.F","status":"ok"}]}')
+    seen_bisect = []
+    ordered, details = f2c_mod.triage_f2c_failures(
+        cand, ['a.F', 'b.F'], log_path=log_path,
+        bisect_fn=lambda lp, ok_map, keys: (seen_bisect.append((lp, keys)) or ['b.F'], {'b.F': '[transpile-bisect] AssertionError'}),
+    )
+    assert seen_bisect == [(log_path, ['a.F', 'b.F'])]
+    assert ordered == ['b.F', 'a.F']
+    assert 'AssertionError' in details['b.F']
+    assert 'AssertionError' in details['a.F']
+
+    # When Tier-1 parse failure exists in eligible_keys, Tier-1 still takes precedence over crash bisect
+    (work / 'parse.json').write_text('{"step":"parse","files":[{"source_path":"/repo/a.F","status":"error","errors":[{"code":"E_PARSE","message":"bad"}]}]}')
+    seen_bisect2 = []
+    ord_t1, det_t1 = f2c_mod.triage_f2c_failures(
+        cand, ['a.F', 'b.F'], log_path=log_path,
+        bisect_fn=lambda *a, **kw: seen_bisect2.append(1) or ([], {}),
+    )
+    assert seen_bisect2 == []
+    assert ord_t1 == ['a.F', 'b.F']
+    assert '[parse]' in det_t1['a.F']
+

@@ -21,7 +21,6 @@ error extraction), and its trigger is the artifact fact — the stem has no
 ``.cpp`` — never ``decision.classify``'s return value (whose range cannot
 contain F2C_FAIL by construction).
 """
-import json
 import sys
 from pathlib import Path
 
@@ -212,17 +211,14 @@ def test_unrepaired_stem_stays_f2c_fail(tmp_path, monkeypatch):
 # ── it reuses edd_loop's module, and only when --fix ──────────
 def test_no_fix_flag_leaves_the_state_byte_identical(tmp_path, monkeypatch):
     """A verification-only bisect (no --fix) must not run the agent: the
-    state file it reads is written back unchanged."""
+    stem state it reads is left unchanged."""
     ctx = _Ctx(tmp_path, {'Source/A.F90': st.STATE_F2C_FAIL}, _Args(fix=False))
     (tmp_path / 'pipeline.log').write_text(_PIPELINE_LOG)
-    before = ctx.state_path.read_bytes()
+    before = st.load_state(ctx.state_path)
     seen = []
     assert _prepare(ctx, monkeypatch, seen) == NEXT
     assert seen == []
-    # The state table is rewritten (updated timestamp) but the stem states
-    # are untouched.
-    assert json.loads(ctx.state_path.read_text())['stem_status'] == \
-        json.loads(before)['stem_status']
+    assert st.load_state(ctx.state_path) == before
 
 
 def test_the_sweep_is_edd_loops_own_module(tmp_path, monkeypatch):

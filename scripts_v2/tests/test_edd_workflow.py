@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -37,6 +36,7 @@ from typing import Any
 
 import pytest
 from temporalio import activity, workflow
+from temporalio.common import RetryPolicy
 from temporalio.worker import Worker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -51,8 +51,6 @@ from edd.store import Store  # noqa: E402
 from orch.cli import _build_edd_input, _resolve_workflow_name, build_parser  # noqa: E402
 from orch.client import (  # noqa: E402
     connect_client,
-    server_down,
-    server_up,
     signal_stop,
     start_workflow,
 )
@@ -76,8 +74,9 @@ from orch.signals import (  # noqa: E402
     StopPayload,
     WorkflowStatus,
 )
-from orch.unit import u_reconcile_crash  # noqa: E402
+from orch.unit import u_reconcile_crash, u_wf_lifecycle  # noqa: E402
 from orch.worker import default_activities, default_workflows  # noqa: E402
+from util import check_tree_monotonic  # noqa: E402
 
 
 # ── Helpers & Fixtures ───────────────────────────────────────────────────
@@ -259,6 +258,7 @@ class _StubFixWorkflow:
             inp,
             result_type=FixWorkflowResult,
             start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=1),
         )
         if self._aborted:
             return FixWorkflowResult(
@@ -288,24 +288,10 @@ def temporal_server():
     port = _free_port()
     ui_port = _free_port()
     address = f'127.0.0.1:{port}'
-    pid_path = base / 'temporal.pid.json'
-    db_path = base / 'temporal.db'
-    log_path = base / 'temporal.log'
+    from temporal_test_server import temporal_test_server
 
-    server_up(
-        repo_root=base,
-        db_path=db_path,
-        address=address,
-        ui_port=ui_port,
-        pid_path=pid_path,
-        log_path=log_path,
-        wait_timeout=25.0,
-    )
-    try:
+    with temporal_test_server(base, address, ui_port):
         yield address
-    finally:
-        server_down(repo_root=base, pid_path=pid_path, timeout=10.0)
-        shutil.rmtree(base, ignore_errors=True)
 
 
 async def _run_edd_wf(
@@ -324,7 +310,7 @@ async def _run_edd_wf(
     act_list = (
         activities
         if activities is not None
-        else [u_reconcile_crash, *EDD_ACTIVITIES, _u_test_fix_hook]
+        else [u_reconcile_crash, u_wf_lifecycle, *EDD_ACTIVITIES, _u_test_fix_hook]
     )
     worker = Worker(
         client,
@@ -345,6 +331,13 @@ async def _run_edd_wf(
             await on_started(client, handle)
         result = await handle.result()
     executor.shutdown(wait=False)
+    db_candidate = (
+        Path(wf_input.db_path)
+        if wf_input.db_path
+        else (Path(wf_input.repo_root) / '.alforce' / 'state.db' if wf_input.repo_root else None)
+    )
+    if db_candidate is not None and db_candidate.is_file():
+        assert check_tree_monotonic.check_db(db_candidate) == []
     return result
 
 
@@ -381,6 +374,7 @@ def test_edd_workflow_happy_path_two_stems_and_continue_as_new(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         keep_going=True,
     )
     res = asyncio.run(
@@ -403,6 +397,10 @@ def test_edd_workflow_happy_path_two_stems_and_continue_as_new(
         assert corpus_row['origin_fingerprint'] != ''
         final_stems = s.stems.get_all('demo')
         assert final_stems == {'sub/a.f': st.STATE_PASS, 'sub/b.f': st.STATE_PASS}
+        origin_rows = s.conn.execute(
+            "SELECT stage FROM units WHERE kind = 'u_edd_ensure_origin' AND corpus = 'demo'"
+        ).fetchall()
+        assert origin_rows and all(r['stage'] == 'setup' for r in origin_rows)
 
     # Verify origin_fingerprint does NOT change when src/ changes (Plan §2.1)
     (repo / 'src' / 'passes' / 'a.py').write_text('x = 2\n', encoding='utf-8')
@@ -486,6 +484,7 @@ def test_edd_workflow_stem_fail_fix_child_retry_then_pass(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         fix=True,
         keep_going=True,
     )
@@ -553,7 +552,6 @@ def test_edd_workflow_phase1_f2c_fail_repair_and_fatal_gate(
             stems_now = s.stems.get_all(inp.corpus)
             stems_now[inp.key] = st.STATE_TODO
             s.stems.replace_all(inp.corpus, stems_now)
-            s.export_f2c_state(inp.corpus, target_dir / st.STATE_FILE)
         return FixWorkflowResult(
             status=WorkflowStatus.COMPLETED.value,
             fix_outcome='done',
@@ -569,6 +567,7 @@ def test_edd_workflow_phase1_f2c_fail_repair_and_fatal_gate(
         db_path=str(db_path),
         corpus='demo',
         action='resume',
+        runtime_mode='stem',
         fix=True,
         keep_going=True,
     )
@@ -624,7 +623,6 @@ def test_phase2_sweep_in_memory_overlay_never_mutates_store_stems(
     with Store(db_path) as s:
         s.corpus.ensure('demo', target_dir=str(target_dir))
         s.stems.replace_all('demo', initial_stems)
-        s.export_f2c_state('demo', target_dir / st.STATE_FILE)
 
     observed_during_build: dict[str, Any] = {}
 
@@ -707,7 +705,6 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
     with Store(db_path) as s:
         s.corpus.ensure('demo', target_dir=str(target_dir))
         s.stems.replace_all('demo', {'sub/a.f': st.STATE_WIP, 'sub/b.f': st.STATE_TODO})
-        s.export_f2c_state('demo', target_dir / st.STATE_FILE)
 
     wf_id = f'edd-stop-mid-{os.getpid()}'
 
@@ -723,6 +720,7 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
         db_path=str(db_path),
         corpus='demo',
         action='resume',
+        runtime_mode='stem',
         keep_going=True,
     )
     res = asyncio.run(
@@ -748,7 +746,6 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
     with Store(db2) as s:
         s.corpus.ensure('demo2', target_dir=str(target2))
         s.stems.replace_all('demo2', {'sub/a.f': st.STATE_WIP})
-        s.export_f2c_state('demo2', target2 / st.STATE_FILE)
 
     builder2 = _FakeBuilder()
     monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder2)
@@ -773,6 +770,7 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
                 db_path=str(db2),
                 corpus='demo2',
                 action='resume',
+                runtime_mode='stem',
                 fix=True,
                 keep_going=True,
             ),
@@ -791,7 +789,6 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
     with Store(db3) as s:
         s.corpus.ensure('demo3', target_dir=str(target3))
         s.stems.replace_all('demo3', {'sub/a.f': st.STATE_WIP})
-        s.export_f2c_state('demo3', target3 / st.STATE_FILE)
 
     fix_entered = threading.Event()
     allow_fix_finish = threading.Event()
@@ -823,6 +820,7 @@ def test_edd_workflow_graceful_stop_between_build_and_bench_and_agent_failed(
                 db_path=str(db3),
                 corpus='demo3',
                 action='resume',
+                runtime_mode='stem',
                 fix=True,
                 keep_going=True,
             ),
@@ -867,6 +865,7 @@ def test_edd_workflow_continue_as_new_preserves_n_processed_and_advance(
         db_path=str(db_path),
         corpus='demo',
         action='reset',
+        runtime_mode='stem',
         keep_going=True,
         advance=2,
     )
@@ -967,3 +966,398 @@ def test_worker_cli_and_edd_loop_temporal_wiring(tmp_path, monkeypatch):
             corpus='demo',
         )
         assert edd_loop.run_edd_workflow(ns) == expected_code
+
+
+@pytest.mark.parametrize('outcome', ['done', 'stale'])
+def test_edd_workflow_f2c_loop_rescans_immediately_after_reconvert(
+    temporal_server, tmp_path, monkeypatch, outcome
+):
+    """When fixing the first F2C_FAIL stem triggers reconvert and clears the rest,
+    EddWorkflow must break out and re-scan instead of looping on stale pending."""
+    stems = ['sub/a.f', 'sub/b.f', 'sub/c.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    builder = _FakeBuilder()
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+
+    convert_calls = 0
+
+    def fake_ensure_current(ctx, reset=False):
+        nonlocal convert_calls
+        convert_calls += 1
+        if convert_calls > 1:
+            return False
+        # First conversion leaves all 3 in F2C_FAIL; subsequent reconvert clears b & c.
+        with Store(db_path) as s:
+            _materialize_cpp_candidates(ctx.target_dir, stems, exclude=set(stems))
+            (ctx.target_dir / 'pipeline.log').write_text(
+                ''.join(
+                    f'[FAIL] {Path(k).with_suffix(".cpp")} — generator error: synthetic\n'
+                    for k in stems
+                ),
+                encoding='utf-8',
+            )
+            s.stems.replace_all(
+                'demo', {k: st.STATE_F2C_FAIL for k in stems},
+            )
+        return True
+
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_ensure_current)
+    monkeypatch.setattr(
+        bench,
+        'run_benchmark_suite',
+        lambda *a, **k: ('PASS: 1\nFAIL: 0\n', True),
+    )
+
+    fixed_keys: list[str] = []
+
+    def _on_fix(inp: FixWorkflowInput) -> FixWorkflowResult:
+        fixed_keys.append(inp.key)
+        _materialize_cpp_candidates(repo / 'build_demo', stems)
+        (repo / 'build_demo' / 'pipeline.log').write_text('', encoding='utf-8')
+        if outcome == 'done':
+            with Store(db_path) as s:
+                s.stems.replace_all('demo', {k: st.STATE_TODO for k in stems})
+        return FixWorkflowResult(
+            status=WorkflowStatus.COMPLETED.value,
+            fix_outcome=outcome,
+            reconverted=outcome == 'done',
+            exit_code=0,
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], '_FIX_HOOK_HANDLER', _on_fix)
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+        runtime_mode='stem',
+        fix=True,
+        keep_going=True,
+    )
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=f'edd-rescan-{os.getpid()}',
+            task_queue=f'tq-edd-rescan-{os.getpid()}',
+            workflows=[EddWorkflow, _StubFixWorkflow],
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.exit_code == 0
+    assert fixed_keys == ['sub/a.f']
+
+
+
+@pytest.mark.parametrize('kill_during_startup', [False, True])
+def test_temporal_server_stops_when_owner_is_killed(tmp_path, kill_during_startup):
+    """A killed pytest process cannot run fixture finalizers."""
+    import select
+    import time
+
+    from orch.client import is_port_open, server_down
+
+    base = tmp_path / 'killed-owner-server'
+    address = f'127.0.0.1:{_free_port()}'
+    ui_port = _free_port()
+    owner_code = '''
+import sys
+import threading
+from pathlib import Path
+from temporal_test_server import temporal_test_server
+with temporal_test_server(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])):
+    print('ready', flush=True)
+    threading.Event().wait()
+'''
+    env = dict(os.environ)
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parent)
+    owner = subprocess.Popen(
+        [sys.executable, '-c', owner_code, str(base), address, str(ui_port)],
+        stdout=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        assert owner.stdout is not None
+        if kill_during_startup:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not (base / 'temporal.pid.json').exists():
+                time.sleep(0.01)
+            assert (base / 'temporal.pid.json').exists(), 'server startup timed out'
+        else:
+            assert select.select([owner.stdout], [], [], 30)[0], 'owner startup timed out'
+            assert owner.stdout.readline().strip() == 'ready'
+            assert is_port_open(address)
+        owner.kill()
+        owner.wait(timeout=5)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and base.exists():
+            time.sleep(0.1)
+        assert not is_port_open(address), 'orphan Temporal server remains reachable'
+        assert not base.exists(), 'guardian did not finish cleanup'
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=5)
+        if owner.stdout:
+            owner.stdout.close()
+        # Bound cleanup even when the regression assertion fails.
+        server_down(repo_root=base, pid_path=base / 'temporal.pid.json', timeout=10)
+
+
+def test_convert_candidates_returns_unit_key_on_run_and_skip(tmp_path, monkeypatch):
+    from edd import reconcile as reconcile_mod
+    from orch.edd_activities import u_convert_candidates
+    from orch.edd_types import ConvertCandidatesInput
+
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=['sub/a.f'])
+
+    def _fake_ensure_current(ctx, **k):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('ok', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', _fake_ensure_current)
+    inp = ConvertCandidatesInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+    )
+    first = u_convert_candidates(inp)
+    second = u_convert_candidates(inp)
+    assert first.ok is True and first.unit_key.startswith('edd:convert:demo:')
+    assert second.skipped is True and second.unit_key == first.unit_key
+
+
+def test_convert_candidates_cache_hit_populates_fresh_db_stems_for_phase1_and_phase2(
+    tmp_path, monkeypatch
+):
+    from orch.edd_activities import u_convert_candidates, u_f2c_check_fatal
+    from orch.edd_types import ConvertCandidatesInput, F2cCheckFatalInput
+
+    stems = ['sub/a.f', 'sub/b.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    _materialize_cpp_candidates(repo / 'build_demo', stems)
+    builder = _FakeBuilder()
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    # Simulate _pipeline_done cache hit: no new transpile, no f2c_state.json, fresh state.db.
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda ctx, **k: False)
+
+    conv = u_convert_candidates(
+        ConvertCandidatesInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            action='reset',
+        )
+    )
+    assert conv.ok is True
+    assert conv.converted is False
+
+    with Store(db_path) as s:
+        assert s.stems.get_all('demo') == {
+            'sub/a.f': st.STATE_TODO,
+            'sub/b.f': st.STATE_TODO,
+        }
+
+    fatal = u_f2c_check_fatal(
+        F2cCheckFatalInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+        )
+    )
+    assert fatal.ok is True
+
+    sweep = u_sweep_build_all_cpp(
+        SweepBuildInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            round_no=1,
+        )
+    )
+    assert sweep.enabled is True
+    assert sweep.empty is False
+    assert sweep.build_ok is True
+    assert len(builder.mixed_calls) == 1
+
+    with Store(db_path) as s:
+        gates = {
+            (r['stage'], r['outcome'])
+            for r in s.conn.execute(
+                "SELECT stage, outcome FROM units WHERE corpus='demo' AND kind='stage_gate'"
+            ).fetchall()
+        }
+        assert gates == {('convert', 'ok'), ('build', 'ok')}
+
+
+def test_edd_workflow_default_runtime_mode_bisect_completes(
+    temporal_server, tmp_path, monkeypatch
+):
+    from orch.bisect_activities import BISECT_ACTIVITIES
+    from orch.bisect_workflow import BisectWorkflow
+
+    stems = ['sub/a.f', 'sub/b.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    builder = _FakeBuilder()
+
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+    monkeypatch.setattr(
+        reconcile_mod,
+        'ensure_current',
+        lambda ctx, reset=False: (_materialize_cpp_candidates(ctx.target_dir, stems) or True),
+    )
+    monkeypatch.setattr(
+        bench,
+        'run_benchmark_suite',
+        lambda *a, **k: ('PASS: 2\nFAIL: 0\n', True),
+    )
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+    )
+    assert wf_input.runtime_mode == 'bisect'
+
+    wf_id = f'edd-default-bisect-{os.getpid()}'
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=wf_id,
+            task_queue=f'tq-edd-bisect-ok-{os.getpid()}',
+            workflows=[EddWorkflow, BisectWorkflow],
+            activities=[u_reconcile_crash, u_wf_lifecycle, *EDD_ACTIVITIES, *BISECT_ACTIVITIES],
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.exit_code == 0
+
+    with Store(db_path) as s:
+        assert s.stems.get_all('demo') == {
+            'sub/a.f': st.STATE_PASS,
+            'sub/b.f': st.STATE_PASS,
+        }
+        rt_gate = s.conn.execute(
+            "SELECT outcome FROM units WHERE corpus='demo' AND kind='stage_gate' AND stage='runtime'"
+        ).fetchall()
+        assert rt_gate and all(r['outcome'] == 'ok' for r in rt_gate)
+        bisect_rows = s.conn.execute(
+            "SELECT kind, stage, parent_workflow_id FROM units WHERE corpus='demo' AND kind LIKE 'u_bisect_%'"
+        ).fetchall()
+        assert bisect_rows
+        assert all(r['parent_workflow_id'] == wf_id for r in bisect_rows)
+        assert all(r['stage'] == 'runtime' for r in bisect_rows)
+        assert not any(r['kind'] == 'u_bisect_ensure_origin' for r in bisect_rows)
+        stem_rows = s.conn.execute(
+            "SELECT count(*) FROM units WHERE corpus='demo' AND kind='u_stem_build'"
+        ).fetchone()[0]
+        assert stem_rows == 0
+
+    from textual.widgets import Tree
+    from edd import projection, watch
+    from util import check_tree_monotonic
+
+    snap = projection.collect_snapshot(db_path, recent_units=200)
+    tree_data = projection.build_workflow_tree_data(
+        snap['recent_units'], active_keys=set(), corpora=snap['corpora'],
+    )
+    check_tree_monotonic.assert_tree_monotonic(tree_data)
+    tree_widget: Tree = Tree('')
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)
+
+
+def test_edd_workflow_bisect_mode_forwards_stop_signal(
+    temporal_server, tmp_path, monkeypatch
+):
+    from orch.bisect_activities import BISECT_ACTIVITIES
+    from orch.bisect_workflow import BisectWorkflow
+
+    stems = ['sub/a.f', 'sub/b.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    builder = _FakeBuilder()
+    bench_entered = threading.Event()
+    allow_bench_finish = threading.Event()
+
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+    monkeypatch.setattr(
+        reconcile_mod,
+        'ensure_current',
+        lambda ctx, reset=False: (_materialize_cpp_candidates(ctx.target_dir, stems) or True),
+    )
+
+    def _blocking_bench(*a, **k):
+        bench_entered.set()
+        allow_bench_finish.wait(timeout=15.0)
+        return ('FAIL: 1 DIFF\n', False)
+
+    monkeypatch.setattr(bench, 'run_benchmark_suite', _blocking_bench)
+
+    wf_id = f'edd-bisect-stop-{os.getpid()}'
+
+    async def _send_stop_during_bisect(client, handle):
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: bench_entered.wait(timeout=15.0))
+        await signal_stop(client, wf_id, reason='stop during embedded BisectWorkflow')
+        allow_bench_finish.set()
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+    )
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=wf_id,
+            task_queue=f'tq-edd-bisect-stop-{os.getpid()}',
+            workflows=[EddWorkflow, BisectWorkflow],
+            activities=[u_reconcile_crash, u_wf_lifecycle, *EDD_ACTIVITIES, *BISECT_ACTIVITIES],
+            on_started=_send_stop_during_bisect,
+        )
+    )
+
+    assert res.status == WorkflowStatus.PAUSED.value
+    assert res.exit_code == PAUSE_EXIT_CODE
+
+
+def test_cli_edd_runtime_mode_defaults_to_bisect_and_accepts_stem(tmp_path: Path):
+    cfg = tmp_path / 'f2c_demo.json'
+    cfg.write_text('{"target_dir": "build_demo"}\n', encoding='utf-8')
+    parser = build_parser()
+
+    args_default = parser.parse_args(['run', 'edd', '-c', str(cfg)])
+    inp_default = _build_edd_input(args_default, is_resume=False)
+    assert inp_default.runtime_mode == 'bisect'
+
+    args_stem = parser.parse_args(['run', 'edd', '-c', str(cfg), '--runtime-mode', 'stem'])
+    inp_stem = _build_edd_input(args_stem, is_resume=False)
+    assert inp_stem.runtime_mode == 'stem'

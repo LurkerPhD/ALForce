@@ -59,8 +59,9 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
     if stmt.lead_comment:
         lines.append("    " * indent + f"// {stmt.lead_comment}")
     prefix = _var_decl_prefix(stmt)
-    cpp_type_str = emit_type(stmt.type)
     cpp_type = stmt.type
+    cpp_type_str = emit_type(cpp_type, is_const=(
+        stmt.is_const and not stmt.is_constexpr and not isinstance(cpp_type, CppArrayType)))
     comment = f"  // {stmt.comment}" if stmt.comment else ""
 
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
@@ -288,7 +289,8 @@ def _var_decl_prefix(stmt: CppVarDecl) -> str:
         prefix += "static "
     if stmt.is_constexpr:
         prefix += "constexpr "
-    if stmt.is_const and not stmt.is_constexpr:
+    # Array declarations can replace the type with an element or view.
+    if stmt.is_const and not stmt.is_constexpr and isinstance(stmt.type, CppArrayType):
         prefix += "const "
     if stmt.is_extern:
         prefix += "extern "
@@ -1069,6 +1071,11 @@ def _bind_c_boundary_type(p: CppParam) -> CppType:
     return p.bind_c_abi_type if p.bind_c_abi_type is not None else p.type
 
 
+def _bind_c_pointer_type(p: CppParam) -> str:
+    """Qualify the object itself, including when it is a pointer."""
+    return f"{emit_type(_bind_c_boundary_type(p), is_const=p.is_const)}*"
+
+
 def _emit_function_params(func: CppFunction) -> str:
     """Build the parameter list string for a function definition."""
     if func.is_program:
@@ -1091,7 +1098,7 @@ def _emit_function_params(func: CppFunction) -> str:
                 return f"{emit_type(p.type)} {pname}"
             pname = param_void_ptr_name(p, used)
             used.add(pname)
-            return f"{emit_type(_bind_c_boundary_type(p))}* {pname}"
+            return f"{_bind_c_pointer_type(p)} {pname}"
         if p.alloc_char_len_name:
             pname = param_void_ptr_name(p, used)
             used.add(pname)

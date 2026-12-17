@@ -46,6 +46,7 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         signal_stop,
         start_workflow,
     )
+    from edd.store import resolve_corpus
     from orch.edd_types import EddWorkflowInput
     from orch.edd_workflow import EddWorkflow
     from orch.signals import (
@@ -88,7 +89,8 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         config_path=str(Path(cfg_path).resolve()),
         repo_root=repo_root,
         db_path=db_path,
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=resolve_corpus(getattr(args, 'corpus', '') or '', str(cfg_path)),
+        max_fix_attempts=config.fix_attempt_budget(),
         action=args.start,
         mode=args.mode,
         agent=args.agent or '',
@@ -98,6 +100,7 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         advance=args.advance,
         fresh=bool(args.fresh),
         dry_run=bool(getattr(args, 'dry_run', False)),
+        runtime_mode=getattr(args, 'runtime_mode', 'bisect') or 'bisect',
         jobs=int(jobs),
     )
     wf_id = (
@@ -171,6 +174,8 @@ def main() -> None:
                     help='Build mode')
     ap.add_argument('--advance', type=int, default=None,
                     help='Number of stems to process (-1 = unlimited)')
+    ap.add_argument('--runtime-mode', choices=['bisect', 'stem'], default='bisect',
+                    help='Phase 3 runtime verification strategy: bisect or stem (default: bisect)')
     ap.add_argument('--temporal', action='store_true', default=True,
                     help=argparse.SUPPRESS)
     ap.add_argument('--address', default='127.0.0.1:7233', help=argparse.SUPPRESS)

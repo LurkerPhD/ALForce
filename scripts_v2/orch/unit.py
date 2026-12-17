@@ -14,6 +14,7 @@ Implements Plan §1.2, §2, and §4.3:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import contextvars
@@ -29,7 +30,12 @@ from typing import Any, Callable
 from temporalio import activity
 from temporalio.exceptions import CancelledError
 
-from .signals import UnitResult, UnitStatus
+from .signals import (
+    ACT_WF_LIFECYCLE,
+    UnitResult,
+    UnitStatus,
+    WorkflowLifecycleInput,
+)
 
 UNIT_TRAILER_KEY = 'ALForce-Unit'
 _TRAILER_RE = re.compile(r'^ALForce-Unit:\s*(\S+)\s*$', re.MULTILINE)
@@ -164,6 +170,7 @@ def find_commits_with_unit_trailer(
     repo_root: str | Path,
     *,
     max_count: int = 500,
+    history_base: str = '',
 ) -> list[tuple[str, str]]:
     """Scan git history in *repo_root* for ``ALForce-Unit: <unit_key>`` trailers.
 
@@ -179,6 +186,7 @@ def find_commits_with_unit_trailer(
             'log',
             f'-n{int(max_count)}',
             '--format=%H%x1f%B%x1e',
+            *([f'{history_base}..HEAD'] if history_base else []),
         ],
         capture_output=True,
         text=True,
@@ -253,14 +261,49 @@ def _safe_filename_part(unit_key: str) -> str:
     return cleaned or 'unit'
 
 
-def _git_is_dirty(repo_root: Path) -> bool:
-    proc = subprocess.run(
-        ['git', '-C', str(repo_root), 'status', '--porcelain', '--', '.', ':!.alforce'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+_ROLLBACK_SCOPES = {
+    'et_agent': 'tests',
+    'tdd_agent_fix': 'src',
+    'tdd_repair_test': 'tests',
+}
+
+
+def _baseline_path(root: Path, unit_key: str) -> Path:
+    digest = hashlib.sha256(unit_key.encode()).hexdigest()
+    return root / '.alforce' / 'rollback' / f'{digest}.json'
+
+
+def _git(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ['git', '-C', str(root), *args], capture_output=True, check=True,
+    ).stdout
+
+
+def _dirty_paths(root: Path, scope: str) -> set[bytes]:
+    # The index may differ from HEAD even when the working file matches HEAD.
+    args = ('--no-renames', '--name-only', '-z', 'HEAD', '--', scope)
+    paths = set(_git(root, 'diff', *args).split(b'\0'))
+    paths.update(_git(root, 'diff', '--cached', *args).split(b'\0'))
+    return paths
+
+
+def _capture_rollback_baseline(root: Path, unit_key: str, kind: str) -> None:
+    """Persist only paths clean at entry; dirty and new files are never owned."""
+    path = _baseline_path(root, unit_key)
+    scope = _ROLLBACK_SCOPES.get(kind)
+    baseline: dict[str, Any] = {'head': '', 'paths': [], 'scope': scope or ''}
+    if scope:
+        try:
+            head = _git(root, 'rev-parse', 'HEAD').decode().strip()
+            tracked = set(_git(root, 'ls-files', '-z', '--', scope).split(b'\0'))
+            dirty = _dirty_paths(root, scope)
+            baseline.update(head=head, paths=[os.fsdecode(p) for p in sorted(tracked - dirty) if p])
+        except subprocess.CalledProcessError:
+            pass  # No trustworthy baseline means salvage only.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(baseline), encoding='utf-8')
+    temp.replace(path)
 
 
 def salvage_and_rollback(
@@ -271,64 +314,45 @@ def salvage_and_rollback(
     rollback: bool = True,
     dry_run: bool = False,
 ) -> Path | None:
-    """Save dirty working-tree changes to ``.alforce/salvage/<unit_key>-<ts>.patch``.
+    """Salvage binary diffs; restore only initially clean, owned tracked paths.
 
-    If *rollback* is True and *dry_run* is False, restores tracked files cleanly
-    via ``git reset --mixed HEAD`` and ``git checkout -- .``.
-    Returns the salvage patch path if the tree was dirty, otherwise ``None``.
+    Missing baselines and changed HEADs are salvage-only. New/untracked files
+    remain on disk. Never reset the whole index or touch unrelated paths.
     """
     root = Path(repo_root)
     if not (root / '.git').exists():
         return None
-    if not _git_is_dirty(root):
+    exclusions = ('--', '.', ':!.alforce', ':!.pi')
+    try:
+        status = _git(root, 'status', '--porcelain', *exclusions)
+        if not status.strip():
+            return None
+        # Preserve both layers separately, including binary blobs and modes.
+        staged = _git(root, 'diff', '--binary', '--cached', *exclusions)
+        unstaged = _git(root, 'diff', '--binary', *exclusions)
+    except subprocess.CalledProcessError:
         return None
-
-    # Capture tracked diff (staged + unstaged against HEAD if HEAD exists).
-    diff_proc = subprocess.run(
-        ['git', '-C', str(root), 'diff', 'HEAD'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ''
-    if not diff_text:
-        diff_proc = subprocess.run(
-            ['git', '-C', str(root), 'diff'],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ''
-
-    status_proc = subprocess.run(
-        ['git', '-C', str(root), 'status', '--porcelain', '--', '.', ':!.alforce'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    status_text = status_proc.stdout if status_proc.returncode == 0 else ''
-
-    out_dir = Path(salvage_dir) if salvage_dir else (root / '.alforce' / 'salvage')
-    ts = time.strftime('%Y%m%d-%H%M%S')
-    patch_path = out_dir / f'{_safe_filename_part(unit_key)}-{ts}.patch'
-
-    if not dry_run:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        content = diff_text
-        if not content.strip():
-            content = f'# git status --porcelain ({unit_key})\n{status_text}'
-        patch_path.write_text(content, encoding='utf-8')
-        if rollback:
-            subprocess.run(
-                ['git', '-C', str(root), 'reset', '--mixed', '-q', 'HEAD'],
-                capture_output=True,
-                check=False,
-            )
-            subprocess.run(
-                ['git', '-C', str(root), 'checkout', '--', '.'],
-                capture_output=True,
-                check=False,
-            )
+    out_dir = Path(salvage_dir) if salvage_dir else root / '.alforce' / 'salvage'
+    patch_path = out_dir / f'{_safe_filename_part(unit_key)}-{time.time_ns()}.patch'
+    if dry_run:
+        return patch_path
+    out_dir.mkdir(parents=True, exist_ok=True)
+    patch_path.write_bytes(staged + unstaged or b'# git status\n' + status)
+    if rollback:
+        try:
+            baseline = json.loads(_baseline_path(root, unit_key).read_text())
+            head = _git(root, 'rev-parse', 'HEAD').decode().strip()
+            scope = baseline.get('scope')
+            paths = baseline['paths']
+            if head == baseline['head'] and scope in _ROLLBACK_SCOPES.values():
+                dirty = _dirty_paths(root, scope)
+                owned = [p for p in paths if p.startswith(scope + '/')
+                         and '..' not in Path(p).parts and os.fsencode(p) in dirty]
+                if owned:
+                    _git(root, '--literal-pathspecs', 'restore', '--source=' + head,
+                         '--staged', '--worktree', '--', *owned)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+            pass  # Preserve edits if provenance cannot be established.
     return patch_path
 
 
@@ -346,11 +370,13 @@ class UnitHandle:
         unit_key: str,
         store: Any,
         *,
+        exec_id: int | None = None,
         repo_root: Path | None = None,
         salvage_dir: Path | None = None,
     ):
         self.unit_key = unit_key
         self.store = store
+        self.exec_id = exec_id
         self.repo_root = repo_root
         self.salvage_dir = salvage_dir
         self._active_pgid: int | None = None
@@ -358,7 +384,7 @@ class UnitHandle:
 
     def record_pgid(self, pgid: int | None) -> None:
         self._active_pgid = pgid
-        self.store.units.set_agent_pgid(self.unit_key, pgid)
+        self.store.units.set_agent_pgid(self.unit_key, pgid, exec_id=self.exec_id)
 
     def heartbeat(self, details: dict[str, Any] | None = None) -> None:
         payload = {'unit_key': self.unit_key}
@@ -507,6 +533,11 @@ def run_unit(
     rollback_on_cancel: bool = True,
     grace_s: float = 10.0,
     heartbeat_interval_s: float = 15.0,
+    skip_if_completed: bool = True,
+    corpus: str = '',
+    stage: str = '',
+    parent_workflow_id: str = '',
+    parent_unit_key: str = '',
 ) -> UnitResult:
     """Execute *fn* as an idempotent, crash-safe checkpointed unit.
 
@@ -523,27 +554,35 @@ def run_unit(
     sdir = Path(salvage_dir) if salvage_dir is not None else None
 
     with _open_store(db_path) as store:
-        existing = store.units.get(unit_key)
-        if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
-            return UnitResult(
-                unit_key=unit_key,
-                status=UnitStatus.COMPLETED.value,
-                data=dict(existing.get('result') or {}),
-                git_commit=str(existing.get('git_commit') or ''),
-                skipped=True,
-            )
+        if skip_if_completed:
+            existing = store.units.get_completed(unit_key)
+            if existing is not None:
+                return UnitResult(
+                    unit_key=unit_key,
+                    status=UnitStatus.COMPLETED.value,
+                    data=dict(existing.get('result') or {}),
+                    git_commit=str(existing.get('git_commit') or ''),
+                    skipped=True,
+                )
 
         wf_id, run_id, attempt = _activity_meta()
-        store.units.start(
+        if rroot is not None:
+            _capture_rollback_baseline(rroot, unit_key, kind if rollback_on_cancel else '')
+        exec_id = store.units.start(
             unit_key,
             workflow_id=wf_id,
             run_id=run_id,
+            parent_workflow_id=parent_workflow_id,
+            parent_unit_key=parent_unit_key,
+            corpus=corpus,
+            stage=stage,
             kind=kind,
             attempt=attempt,
         )
         handle = UnitHandle(
             unit_key,
             store,
+            exec_id=exec_id,
             repo_root=rroot,
             salvage_dir=sdir,
         )
@@ -575,8 +614,10 @@ def run_unit(
             if handle._active_pgid is not None:
                 kill_process_group(handle._active_pgid, grace_s=grace_s)
                 handle.record_pgid(None)
-            cur = store.units.get(unit_key)
-            if cur is None or cur.get('status') != UnitStatus.ABORTED.value:
+            cur = store.conn.execute(
+                'SELECT status FROM units WHERE id = ?', (exec_id,),
+            ).fetchone()
+            if cur is None or str(cur['status']) != UnitStatus.ABORTED.value:
                 patch = None
                 if rroot is not None:
                     patch = salvage_and_rollback(
@@ -587,6 +628,7 @@ def run_unit(
                     )
                 store.units.finish(
                     unit_key,
+                    exec_id=exec_id,
                     status=UnitStatus.ABORTED.value,
                     result={
                         'aborted': True,
@@ -600,6 +642,7 @@ def run_unit(
                 handle.record_pgid(None)
             store.units.finish(
                 unit_key,
+                exec_id=exec_id,
                 status=UnitStatus.FAILED.value,
                 result={'error': str(exc)},
             )
@@ -630,6 +673,7 @@ def run_unit(
 
         store.units.finish(
             unit_key,
+            exec_id=exec_id,
             status=res.status,
             result=res.data,
             git_commit=res.git_commit,
@@ -646,6 +690,7 @@ class ReconcileCrashInput:
     repo_root: str
     db_path: str = ''
     active_unit_keys: list[str] = field(default_factory=list)
+    active_workflow_ids: list[str] = field(default_factory=list)
     salvage_dir: str = ''
     dry_run: bool = False
     grace_s: float = 10.0
@@ -657,6 +702,7 @@ def reconcile_crash(
     db_path: str | Path | None = None,
     *,
     active_unit_keys: list[str] | tuple[str, ...] = (),
+    active_workflow_ids: list[str] | tuple[str, ...] = (),
     salvage_dir: str | Path | None = None,
     dry_run: bool = False,
     grace_s: float = 10.0,
@@ -667,31 +713,50 @@ def reconcile_crash(
     Steps:
       1. Kill any still-alive orphan process groups recorded in ``units``
          (``status='running'`` or ``agent_pgid IS NOT NULL``) whose ``unit_key``
-         is not in *active_unit_keys*, and mark those rows ``aborted``.
-      2. If *repo_root* has dirty tracked changes, salvage them to
-         ``.alforce/salvage/<unit_key>-<ts>.patch`` and rollback tracked files
-         (skipped when *dry_run* is True).
+         is not in *active_unit_keys* and ``workflow_id`` not in
+         *active_workflow_ids*, and mark those rows ``crashed`` using the
+         unit's last recorded event timestamp (``MAX(events.ts)``).
+      2. Only for orphan units, salvage dirty changes. Restore initially clean
+         tracked paths from a persisted ownership baseline when HEAD matches
+         and no active units share the worktree. Otherwise preserve all edits
+         (no writes when *dry_run* is True).
       3. Scan ``git log`` for ``ALForce-Unit: <unit_key>`` trailers; backfill
-         any unit missing from ``state.db`` or not yet marked ``completed``.
+         any unit not yet marked ``completed``.
     """
+    from alcorpora.verify import log
+
     root = Path(repo_root).resolve()
     active = set(active_unit_keys)
+    active_wfs = {str(w) for w in active_workflow_ids if w}
     sdir = Path(salvage_dir) if salvage_dir else (root / '.alforce' / 'salvage')
+    if not db_path:
+        try:
+            from edd import store as store_mod
+        except ImportError:
+            from scripts_v2.edd import store as store_mod  # type: ignore[no-redef]
+        db_path = store_mod.db_path_for_repo(root)
 
     killed_pgids: list[int] = []
     aborted_units: list[str] = []
     backfilled_units: list[str] = []
     salvage_patch: str = ''
+    now_ts = log.now_str()
 
     with _open_store(db_path) as store:
         # 1. Orphan process groups & stale RUNNING rows
         rows = store.conn.execute(
-            'SELECT unit_key, status, agent_pgid FROM units '
-            'WHERE status = "running" OR agent_pgid IS NOT NULL'
+            'SELECT id, unit_key, workflow_id, run_id, corpus, stage, status, '
+            'agent_pgid, started FROM units '
+            'WHERE status = "running" OR agent_pgid IS NOT NULL '
+            'ORDER BY id ASC'
         ).fetchall()
         for row in rows:
+            exec_id = int(row['id'])
             ukey = str(row['unit_key'])
-            if ukey in active:
+            wf_id = str(row['workflow_id'] or '')
+            run_id = str(row['run_id'] or '')
+            started = str(row['started'] or '')
+            if ukey in active or (wf_id and wf_id in active_wfs):
                 continue
             pgid = row['agent_pgid']
             if pgid is not None and int(pgid) > 0:
@@ -699,32 +764,62 @@ def reconcile_crash(
                     if not dry_run:
                         kill_process_group(int(pgid), grace_s=grace_s)
                     killed_pgids.append(int(pgid))
+            ev_row = store.conn.execute(
+                'SELECT MAX(ts) FROM events '
+                'WHERE unit_key = ? AND (? = "" OR workflow_id = ?) '
+                'AND (? = "" OR ts >= ?)',
+                (ukey, wf_id, wf_id, started, started),
+            ).fetchone()
+            last_ts = (
+                str(ev_row[0])
+                if (ev_row is not None and ev_row[0])
+                else (started or now_ts)
+            )
             if not dry_run:
                 store.units.finish(
                     ukey,
-                    status=UnitStatus.ABORTED.value,
-                    result={'reconciled_crash': True},
+                    exec_id=exec_id,
+                    status=UnitStatus.CRASHED.value,
+                    outcome=UnitStatus.CRASHED.value,
+                    finished=last_ts,
+                    result={
+                        'reconciled_crash': True,
+                        'last_event_ts': last_ts,
+                        'detected_at': now_ts,
+                    },
+                )
+                store.events.emit(
+                    'unit.crashed',
+                    {
+                        'unit_key': ukey,
+                        'last_event_ts': last_ts,
+                        'detected_at': now_ts,
+                        'exec_id': exec_id,
+                    },
+                    run_id=run_id,
+                    workflow_id=wf_id,
+                    unit_key=ukey,
+                    span='unit',
+                    ts=last_ts,
                 )
             aborted_units.append(ukey)
 
-        # 2. Dirty working tree -> salvage patch + rollback
-        salvage_label = aborted_units[0] if aborted_units else 'crash'
-        patch = salvage_and_rollback(
-            root,
-            salvage_label,
-            salvage_dir=sdir,
-            rollback=True,
-            dry_run=dry_run,
-        )
-        if patch is not None:
-            salvage_patch = str(patch)
+        # No orphan means no worktree recovery. Active units may share paths;
+        # in that case preserve the tree and salvage only.
+        for salvage_label in aborted_units:
+            patch = salvage_and_rollback(
+                root, salvage_label, salvage_dir=sdir,
+                rollback=not active, dry_run=dry_run,
+            )
+            if patch is not None:
+                salvage_patch = str(patch)
 
         # 3. Backfill units committed to git with ALForce-Unit trailer
         for commit_hash, ukey in find_commits_with_unit_trailer(
-            root, max_count=max_git_commits
+            root, max_count=max_git_commits, history_base=store.meta.get('history_base')
         ):
-            existing = store.units.get(ukey)
-            if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+            existing = store.units.get_completed(ukey)
+            if existing is not None:
                 continue
             if not dry_run:
                 store.units.finish(
@@ -738,6 +833,7 @@ def reconcile_crash(
     return {
         'killed_pgids': killed_pgids,
         'aborted_units': aborted_units,
+        'crashed_units': list(aborted_units),
         'salvage_patch': salvage_patch,
         'backfilled_units': backfilled_units,
         'dry_run': bool(dry_run),
@@ -751,8 +847,164 @@ def u_reconcile_crash(inp: ReconcileCrashInput) -> dict[str, Any]:
         inp.repo_root,
         inp.db_path or None,
         active_unit_keys=inp.active_unit_keys,
+        active_workflow_ids=inp.active_workflow_ids,
         salvage_dir=inp.salvage_dir or None,
         dry_run=inp.dry_run,
         grace_s=inp.grace_s,
         max_git_commits=inp.max_git_commits,
     )
+
+
+def record_workflow_lifecycle(
+    inp: WorkflowLifecycleInput,
+    *,
+    workflow_id: str = '',
+    run_id: str = '',
+) -> dict[str, Any]:
+    """Persist top-level workflow enter/exit lifecycle node and event."""
+    from alcorpora.verify import log
+
+    try:
+        from edd import store as store_mod
+    except ImportError:
+        from scripts_v2.edd import store as store_mod  # type: ignore[no-redef]
+
+    root = Path(inp.repo_root).resolve() if inp.repo_root else None
+    dpath = (
+        Path(inp.db_path).resolve()
+        if inp.db_path
+        else (store_mod.db_path_for_repo(root) if root is not None else store_mod.default_db_path())
+    )
+    wf_id, r_id, _attempt = _activity_meta()
+    if workflow_id:
+        wf_id = workflow_id
+    if run_id:
+        r_id = run_id
+
+    raw_corpus = store_mod.canonical_corpus_name(inp.corpus)
+    if raw_corpus:
+        corpus = raw_corpus
+    elif inp.config_path:
+        corpus = store_mod.resolve_corpus('', inp.config_path, fallback='')
+    else:
+        corpus = ''
+
+    phase = 'exit' if inp.phase == 'exit' else 'enter'
+    ts = log.now_str()
+
+    with _open_store(dpath) as s:
+        if phase == 'enter':
+            ukey = f'wf:enter:{wf_id}:{r_id}'
+            dup = s.conn.execute(
+                'SELECT 1 FROM units WHERE unit_key = ? LIMIT 1', (ukey,),
+            ).fetchone()
+            reentry = bool(
+                corpus
+                and s.conn.execute(
+                    'SELECT 1 FROM units WHERE corpus = ? AND workflow_id != ? LIMIT 1',
+                    (corpus, wf_id),
+                ).fetchone()
+            )
+            res: dict[str, Any] = {
+                'phase': 'enter',
+                'workflow_type': inp.workflow_type,
+                'reentry': reentry,
+                'action': inp.action,
+                'agent': inp.agent,
+            }
+            if dup is None:
+                eid = s.units.start(
+                    ukey,
+                    workflow_id=wf_id,
+                    run_id=r_id,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    corpus=corpus,
+                    stage=inp.stage,
+                    kind='wf_enter',
+                    started=ts,
+                )
+                s.units.finish(
+                    ukey,
+                    exec_id=eid,
+                    status=UnitStatus.COMPLETED.value,
+                    outcome='ok',
+                    result=res,
+                    finished=ts,
+                )
+                s.events.emit(
+                    'workflow.enter',
+                    {
+                        'workflow_type': inp.workflow_type,
+                        'corpus': corpus,
+                        'stage': inp.stage,
+                        'reentry': reentry,
+                        'action': inp.action,
+                        'agent': inp.agent,
+                    },
+                    run_id=r_id,
+                    workflow_id=wf_id,
+                    unit_key=ukey,
+                    span='workflow',
+                    ts=ts,
+                )
+            return {'unit_key': ukey, 'corpus': corpus, 'reentry': reentry}
+
+        ukey = f'wf:exit:{wf_id}:{r_id}'
+        dup = s.conn.execute(
+            'SELECT 1 FROM units WHERE unit_key = ? LIMIT 1', (ukey,),
+        ).fetchone()
+        raw_status = (inp.status or 'completed').lower()
+        st_val = (
+            raw_status
+            if raw_status in ('completed', 'paused', 'aborted', 'failed')
+            else 'completed'
+        )
+        res = {
+            'phase': 'exit',
+            'workflow_type': inp.workflow_type,
+            'status': st_val,
+            'reason': inp.reason,
+            'exit_code': int(inp.exit_code),
+        }
+        if dup is None:
+            eid = s.units.start(
+                ukey,
+                workflow_id=wf_id,
+                run_id=r_id,
+                parent_workflow_id=inp.parent_workflow_id,
+                corpus=corpus,
+                stage=inp.stage,
+                kind='wf_exit',
+                started=ts,
+            )
+            s.units.finish(
+                ukey,
+                exec_id=eid,
+                status=st_val,
+                outcome=store_mod.derive_unit_outcome(st_val, res),
+                result=res,
+                finished=ts,
+            )
+            s.events.emit(
+                'workflow.exit',
+                {
+                    'workflow_type': inp.workflow_type,
+                    'corpus': corpus,
+                    'stage': inp.stage,
+                    'status': st_val,
+                    'reason': inp.reason,
+                    'exit_code': int(inp.exit_code),
+                },
+                run_id=r_id,
+                workflow_id=wf_id,
+                unit_key=ukey,
+                span='workflow',
+                ts=ts,
+            )
+        return {'unit_key': ukey, 'corpus': corpus, 'status': st_val}
+
+
+@activity.defn(name=ACT_WF_LIFECYCLE)
+def u_wf_lifecycle(inp: WorkflowLifecycleInput) -> dict[str, Any]:
+    """Temporal activity wrapper for :func:`record_workflow_lifecycle`."""
+    return record_workflow_lifecycle(inp)

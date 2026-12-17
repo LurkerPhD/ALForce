@@ -24,7 +24,6 @@ from alforce.parser.production_cursor import (
     CanonicalTokenChoice,
     ReadToken,
     SourceArmPathEntry,
-    _source_fragment_paths,
 )
 
 
@@ -74,25 +73,11 @@ def _adapt_fragment(
     normalization: SourceNormalizationConfig,
     *, include_eof: bool,
 ) -> CanonicalSourceInput:
-    source_paths = _source_fragment_paths(dag.items, source_items)
-    if arm_path in source_paths:
-        source_arm_path = arm_path
-    else:
-        inherited_candidates = tuple(
-            path for path in source_paths
-            if len(path) <= len(arm_path)
-            and arm_path[:len(path)] == path
-        )
-        if inherited_candidates:
-            source_arm_path = max(inherited_candidates, key=len)
-        elif len(source_paths) == 1:
-            source_arm_path = source_paths[0]
-        else:
-            raise ValueError(
-                "source fragment does not have one exact inherited arm path")
+    # Recursion follows the original DAG edges, including empty or shared
+    # arms. CanonicalSourceInput verifies this path against the owner.
     canonical_items: list[ReadToken | CanonicalTokenChoice] = []
     run: list[SourceToken] = []
-    logical_fragment = bool(source_arm_path)
+    logical_fragment = bool(arm_path)
     after_choice = False
 
     def flush() -> None:
@@ -105,7 +90,7 @@ def _adapt_fragment(
             run.clear()
             after_choice = False
 
-    for item in source_items:
+    for index, item in enumerate(source_items):
         if isinstance(item, SourceToken):
             run.append(item)
             continue
@@ -123,24 +108,24 @@ def _adapt_fragment(
         if not isinstance(item, SourceChoice):
             raise TypeError(f"unregistered source DAG item {type(item).__name__}")
         flush()
-        _reject_choice_boundary_joins(source_items, item, normalization)
+        _reject_choice_boundary_joins(source_items, item, normalization, choice_index=index)
         alternatives: list[CanonicalTokenAlternative] = []
         for source_arm in item.alternatives:
-            arm_path_next = source_arm_path + (SourceArmPathEntry(
-                source_arm.arm_id, source_arm.guard),)
+            arm_path_next = arm_path + (SourceArmPathEntry(
+                source_arm.arm_id, source_arm.guard, choice_index=index, source_choice=item),)
             arm_input = _adapt_fragment(
                 dag, source_arm.items, arm_path_next, source_path, normalization,
                 include_eof=False)
             alternatives.append(CanonicalTokenAlternative(
                 source_arm.arm_id, source_arm.guard, arm_input))
-        canonical_items.append(CanonicalTokenChoice(item, tuple(alternatives)))
+        canonical_items.append(CanonicalTokenChoice(item, tuple(alternatives), source_index=index))
         logical_fragment = True
         after_choice = True
     flush()
     if include_eof:
         canonical_items.append(_eof_token(dag, source_path))
     return CanonicalSourceInput(
-        dag, source_items, tuple(canonical_items), source_arm_path)
+        dag, source_items, tuple(canonical_items), arm_path)
 
 
 def _eof_token(dag: SourceTokenDAG, source_path: str) -> ReadToken:
@@ -556,14 +541,17 @@ def _source_slices(
 
 
 def _edge_outcomes(
-    items: tuple[SourceItem, ...], *, from_start: bool,
+    items: tuple[SourceItem, ...], *, from_start: bool, start: int | None = None,
 ) -> tuple[_BoundaryEdge, ...]:
-    ordered = items if from_start else tuple(reversed(items))
+    if start is None:
+        start = 0 if from_start else len(items) - 1
+    indices = range(start, len(items)) if from_start else range(start, -1, -1)
     outcomes: list[_BoundaryEdge] = []
     has_open_paths = True
-    for item in ordered:
+    for index in indices:
         if not has_open_paths:
             break
+        item = items[index]
         if isinstance(item, SourceToken):
             edge_char = item.spelling[:1] if from_start else item.spelling[-1:]
             if edge_char and edge_char.isspace():
@@ -588,14 +576,16 @@ def _edge_outcomes(
 
 def _reject_choice_boundary_joins(
     items: tuple[SourceItem, ...], choice: SourceChoice,
-    normalization: SourceNormalizationConfig,
+    normalization: SourceNormalizationConfig, *, choice_index: int | None = None,
 ) -> None:
-    choice_index = next((index for index, item in enumerate(items)
-                         if item is choice), None)
     if choice_index is None:
+        choice_index = next((index for index, item in enumerate(items)
+                             if item is choice), None)
+    if (choice_index is None or not 0 <= choice_index < len(items)
+            or items[choice_index] is not choice):
         raise ValueError("source choice is absent from its containing DAG fragment")
-    left_edges = _edge_outcomes(items[:choice_index], from_start=False)
-    right_edges = _edge_outcomes(items[choice_index + 1:], from_start=True)
+    left_edges = _edge_outcomes(items, from_start=False, start=choice_index - 1)
+    right_edges = _edge_outcomes(items, from_start=True, start=choice_index + 1)
     for alternative in choice.alternatives:
         first_edges = _edge_outcomes(alternative.items, from_start=True)
         last_edges = _edge_outcomes(alternative.items, from_start=False)

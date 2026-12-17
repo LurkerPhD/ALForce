@@ -577,8 +577,21 @@ def _slot_parts(
                 desc_type = fortran_descriptor_type_name(elem_type, rank)
                 desc_name = slot + "_desc"
                 before.append(CppVarDecl(name=desc_name, type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>")))
-                extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
-                    name=elem_extent_of_fn_name(), args=[expr, CppLiteral(value=str(i))])) for i in range(rank)])
+                is_opt_assumed_size = arg.actual_is_assumed_size and not arg.actual_is_section
+                extents = CppInitializerList(elements=[
+                    (
+                        CppLiteral(value="-1")
+                        if is_opt_assumed_size and i == rank - 1
+                        else CppStaticCast(
+                            target_type="ptrdiff_t",
+                            inner=CppFunctionCall(
+                                name=elem_extent_of_fn_name(),
+                                args=[expr, CppLiteral(value=str(i))],
+                            ),
+                        )
+                    )
+                    for i in range(rank)
+                ])
                 lower_bounds = CppInitializerList(elements=[CppLiteral(value="1") for _ in range(rank)])
                 strides = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
                     name=elem_stride_of_fn_name(i), args=[expr, CppLiteral(value=str(i))])) for i in range(rank)])
@@ -1049,6 +1062,15 @@ def _slot_parts(
         and not arg.actual_is_char_array
         and not is_poly_dummy
     ) and not (
+        # An assumed-size array has no last-dimension extent (F2018 8.5.8.5) and
+        # carries sentinel extent 1 in its runtime view, so it must never be
+        # copied/packed via value_of or char_array_pack.
+        isinstance(expr, CppVariableRef)
+        and arg.actual_is_assumed_size
+        and not binding.parenthesized
+        and not arg.actual_is_section
+        and not is_poly_dummy
+    ) and not (
         actual_body_is_descriptor
         and (
             arg.representation is PassingKind.DESCRIPTOR
@@ -1290,6 +1312,7 @@ def _slot_parts(
         array_type: CppType = (CppReferenceType(pointee_type=CppFundamentalType("auto", 0),
                                                is_rvalue=interface_only_descriptor)
                                if ((arg.actual_is_definable and not arg.actual_is_noncontiguous and not arg.actual_is_section)
+                                   or (arg.actual_is_assumed_size and not arg.actual_is_section and isinstance(expr, CppVariableRef))
                                    or repacked_char_array or interface_only_descriptor)
                                else CppFundamentalType("auto", 0))
         before.append(CppVarDecl(name=value_name, type=array_type, init_expr=expr))

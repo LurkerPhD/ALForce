@@ -1948,12 +1948,19 @@ inline arr<R, 1> shape(const arr<T, N>& a) {
     return r;
 }
 
+template<typename A, typename = void>
+struct _f2c_has_rank_fn : std::false_type {};
+template<typename A>
+struct _f2c_has_rank_fn<A, std::void_t<decltype(
+        std::declval<const A&>().rank())>> : std::true_type {};
+
 // SHAPE of ANY array-shaped operand that states its rank — a native
 // descriptor, a view, a part reference.  The container overload above stays
 // more specialized and keeps its calls; this one serves the representations
 // it does not name (measured: gap_dg_shape_6 on an ALLOCATABLE rank-2).
 template<typename R = f2c_i4, typename A,
-         typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0)>>
+         typename = std::enable_if_t<(_rank_of<A>() > 0 || _f2c_has_rank_fn<A>::value)>,
+         typename = decltype(std::declval<const A&>().extent(0))>
 inline arr<R, 1> shape(const A& a) {
     const int N = _f2c_array_rank(a);
     arr<R, 1> r(std::array<int, 1>{N});
@@ -5614,12 +5621,6 @@ struct _has_array_bounds<A, std::void_t<array_like_bounds<A>>>
 // So the rank is asked of the OBJECT when it states one, and of the type
 // otherwise.  ``rank()`` is that statement; ``_f2c_rank`` is the fallback
 // every other representation carries.
-template<typename A, typename = void>
-struct _f2c_has_rank_fn : std::false_type {};
-template<typename A>
-struct _f2c_has_rank_fn<A, std::void_t<decltype(
-        std::declval<const A&>().rank())>> : std::true_type {};
-
 template<typename A>
 inline int _f2c_array_rank(const A& a) {
     if constexpr (_f2c_has_rank_fn<A>::value) {
@@ -5631,9 +5632,11 @@ inline int _f2c_array_rank(const A& a) {
         // an allocated pointer array was an empty array, so the WRITE printed
         // nothing at all (measured: gap_dg_associate_67's ``lbound(q)``).
         const int _n = a.rank();
-        if (_n > 0) return _n;
+        // Views with only a runtime rank have no static fallback.
+        return _n > 0 ? _n : _rank_of<A>();
+    } else {
+        return static_cast<int>(std::decay_t<A>::_f2c_rank);
     }
-    return static_cast<int>(std::decay_t<A>::_f2c_rank);
 }
 
 template<typename R = f2c_i4, typename A, typename = array_like_bounds<A>>

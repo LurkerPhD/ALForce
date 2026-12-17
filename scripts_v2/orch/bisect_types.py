@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .signals import WorkflowStatus
+from .signals import ACT_RECONCILE_CRASH, WorkflowStatus  # noqa: F401
 
 # Canonical Temporal activity names (Plan §2.2D)
-ACT_RECONCILE_CRASH = 'u_reconcile_crash'
 ACT_BISECT_ENSURE_ORIGIN = 'u_bisect_ensure_origin'
 ACT_BISECT_PREPARE = 'u_bisect_prepare'
 ACT_BISECT_ALL_CPP_PROBE_BUILD = 'u_bisect_all_cpp_probe_build'
@@ -66,6 +65,9 @@ class BisectWorkflowInput:
     setup_done: bool = False
     batches_processed: int = 0
     fix_round: int = 0
+    parent_workflow_id: str = ''
+    parent_unit_key: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -119,6 +121,8 @@ class BisectPrepareInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -145,6 +149,8 @@ class BisectAllCppProbeBuildInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -174,6 +180,8 @@ class BisectAllCppProbeBenchInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -199,6 +207,8 @@ class BisectBaselineInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -223,6 +233,8 @@ class BisectBatchBuildInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -262,6 +274,8 @@ class BisectBatchBenchClassifyInput:
     fail_details: str = ''
     log_path: str = ''
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass
@@ -352,6 +366,8 @@ class BisectFinalProbeInput:
     jobs: int = 16
     strategy: str = 'overwrite'
     dry_run: bool = False
+    parent_workflow_id: str = ''
+    embedded_in_edd: bool = False
 
 
 @dataclass

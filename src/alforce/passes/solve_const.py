@@ -37,6 +37,7 @@ from alforce.lexer.lexer import is_defined_operator
 from alforce.intrinsics import CONSTANT_ELEMENTAL_INTRINSICS
 from alforce.hir.source_model import (
     SourceChild,
+    SourceChoice,
     SourceLiteralKindForm,
     SourceLiteralKindSyntax,
     SourceNode,
@@ -473,11 +474,12 @@ class GuardConstEvaluator(
             base_name, base_target_id, lo_id, hi_id = sub_parts
             str_cases: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             if base_name is not None:
-                dep_eid = self.param_entities_by_key.get((scope_id, base_name.lower()))
-                pv = self.builder.param_value(dep_eid) if dep_eid is not None else None
-                if pv is not None:
+                for c_guard, dep_eid in self._resolve_param_eids(scope_id, base_name.lower(), active_guard):
+                    pv = self.builder.param_value(dep_eid)
+                    if pv is None:
+                        continue
                     for case in pv.cases:
-                        inter = self.arena.and_(active_guard, case.guard)
+                        inter = self.arena.and_(c_guard, case.guard)
                         if (self.arena.satisfiable(inter) is not Proof.NO
                                 and not isinstance(case.value, BuildConstantExpression)):
                             str_cases.append((inter, case.value, (*case.provenance, node.origin)))
@@ -579,19 +581,42 @@ class GuardConstEvaluator(
                     )
                     out.append((c_guard, im_val, (node.origin,)))
             return out
-        def eval_operand(nid: NodeID) -> Sequence[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]]:
-            return self._eval_constant(
-                nid, scope_id, active_guard, local_env=local_env, local_types=local_types,
-                defer=defer, allow_macro_operand=allow_macro_operand,
-            )
+        def eval_operand_field(
+            val: object,
+        ) -> list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]]:
+            if isinstance(val, SourceChild):
+                return list(
+                    self._eval_constant(
+                        val.node_id, scope_id, active_guard,
+                        local_env=local_env, local_types=local_types,
+                        defer=defer, allow_macro_operand=allow_macro_operand,
+                    )
+                )
+            if isinstance(val, SourceChoice):
+                out_c: list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]] = []
+                for alt in val.alternatives:
+                    for it in alt.items:
+                        if isinstance(it, SourceChild):
+                            alt_g = self.arena.and_(active_guard, self.builder.node_guard(it.node_id))
+                            if self.arena.satisfiable(alt_g) is Proof.NO:
+                                continue
+                            out_c.extend(
+                                self._eval_constant(
+                                    it.node_id, scope_id, alt_g,
+                                    local_env=local_env, local_types=local_types,
+                                    defer=defer, allow_macro_operand=allow_macro_operand,
+                                )
+                            )
+                        elif isinstance(it, SourceChoice):
+                            out_c.extend(eval_operand_field(it))
+                return out_c
+            return []
 
         if tag == "UnaryOp":
             op = source_scalar_str(node, "op").strip().upper()
-            op_child = source_single_field(node, "operand")
-            if not isinstance(op_child, SourceChild):
-                return []
+            op_field = source_single_field(node, "operand")
             out_u: list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]] = []
-            for g, v, prov in eval_operand(op_child.node_id):
+            for g, v, prov in eval_operand_field(op_field):
                 if isinstance(v, BuildConstantExpression):
                     if not is_defined_operator(op):
                         out_u.append((g, BuildConstantExpression(node_id), (*prov, node.origin)))
@@ -602,12 +627,10 @@ class GuardConstEvaluator(
             return out_u
         if tag == "BinaryOp":
             op = source_scalar_str(node, "op").strip().upper()
-            lc = source_single_field(node, "left")
-            rc = source_single_field(node, "right")
-            if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
+            left_cases = eval_operand_field(source_single_field(node, "left"))
+            right_cases = eval_operand_field(source_single_field(node, "right"))
+            if not left_cases or not right_cases:
                 return []
-            left_cases = eval_operand(lc.node_id)
-            right_cases = eval_operand(rc.node_id)
             out_b: list[tuple[GuardID, ParameterValue, tuple[OriginID, ...]]] = []
             for lg, lhs, lprov in left_cases:
                 for rg, rhs, rprov in right_cases:

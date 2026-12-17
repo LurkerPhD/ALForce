@@ -410,6 +410,8 @@ def _solve_array_subscript(state: SemanticSolveState,
             and sub_items[0][4] is None
         ):
             return _solve_substring_fact(state, node, node_id, scope_id, guard, local_types)
+        if guard != arena.true() and arena.implies(guard, state.scope_invalid_guard(scope_id)) is Proof.YES:
+            return None
         _emit_conf(
             CellKey(node_id, "R3", "subscript_scalar"),
             "E_TYPE",
@@ -418,6 +420,8 @@ def _solve_array_subscript(state: SemanticSolveState,
         )
         return None
     if len(sub_items) != ent_rank:
+        if guard != arena.true() and arena.implies(guard, state.scope_invalid_guard(scope_id)) is Proof.YES:
+            return None
         _emit_conf(
             CellKey(node_id, "R3", "subscript_count"),
             "E_TYPE",

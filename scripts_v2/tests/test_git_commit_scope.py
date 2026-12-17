@@ -103,3 +103,18 @@ def test_git_status_rename_record_not_split(tmp_path):
     assert 'new.txt' in st['staged']
     assert 'new.txt' in st['index_added']
     assert '.txt' not in st['all'] and 'old.txt' not in st['all']
+
+
+def test_automation_preserves_unit_and_adds_one_attribution(tmp_path):
+    _git(tmp_path, 'init', '-q')
+    _git(tmp_path, 'config', 'user.email', 'test@example.com')
+    _git(tmp_path, 'config', 'user.name', 'Test')
+    attribution = 'Co-Authored-By: Claude Code <noreply@anthropic.com>'
+    unit = 'ALForce-Unit: tdd:commit:sample:1'
+    for extra in ('', '\n' + attribution):
+        (tmp_path / 'sample').write_text(unit + extra)
+        rc, out = git_commit(tmp_path, ['sample'], 'fix: sample\n\n' + unit + extra)
+        assert rc == 0, out
+        lines = _git(tmp_path, 'log', '-1', '--format=%B').stdout.splitlines()
+        assert unit in lines
+        assert lines.count(attribution) == 1

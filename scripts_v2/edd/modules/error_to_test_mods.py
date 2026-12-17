@@ -8,7 +8,7 @@ from git_utils import (git_config_user_name, git_head, git_is_ancestor,
                        git_log_authors, git_reset_mixed)
 
 from .. import gap as gap_mod
-from .. import todo_v2
+from .. import store, todo_v2
 from .. import verify
 from ..config import PROJECT_ROOT
 from ..fix import (et_task_prompt, _find_src_file,
@@ -353,8 +353,13 @@ def et_verify_fails(ctx) -> str:
 def et_commit(ctx) -> str:
     """Script-side commit of the gap test + todo_v2 registration."""
     root = PROJECT_ROOT
-    commit_paths = sorted({cp for m in ctx.et_tests.values()
-                           for cp in m.values()})
+    untracked_tests = (
+        git_status_all(root)['by_type']['untracked']['tests']['all']
+        if (root / '.git').exists()
+        else []
+    )
+    commit_paths = gap_mod.collect_gap_commit_paths(
+        ctx.et_tests, untracked_tests, gap_prefix(ctx))
     from git_utils import git_commit
     me = git_config_user_name(root)
     from .. import agent as agent_mod
@@ -367,7 +372,7 @@ def et_commit(ctx) -> str:
         log.action(f"git commit gap test: {msg}", action=Action.COMMIT)
     else:
         log.action(f"git commit gap: {out[-200:]}", action=Action.WARN)
-    # Register in todo_v2.yml (kind = gap format) for the tdd phase.
+    # Register in the todo table (kind = gap format) for the tdd phase.
     #
     # The entry id MUST equal the real test name — tdd dispatches by it
     # (unit tests → tests/unit/<id>.py via unit_pytest; e2e tests → the
@@ -381,7 +386,7 @@ def et_commit(ctx) -> str:
     # finds nothing, so the fix never lands (observed 2026-08-08:
     # gap_blockdata_multi_common_2 "not marked done after tdd").
     entry_id = first_test
-    todo_v2.upsert_entry(root / 'todo_v2.yml', todo_v2.Entry(
+    todo_v2.upsert_entry(store.db_path_for_repo(root), todo_v2.Entry(
         id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
         test='', fail_type=ctx.fail_status, configs=[],
         created=log.now_str()))
@@ -426,10 +431,10 @@ def et_check_extracted(ctx) -> str:
 
 @register
 def et_tdd(ctx) -> str:
-    """Run the tdd flow over the whole todo_v2.yml (clears every open
+    """Run the tdd flow over the entire todo table (clears every open
     entry, including the one just extracted — never scoped to a single
     entry name)."""
-    log.action("Trigger tdd-loop to fix all open stem in todo_v2.yml ...",
+    log.action("Trigger tdd-loop to process all open todo entries ...",
                action=Action.AGENT)
     rc = _run_tdd(ctx)
     from ..mod import AGENT_FAILED, AGENT_EXIT_CODE
@@ -461,7 +466,7 @@ def et_verify_tdd(ctx) -> str:
         ctx.fix_outcome = 'retry'
         return RETRY
     try:
-        entries = todo_v2.parse(root / 'todo_v2.yml')
+        entries = todo_v2.parse(store.db_path_for_repo(root))
         entry = next((e for e in entries if e.id == ctx.et_entry_id), None)
         done = entry is not None and entry.status == 'done'
     except todo_v2.TodoFormatError:

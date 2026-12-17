@@ -412,3 +412,26 @@ def test_the_entry_points_have_no_benchmark_flag(name):
     holds only while these entry points define no ``--benchmark``."""
     src = (PROJECT_ROOT / 'scripts_v2' / name).read_text()
     assert '--benchmark' not in src
+
+
+def test_failure_signature_distinguishes_linker_symbols():
+    """Linker symbol lines must differentiate rounds even when both end with collect2."""
+    from orch import edd_activities
+    r1 = (
+        "/tmp/x.o: undefined reference to `foo_'\n"
+        "/tmp/x.o: undefined reference to `bar_'\n"
+        "collect2: error: ld returned 1 exit status\n"
+    )
+    r2 = (
+        "/tmp/x.o: undefined reference to `bar_'\n"
+        "collect2: error: ld returned 1 exit status\n"
+    )
+    assert sweep._failure_signature(r1, 'BUILD_FAIL') != sweep._failure_signature(r2, 'BUILD_FAIL')
+    assert sweep._failure_signature(r1, 'BUILD_FAIL') == sweep._failure_signature(r1, 'BUILD_FAIL')
+    assert edd_activities._failure_signature(r1, 'BUILD_FAIL') != (
+        edd_activities._failure_signature(r2, 'BUILD_FAIL')
+    )
+
+    bare1 = "target A failed\ncollect2: error: ld returned 1 exit status\n"
+    bare2 = "target B failed\ncollect2: error: ld returned 1 exit status\n"
+    assert sweep._failure_signature(bare1, 'BUILD_FAIL') != sweep._failure_signature(bare2, 'BUILD_FAIL')

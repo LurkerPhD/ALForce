@@ -18,7 +18,7 @@ Resolves conflicts C1 and C4 from ``docs/ignore/ctx-migration-table.md``:
   configs), keyed by ``(entry_id, src_worktree_hash, tests_worktree_hash)``.
 - ``u_tdd_commit_src``: commits ``src/`` with ``ALForce-Unit: <unit_key>``
   trailer, then marks ``todo=done`` and ``units=completed`` in a SINGLE
-  ``Store.tx()``, exports ``todo_v2.yml``, and deletes the report file.
+  ``Store.tx()``, and deletes the report file.
 """
 
 from __future__ import annotations
@@ -71,6 +71,7 @@ from .tdd_types import (
 )
 from .unit import (
     UnitHandle,
+    UnitResult,
     _activity_meta,
     run_unit,
     worktree_hash,
@@ -82,12 +83,10 @@ from .unit import (
 def _resolve_paths(
     repo_root: str,
     db_path: str = '',
-    todo_path: str = '',
-) -> tuple[Path, Path, Path]:
+) -> tuple[Path, Path]:
     root = Path(repo_root).resolve() if repo_root else edd_config.PROJECT_ROOT
-    tpath = Path(todo_path).resolve() if todo_path else (root / 'todo_v2.yml')
-    dpath = Path(db_path).resolve() if db_path else store_mod.db_path_for_artifact(tpath)
-    return root, dpath, tpath
+    dpath = Path(db_path).resolve() if db_path else store_mod.db_path_for_repo(root)
+    return root, dpath
 
 
 def _safe_git_head(root: Path) -> str:
@@ -99,50 +98,33 @@ def _safe_git_head(root: Path) -> str:
         return ''
 
 
-def _load_entries(s: store_mod.Store, todo_path: Path) -> list[todo_v2.Entry]:
-    """Load todo entries from *s*, bootstrapping from *todo_path* if empty."""
-    entries = s.todo.list_all()
-    if entries:
-        return entries
-    if todo_path.exists():
-        parsed = todo_v2.parse_file(todo_path)
-        if parsed:
-            updated, generator = store_mod._parse_todo_header(todo_path)
-            s.todo.replace_all(
-                parsed,
-                updated=updated or log.now_str(),
-                generator=generator or store_mod.DEFAULT_TODO_GENERATOR,
-            )
-        return s.todo.list_all()
-    return []
+def _get_entry(s: store_mod.Store, entry_id: str) -> todo_v2.Entry:
+    return s.todo.get(entry_id) or todo_v2.Entry(id=entry_id)
 
 
-def _get_entry(s: store_mod.Store, entry_id: str, todo_path: Path) -> todo_v2.Entry:
-    entry = s.todo.get(entry_id)
-    if entry is not None:
-        return entry
-    entries = _load_entries(s, todo_path)
-    for e in entries:
-        if e.id == entry_id:
-            return e
-    return todo_v2.Entry(id=entry_id)
+def _resolve_tdd_corpus_stage(
+    dpath: Path,
+    entry_id: str,
+    corpus: str,
+    stage: str,
+    parent_workflow_id: str = '',
+) -> tuple[str, str]:
+    """Resolve corpus/stage: explicit first, else todo when child of Fix/EDD, else global."""
+    if corpus:
+        return store_mod.canonical_corpus_name(corpus), stage
+    if parent_workflow_id and dpath.exists():
+        with store_mod.Store(dpath) as s:
+            entry = s.todo.get(entry_id) if entry_id else None
+            if entry is not None and entry.corpus:
+                return entry.corpus, stage or entry.stage
+    return '', ''
 
 
-def _reopen_entry(s: store_mod.Store, entry_id: str, todo_path: Path) -> None:
-    """Force *entry_id* back to ``open`` in *s* and export *todo_path*."""
+def _reopen_entry(s: store_mod.Store, entry_id: str) -> None:
+    """Force *entry_id* back to ``open`` in *s*."""
     cur = s.todo.get(entry_id)
     if cur is not None and cur.status != 'open':
         s.todo.mark_reopen(entry_id)
-        if todo_path.parent.exists():
-            s.export_todo(todo_path)
-    # Keep default artifact store in sync if a custom db_path was used.
-    if todo_path.exists():
-        art_db = store_mod.db_path_for_artifact(todo_path)
-        if art_db.resolve() != s.db_path.resolve():
-            try:
-                todo_v2.mark_reopen(todo_path, entry_id)
-            except todo_v2.TodoFormatError:
-                pass
 
 
 def _make_sink(s: store_mod.Store, unit_key: str) -> events.EventSink:
@@ -163,6 +145,10 @@ def _make_hb_bridge(handle: UnitHandle):
             'last_tool_call': getattr(hb, 'last_tool_call', None),
             'output_lines': int(getattr(hb, 'output_lines', 0)),
             'output_bytes': int(getattr(hb, 'output_bytes', 0)),
+            'idle_s': round(float(getattr(hb, 'idle_s', 0.0)), 3),
+            'in_flight_tool': getattr(hb, 'in_flight_tool', None),
+            'tool_calls': int(getattr(hb, 'tool_calls', 0)),
+            'state': str(getattr(hb, 'state', 'waiting_model') or 'waiting_model'),
         })
     return _on_hb
 
@@ -179,7 +165,7 @@ def _safe_agent_name(agent: str) -> str:
 @activity.defn(name=ACT_TDD_SELECT_ENTRY)
 def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
     """Select next open dispatchable todo entry (or focus entry) via Store."""
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     wf_id, run_id, _ = _activity_meta()
     run_key = inp.run_key or run_id or wf_id or 'local'
     unit_key = f'tdd:select:{run_key}:{inp.iteration}'
@@ -188,7 +174,7 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='tdd_select_entry', attempt=1)
         try:
-            entries = _load_entries(s, tpath)
+            entries = s.todo.list_all()
         except todo_v2.TodoFormatError as exc:
             log.action(f'todo format error: {exc}', action=Action.ERROR)
             res = TddSelectResult(has_entry=False, outcome='abort', reason=str(exc))
@@ -263,14 +249,14 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
     ``conclusion == 'need_help'``, returns ``outcome='need_help'`` so
     ``TddWorkflow`` dispatches :func:`u_tdd_repair_test`.
     """
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:fix:{inp.entry_id}:{inp.attempt}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         s = handle.store
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='tdd_agent_fix', attempt=inp.attempt)
-        entry = _get_entry(s, inp.entry_id, tpath)
+        entry = _get_entry(s, inp.entry_id)
         head_before = inp.head_before or _safe_git_head(root)
         tests_before = tdd_mod.tests_snapshot(root) if (root / '.git').exists() else {}
 
@@ -281,10 +267,14 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         if inp.dry_run:
             rc = 0
         else:
+            prompt = tdd_mod.build_task(entry, root)
+            hint = inp.supervisor_hint.strip()
+            if hint:
+                prompt = f'## Supervisor 干预与定位提示\n{hint}\n\n{prompt}'
             with events.use_sink(sink):
                 try:
                     rc = agent_mod.run(
-                        tdd_mod.build_task(entry, root),
+                        prompt,
                         f'tdd fix {entry.id}',
                         root,
                         agent=inp.agent or None,
@@ -296,24 +286,32 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                         event_sink=sink,
                     )
                 except agent_mod.AgentCallFailed as exc:
-                    _reopen_entry(s, entry.id, tpath)
+                    _reopen_entry(s, entry.id)
                     out = asdict(TddFixResult(
                         outcome='agent_failed',
                         head_before=head_before,
                         reason=str(exc),
                     ))
                     events.emit_unit_finish(sink, unit_key, status='failed', result=out)
-                    return out
+                    return UnitResult(
+                        unit_key=unit_key,
+                        status=UnitStatus.FAILED.value,
+                        data=out,
+                    )
 
         if rc != 0:
-            _reopen_entry(s, entry.id, tpath)
+            _reopen_entry(s, entry.id)
             out = asdict(TddFixResult(
                 outcome='agent_failed',
                 head_before=head_before,
                 reason=f'rc={rc}',
             ))
             events.emit_unit_finish(sink, unit_key, status='failed', result=out)
-            return out
+            return UnitResult(
+                unit_key=unit_key,
+                status=UnitStatus.FAILED.value,
+                data=out,
+            )
 
         # check_new_tests (must stay inside u_tdd_agent_fix so tests_before stays LOCAL)
         if (root / '.git').exists():
@@ -324,7 +322,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                     f'stopping round and preserving them: {created[:10]}',
                     action=Action.FAIL,
                 )
-                _reopen_entry(s, entry.id, tpath)
+                _reopen_entry(s, entry.id)
                 out = asdict(TddFixResult(
                     outcome='exit',
                     head_before=head_before,
@@ -344,7 +342,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
             else:
                 for e in errs:
                     log.action(f'{e}', action=Action.FAIL)
-                _reopen_entry(s, entry.id, tpath)
+                _reopen_entry(s, entry.id)
                 out = asdict(TddFixResult(
                     outcome='retry',
                     conclusion=str((rep or {}).get('conclusion', '')),
@@ -381,7 +379,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
             return out
 
         if conclusion != 'fixed':
-            _reopen_entry(s, entry.id, tpath)
+            _reopen_entry(s, entry.id)
             out = asdict(TddFixResult(
                 outcome='retry',
                 conclusion=conclusion,
@@ -407,12 +405,19 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_agent_fix',
         db_path=dpath,
         repo_root=root,
+        heartbeat_interval_s=0,
+        corpus=eff_corpus,
+        stage=eff_stage,
+        parent_workflow_id=inp.parent_workflow_id,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
@@ -429,14 +434,14 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
     ``ALForce-Unit: <unit_key>`` trailer first, restores any dirty ``tests/``,
     then dispatches ``repair-test-case``.
     """
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:repair:{inp.entry_id}:{inp.attempt}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         s = handle.store
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='tdd_repair_test', attempt=inp.attempt)
-        entry = _get_entry(s, inp.entry_id, tpath)
+        entry = _get_entry(s, inp.entry_id)
 
         src_committed = False
         commit_sha = ''
@@ -488,7 +493,7 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
             f"intended reason, then commit ONLY the repaired test file(s) "
             f"as: git commit -m \"test: {entry.id} — test-infra fix\" "
             f"(English message, no src/ files, no .mod artifacts). Do NOT "
-            f"mark skip, do NOT touch todo_v2.yml.\n\n"
+            f"mark skip, do NOT touch the todo table.\n\n"
             f"===== repair-test-case SKILL.md =====\n{skill_doc}"
         )
 
@@ -513,7 +518,7 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                         event_sink=sink,
                     )
                 except agent_mod.AgentCallFailed as exc:
-                    _reopen_entry(s, entry.id, tpath)
+                    _reopen_entry(s, entry.id)
                     out = asdict(TddRepairResult(
                         outcome='agent_failed',
                         src_committed=src_committed,
@@ -521,10 +526,15 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                         reason=str(exc),
                     ))
                     events.emit_unit_finish(sink, unit_key, status='failed', git_commit=commit_sha, result=out)
-                    return out
+                    return UnitResult(
+                        unit_key=unit_key,
+                        status=UnitStatus.FAILED.value,
+                        data=out,
+                        git_commit=commit_sha,
+                    )
 
         if rc != 0:
-            _reopen_entry(s, entry.id, tpath)
+            _reopen_entry(s, entry.id)
             out = asdict(TddRepairResult(
                 outcome='agent_failed',
                 src_committed=src_committed,
@@ -532,7 +542,12 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 reason=f'repair rc={rc}',
             ))
             events.emit_unit_finish(sink, unit_key, status='failed', git_commit=commit_sha, result=out)
-            return out
+            return UnitResult(
+                unit_key=unit_key,
+                status=UnitStatus.FAILED.value,
+                data=out,
+                git_commit=commit_sha,
+            )
 
         src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
@@ -547,12 +562,19 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
         events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
         return out
 
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_repair_test',
         db_path=dpath,
         repo_root=root,
+        heartbeat_interval_s=0,
+        corpus=eff_corpus,
+        stage=eff_stage,
+        parent_workflow_id=inp.parent_workflow_id,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
@@ -564,7 +586,7 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
 @activity.defn(name=ACT_TDD_GIT_GUARD)
 def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
     """Run ``tdd_mods.check_git_guard`` with explicit ``head_before`` & flags."""
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:gitguard:{inp.entry_id}:{inp.attempt}:{inp.src_worktree_hash}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
@@ -578,9 +600,8 @@ def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
             entry_id=inp.entry_id,
         )
         ctx = CtxShim.from_config(wf_cfg, store_inst=s)
-        ctx.todo_path = tpath
         if ctx.entry is None:
-            ctx.entry = _get_entry(s, inp.entry_id, tpath)
+            ctx.entry = _get_entry(s, inp.entry_id)
         ctx.head_before = inp.head_before
         ctx.verify_only = bool(inp.verify_only)
         ctx.need_help_src_fixed = bool(inp.need_help_src_fixed)
@@ -590,30 +611,39 @@ def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
         if sig == NEXT:
             res = TddGitGuardResult(passed=True, outcome='next')
         elif sig == RETRY:
-            _reopen_entry(s, inp.entry_id, tpath)
+            _reopen_entry(s, inp.entry_id)
             res = TddGitGuardResult(passed=False, outcome='retry', reason='git guard failed')
         elif sig == EXIT:
             res = TddGitGuardResult(passed=False, outcome='exit', reason='hard git guard stop')
         elif sig == ABORT:
             res = TddGitGuardResult(passed=False, outcome='abort', reason='git guard abort')
         else:
-            _reopen_entry(s, inp.entry_id, tpath)
+            _reopen_entry(s, inp.entry_id)
             res = TddGitGuardResult(passed=False, outcome='retry', reason=f'unexpected signal {sig}')
 
         out = asdict(res)
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_git_guard',
         db_path=dpath,
         repo_root=root,
+        corpus=eff_corpus,
+        stage=eff_stage,
+        parent_workflow_id=inp.parent_workflow_id,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
     return TddGitGuardResult(**{k: v for k, v in data.items() if k in TddGitGuardResult.__dataclass_fields__})
+
+
+_VERIFY_COUNT_KEYS = ('n_total', 'n_pass', 'n_fail', 'n_skip', 'n_cases')
 
 
 # ── Activity 5: u_tdd_targeted_verify ────────────────────────────────────
@@ -621,7 +651,7 @@ def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
 @activity.defn(name=ACT_TDD_TARGETED_VERIFY)
 def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
     """Fast targeted verification: ``unit_pytest`` or single-case ``verify_regression``."""
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:targeted:{inp.entry_id}:{inp.src_worktree_hash}:{inp.tests_worktree_hash}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
@@ -630,32 +660,43 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
         events.emit_unit_start(sink, unit_key, kind='tdd_targeted_verify', attempt=1)
         handle.heartbeat({'phase': 'targeted_verify', 'entry_id': inp.entry_id})
 
-        entry = _get_entry(s, inp.entry_id, tpath)
-        if inp.entry_kind == 'unit':
-            test_file = root / 'tests' / 'unit' / f'{inp.test_name or entry.id}.py'
-            ok = bool(verify.verify_unit_test_passes(test_file))
-        else:
-            ok = bool(verify.verify_regression(entry, jobs=inp.jobs))
+        entry = _get_entry(s, inp.entry_id)
+        with verify.capture_stats() as stats:
+            if inp.entry_kind == 'unit':
+                test_file = root / 'tests' / 'unit' / f'{inp.test_name or entry.id}.py'
+                ok = bool(verify.verify_unit_test_passes(test_file))
+            else:
+                ok = bool(verify.verify_regression(entry, jobs=inp.jobs))
 
+        count_kw = {k: stats[k] for k in _VERIFY_COUNT_KEYS if k in stats}
         if not ok:
-            _reopen_entry(s, inp.entry_id, tpath)
-            res = TddVerifyResult(passed=False, outcome='retry', reason='targeted verify failed')
+            _reopen_entry(s, inp.entry_id)
+            res = TddVerifyResult(passed=False, outcome='retry', reason='targeted verify failed', **count_kw)
         else:
-            res = TddVerifyResult(passed=True, outcome='next')
+            res = TddVerifyResult(passed=True, outcome='next', **count_kw)
 
         out = asdict(res)
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_targeted_verify',
         db_path=dpath,
         repo_root=root,
+        corpus=eff_corpus,
+        stage=eff_stage,
+        parent_workflow_id=inp.parent_workflow_id,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    if unit_res.skipped and not data.get('passed'):
+        with store_mod.Store(dpath) as s:
+            _reopen_entry(s, inp.entry_id)
     return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
 
 
@@ -670,7 +711,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
     ``units=completed`` transaction so a crash before commit never strands
     a ``done`` entry with an uncommitted ``src/`` fix.
     """
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:fullreg:{inp.entry_id}:{inp.src_worktree_hash}:{inp.tests_worktree_hash}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
@@ -679,50 +720,79 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
         events.emit_unit_start(sink, unit_key, kind='tdd_full_regression', attempt=1)
         handle.heartbeat({'phase': 'full_regression', 'entry_id': inp.entry_id})
 
-        before_bytes = tpath.read_bytes() if tpath.is_file() else None
-        ret = verify.run_full_regression(jobs=inp.jobs, todo_path=tpath)
+        # Track failing configs and fail_type per open entry before full regression
+        # so untested placeholders (open with configs=[] and fail_type='OTHER') or
+        # newly failing configs cannot disguise a regression as "already open",
+        # while pre-existing open(configs=[], fail_type='DIFF') entries stay ignored
+        # if focused regression did not touch them.
+        before_open = {
+            e.id: (set(e.configs), e.fail_type)
+            for e in s.todo.list_all()
+            if e.status == 'open'
+        }
+        with verify.capture_stats() as stats:
+            ret = verify.run_full_regression(jobs=inp.jobs, todo_path=dpath)
 
-        passed = True
+        newly_broken: list[str] = []
+        pending: list[str] = []
+        for e in s.todo.list_all():
+            if e.status == 'pending':
+                pending.append(e.id)
+            if e.status != 'open' or e.id == inp.entry_id:
+                continue
+            prev = before_open.get(e.id)
+            if prev is None:
+                newly_broken.append(e.id)
+                continue
+            prev_cfgs, prev_fail_type = prev
+            if set(e.configs) - prev_cfgs:
+                newly_broken.append(e.id)
+            elif not prev_cfgs and prev_fail_type == 'OTHER' and e.fail_type != 'OTHER':
+                newly_broken.append(e.id)
+        newly_broken.sort()
+        cur = s.todo.get(inp.entry_id)
+        if cur is not None and cur.status == 'done':
+            # Only commit_src may close this entry durably.
+            _reopen_entry(s, inp.entry_id)
         reason = ''
         if ret is False:
-            passed = False
             reason = 'full regression returned False'
-        elif tpath.is_file():
-            after_bytes = tpath.read_bytes()
-            if after_bytes != before_bytes:
-                try:
-                    synced = todo_v2.parse_file(tpath)
-                except todo_v2.TodoFormatError:
-                    synced = []
-                cur = next((e for e in synced if e.id == inp.entry_id), None)
-                if cur is not None:
-                    if cur.status == 'done':
-                        # Entry passed full regression! Keep it open in Store until
-                        # u_tdd_commit_src commits src/ and marks done atomically.
-                        _reopen_entry(s, inp.entry_id, tpath)
-                        passed = True
-                    elif cur.status == 'open' and inp.entry_kind != 'unit':
-                        passed = False
-                        reason = 'entry still open after full regression'
+        elif pending:
+            reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
+        elif newly_broken:
+            reason = f'full regression broke other test(s): {", ".join(newly_broken[:5])}'
+        elif cur is None or cur.status != 'done':
+            reason = 'entry not verified by full regression'
+        passed = not reason
 
+        count_kw = {k: stats[k] for k in _VERIFY_COUNT_KEYS if k in stats}
         res = (
-            TddVerifyResult(passed=True, outcome='next')
+            TddVerifyResult(passed=True, outcome='next', **count_kw)
             if passed
-            else TddVerifyResult(passed=False, outcome='retry', reason=reason)
+            else TddVerifyResult(passed=False, outcome='retry', reason=reason, **count_kw)
         )
         out = asdict(res)
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_full_regression',
         db_path=dpath,
         repo_root=root,
+        corpus=eff_corpus,
+        stage=eff_stage,
+        parent_workflow_id=inp.parent_workflow_id,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped
+    if unit_res.skipped and not data.get('passed'):
+        with store_mod.Store(dpath) as s:
+            _reopen_entry(s, inp.entry_id)
     return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
 
 
@@ -733,14 +803,14 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
     """Commit ``src/`` with ``ALForce-Unit`` trailer + atomic Store.tx().
 
     In a SINGLE ``Store.tx()``, marks ``todo`` ``done`` and ``units``
-    ``completed``, then exports ``todo_v2.yml`` and removes the report file.
+    ``completed``, then removes the report file.
     """
-    root, dpath, tpath = _resolve_paths(inp.repo_root, inp.db_path, inp.todo_path)
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:commit:{inp.entry_id}:{inp.attempt}'
 
     with store_mod.Store(dpath) as s:
-        existing = s.units.get(unit_key)
-        if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
+        existing = s.units.get_completed(unit_key)
+        if existing is not None:
             data = dict(existing.get('result') or {})
             data['skipped'] = True
             return TddCommitResult(
@@ -748,18 +818,24 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
             )
 
         wf_id, run_id, attempt_no = _activity_meta()
-        s.units.start(
+        eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+            dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+        )
+        exec_id = s.units.start(
             unit_key,
             workflow_id=wf_id,
             run_id=run_id,
             kind='tdd_commit_src',
             attempt=attempt_no,
+            corpus=eff_corpus,
+            stage=eff_stage,
+            parent_workflow_id=inp.parent_workflow_id,
         )
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='tdd_commit_src', attempt=inp.attempt)
 
         try:
-            entry = _get_entry(s, inp.entry_id, tpath)
+            entry = _get_entry(s, inp.entry_id)
             committed = False
             commit_sha = ''
             if not inp.dry_run and not inp.verify_only and not inp.need_help_src_fixed:
@@ -795,13 +871,14 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                     s.todo.mark_done(inp.entry_id)
                 s.units.finish(
                     unit_key,
+                    exec_id=exec_id,
                     status=UnitStatus.COMPLETED.value,
                     result=asdict(res),
                     git_commit=commit_sha,
+                    corpus=eff_corpus,
+                    stage=eff_stage,
+                    parent_workflow_id=inp.parent_workflow_id,
                 )
-
-            if tpath.parent.exists():
-                s.export_todo(tpath)
 
             # Delete consumed report file (durable record lives in tdd_log/)
             rpath = report_mod.report_path(root, inp.entry_id)
@@ -820,8 +897,12 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
         except Exception as exc:
             s.units.finish(
                 unit_key,
+                exec_id=exec_id,
                 status=UnitStatus.FAILED.value,
                 result={'error': str(exc)},
+                corpus=eff_corpus,
+                stage=eff_stage,
+                parent_workflow_id=inp.parent_workflow_id,
             )
             events.emit_unit_finish(
                 sink,

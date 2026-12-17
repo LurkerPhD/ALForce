@@ -62,10 +62,9 @@ def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
 def test_target_default_pass(tmp_path, monkeypatch):
     """Default (no --target) keeps historical behavior: suspect = all PASS."""
     from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO,
-                         'c.f': st.STATE_DIFF, 'd.f': st.STATE_PASS}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO,
+                   'c.f': st.STATE_DIFF, 'd.f': st.STATE_PASS})
     ctx = _ctx(tmp_path, monkeypatch)
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['a.f', 'd.f']
@@ -74,10 +73,9 @@ def test_target_default_pass(tmp_path, monkeypatch):
 def test_target_todo(tmp_path, monkeypatch):
     """--target TODO selects only TODO stems."""
     from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO,
-                         'c.f': st.STATE_DIFF, 'd.f': st.STATE_TODO}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO,
+                   'c.f': st.STATE_DIFF, 'd.f': st.STATE_TODO})
     ctx = _ctx(tmp_path, monkeypatch, states=['TODO'])
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f', 'd.f']
@@ -86,10 +84,9 @@ def test_target_todo(tmp_path, monkeypatch):
 def test_target_build_fail_and_diff(tmp_path, monkeypatch):
     """Multiple states can be combined: BUILD_FAIL + DIFF."""
     from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_BUILD,
-                         'c.f': st.STATE_DIFF, 'd.f': st.STATE_TIMEOUT}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_BUILD,
+                   'c.f': st.STATE_DIFF, 'd.f': st.STATE_TIMEOUT})
     ctx = _ctx(tmp_path, monkeypatch, states=['BUILD_FAIL', 'DIFF'])
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f', 'c.f']
@@ -98,10 +95,9 @@ def test_target_build_fail_and_diff(tmp_path, monkeypatch):
 def test_target_normalizes_case_and_alias(tmp_path, monkeypatch):
     """State names are case/underscore-insensitive; FAIL aliases BUILD_FAIL."""
     from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_BUILD,
-                         'c.f': st.STATE_DIFF, 'd.f': st.STATE_TODO}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_BUILD,
+                   'c.f': st.STATE_DIFF, 'd.f': st.STATE_TODO})
     ctx = _ctx(tmp_path, monkeypatch, states=['build_fail', 'diff'])
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f', 'c.f']
@@ -110,9 +106,8 @@ def test_target_normalizes_case_and_alias(tmp_path, monkeypatch):
 def test_target_unknown_ignored(tmp_path, monkeypatch):
     """Unknown state names are dropped; empty result falls back to PASS."""
     from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO})
     ctx = _ctx(tmp_path, monkeypatch, states=['NOPE'])
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['a.f']
@@ -124,8 +119,8 @@ def test_resume_with_nondefault_target_aborts(tmp_path, monkeypatch):
     would be silently ignored, so it must be rejected explicitly."""
     from edd import state as st
     import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO})
     (tmp_path / 'progress_ckpt.json').write_text(json.dumps(
         {'clean': ['a.f'], 'suspect': ['b.f'], 'bad': [],
          'log_seq': 3, 'pending': []}))
@@ -138,8 +133,8 @@ def test_resume_with_default_target_ok(tmp_path, monkeypatch):
     what the checkpoint was bisecting."""
     from edd import state as st
     import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO})
     (tmp_path / 'progress_ckpt.json').write_text(json.dumps(
         {'clean': ['a.f'], 'suspect': ['b.f'], 'bad': [],
          'log_seq': 3, 'pending': []}))
@@ -152,9 +147,8 @@ def test_resume_no_checkpoint_with_target_ok(tmp_path, monkeypatch):
     """--resume with a non-default --target and NO checkpoint is fine: there
     is nothing to resume, so the normal target filter applies."""
     from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    st.save_state(tmp_path / 'f2c_state.json',
+                  {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO})
     ctx = _ctx(tmp_path, monkeypatch, states=['TODO'], resume=True)
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f']
@@ -228,10 +222,11 @@ def test_prepare_converts_before_index_when_candidates_missing(tmp_path,
         (ctx.cpp_candidates / 'producer' / 'b.cpp').parent.mkdir(
             parents=True, exist_ok=True)
         (ctx.cpp_candidates / 'producer' / 'b.cpp').write_text('int b;')
-        ctx.state_path.write_text(json.dumps({
-            'stem_status': {'consumer/a.f': 'TODO',
-                            'producer/b.f90': 'TODO'},
-            'updated': 'x'}))
+        from edd import state as st
+        st.save_state(ctx.state_path, {
+            'consumer/a.f': st.STATE_TODO,
+            'producer/b.f90': st.STATE_TODO,
+        })
 
     monkeypatch.setattr(edd_mods.f2c_mod, 'run', fake_f2c_run)
     ctx = _ctx(tmp_path, monkeypatch)
@@ -296,11 +291,12 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
         work.mkdir(parents=True, exist_ok=True)
         (work / 'parse.json').write_text(json.dumps({'files': parse_files}))
         (ctx.cpp_candidates / '_pipeline_done').touch()
-        ctx.state_path.write_text(json.dumps({
-            'stem_status': {'consumer/a.f': 'TODO',
-                            'consumer/c.f': 'TODO',
-                            'producer/b.f90': 'TODO'},
-            'updated': 'x'}))
+        from edd import state as st
+        st.save_state(ctx.state_path, {
+            'consumer/a.f': st.STATE_TODO,
+            'consumer/c.f': st.STATE_TODO,
+            'producer/b.f90': st.STATE_TODO,
+        })
 
     monkeypatch.setattr(edd_mods.f2c_mod, 'run', fake_f2c_run)
 

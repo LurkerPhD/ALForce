@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .signals import WorkflowStatus
+from .signals import ACT_RECONCILE_CRASH, WorkflowStatus  # noqa: F401
 
 # Canonical Temporal activity names (Plan §2.2C)
-ACT_RECONCILE_CRASH = 'u_reconcile_crash'
 ACT_EDD_PREFLIGHT = 'u_edd_preflight'
 ACT_EDD_ENSURE_ORIGIN = 'u_edd_ensure_origin'
 ACT_EDD_RESOLVE_PLAN = 'u_edd_resolve_plan'
@@ -40,7 +39,6 @@ class EddWorkflowInput:
     config_path: str = ''
     repo_root: str = ''
     db_path: str = ''
-    todo_path: str = ''
     corpus: str = ''
     action: str = 'resume'  # 'resume' | 'reset' | 'retry' | 'allcpp'
     mode: str = 'debug'
@@ -52,6 +50,8 @@ class EddWorkflowInput:
     fresh: bool = False
     dry_run: bool = False
     sweep_benchmark: bool = False
+    runtime_mode: str = 'bisect'  # 'bisect' | 'stem'
+    bisect_batches: int = 3
     jobs: int = 16
     max_verify_retries: int = 3
     max_fix_attempts: int = 3
@@ -163,6 +163,7 @@ class ConvertCandidatesResult:
     converted: bool = False
     reason: str = ''
     skipped: bool = False
+    unit_key: str = ''
 
 
 # ── Phase ① units (5–6): F2C_FAIL repair ─────────────────────────────────
@@ -238,6 +239,7 @@ class SweepBuildResult:
     n_stems: int = 0
     reason: str = ''
     skipped: bool = False
+    unit_key: str = ''
 
 
 @dataclass
@@ -262,6 +264,7 @@ class SweepBenchResult:
     log_path: str = ''
     reason: str = ''
     skipped: bool = False
+    unit_key: str = ''
 
 
 # ── State load unit (9) ──────────────────────────────────────────────────
@@ -381,6 +384,7 @@ class StemBuildResult:
     log_path: str = ''
     reason: str = ''
     skipped: bool = False
+    unit_key: str = ''
 
 
 @dataclass
@@ -409,6 +413,7 @@ class StemBenchClassifyResult:
     bench_elapsed: float = 0.0
     reason: str = ''
     skipped: bool = False
+    unit_key: str = ''
 
 
 @dataclass

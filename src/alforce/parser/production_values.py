@@ -114,8 +114,14 @@ _SF_SET_KEY = getattr(SyntaxField, "key").__set__
 _SF_SET_VAL = getattr(SyntaxField, "value").__set__
 
 
+class _SyntaxNodeStorage(SyntaxValue):
+    # Keep the process-local hash out of dataclass fields and serialized state.
+    __slots__ = ("_structural_hash",)
+    _structural_hash: int
+
+
 @dataclass(frozen=True, slots=True)
-class SyntaxNode(SyntaxValue):
+class SyntaxNode(_SyntaxNodeStorage):
     syntax_class: SourceSyntaxClass
     fields: tuple[SyntaxField, ...]
     source_tokens: tuple[SourceToken, ...] = ()
@@ -595,6 +601,11 @@ def _iterative_syntax_hash(root: object) -> int:
         ctype = type(cur)
         if not expanded:
             if ctype is SyntaxNode:
+                # Immutable subtrees are shared across successive parser states.
+                cached = getattr(cur, "_structural_hash", None)
+                if cached is not None:
+                    hashes.append(cached)
+                    continue
                 work.append((cur, True))
                 work.append((cur.fields, False))  # type: ignore[attr-defined]
                 continue
@@ -672,6 +683,7 @@ def _iterative_syntax_hash(root: object) -> int:
                 tokens[-1] if tokens else None,
                 cur.projection_source_file,  # type: ignore[attr-defined]
             )))
+            object.__setattr__(cur, "_structural_hash", hashes[-1])
         elif ctype is SyntaxField:
             hashes.append(hash((SyntaxField, cur.key, hashes.pop())))  # type: ignore[attr-defined]
         elif ctype is SyntaxSequence:

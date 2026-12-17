@@ -57,39 +57,6 @@ __all__ = [
 ]
 
 
-def _c_string_literal_byte_len(interior: str) -> int:
-    """Return the runtime byte length of a C++ string literal interior."""
-    total = 0
-    idx = 0
-    n = len(interior)
-    while idx < n:
-        ch = interior[idx]
-        if ch != "\\":
-            total += len(ch.encode("utf-8"))
-            idx += 1
-            continue
-        if idx + 1 >= n:
-            total += 1
-            idx += 1
-            continue
-        nxt = interior[idx + 1]
-        if "0" <= nxt <= "7":
-            end = min(idx + 4, n)
-            idx += 2
-            while idx < end and "0" <= interior[idx] <= "7":
-                idx += 1
-            total += 1
-        elif nxt == "x":
-            idx += 2
-            while idx < n and interior[idx] in "0123456789abcdefABCDEF":
-                idx += 1
-            total += 1
-        else:
-            total += 1
-            idx += 2
-    return total
-
-
 def _abi_call_char_len_matches(
     unwrapped: CppExpression,
     len_expr: CppExpression,
@@ -105,7 +72,7 @@ def _abi_call_char_len_matches(
     if isinstance(unwrapped, CppStringLiteral):
         return (
             isinstance(inner, CppLiteral)
-            and inner.value == str(_c_string_literal_byte_len(unwrapped.interior()))
+            and inner.value == str(unwrapped.byte_length())
         )
     return (
         isinstance(inner, CppFunctionCall)
@@ -510,6 +477,42 @@ def _apply_intent_out_deallocs(
     for g_cases in guarded_deallocs:
         before.extend(guarded_statements(program, arena, domain, g_cases))
     return expr
+
+
+def _call_valid_domain(
+    program: BoundProgram,
+    arena: GuardArena,
+    plan: object,
+    base_domain: GuardID,
+) -> GuardID:
+    """Narrow *base_domain* out of proven invalid subdomains for *plan* when a valid remainder exists."""
+    from alforce.hir.semantic_plans import BoundProcedureTarget, CallPlan, StatementFunctionTarget
+    from alforce.hir.semantic_values import ConfigDomainStatus, OperationID
+
+    if not program.invalid_subdomains or not isinstance(plan, CallPlan):
+        return base_domain
+    if not isinstance(plan.plan_id.owner, OperationID):
+        return base_domain
+    op_nid = plan.plan_id.owner.node_id
+    plan_file_ids = {op_nid.origin.file_id}
+    for vc in plan.variant.cases:
+        tgt = vc.value.target
+        if isinstance(tgt, (BoundProcedureTarget, StatementFunctionTarget)):
+            plan_file_ids.add(tgt.entity.scope.file_id)
+    inv_parts: list[GuardID] = []
+    for rec in program.invalid_subdomains:
+        if rec.status not in (
+            ConfigDomainStatus.SOURCE_INVALID,
+            ConfigDomainStatus.INPUT_MISSING,
+        ):
+            continue
+        if rec.node_id == op_nid or rec.scope_id.file_id in plan_file_ids:
+            if arena.satisfiable(rec.guard) is not Proof.UNKNOWN:
+                inv_parts.append(arena.not_(rec.guard))
+    if not inv_parts:
+        return base_domain
+    candidate = arena.and_(base_domain, *inv_parts)
+    return candidate if arena.satisfiable(candidate) is not Proof.NO else base_domain
 
 
 def _call_parts(
@@ -1128,15 +1131,19 @@ def lower_bound_call_stmt(
     from alforce.lowering.bound_stmt import BoundLoweringState
     assert isinstance(plan, CallPlan) and isinstance(state, BoundLoweringState)
     del node_id
+    eff_base = _call_valid_domain(program, arena, plan, plan.guard)
     alternatives: list[tuple[GuardID, list[CppStatement]]] = []
     for case in plan.variant.cases:
+        cg = arena.and_(eff_base, case.guard)
+        if arena.satisfiable(cg) is Proof.NO:
+            continue
         if case.value.is_elemental_call:
             elem_stmts, _ = _lower_elemental_loop_call(
-                program, arena, plan, case.value, case.guard,
+                program, arena, plan, case.value, cg,
                 int_width, real_width, state.local_vars or None, state.optional_bindings,
                 is_function=False, non_ptr_shadows=state.non_ptr_shadows,
             )
-            alternatives.append((case.guard, [CppCompound(stmts=elem_stmts)]))
+            alternatives.append((cg, [CppCompound(stmts=elem_stmts)]))
             continue
         if (not isinstance(case.value.continuation, AlternateReturnContinuation)
                 and isinstance(case.value.result, ResultProtocol)
@@ -1144,13 +1151,13 @@ def lower_bound_call_stmt(
             fn_expr = lower_bound_user_func_call(
                 program, arena, None, plan, int_width, real_width,
                 state.local_vars or None, state.optional_bindings,
-                _selected_variant=case.value, _selected_guard=case.guard,
+                _selected_variant=case.value, _selected_guard=cg,
                 non_ptr_shadows=state.non_ptr_shadows,
             )
-            alternatives.append((case.guard, [CppExprStmt(expr_obj=fn_expr)]))
+            alternatives.append((cg, [CppExprStmt(expr_obj=fn_expr)]))
             continue
         before, invocation, after = _call_parts(program, arena, plan, int_width, real_width,
-            state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=case.guard,
+            state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=cg,
             non_ptr_shadows=state.non_ptr_shadows, is_subroutine_call=True)
         continuation = case.value.continuation
         body: list[CppStatement]
@@ -1213,5 +1220,5 @@ def lower_bound_call_stmt(
             body = [CppExprStmt(expr_obj=invocation)]
         else:
             body = [CppCompound(stmts=[*before, CppExprStmt(expr_obj=invocation), *after])]
-        alternatives.append((case.guard, body))
-    return guarded_statements(program, arena, plan.guard, alternatives)
+        alternatives.append((cg, body))
+    return guarded_statements(program, arena, eff_base, alternatives)

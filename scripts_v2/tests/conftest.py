@@ -52,11 +52,11 @@ def tmp_project(tmp_path, monkeypatch):
 
 @pytest.fixture
 def todo_file(tmp_path):
-    """A valid todo_v2.md with one open gap entry."""
+    """A valid .alforce/state.db with one open gap entry."""
     from edd import todo_v2
     entries = todo_v2.generate(
         {'gap_demo': {'configs': ['i8_gfortran'], 'fail_type': 'BUILD_FAIL',
                       'kind': 'e2e_single'}}, [], None)
-    p = tmp_path / 'todo_v2.md'
+    p = tmp_path / '.alforce/state.db'
     todo_v2.write(p, entries)
     return p

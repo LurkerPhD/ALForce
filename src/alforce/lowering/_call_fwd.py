@@ -15,18 +15,38 @@ def build_external_contract_fwd_decl(
     plan: object,
     int_width: int,
     real_width: int,
+    valid_guard: object | None = None,
 ) -> str | None:
     """Build a private translation-unit prototype for an unresolved external."""
     from alforce.abi.calling import param_void_ptr_name
     from alforce.cpp_ir.emitter import emit_fwd_decl
     from alforce.hir.semantic_plans import CallPlan
+    from alforce.hir.semantic_values import GuardID
     from alforce.lowering.bound_guards import guarded_function
 
     assert isinstance(plan, CallPlan)
     arena = program.guard_arena()
-    cases = [(case.guard, _external_contract_fwd_function(
-        program, plan, case.value, case.guard, int_width, real_width)) for case in plan.variant.cases]
-    function = guarded_function(program, arena, plan.guard, cases)
+    eff_domain = valid_guard if isinstance(valid_guard, GuardID) else plan.guard
+    cases: list[tuple[GuardID, CppFunction | None]] = []
+    for case in plan.variant.cases:
+        case_guard = (
+            arena.and_(case.guard, eff_domain)
+            if eff_domain != plan.guard
+            else case.guard
+        )
+        if arena.satisfiable(case_guard) is Proof.NO:
+            continue
+        cases.append(
+            (
+                case_guard,
+                _external_contract_fwd_function(
+                    program, plan, case.value, case_guard, int_width, real_width
+                ),
+            )
+        )
+    if not cases:
+        return None
+    function = guarded_function(program, arena, eff_domain, cases)
     return emit_fwd_decl(function, param_void_ptr_name) if function is not None else None
 
 
@@ -44,9 +64,9 @@ def _external_contract_fwd_function(
     from alforce.hir.semantic_plans import (AlternateReturnContinuation, CallPlan, CallVariant, ExternalContract,
                                         FallbackSlotBudget, LinkageKind, NoKnownProcedure, NoTypeExpr, PassingKind,
                                         ResultKind, ResultProtocol)
-    from alforce.hir.semantic_values import GuardID, OperationID
+    from alforce.hir.semantic_values import GuardID, IntentMode, OperationID
     from alforce.lowering.bound_guards import guarded_case_value, guarded_case_value_or_none, guarded_parameter
-    from alforce.type_mapping import f2c_len_type_name
+    from alforce.type_mapping import bind_c_const_pointee, f2c_len_type_name
 
     assert (isinstance(plan, CallPlan) and isinstance(plan.plan_id.owner, OperationID)
             and isinstance(variant, CallVariant) and isinstance(domain, GuardID))
@@ -147,6 +167,9 @@ def _external_contract_fwd_function(
                 type=arg_cpp_fc if arg.representation is PassingKind.BY_VALUE else CppFundamentalType("void", 0),
                 is_void_ptr=arg.representation is not PassingKind.BY_VALUE,
                 is_bind_c_byaddr=is_bindc_fc and arg.representation is not PassingKind.BY_VALUE,
+                is_const=bind_c_const_pointee(
+                    arg_cpp_fc if c_abi_fc is not None else None,
+                    scalar=arg.dummy_rank == 0, intent_in=arg.dummy_intent is IntentMode.IN),
                 bind_c_abi_type=c_abi_fc)))
             presence_cases.append((case.guard, CppParam(
                 name=hidden_present_param_name(pname), type=CppFundamentalType("bool", 1), is_void_ptr=False)

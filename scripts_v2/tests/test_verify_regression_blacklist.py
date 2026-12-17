@@ -106,7 +106,7 @@ def test_i4_i8_blacklist_filtered_in_verify_regression(monkeypatch):
 
 def test_sync_todo_v2_only_skips_common_blacklist(tmp_path, monkeypatch):
     """Partial runs must not skip compiler-specific blacklisted entries."""
-    todo_path = tmp_path / 'todo_v2.yml'
+    todo_path = tmp_path / '.alforce/state.db'
     todo_v2.write(todo_path, [
         todo_v2.Entry(id='gap_ifort_only', status='open', kind='e2e_single',
                       fail_type='DIFF', configs=['i4_gfortran']),

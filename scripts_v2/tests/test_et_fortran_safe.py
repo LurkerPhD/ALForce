@@ -24,7 +24,7 @@ from edd.modules import error_to_test_mods as et  # noqa: E402
 def _ctx(tmp_path, fake_args, et_tests, monkeypatch):
     monkeypatch.setattr(et, 'PROJECT_ROOT', tmp_path)
     ctx = FlowCtx(args=fake_args, root=tmp_path,
-                  todo_path=tmp_path / 'todo_v2.md')
+                  todo_path=tmp_path / '.alforce/state.db')
     ctx.et_tests = et_tests
     return ctx
 
@@ -100,7 +100,7 @@ def test_accepts_unit_and_missing_file(tmp_path, fake_args, monkeypatch):
 
 def _flow_ctx(tmp_path, fake_args, fmt, test_name, cpath):
     ctx = FlowCtx(args=fake_args, root=tmp_path,
-                  todo_path=tmp_path / 'todo_v2.md')
+                  todo_path=tmp_path / '.alforce/state.db')
     ctx.et_tests = {fmt: {test_name: cpath}}
     return ctx
 

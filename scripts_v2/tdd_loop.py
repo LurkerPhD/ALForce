@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """scripts_v2/tdd_loop.py — deterministic TDD fix flow (v2, flow-composed).
 
-Runs the TDD_FLOW: every open todo_v2.yml entry goes through the fixed
+Runs the TDD_FLOW: every open todo entry goes through the fixed
 agent sequence (task book → report contract → git guard → regression →
 full-suite gate → done → commit), with unbounded per-entry attempts — an
 entry stays open until verification passes, never skipped for exhausting
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
-from edd import todo_v2  # noqa: E402
+from edd import store, todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd.mod import PAUSE_EXIT_CODE  # noqa: E402
 from edd.tdd import commit_entry  # noqa: E402
@@ -97,7 +97,7 @@ def main() -> int:
                     help='并行测试任务数(默认 16)')
     ap.add_argument('--entry', default=None,
                     help='只处理指定条目 id(独立调试用;edd fix 流程已改为'
-                         '全量清空 todo_v2.md,不再传 --entry)')
+                         '处理所有待修条目,不再传 --entry)')
     ap.add_argument('--commit', metavar='ENTRY_ID', default=None,
                     help='人工补录提交:校验报告契约+条目 done 后提交 src/')
     ap.add_argument('--reopen', metavar='ENTRY_ID', default=None,
@@ -117,7 +117,7 @@ def main() -> int:
         return commit_entry(args)
     if args.reopen:
         try:
-            todo_v2.mark_reopen(PROJECT_ROOT / 'todo_v2.yml', args.reopen)
+            todo_v2.mark_reopen(store.db_path_for_repo(PROJECT_ROOT), args.reopen)
             log.action(f"条目 {args.reopen} 已重新打开为 open", indent=0,
                        action=Action.OK)
             return 0

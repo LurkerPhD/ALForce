@@ -15,6 +15,7 @@ import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from temporalio.worker import Worker
@@ -34,7 +35,7 @@ from .fix_workflow import FixWorkflow
 from .signals import DEFAULT_ADDRESS, DEFAULT_NAMESPACE, DEFAULT_TASK_QUEUE
 from .tdd_activities import TDD_ACTIVITIES
 from .tdd_workflow import TddWorkflow
-from .unit import u_reconcile_crash
+from .unit import reconcile_crash, u_reconcile_crash, u_wf_lifecycle
 
 
 class WorkerController:
@@ -114,6 +115,7 @@ def default_activities() -> list[Callable[..., Any]]:
     """Return built-in orchestration activities registered on every worker."""
     return [
         u_reconcile_crash,
+        u_wf_lifecycle,
         *TDD_ACTIVITIES,
         *FIX_ACTIVITIES,
         *EDD_ACTIVITIES,
@@ -133,6 +135,9 @@ async def run_worker(
     graceful_shutdown_timeout: float = 3600.0,
     install_signals: bool = True,
     interceptors: Sequence[Any] | None = None,
+    reconcile_on_start: bool = False,
+    repo_root: Path | None = None,
+    db_path: Path | None = None,
 ) -> WorkerController:
     """Connect (if needed) and run a Temporal worker until shutdown."""
     from .telemetry import get_temporal_interceptors
@@ -156,6 +161,21 @@ async def run_worker(
     for wf in workflows:
         if wf not in wf_list:
             wf_list.append(wf)
+
+    if reconcile_on_start:
+        from edd import store as store_mod
+        eff_root = repo_root or Path(__file__).resolve().parents[2]
+        eff_db = db_path if db_path is not None else store_mod.db_path_for_repo(eff_root)
+        if eff_db.is_file():
+            try:
+                live_wf_ids = await list_running_workflows(client, task_queue=task_queue)
+            except Exception:
+                live_wf_ids = []
+            reconcile_crash(
+                eff_root,
+                eff_db,
+                active_workflow_ids=live_wf_ids,
+            )
 
     act_list = list(default_activities())
     if activities is not None:

@@ -24,17 +24,14 @@
 ## 一张图
 
 ```
-        config.json ──prompt/edd/agent──┐
-                                        ▼
-   ALCorpora protocol.json ──▶ generic_builder ──▶ 编译/链接命令
-        │  (compile_commands)   (driver_map 翻译)
-        ▼
-   edd_mods.edd_flow()  逐 stem（经 mod.run_flow 执行）:
-     flip ─▶ build ─▶ verify(verification_plan) ─▶ decision
-        │                                              │
-        │ PASS: 晋级 .cpp                    FAIL: 交 error-to-test
-        ▼                                              ▼
-   f2c_state.json 更新                    tests/gap_* ─▶ tdd_loop ─▶ src/
+  CLI (alforce_cli.py) ──run/stop/abort──▶ Temporal + Worker (EddWorkflow / FixWorkflow / TddWorkflow / BisectWorkflow)
+         │                                       │
+         │ status [--json]                       ▼ write units / events / stems / todo
+         └──────────────▶  .alforce/state.db (SQLite WAL) ◀──write alerts── Monitor (定时巡检)
+                                 │                  ▲
+           projection.py (只读)  │                  │ MCP Tools (127.0.0.1:7234/mcp)
+                                 ▼                  ▼
+                     Textual 看板 (watch)    Supervisor Agent (Claude / Codex / AGY)
 ```
 
-细节见 [`edd-loop.md`](edd-loop.md) 与 [`edd-orchestration.md`](edd-orchestration.md)。
+完整控制面架构图见 [`../../assets/harness-control-plane.svg`](../../assets/harness-control-plane.svg)，数据闭环见 [`../../assets/corpus-pipeline.svg`](../../assets/corpus-pipeline.svg)，细节见 [`edd-loop.md`](edd-loop.md) 与 [`edd-orchestration.md`](edd-orchestration.md)。

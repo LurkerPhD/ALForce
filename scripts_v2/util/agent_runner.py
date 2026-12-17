@@ -53,6 +53,9 @@ class AgentCallFailed(RuntimeError):
     """A failed probe or task; a workflow must stop rather than retry it."""
 
 
+STALL_EXIT_CODE = 125
+
+
 @dataclass(frozen=True)
 class HeartbeatInfo:
     """Periodic liveness snapshot emitted while an agent subprocess runs."""
@@ -61,6 +64,10 @@ class HeartbeatInfo:
     last_tool_call: Optional[str] = None
     output_lines: int = 0
     output_bytes: int = 0
+    idle_s: float = 0.0
+    in_flight_tool: Optional[str] = None
+    tool_calls: int = 0
+    state: str = 'waiting_model'
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -132,6 +139,10 @@ def _stream_process(
     on_event: Optional[Callable[[StreamEvent], None]] = None,
     on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
     heartbeat_interval: float = 15.0,
+    stall_timeout: Optional[float] = None,
+    tool_stall_timeout: Optional[float] = None,
+    stall_reason: Optional[list[str]] = None,
+    final_eof_grace_s: float = 5.0,
 ) -> int:
     """Read subprocess output line-by-line into *out* and return the exit code.
 
@@ -142,18 +153,30 @@ def _stream_process(
     ``None`` (default) → no timeout (old behavior).
 
     The read loop is select-based so a SILENT process (no output lines to
-    trigger a plain readline) still hits the deadline and still fires
-    *on_heartbeat* every *heartbeat_interval* seconds.
+    trigger a plain readline) still hits the deadline, still fires
+    *on_heartbeat* every *heartbeat_interval* seconds, and enforces
+    split stall timeouts (*stall_timeout* while waiting on model/API,
+    *tool_stall_timeout* while an agent tool call is in flight).
     """
     import select
     assert process.stdout is not None
     start_time = time.monotonic()
     last_heartbeat = start_time
+    last_activity_at = start_time
     last_tool_call: Optional[str] = None
+    in_flight_tools: dict[str, str] = {}
+    tool_calls = 0
     output_lines = 0
     output_bytes = 0
+    final_seen_at: Optional[float] = None
+    final_is_error = False
     deadline = None if timeout is None else start_time + timeout
     kept: list[str] = []
+
+    def _state_snapshot(now: float) -> tuple[str, Optional[str], float]:
+        active_tool = next(reversed(in_flight_tools.values())) if in_flight_tools else None
+        state = 'running_tool' if active_tool else 'waiting_model'
+        return state, active_tool, max(0.0, now - last_activity_at)
 
     def _maybe_heartbeat() -> None:
         nonlocal last_heartbeat
@@ -162,11 +185,16 @@ def _stream_process(
         now = time.monotonic()
         if now - last_heartbeat >= heartbeat_interval:
             last_heartbeat = now
+            cur_state, active_tool, idle_s = _state_snapshot(now)
             on_heartbeat(HeartbeatInfo(
                 elapsed_s=now - start_time,
                 last_tool_call=last_tool_call,
                 output_lines=output_lines,
                 output_bytes=output_bytes,
+                idle_s=idle_s,
+                in_flight_tool=active_tool,
+                tool_calls=tool_calls,
+                state=cur_state,
             ))
 
     try:
@@ -185,6 +213,44 @@ def _stream_process(
                 wait = min(remaining, 1.0)
             else:
                 wait = 1.0
+            cur_state, active_tool, idle_s = _state_snapshot(now)
+            if final_seen_at is not None:
+                post_final_s = now - final_seen_at
+                rc_polled = process.poll()
+                if rc_polled is not None or post_final_s >= final_eof_grace_s:
+                    out.write(
+                        f"\n[agent_runner] terminal result received; reaping lingering "
+                        f"process group after {post_final_s:.1f}s\n"
+                    )
+                    out.flush()
+                    _kill_group(process)
+                    if tail is not None:
+                        tail[0] = ''.join(kept[-40:])
+                    if rc_polled is not None:
+                        return rc_polled
+                    return 1 if final_is_error else 0
+                wait = min(wait, max(0.01, final_eof_grace_s - post_final_s))
+            active_stall_limit = tool_stall_timeout if active_tool else stall_timeout
+            if (
+                final_seen_at is None
+                and active_stall_limit is not None
+                and active_stall_limit > 0
+            ):
+                if idle_s >= active_stall_limit:
+                    reason = (
+                        f'stalled: {cur_state}({active_tool}) idle={idle_s:.1f}s > {active_stall_limit:.0f}s'
+                        if active_tool else
+                        f'stalled: {cur_state} idle={idle_s:.1f}s > {active_stall_limit:.0f}s'
+                    )
+                    out.write(f"\n[agent_runner] {reason} — killing process group\n")
+                    out.flush()
+                    _kill_group(process)
+                    if tail is not None:
+                        tail[0] = ''.join(kept[-40:])
+                    if stall_reason is not None:
+                        stall_reason[0] = reason
+                    return STALL_EXIT_CODE
+                wait = min(wait, max(0.01, active_stall_limit - idle_s))
             if on_heartbeat is not None and heartbeat_interval > 0:
                 until_hb = heartbeat_interval - (now - last_heartbeat)
                 wait = min(wait, max(0.01, until_hb))
@@ -203,15 +269,34 @@ def _stream_process(
             if len(kept) > 200:
                 del kept[:-100]
             if parser is not None:
-                for ev in parser.parse_line(line):
-                    if ev.kind == 'tool_call' and ev.tool_name:
-                        last_tool_call = ev.tool_name
+                parsed = parser.parse_line(line)
+                if any(ev.kind != 'raw' or bool(ev.text.strip()) for ev in parsed):
+                    last_activity_at = time.monotonic()
+                for ev in parsed:
+                    if ev.kind == 'tool_call':
+                        tool_calls += 1
+                        if ev.tool_name:
+                            last_tool_call = ev.tool_name
+                        cid = ev.tool_call_id or f'_anon_{tool_calls}'
+                        in_flight_tools[cid] = ev.tool_name or 'tool'
+                    elif ev.kind == 'tool_result':
+                        if ev.tool_call_id and ev.tool_call_id in in_flight_tools:
+                            in_flight_tools.pop(ev.tool_call_id, None)
+                        elif in_flight_tools:
+                            in_flight_tools.pop(next(iter(in_flight_tools)), None)
+                    elif ev.kind == 'final':
+                        in_flight_tools.clear()
+                        if final_seen_at is None:
+                            final_seen_at = time.monotonic()
+                        final_is_error = bool(ev.is_error)
                     if on_event is not None:
                         try:
                             on_event(ev)
                         except Exception as exc:
                             if type(exc).__name__ == 'CancelledError':
                                 raise
+            elif line.strip():
+                last_activity_at = time.monotonic()
             _maybe_heartbeat()
     except (BrokenPipeError, ValueError, OSError):
         pass
@@ -264,6 +349,18 @@ def _kill_group(process: subprocess.Popen) -> None:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+    # Wait briefly for lingering group members after parent exit; escalate if needed.
+    pg_deadline = time.monotonic() + 1.0
+    while time.monotonic() < pg_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(0.02)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def _spawn(cmd: list, env: Optional[dict] = None,
@@ -414,11 +511,18 @@ def _run_task(
     on_event: Optional[Callable[[StreamEvent], None]] = None,
     on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
     heartbeat_interval: float = 15.0,
+    stall_timeout: Optional[float] = None,
+    tool_stall_timeout: Optional[float] = None,
     on_spawn: Optional[Callable[[int], None]] = None,
 ) -> None:
     is_agy = Path(cmd[0]).name == 'agy'
-    parser = (get_parser(Path(cmd[0]).name)
-              if (on_event is not None or on_heartbeat is not None) else None)
+    track_stream = (
+        on_event is not None
+        or on_heartbeat is not None
+        or (stall_timeout is not None and stall_timeout > 0)
+        or (tool_stall_timeout is not None and tool_stall_timeout > 0)
+    )
+    parser = get_parser(Path(cmd[0]).name) if track_stream else None
     # The CLI error record belongs to stderr. Do not mistake model text on
     # stdout for a backend error. A file lets stderr drain without a pipe.
     with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as agy_stderr:
@@ -435,6 +539,7 @@ def _run_task(
                     pgid = proc.pid
                 on_spawn(pgid)
             tail: list = ['']
+            stall_reason = ['']
             rc = _stream_process(
                 proc,
                 out,
@@ -444,6 +549,9 @@ def _run_task(
                 on_event=on_event,
                 on_heartbeat=on_heartbeat,
                 heartbeat_interval=heartbeat_interval,
+                stall_timeout=stall_timeout,
+                tool_stall_timeout=tool_stall_timeout,
+                stall_reason=stall_reason,
             )
         except BaseException:
             if proc.poll() is None:
@@ -460,7 +568,8 @@ def _run_task(
         if _agy_result(tail[0]).get('status') == 'ERROR':
             backend_error = 'AGY reported ERROR'
     if rc or backend_error:
-        detail = f' ({backend_error})' if backend_error else ''
+        detail_parts = [p for p in (backend_error, stall_reason[0]) if p]
+        detail = f" ({'; '.join(detail_parts)})" if detail_parts else ''
         raise AgentCallFailed(f'task: agent failed rc={rc}{detail}')
 
 
@@ -477,6 +586,8 @@ def run_agent(
     on_event: Optional[Callable[[StreamEvent], None]] = None,
     on_heartbeat: Optional[Callable[[HeartbeatInfo], None]] = None,
     heartbeat_interval: float = 15.0,
+    stall_timeout: Optional[float] = None,
+    tool_stall_timeout: Optional[float] = None,
     on_spawn: Optional[Callable[[int], None]] = None,
     **kwargs,
 ) -> int:
@@ -512,6 +623,8 @@ def run_agent(
                 on_event=on_event,
                 on_heartbeat=on_heartbeat,
                 heartbeat_interval=heartbeat_interval,
+                stall_timeout=stall_timeout,
+                tool_stall_timeout=tool_stall_timeout,
                 on_spawn=on_spawn,
             )
     else:
@@ -525,6 +638,8 @@ def run_agent(
             on_event=on_event,
             on_heartbeat=on_heartbeat,
             heartbeat_interval=heartbeat_interval,
+            stall_timeout=stall_timeout,
+            tool_stall_timeout=tool_stall_timeout,
             on_spawn=on_spawn,
         )
     return 0

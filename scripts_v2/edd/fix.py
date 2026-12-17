@@ -3,7 +3,7 @@
 Same phase structure as v1, but deterministic: the error-to-test agent follows
 a fixed task book and must write an error-to-test report (files under tests/
 only);
-git commits and todo_v2.md mutations are done by the script, never the agent.
+git commits and todo table updates are done by the script, never the agent.
 """
 
 
@@ -67,7 +67,7 @@ def _find_src_file(cfg: dict, stem: str) -> str:
 
 
 def _run_tdd(ctx) -> int:
-    """Run the v2 tdd loop over every open todo_v2.yml entry — the tdd
+    """Run the v2 tdd loop over every open todo entry — the tdd
     flow's job is to clear the whole table, and the gap entry just
     extracted by error-to-test is one of them (no entry name is passed:
     the fix must not be scoped to the new case alone). Returns exit code."""

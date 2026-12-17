@@ -2226,8 +2226,10 @@ class ExpressionKernel:
                 observation = item.cursor.peek()
                 if observation is None:
                     return ReturnValueEffect(SyntaxAbsent())
-                if isinstance(observation, CanonicalTokenChoice):
-                    return ReadTokenEffect(consume=False)
+                # Delegate a leading source choice to the expression production:
+                # the branch belongs to the parenthesized content, so its child
+                # frame is anchored at the choice position and stays shared
+                # across sibling arms instead of being duplicated per arm token.
                 return _call_expression(
                     machine, item, frame, observation,
                     CallSiteID.PRIMARY_PAREN_CONTENT,
@@ -3969,7 +3971,7 @@ def _call_expression(
     machine: ProductionMachine,
     item: MachineWorkItem,
     caller: ProductionFrame,
-    token: ReadToken,
+    token: ReadToken | CanonicalTokenChoice,
     call_site: CallSiteID,
     stop_at_logical: bool,
     min_precedence: int,
@@ -3977,8 +3979,12 @@ def _call_expression(
     allow_implied_do: bool = False,
     cursor: BranchCursor | None = None,
 ) -> CallProductionEffect:
-    identity = machine.child_identity(
-        item, ProductionID.PARSE_EXPRESSION, call_site, token, cursor=cursor)
+    if isinstance(token, CanonicalTokenChoice):
+        identity = machine.child_identity_at_cursor(
+            item, ProductionID.PARSE_EXPRESSION, call_site, cursor=cursor)
+    else:
+        identity = machine.child_identity(
+            item, ProductionID.PARSE_EXPRESSION, call_site, token, cursor=cursor)
     child = ExpressionFrame(
         identity, ExpressionPhase.ENTER, stop_at_logical, min_precedence,
         allow_implied_do=allow_implied_do)

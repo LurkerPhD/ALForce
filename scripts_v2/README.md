@@ -1,20 +1,19 @@
 # scripts_v2 — EDD/TDD 流程 v2
 
-从零重构的 EDD/TDD 流程脚本。**不动 `_scripts.bak/`**,行为与 v1 兼容
-(CLI 参数、`config.json`、`f2c_state.json` 格式均不变)。
+EDD/TDD 流程脚本。操作纪律见 [AGENTS.md](AGENTS.md)。
 
 ## 核心架构:Temporal 编排 + SQLite 领域库 + 流式观测 + 原子模块
 
 所有生产流程由 **Temporal** 编排(`scripts_v2/orch/`),领域状态与事件流统一持久化到
-**SQLite**(`<repo>/.alforce/state.db`,通过 `edd/store.py` 访问),`todo_v2.yml` 与
-`f2c_state.json` 均为事务提交后的只读原子导出视图。业务判定逻辑保持在
+**SQLite**(`<repo>/.alforce/state.db`,通过 `edd/store.py` 访问)。
+业务判定逻辑保持在
 `edd/modules/` 的原子模块中,由细粒度 unit activity 通过 `CtxShim` 调用;
 `edd/mod.py::run_flow` 仅保留作既有业务模块单测的遗留辅助函数。
 
 ```
 alforce_cli.py        统一编排与运维 CLI:server up|down|status / worker /
                       run / resume / stop / abort / status / watch /
-                      db import|export|check
+                      db check
 orch/                 Temporal 编排层(CPython 3.12):
   ├── worker.py       注册全部 Workflow 与 Activity,优雅停机处理
   ├── client.py       Temporal dev server 启停与 workflow start/signal/query
@@ -31,7 +30,8 @@ orch/                 Temporal 编排层(CPython 3.12):
 util/stream_parsers.py 三种 agent CLI(claude/agy/codex)流式 JSON 归一化解析器
 edd/store.py          SQLite 领域库(corpus/stems/todo/units/events/bisect_state)
 edd/events.py         只追加事件流与日志轮转
-edd/watch.py          alforce status(文本/JSON)与 alforce watch(Rich Live 看板)
+edd/projection.py     只读查询、工作流层级与状态投影
+edd/watch.py          alforce status(文本/JSON)与 alforce watch(Textual 看板)
 edd/mod.py            模块注册表(MODULES)与遗留测试辅助 run_flow(零生产调用)
 edd/modules/          原子模块集(按域分文件)
   ├── tdd_mods.py     tdd 步骤:todo_parse/next_entry/focus_entry/
@@ -80,7 +80,7 @@ MY_FLOW = ['todo_parse',
 
 ### 设计目标(约束 agent 使其确定化)
 
-1. **todo_v2.yml** — Markdown + YAML 元数据块,格式错误即报错。
+1. **todo 表** — 通过 Store 读写，测试运行后同步。
 2. **固定流程 + 输出契约** — agent 执行固定任务书,必须产出
    `tdd_log/<id>_report.json`(带时间戳前缀的文件名亦可,脚本按 `_<id>_report.json` 后缀自动匹配最新一份);脚本逐项校验后再回归、再提交。
 3. **test.py v2** — 子命令 CLI / 结构化 results/ JSON(内容指纹缓存)/
@@ -98,7 +98,7 @@ MY_FLOW = ['todo_parse',
 | 项 | v1 | v2 |
 |----|----|----|
 | 流程组织 | 硬编码编排(edd_loop.py 1775 行) | 模块表 + 流程=模块列表 |
-| todo 文件 | todo.md(checkbox 文本解析) | todo_v2.yml(YAML 元数据块) |
+| todo 文件 | todo.md(checkbox 文本解析) | state.db 的 todo 表 |
 | agent | 自由 agent + skill 提交(双轨) | 固定任务书 + report 契约 + 脚本提交 |
 | test.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;五类测试分流 |
 | 构建目录 | build_test_* | build_test_v2_*(不干扰 v1) |

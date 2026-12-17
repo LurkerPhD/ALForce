@@ -9,7 +9,7 @@ Subcommands:
       --dir DIR     run an ALTERNATIVE test tree instead of <repo>/tests
   report                    summarize saved fingerprints
 
-Every run syncs todo_v2.yml (the old `update` subcommand is gone — its
+Every run syncs the todo table (the old `update` subcommand is gone — its
 full-suite reconcile is now the default behavior).  With no subcommand,
 `run` is the default (full suite, all configs).
 
@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from edd import runner, todo_v2  # noqa: E402
+from edd import runner, store, todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
 from edd import lock  # noqa: E402
 from edd import progress  # noqa: E402
@@ -36,7 +36,7 @@ from alcorpora.verify import log
 from alcorpora.verify.log import Action  # noqa: E402
 from alcorpora.verify.log import C  # noqa: E402
 
-TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
+TODO_PATH = store.default_db_path()
 
 BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
                 runner.CPP_BUILD_FAIL, runner.FORTRAN_BUILD_FAIL,
@@ -256,18 +256,9 @@ def _cmd_run_locked(args) -> int:
             log.action(str(e), action=Action.ERROR)
             return 1
 
-    # todo_v2.yml is synced after EVERY run (full or partial) — the old
-    # `update` subcommand is gone, its behavior is unconditional now.
-    # The table is the pure sectioned YAML (no legacy .md migration); a
-    # corrupted file must stop the run before it gets overwritten (never
-    # rebuilt from an empty table, which would lose human-managed entries).
-    try:
-        todo_v2.parse(TODO_PATH)
-    except todo_v2.TodoFormatError as e:
-        log.action(f"existing todo_v2.yml invalid — refusing to overwrite: "
-                   f"{e}", action=Action.ERROR)
-        return 1
-    _mark('validate todo_v2.yml')
+    # Open the queue before launching a run so a bad database fails early.
+    todo_v2.parse(TODO_PATH)
+    _mark('validate the todo table')
     tests = (args.names if affected_mode else (args.names or suite_names))
     if not affected_mode and args.names and not args.filter:
         known_set = set(runner.discover_tests())
@@ -314,17 +305,17 @@ def _cmd_run_locked(args) -> int:
                              jobs=None, mode=run_mode, cc=args.cc,
                              on_result=_record)
     _mark('run tests (build + ctest)')
-    # The results cache and todo_v2.yml describe THIS repository's suite: the
+    # The results cache and the todo table describe THIS repository's suite: the
     # cache is keyed by test name, and the table is the human-managed work
     # queue the EDD loop reads.  A run over another tree (``--dir``) knows
     # nothing about either, so it writes neither — otherwise a fixture's test
-    # names land in todo_v2.yml as entries for tests this repository does not
+    # names land in the todo table as entries for tests this repository does not
     # have.  A run without ``--dir`` is unaffected: the condition is true
     # whenever the tree is the default one, spelled out or not.
     if runner.TEST_DIR == runner.DEFAULT_TEST_DIR:
         runner.save_results(results)
         _mark('save results')
-        # Every run updates todo_v2.yml, unconditionally (full or partial):
+        # Every run updates the todo table, unconditionally (full or partial):
         # incremental status sync for the tests THIS run touched — a PASS
         # removes that config from the entry (empty configs → done), a failure
         # records the config; tests new to the suite are appended.  No
@@ -332,10 +323,10 @@ def _cmd_run_locked(args) -> int:
         # that actually exist (the sync appends from discover_tests()), so
         # stale open entries cannot be generated in the first place.
         verify.sync_todo_v2_incremental(results)
-        _mark('sync todo_v2.yml')
+        _mark('sync the todo table')
     else:
         log.action(f"[dir] {runner.TEST_DIR} is not this repository's test "
-                   f"tree — leaving its results cache and todo_v2.yml alone",
+                   f"tree — leaving its results cache and the todo table alone",
                    action=Action.INFO)
 
     _print_phase_times(_marks, time.monotonic() - _t0, _t0)
@@ -450,7 +441,7 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd is None:
         # Bare `test.py` defaults to `run` (full suite, all configs) —
-        # the old `update` behavior (full run + todo_v2.yml sync) is now
+        # the old `update` behavior (full run + the todo table sync) is now
         # the default, so there is no separate subcommand.
         args.func = cmd_run
         args.names = []

@@ -21,6 +21,28 @@ SIGNAL_ABORT = 'abort'
 # Workflow query names
 QUERY_STATUS = 'status'
 
+# Shared Temporal activity names
+ACT_RECONCILE_CRASH = 'u_reconcile_crash'
+ACT_WF_LIFECYCLE = 'u_wf_lifecycle'
+
+
+def stage_for_fail_status(fail_status: str = '', *, phase: str = '') -> str:
+    """Map an EDD/Bisect failure status or phase to 'convert' / 'build' / 'runtime'."""
+    ph = (phase or '').lower()
+    fs = (fail_status or '').upper()
+    if ph in ('f2c', 'convert') or fs == 'F2C_FAIL':
+        return 'convert'
+    if ph in ('build', 'sweep_build') or fs == 'BUILD_FAIL':
+        return 'build'
+    if ph in ('runtime', 'bench', 'bisect', 'stem', 'sweep_bench') or fs in (
+        'DIFF',
+        'CRASHED',
+        'TIMEOUT',
+        'RUNTIME_FAIL',
+    ):
+        return 'runtime'
+    return 'build' if (ph or fs) else ''
+
 # Terminal / lifecycle workflow status constants
 RUNNING = 'RUNNING'
 COMPLETED = 'COMPLETED'
@@ -45,7 +67,27 @@ class UnitStatus(str, Enum):
     RUNNING = 'running'
     COMPLETED = 'completed'
     ABORTED = 'aborted'
+    CRASHED = 'crashed'
     FAILED = 'failed'
+
+
+@dataclass
+class WorkflowLifecycleInput:
+    """Payload for ``u_wf_lifecycle`` (top-level enter/exit recording)."""
+
+    repo_root: str = ''
+    db_path: str = ''
+    config_path: str = ''
+    phase: str = 'enter'
+    workflow_type: str = ''
+    corpus: str = ''
+    stage: str = ''
+    action: str = ''
+    agent: str = ''
+    status: str = 'completed'
+    reason: str = ''
+    exit_code: int = 0
+    parent_workflow_id: str = ''
 
 
 @dataclass

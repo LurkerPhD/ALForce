@@ -1555,7 +1555,6 @@ FORTRAN_INTRINSIC_TO_C = {
     "MIN_OPTIONAL": "f2c::min_optional",
     "IDO":         "f2c::ido",
     "IDO_REF":     "f2c::ido_ref",
-    "READ_TUPLE":  "f2c::read_tuple",
     # An implied-DO used as an array VALUE (an array-valued actual argument,
     # F2018 15.5.5.2) has to become storage before it can cross the ABI; the
     # runtime helper that does so is the expression form of

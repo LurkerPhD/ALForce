@@ -973,6 +973,7 @@ class StorageLifecyclePlanPass(Pass):
         handled_entities: set[EntityID] = set()
 
         for scope_id in builder.scopes():
+            scope_not_inv = _not_invalid_guard_for_scope(scope_id)
             cb_recs = builder.common_blocks_for_scope(scope_id)
             eq_recs = builder.equivalence_groups_for_scope(scope_id)
 
@@ -991,6 +992,8 @@ class StorageLifecyclePlanPass(Pass):
                 return eq_parent[e]
 
             for eqrec in eq_recs:
+                if scope_not_inv != arena.true() and arena.satisfiable(arena.and_(eqrec.guard, scope_not_inv)) is Proof.NO:
+                    continue
                 if len(eqrec.items) < 2:
                     continue
                 resolved_items: list[tuple[EntityID, int]] = []
@@ -1047,6 +1050,8 @@ class StorageLifecyclePlanPass(Pass):
             # Group COMMON records in this scope by canonical block name
             cb_by_name: dict[str, list[Any]] = {}
             for cbrec in cb_recs:
+                if scope_not_inv != arena.true() and arena.satisfiable(arena.and_(cbrec.guard, scope_not_inv)) is Proof.NO:
+                    continue
                 cb_by_name.setdefault(cbrec.block_name, []).append(cbrec)
 
             entity_to_common: dict[EntityID, list[tuple[str, GuardID]]] = {}

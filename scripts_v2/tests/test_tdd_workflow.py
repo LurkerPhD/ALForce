@@ -94,9 +94,12 @@ from orch.unit import (  # noqa: E402
     find_commits_with_unit_trailer,
     run_unit,
     src_tree_hash,
+    u_reconcile_crash,
+    u_wf_lifecycle,
     worktree_hash,
 )
 from orch.worker import default_activities, default_workflows  # noqa: E402
+from util import check_tree_monotonic  # noqa: E402
 
 
 # ── Helpers & Fixtures ───────────────────────────────────────────────────
@@ -232,11 +235,24 @@ async def _run_wf(
 ) -> TddWorkflowResult:
     client = await connect_client(address)
     executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='tdd-test')
+    acts = list(activities)
+    has_reconcile = any(
+        getattr(getattr(fn, '__temporal_activity_definition', None), 'name', None) == 'u_reconcile_crash'
+        for fn in acts
+    )
+    if not has_reconcile:
+        acts.append(u_reconcile_crash)
+    has_lifecycle = any(
+        getattr(getattr(fn, '__temporal_activity_definition', None), 'name', None) == 'u_wf_lifecycle'
+        for fn in acts
+    )
+    if not has_lifecycle:
+        acts.append(u_wf_lifecycle)
     worker = Worker(
         client,
         task_queue=task_queue,
         workflows=[TddWorkflow],
-        activities=activities,
+        activities=acts,
         activity_executor=executor,
     )
     async with worker:
@@ -249,11 +265,28 @@ async def _run_wf(
         )
         if on_started is not None:
             await on_started(client, handle)
-        return await handle.result()
+        result = await handle.result()
     executor.shutdown(wait=False)
+    db_candidate = (
+        Path(wf_input.db_path)
+        if wf_input.db_path
+        else (Path(wf_input.repo_root) / '.alforce' / 'state.db' if wf_input.repo_root else None)
+    )
+    if db_candidate is not None and db_candidate.is_file():
+        assert check_tree_monotonic.check_db(db_candidate) == []
+    return result
 
 
 # ── 1. Hash Helpers Tests ────────────────────────────────────────────────
+
+def _passing_full_regression(*, jobs=None, todo_path=None):
+    """Simulate successful reconciliation in the selected domain store."""
+    with Store(todo_path) as s:
+        for entry in s.todo.list_all():
+            if entry.status == 'open':
+                s.todo.mark_done(entry.id)
+    return True
+
 
 def test_src_tree_hash_and_worktree_hash(tmp_path):
     repo = _init_tdd_repo(tmp_path / 'repo')
@@ -330,7 +363,6 @@ def test_synthetic_git_repo_e2e_trailer_atomic_store_and_events(
 ):
     repo = _init_tdd_repo(tmp_path / 'repo')
     db_path = tmp_path / 'state.db'
-    todo_path = repo / 'todo_v2.yml'
 
     entries = todo_v2.generate(
         {'gap_demo': {'configs': ['i8_gfortran'], 'fail_type': 'BUILD_FAIL', 'kind': 'e2e_single'}},
@@ -339,12 +371,11 @@ def test_synthetic_git_repo_e2e_trailer_atomic_store_and_events(
     )
     with Store(db_path) as s:
         s.todo.replace_all(entries)
-        s.export_todo(todo_path)
 
     monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['gap_demo'])
     monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
     monkeypatch.setattr(verify, 'verify_regression', lambda entry, **kw: True)
-    monkeypatch.setattr(verify, 'run_full_regression', lambda **kw: None)
+    monkeypatch.setattr(verify, 'run_full_regression', _passing_full_regression)
 
     def fake_agent(prompt, label, root_, **kw):
         (Path(root_) / 'src' / 'passes' / 'a.py').write_text('fixed by agent\n', encoding='utf-8')
@@ -357,7 +388,6 @@ def test_synthetic_git_repo_e2e_trailer_atomic_store_and_events(
     wf_input = TddWorkflowInput(
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         max_iterations=5,
         deterministic_max_attempts=1,
     )
@@ -501,13 +531,11 @@ def test_engine_semantics_exit_retry_unit_verify_only_need_help_focus_and_fuse(
     # (d) unit vs default branch + verify_only + focus_entry_id (real activities)
     repo_u = _init_tdd_repo(tmp_path / 'unit_repo')
     db_u = tmp_path / 'unit.db'
-    todo_u = repo_u / 'todo_v2.yml'
     with Store(db_u) as s:
         s.todo.replace_all([
             todo_v2.Entry(id='u_demo', status='open', kind='unit', test='u_demo', fail_type='UNIT'),
             todo_v2.Entry(id='other_open', status='open', kind='e2e_single', fail_type='DIFF'),
         ])
-        s.export_todo(todo_u)
 
     branch_seen = {'unit': 0, 'e2e': 0}
     monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['other_open'])
@@ -520,7 +548,11 @@ def test_engine_semantics_exit_retry_unit_verify_only_need_help_focus_and_fuse(
         verify, 'verify_regression',
         lambda e, **kw: (branch_seen.__setitem__('e2e', branch_seen['e2e'] + 1) or True),
     )
-    monkeypatch.setattr(verify, 'run_full_regression', lambda **kw: None)
+    def focused_regression(*, jobs, todo_path):
+        with Store(todo_path) as s:
+            s.todo.mark_done('u_demo')
+
+    monkeypatch.setattr(verify, 'run_full_regression', focused_regression)
     # verify_only report: empty files_changed, no src/ edits
     monkeypatch.setattr(
         agent_mod, 'run',
@@ -533,7 +565,6 @@ def test_engine_semantics_exit_retry_unit_verify_only_need_help_focus_and_fuse(
             TddWorkflowInput(
                 repo_root=str(repo_u),
                 db_path=str(db_u),
-                todo_path=str(todo_u),
                 focus_entry_id='u_demo',
                 max_iterations=5,
                 deterministic_max_attempts=1,
@@ -560,18 +591,16 @@ def test_need_help_dispatches_u_tdd_repair_test_both_modes(
     # verifies in SAME round (only 1 fixer call + 1 repair call)
     repo = _init_tdd_repo(tmp_path / 'nh_repo')
     db_path = tmp_path / 'nh.db'
-    todo_path = repo / 'todo_v2.yml'
     with Store(db_path) as s:
         s.todo.replace_all([
             todo_v2.Entry(id='gap_demo', status='open', kind='e2e_single',
                           fail_type='BUILD_FAIL', configs=['i4_gfortran']),
         ])
-        s.export_todo(todo_path)
 
     monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['gap_demo'])
     monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
     monkeypatch.setattr(verify, 'verify_regression', lambda entry, **kw: True)
-    monkeypatch.setattr(verify, 'run_full_regression', lambda **kw: None)
+    monkeypatch.setattr(verify, 'run_full_regression', _passing_full_regression)
     monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: 'test-agent')
 
     agent_calls: list[str] = []
@@ -600,7 +629,6 @@ def test_need_help_dispatches_u_tdd_repair_test_both_modes(
             TddWorkflowInput(
                 repo_root=str(repo),
                 db_path=str(db_path),
-                todo_path=str(todo_path),
                 max_iterations=5,
                 deterministic_max_attempts=1,
             ),
@@ -620,13 +648,11 @@ def test_need_help_dispatches_u_tdd_repair_test_both_modes(
     # then workflow loops for attempt #2 where fixer fixes src/ and succeeds!
     repo2 = _init_tdd_repo(tmp_path / 'nh_repo2')
     db_path2 = tmp_path / 'nh2.db'
-    todo_path2 = repo2 / 'todo_v2.yml'
     with Store(db_path2) as s:
         s.todo.replace_all([
             todo_v2.Entry(id='gap_demo', status='open', kind='e2e_single',
                           fail_type='BUILD_FAIL', configs=['i4_gfortran']),
         ])
-        s.export_todo(todo_path2)
 
     calls2: list[str] = []
 
@@ -657,7 +683,6 @@ def test_need_help_dispatches_u_tdd_repair_test_both_modes(
             TddWorkflowInput(
                 repo_root=str(repo2),
                 db_path=str(db_path2),
-                todo_path=str(todo_path2),
                 max_iterations=5,
                 deterministic_max_attempts=1,
             ),
@@ -805,13 +830,11 @@ def test_crash_recovery_skips_agent_fix_and_full_regression_on_resume(
 ):
     repo = _init_tdd_repo(tmp_path / 'crash_repo')
     db_path = tmp_path / 'crash.db'
-    todo_path = repo / 'todo_v2.yml'
     with Store(db_path) as s:
         s.todo.replace_all([
             todo_v2.Entry(id='gap_demo', status='open', kind='e2e_single',
                           fail_type='BUILD_FAIL', configs=['i4_gfortran']),
         ])
-        s.export_todo(todo_path)
 
     counts = {'agent_fix': 0, 'targeted': 0, 'fullreg': 0, 'commit': 0}
     crash_commit = {'armed': True}
@@ -832,7 +855,7 @@ def test_crash_recovery_skips_agent_fix_and_full_regression_on_resume(
 
     def fake_fullreg(**kw):
         counts['fullreg'] += 1
-        return None
+        return _passing_full_regression(**kw)
 
     monkeypatch.setattr(agent_mod, 'run', fake_agent)
     monkeypatch.setattr(verify, 'verify_regression', fake_targeted)
@@ -861,7 +884,6 @@ def test_crash_recovery_skips_agent_fix_and_full_regression_on_resume(
     wf_input = TddWorkflowInput(
         repo_root=str(repo),
         db_path=str(db_path),
-        todo_path=str(todo_path),
         max_iterations=5,
         deterministic_max_attempts=1,
     )
@@ -975,3 +997,481 @@ def test_abort_mid_agent_fix_kills_process_group_zero_orphans(tmp_path, temporal
     assert _wait_dead(pids['grandchild'], timeout=5.0), f'grandchild {pids["grandchild"]} leaked'
     # Dirty tracked file rolled back cleanly
     assert (repo / 'src' / 'passes' / 'a.py').read_text(encoding='utf-8') == 'original\n'
+
+
+def test_standalone_tdd_workflow_reconciles_crashed_unit_idempotently(
+    tmp_path, temporal_server,
+):
+    repo = _init_tdd_repo(tmp_path / 'reconcile_repo')
+    db_path = tmp_path / 'state.db'
+
+    with Store(db_path) as s:
+        s.units.start(
+            'tdd:fix:crashed_gap:1',
+            workflow_id='TDD主流程-清空待修队列-1214_150000',
+            kind='tdd_fix',
+        )
+
+    inp = TddWorkflowInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+    )
+    tq = f'tq-tdd-reconcile-{os.getpid()}'
+
+    res1 = asyncio.run(
+        _run_wf(
+            temporal_server,
+            inp,
+            TDD_ACTIVITIES,
+            wf_id=f'test-tdd-reconcile-1-{int(time.time() * 1000)}',
+            task_queue=tq,
+        )
+    )
+    assert res1.status == WorkflowStatus.COMPLETED.value
+    assert res1.exit_code == 0
+
+    with Store(db_path) as s:
+        row1 = s.units.get('tdd:fix:crashed_gap:1')
+    assert row1 is not None
+    assert row1['status'] == UnitStatus.CRASHED.value
+    assert json.loads(row1['result_json'] or '{}').get('reconciled_crash') is True
+
+    # Re-running standalone TddWorkflow is idempotent on already-reconciled rows
+    res2 = asyncio.run(
+        _run_wf(
+            temporal_server,
+            inp,
+            TDD_ACTIVITIES,
+            wf_id=f'test-tdd-reconcile-2-{int(time.time() * 1000)}',
+            task_queue=tq,
+        )
+    )
+    assert res2.status == WorkflowStatus.COMPLETED.value
+    assert res2.exit_code == 0
+    with Store(db_path) as s:
+        row2 = s.units.get('tdd:fix:crashed_gap:1')
+    assert row2 is not None
+    assert row2['status'] == UnitStatus.CRASHED.value
+
+
+def test_resolve_tdd_corpus_stage_inherits_from_todo_when_parented(tmp_path):
+    from orch.tdd_activities import _resolve_tdd_corpus_stage
+    db_path = tmp_path / 'state.db'
+    with Store(db_path) as s:
+        s.todo.upsert(todo_v2.Entry(
+            id='gap_inherited',
+            status='open',
+            kind='e2e_single',
+            corpus='build_netcdf_fortran',
+            stage='build',
+        ))
+    # Child of Fix/EDD inherits from todo when explicit corpus is empty.
+    assert _resolve_tdd_corpus_stage(
+        db_path, 'gap_inherited', '', '', parent_workflow_id='fix-parent',
+    ) == ('netcdf_fortran', 'build')
+    # Standalone TDD without explicit corpus stays Global even if todo has corpus.
+    assert _resolve_tdd_corpus_stage(db_path, 'gap_inherited', '', '') == ('', '')
+    assert _resolve_tdd_corpus_stage(db_path, 'gap_inherited', 'explicit_c', 'runtime') == (
+        'explicit_c', 'runtime',
+    )
+
+
+def test_resolve_tdd_corpus_stage_standalone_does_not_attach_to_unfinished_edd(tmp_path):
+    from orch.tdd_activities import _resolve_tdd_corpus_stage
+    db_path = tmp_path / 'state.db'
+    with Store(db_path) as s:
+        s.todo.upsert(todo_v2.Entry(
+            id='test_existing_unit',
+            status='open',
+            kind='unit',
+            corpus='',
+            stage='',
+        ))
+        s.stems.set_status('wip_c', 'a.f90', 'TODO')
+        s.units.start(
+            'edd:convert:wip_c', workflow_id='wf1', corpus='wip_c', stage='convert',
+            started='2026-12-15 01:00:00',
+        )
+        s.units.finish(
+            'edd:convert:wip_c', status='completed', corpus='wip_c', stage='convert',
+            finished='2026-12-15 01:05:00',
+        )
+
+    assert _resolve_tdd_corpus_stage(db_path, 'test_existing_unit', '', '') == ('', '')
+
+
+def test_full_regression_rejects_newly_broken_other_test(tmp_path, monkeypatch):
+    from orch import tdd_activities
+    from edd import verify as verify_mod
+
+    repo = _init_tdd_repo(tmp_path / 'reg_repo')
+    db_path = tmp_path / 'selected.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_unit_test', status='done', kind='unit'),
+        ], updated='t0')
+
+    def _fake_fullreg(*, jobs=16, todo_path=None):
+        assert todo_path == db_path
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(id='other_unit_test', status='open', kind='unit'),
+            ], updated='t0')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_fullreg)
+    res = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db_path),
+        src_worktree_hash='s1',
+        tests_worktree_hash='t1',
+    ))
+    assert res.passed is False
+    assert res.outcome == 'retry'
+    assert 'other_unit_test' in res.reason
+
+
+def test_full_regression_rejects_untested_open_placeholder_and_new_config(
+    tmp_path, monkeypatch,
+):
+    from orch import tdd_activities
+    from edd import verify as verify_mod
+
+    # 1) Fresh DB: untested placeholder open(configs=[]) fails after full regression
+    repo1 = _init_tdd_repo(tmp_path / 'reg_repo1')
+    db1 = tmp_path / 'fresh.db'
+    with Store(db1) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=[]),
+        ], updated='t0')
+
+    def _fake_fresh(*, jobs=16, todo_path=None):
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(
+                    id='other_test', status='open', kind='e2e_single',
+                    configs=['gfortran_i4'], fail_type='FAIL',
+                ),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_fresh)
+    res1 = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo1), db_path=str(db1),
+        src_worktree_hash='s1', tests_worktree_hash='t1',
+    ))
+    assert res1.passed is False
+    assert res1.outcome == 'retry'
+    assert 'other_test' in res1.reason
+
+    # 2) New failing config added to an already-open entry
+    repo2 = _init_tdd_repo(tmp_path / 'reg_repo2')
+    db2 = tmp_path / 'newcfg.db'
+    with Store(db2) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=['ifort_i4']),
+        ], updated='t0')
+
+    def _fake_newcfg(*, jobs=16, todo_path=None):
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(
+                    id='other_test', status='open', kind='e2e_single',
+                    configs=['ifort_i4', 'gfortran_i4'], fail_type='FAIL',
+                ),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_newcfg)
+    res2 = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo2), db_path=str(db2),
+        src_worktree_hash='s2', tests_worktree_hash='t2',
+    ))
+    assert res2.passed is False
+    assert res2.outcome == 'retry'
+    assert 'other_test' in res2.reason
+
+    # 3) Pre-existing failing config unchanged: entry_id passes -> accepted
+    repo3 = _init_tdd_repo(tmp_path / 'reg_repo3')
+    db3 = tmp_path / 'samecfg.db'
+    with Store(db3) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=['ifort_i4']),
+        ], updated='t0')
+
+    def _fake_samecfg(*, jobs=16, todo_path=None):
+        with Store(todo_path) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(id='other_test', status='open', kind='e2e_single', configs=['ifort_i4']),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify_mod, 'run_full_regression', _fake_samecfg)
+    res3 = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target', entry_kind='unit',
+        repo_root=str(repo3), db_path=str(db3),
+        src_worktree_hash='s3', tests_worktree_hash='t3',
+    ))
+    assert res3.passed is True
+    assert res3.outcome == 'next'
+
+
+def test_full_regression_rejects_pending(tmp_path, monkeypatch):
+    from orch import tdd_activities
+    from edd import verify as verify_mod
+
+    repo = _init_tdd_repo(tmp_path / 'pending')
+    db = tmp_path / 'pending.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='target', status='done', kind='unit'),
+            todo_v2.Entry(id='untested', status='pending', kind='unit'),
+        ], updated='t0')
+    monkeypatch.setattr(verify_mod, 'run_full_regression', lambda **kwargs: None)
+    result = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='target', entry_kind='unit', repo_root=str(repo), db_path=str(db),
+        src_worktree_hash='src', tests_worktree_hash='tests',
+    ))
+    assert not result.passed and 'untested' in result.reason
+
+
+def test_tdd_verify_activities_record_test_counts(tmp_path, monkeypatch):
+    from orch import tdd_activities
+
+    # 1) Full regression records n_total/n_pass/n_fail/n_skip/n_cases via verify._run_all
+    repo1 = _init_tdd_repo(tmp_path / 'cnt_full')
+    db1 = tmp_path / 'cnt_full.db'
+    with Store(db1) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_a', status='open', kind='unit')], updated='t0')
+
+    def _fake_run_all_full(tests=None, **kwargs):
+        with Store(db1) as s:
+            s.todo.replace_all([todo_v2.Entry(id='gap_a', status='done', kind='unit')], updated='t1')
+        return [
+            runner_mod.RunResult('gap_a', 'pytest', False, runner_mod.PASS),
+            runner_mod.RunResult('case_b', 'gfortran', False, runner_mod.PASS),
+            runner_mod.RunResult('case_b', 'ifort', False, runner_mod.SKIP),
+        ]
+
+    monkeypatch.setattr(verify, '_run_all', _fake_run_all_full)
+    monkeypatch.setattr(verify, 'sync_todo_v2_from_results', lambda results, todo_path=None: None)
+    res_full = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_a', entry_kind='unit',
+        repo_root=str(repo1), db_path=str(db1),
+        src_worktree_hash='s1', tests_worktree_hash='t1',
+    ))
+    assert res_full.passed is True
+    assert res_full.n_total == 3
+    assert res_full.n_pass == 2
+    assert res_full.n_fail == 0
+    assert res_full.n_skip == 1
+    assert res_full.n_cases == 2
+    with Store(db1) as s:
+        stored = json.loads(s.units.get('tdd:fullreg:gap_a:s1:t1')['result_json'])
+    assert stored['n_total'] == 3 and stored['n_pass'] == 2 and stored['n_cases'] == 2
+
+    # 2) Targeted unit pytest parses summary line into counts
+    repo2 = _init_tdd_repo(tmp_path / 'cnt_unit')
+    db2 = tmp_path / 'cnt_unit.db'
+    with Store(db2) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_u', status='open', kind='unit')], updated='t0')
+    monkeypatch.setattr(
+        verify.subprocess,
+        'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout='5 passed, 1 skipped in 0.12s\n', stderr=''),
+    )
+    res_unit = tdd_activities.u_tdd_targeted_verify(TddTargetedVerifyInput(
+        entry_id='gap_u', entry_kind='unit', test_name='gap_u',
+        repo_root=str(repo2), db_path=str(db2),
+        src_worktree_hash='s2', tests_worktree_hash='t2',
+    ))
+    assert res_unit.passed is True
+    assert res_unit.n_total == 6
+    assert res_unit.n_pass == 5
+    assert res_unit.n_skip == 1
+    assert res_unit.n_fail == 0
+    assert res_unit.n_cases == 6
+
+    # 3) Targeted e2e verify_regression summarizes runner RunResults
+    repo3 = _init_tdd_repo(tmp_path / 'cnt_e2e')
+    db3 = tmp_path / 'cnt_e2e.db'
+    with Store(db3) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_e', status='open', kind='e2e_single')], updated='t0')
+    monkeypatch.setattr(
+        verify,
+        '_run_all',
+        lambda tests, **kw: [
+            runner_mod.RunResult('gap_e', 'gfortran', False, runner_mod.PASS),
+            runner_mod.RunResult('gap_e', 'gfortran', True, runner_mod.PASS),
+            runner_mod.RunResult('gap_e', 'ifort', False, runner_mod.PASS),
+            runner_mod.RunResult('gap_e', 'ifort', True, runner_mod.PASS),
+        ],
+    )
+    res_e2e = tdd_activities.u_tdd_targeted_verify(TddTargetedVerifyInput(
+        entry_id='gap_e', entry_kind='default', test_name='gap_e',
+        repo_root=str(repo3), db_path=str(db3),
+        src_worktree_hash='s3', tests_worktree_hash='t3',
+    ))
+    assert res_e2e.passed is True
+    assert res_e2e.n_total == 4
+    assert res_e2e.n_pass == 4
+    assert res_e2e.n_cases == 1
+
+    # 4) Backwards compatibility: monkeypatch returning None leaves count fields None
+    repo4 = _init_tdd_repo(tmp_path / 'cnt_legacy')
+    db4 = tmp_path / 'cnt_legacy.db'
+    with Store(db4) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_l', status='open', kind='unit')], updated='t0')
+    monkeypatch.setattr(verify, 'run_full_regression', lambda **kw: (
+        Store(db4).__enter__().todo.replace_all([todo_v2.Entry(id='gap_l', status='done', kind='unit')], updated='t1')
+    ))
+    res_leg = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_l', entry_kind='unit',
+        repo_root=str(repo4), db_path=str(db4),
+        src_worktree_hash='s4', tests_worktree_hash='t4',
+    ))
+    assert res_leg.passed is True
+    assert res_leg.n_total is None and res_leg.n_pass is None
+
+
+def test_full_regression_cached_failure_reopens_done_entry(tmp_path, monkeypatch):
+    """Replaying a cached failed u_tdd_full_regression reopens an entry marked done."""
+    repo = _init_tdd_repo(tmp_path / 'cached_fail_repo')
+    db = tmp_path / 'cached_fail.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+        ], updated='t0')
+
+    def _broken_other(**_kw):
+        with Store(db) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                              fail_type='OTHER', configs=['i4_gfortran']),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify, 'run_full_regression', _broken_other)
+    inp = TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='same_src_hash',
+        tests_worktree_hash='same_tests_hash',
+    )
+    res1 = u_tdd_full_regression(inp)
+    assert res1.skipped is False
+    assert res1.passed is False
+    assert 'other_case' in res1.reason
+
+    # Simulate an intervening test run marking gap_target done before a cached retry replay.
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+            todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                          fail_type='OTHER', configs=['i4_gfortran']),
+        ], updated='t2')
+
+    res2 = u_tdd_full_regression(inp)
+    assert res2.skipped is True
+    assert res2.passed is False
+    with Store(db) as s:
+        assert s.todo.get('gap_target').status == 'open'
+
+
+def test_tdd_workflow_drops_stale_supervisor_hint_on_retry_and_passes_regression_reason(
+    tmp_path, monkeypatch, temporal_server,
+):
+    """Retry attempts drop initial supervisor_hint and receive the prior verification failure reason."""
+    repo = _init_tdd_repo(tmp_path / 'hint_retry_repo')
+    db_path = tmp_path / 'hint_retry.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_demo', status='open', kind='e2e_single',
+                          fail_type='BUILD_FAIL', configs=['i4_gfortran']),
+        ])
+
+    seen_prompts: list[str] = []
+    call_idx = {'n': 0}
+
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['gap_demo'])
+    monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: 'test-agent')
+
+    def fake_agent(prompt, label, root_, **kw):
+        seen_prompts.append(prompt)
+        call_idx['n'] += 1
+        (Path(root_) / 'src' / 'passes' / 'a.py').write_text(f'fix_v{call_idx["n"]}\n', encoding='utf-8')
+        _write_report(Path(root_), 'gap_demo')
+        return 0
+
+    fullreg_calls = {'n': 0}
+
+    def fake_fullreg(**kw):
+        fullreg_calls['n'] += 1
+        with Store(db_path) as s:
+            if fullreg_calls['n'] == 1:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_demo', status='done', kind='e2e_single'),
+                    todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                                  fail_type='OTHER', configs=['i4_gfortran']),
+                ], updated='r1')
+            else:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_demo', status='done', kind='e2e_single'),
+                    todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+                ], updated='r2')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent)
+    monkeypatch.setattr(verify, 'verify_regression', lambda entry, **kw: True)
+    monkeypatch.setattr(verify, 'run_full_regression', fake_fullreg)
+
+    acts = [
+        u_tdd_select_entry,
+        u_tdd_agent_fix,
+        u_tdd_repair_test,
+        u_tdd_git_guard,
+        u_tdd_targeted_verify,
+        u_tdd_full_regression,
+        u_tdd_commit_src,
+    ]
+    tq = f'tq-hint-retry-{os.getpid()}'
+    wf_input = TddWorkflowInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        max_iterations=5,
+        deterministic_max_attempts=1,
+        supervisor_hint='initial hint only for round 1',
+    )
+    res = asyncio.run(
+        _run_wf(
+            temporal_server,
+            wf_input,
+            acts,
+            wf_id=f'test-hint-retry-{int(time.time() * 1000)}',
+            task_queue=tq,
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.completed_entries == ['gap_demo']
+    assert len(seen_prompts) == 2
+    assert 'initial hint only for round 1' in seen_prompts[0]
+    assert 'initial hint only for round 1' not in seen_prompts[1]
+    assert 'other_case' in seen_prompts[1]
+

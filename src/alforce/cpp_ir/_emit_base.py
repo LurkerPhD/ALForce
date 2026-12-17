@@ -16,10 +16,10 @@ from alforce.abi.names import (
 
 
 
-def emit_type(t: CppType) -> str:
+def emit_type(t: CppType, *, is_const: bool = False) -> str:
     """Lazy wrapper around ``src.abi.types.type_to_string``."""
     from alforce.abi.types import type_to_string
-    return type_to_string(t)
+    return type_to_string(t, is_const=is_const)
 
 
 def local_array_is_farrs(t: CppType) -> bool:

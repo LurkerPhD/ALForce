@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ from alforce.lowering.bound_guards import (
     expr_const_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
+    guarded_function,
     guarded_struct_members,
 )
 from alforce.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
@@ -59,6 +61,103 @@ from alforce.lowering.bound_stmt import (
     lower_scope_data_initializations,
     lower_scope_storage_bindings,
 )
+
+
+_CONDITIONAL_DIRECTIVE_RE = re.compile(r"^\s*#\s*(?:if|elif)\b(.*)$", re.IGNORECASE)
+_DEFINED_OPERAND_RE = re.compile(r"\bdefined\s*(?:\(\s*[A-Za-z_]\w*\s*\)|[A-Za-z_]\w*)")
+_IDENTIFIER_RE = re.compile(r"\b[A-Za-z_]\w*\b")
+_QUOTED_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
+_C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+
+
+def _value_referenced_macro_names(directive: str) -> set[str]:
+    """Macro names a ``#if``/``#elif`` directive reads as values.
+
+    ``#ifdef X`` / ``#ifndef X`` and ``defined(X)`` only test whether *X* is
+    defined in the C++ preprocessor.  Every other identifier in a condition is
+    evaluated as a macro value (0 when undefined).  Only the latter needs its
+    source ``#define`` replayed in the generated translation unit: replaying
+    a definedness-tested macro's own ``#define`` at file scope makes the
+    emitted ``#ifndef X`` guard false and hides the code that guard protects
+    (e.g. an include guard ``#ifndef H / #define H / ... / #endif`` whose arm
+    carries the procedure definitions).
+    """
+    match = _CONDITIONAL_DIRECTIVE_RE.match(directive)
+    if match is None:
+        return set()
+    expression = _C_COMMENT_RE.sub(" ", match.group(1))
+    expression = _QUOTED_LITERAL_RE.sub(" ", expression)
+    expression = _DEFINED_OPERAND_RE.sub(" ", expression)
+    return set(_IDENTIFIER_RE.findall(expression))
+
+
+def _procedure_symbol_key(fn: CppFunction) -> tuple[str, ...]:
+    """Match ``cpp_ir.validation._validate_function_names`` identity key."""
+    if fn.is_constructor:
+        return ("ctor", fn.name)
+    if fn.module_name:
+        return ("mod", fn.module_name.lower(), fn.name)
+    if fn.is_program:
+        from alforce.abi.target import DEFAULT_TARGET
+
+        return ("prog", DEFAULT_TARGET.program_entry_symbol())
+    return ("fn", fn.name)
+
+
+def _wrap_single_guarded_function(
+    program: BoundProgram, arena: GuardArena, guard: GuardID, fn: CppFunction
+) -> CppFunction | None:
+    """Wrap one guarded C++ function in ``#if guard ... #endif`` when non-trivial."""
+    if guard == arena.true():
+        return fn
+    return guarded_function(
+        program, arena, arena.true(), ((guard, fn), (arena.not_(guard), None))
+    )
+
+
+def _finalize_guarded_functions(
+    program: BoundProgram,
+    arena: GuardArena,
+    pending: Sequence[tuple[GuardID, CppFunction]],
+) -> list[CppFunction]:
+    """Coalesce pairwise-disjoint alternatives of the same ABI symbol into one CppFunction."""
+    grouped: dict[tuple[str, ...], list[tuple[GuardID, CppFunction]]] = {}
+    ordered_keys: list[tuple[str, ...]] = []
+    for guard, fn in pending:
+        skey = _procedure_symbol_key(fn)
+        if skey not in grouped:
+            ordered_keys.append(skey)
+            grouped[skey] = [(guard, fn)]
+        else:
+            grouped[skey].append((guard, fn))
+
+    result: list[CppFunction] = []
+    for skey in ordered_keys:
+        group = grouped[skey]
+        if len(group) == 1:
+            wrapped = _wrap_single_guarded_function(program, arena, group[0][0], group[0][1])
+            if wrapped is not None:
+                result.append(wrapped)
+            continue
+        all_disjoint = all(
+            arena.disjoint(group[i][0], group[j][0]) is Proof.YES
+            for i in range(len(group))
+            for j in range(i + 1, len(group))
+        )
+        if all_disjoint:
+            cases: list[tuple[GuardID, CppFunction | None]] = list(group)
+            remainder = arena.not_(arena.or_(*(g for g, _ in group)))
+            if arena.satisfiable(remainder) is not Proof.NO:
+                cases.append((remainder, None))
+            wrapped = guarded_function(program, arena, arena.true(), cases)
+            if wrapped is not None:
+                result.append(wrapped)
+        else:
+            for guard, fn in group:
+                wrapped = _wrap_single_guarded_function(program, arena, guard, fn)
+                if wrapped is not None:
+                    result.append(wrapped)
+    return result
 
 
 def _prune_and_collapse_global_vars(items: list[CppGlobalVar]) -> list[CppGlobalVar]:
@@ -130,7 +229,7 @@ def _try_lower_entry_impl_and_stubs(
     hoisted_equiv_map: Mapping[object, str],
     hoisted_assign_map: Mapping[str, str],
     finit_local_zero: bool,
-) -> list[CppFunction] | None:
+) -> list[tuple[GuardID, CppFunction]] | None:
     """Lower an eligible ENTRY subroutine to one static ``_impl`` plus 1-line stubs."""
 
     from alforce.abi.calling import param_void_ptr_name
@@ -165,7 +264,7 @@ def _try_lower_entry_impl_and_stubs(
         return None
     prim_ret_s = emit_type(prim_sig.return_type)
 
-    entry_sigs: list[tuple[int, CppFunction]] = []
+    all_sigs: list[tuple[int, GuardID, CppFunction]] = [(-1, proc.guard, prim_sig)]
     for ei, ename, ep in entry_plans:
         esig = lower_bound_procedure(
             program,
@@ -187,15 +286,14 @@ def _try_lower_entry_impl_and_stubs(
             or emit_type(esig.return_type) != prim_ret_s
         ):
             return None
-        entry_sigs.append((ei, esig))
+        all_sigs.append((ei, ep.guard, esig))
 
-    all_sigs: list[tuple[int, CppFunction]] = [(-1, prim_sig), *entry_sigs]
     union_keys: list[tuple[bool, str]] = []
     union_by_key: dict[tuple[bool, str], CppParam] = {}
     key_counts: dict[tuple[bool, str], int] = {}
     sig_key_sets: list[set[tuple[bool, str]]] = []
 
-    for _, sig in all_sigs:
+    for _, _, sig in all_sigs:
         skeys: set[tuple[bool, str]] = set()
         for p in sig.params:
             if (
@@ -280,8 +378,8 @@ def _try_lower_entry_impl_and_stubs(
         entry_dispatch_indices=[ei for ei, _, _ in entry_plans],
     )
 
-    out_fns: list[CppFunction] = [impl_fn]
-    for (ei, sig), skeys in zip(all_sigs, sig_key_sets):
+    out_fns: list[tuple[GuardID, CppFunction]] = [(proc.guard, impl_fn)]
+    for (ei, guard, sig), skeys in zip(all_sigs, sig_key_sets):
         call_args: list[CppExpression] = [CppLiteral(value=str(ei), lit_type="INTEGER")]
         for up in impl_fn.params[1:]:
             k = (up.is_void_ptr, param_void_ptr_name(up) if up.is_void_ptr else (up.cpp_name or up.name))
@@ -297,21 +395,19 @@ def _try_lower_entry_impl_and_stubs(
             if is_void_cpp_type(sig.return_type)
             else CppReturn(value_expr=call_expr)
         )
-        out_fns.append(
-            CppFunction(
-                name=sig.name,
-                module_name=sig.module_name,
-                return_type=sig.return_type,
-                params=sig.params,
-                body=[stub_stmt],
-                early_decls=[],
-                is_program=False,
-                is_bind_c=False,
-                skip_void_deref=True,
-                source_file=source_path,
-                source_unit=sig.source_unit,
-            )
-        )
+        out_fns.append((guard, CppFunction(
+            name=sig.name,
+            module_name=sig.module_name,
+            return_type=sig.return_type,
+            params=sig.params,
+            body=[stub_stmt],
+            early_decls=[],
+            is_program=False,
+            is_bind_c=False,
+            skip_void_deref=True,
+            source_file=source_path,
+            source_unit=sig.source_unit,
+        )))
     return out_fns
 
 
@@ -430,21 +526,27 @@ def _lower_bound_program_impl(
             real_width = default_real_width
             finit_local_zero = False
         source_path = program.source_path(file_id)
-        functions: list[CppFunction] = []
+        pending_functions: list[tuple[GuardID, CppFunction]] = []
+
+        def append_procedure(guard: GuardID, fn: CppFunction) -> None:
+            # Signatures and bodies are lowered within the procedure domain;
+            # file-scope coalescing merges mutually exclusive alternatives once
+            # every procedure in the TU has been lowered.
+            pending_functions.append((guard, fn))
+
         global_vars: list[CppGlobalVar] = []
         has_module_unit = False
 
         if not is_ext_file:
-            import re as _re_md
             _cond_macro_names: set[str] = set()
             for _aid_m, _dtext_m in program.arm_directives:
-                _cond_macro_names.update(_re_md.findall(r"\b[A-Za-z_]\w*\b", _dtext_m))
+                _cond_macro_names.update(_value_referenced_macro_names(_dtext_m))
             _emitted_macro_lines: list[str] = []
             _seen_md: set[tuple[tuple[str, ...], str]] = set()
             _open_conds: list[str] = []
             for fid_u in tu_file_ids:
                 for md_conds, md_name, md_text in program.macro_directives_for_file(fid_u):
-                    if md_name not in _cond_macro_names:
+                    if md_name not in _cond_macro_names and not program.is_macro_operand_name(md_name):
                         continue
                     # Only emit when all enclosing conditions are standalone #if/#ifdef/#ifndef
                     # (skip #elif/#else arms whose preceding arm isn't reconstructed here).
@@ -910,7 +1012,8 @@ def _lower_bound_program_impl(
                     return items
 
                 if is_ext_file:
-                    functions.append(
+                    append_procedure(
+                        proc.guard,
                         lower_bound_procedure(
                             program,
                             arena,
@@ -929,7 +1032,8 @@ def _lower_bound_program_impl(
                                 continue
                             enode = program.node(e_item.node_id).syntax.source
                             ename = source_scalar_str(enode, "name").strip().lower()
-                            functions.append(
+                            append_procedure(
+                                ep.guard,
                                 lower_bound_procedure(
                                     program,
                                     arena,
@@ -1121,9 +1225,11 @@ def _lower_bound_program_impl(
                         finit_local_zero,
                     )
                     if grouped is not None:
-                        functions.extend(grouped)
+                        for fn_guard, grouped_fn in grouped:
+                            append_procedure(fn_guard, grouped_fn)
                         continue
-                functions.append(
+                append_procedure(
+                    proc.guard,
                     lower_bound_procedure(
                         program,
                         arena,
@@ -1145,7 +1251,8 @@ def _lower_bound_program_impl(
                             continue
                         enode = program.node(e_item.node_id).syntax.source
                         ename = source_scalar_str(enode, "name").strip().lower()
-                        functions.append(
+                        append_procedure(
+                            ep.guard,
                             lower_bound_procedure(
                                 program, arena, root_id, proc,
                                 int_width, real_width, source_path,
@@ -1317,7 +1424,8 @@ def _lower_bound_program_impl(
                     for vname in sorted(state.assign_labels)
                 ]
             )
-            functions.append(
+            append_procedure(
+                bnode.source_guard,
                 CppFunction(
                     name=unit_name,
                     return_type=CppFundamentalType(name="void", size=0),
@@ -1736,6 +1844,7 @@ def _lower_bound_program_impl(
             for export in program.exports_for_owner_node(rid)
             for dependency in export.header_dependencies
         }
+        functions = _finalize_guarded_functions(program, arena, pending_functions)
         if is_ext_file:
             ext_structs[file_id] = struct_defs
             ext_globals[file_id] = global_vars
@@ -1865,14 +1974,24 @@ def _lower_bound_program_impl(
             for fn in blk.functions
             if isinstance(fn, CppFunction) and not fn.module_name
         }
-        not_file_im_g = arena.true()
-        unknown_file_im: set[GuardID] = set()
+        not_file_inv_g = arena.true()
+        unknown_file_inv: set[GuardID] = set()
         if program.invalid_subdomains:
-            from alforce.lowering.bound_stmt import _file_input_missing_info
-
-            not_file_im_g, unknown_file_im, _ = _file_input_missing_info(
-                program, arena, file_id
-            )
+            inv_parts: list[GuardID] = []
+            for rec in program.invalid_subdomains:
+                if rec.status not in (
+                    ConfigDomainStatus.INPUT_MISSING,
+                    ConfigDomainStatus.SOURCE_INVALID,
+                ):
+                    continue
+                if rec.scope_id.file_id not in tu_file_ids:
+                    continue
+                if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
+                    unknown_file_inv.add(rec.guard)
+                else:
+                    inv_parts.append(arena.not_(rec.guard))
+            if inv_parts:
+                not_file_inv_g = arena.and_(*inv_parts)
 
         def _c_decl_symbol(decl_str: str) -> str:
             if "F2C_ABI_PROC(" in decl_str:
@@ -1882,14 +2001,27 @@ def _lower_bound_program_impl(
             return head.rsplit(None, 1)[-1] if head else decl_str
 
         seen_cpp_fwd_syms = {_c_decl_symbol(d) for d in tu.cpp_forward_decls}
-        for operation in call_ops_by_file.get(file_id, ()):
+        # Included procedures keep their origin FileID but share the
+        # translation unit's declarations with the enclosing source.
+        tu_calls = [
+            call
+            for fid in sorted(tu_file_ids, key=lambda item: repr(item.key))
+            for call in call_ops_by_file.get(fid, ())
+        ]
+        for operation in tu_calls:
             op_guard = operation.guard
-            if op_guard in unknown_file_im or (
-                not_file_im_g != arena.true()
-                and arena.satisfiable(arena.and_(op_guard, not_file_im_g)) is Proof.NO
-            ):
+            if op_guard in unknown_file_inv:
                 continue
-            declaration = build_external_contract_fwd_decl(program, operation, int_width, real_width)
+            eff_op_guard = (
+                arena.and_(op_guard, not_file_inv_g)
+                if not_file_inv_g != arena.true()
+                else op_guard
+            )
+            if arena.satisfiable(eff_op_guard) is Proof.NO:
+                continue
+            declaration = build_external_contract_fwd_decl(
+                program, operation, int_width, real_width, valid_guard=eff_op_guard
+            )
             if not declaration:
                 continue
             sym_key = _c_decl_symbol(declaration)
@@ -1904,11 +2036,11 @@ def _lower_bound_program_impl(
 
         from alforce.hir.semantic_plans import ProcedureActualInfo
 
-        for operation in call_ops_by_file.get(file_id, ()):
+        for operation in tu_calls:
             op_guard = operation.guard
-            if op_guard in unknown_file_im or (
-                not_file_im_g != arena.true()
-                and arena.satisfiable(arena.and_(op_guard, not_file_im_g)) is Proof.NO
+            if op_guard in unknown_file_inv or (
+                not_file_inv_g != arena.true()
+                and arena.satisfiable(arena.and_(op_guard, not_file_inv_g)) is Proof.NO
             ):
                 continue
             for slot in operation.argument_slots:

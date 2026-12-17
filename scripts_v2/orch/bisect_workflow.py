@@ -59,13 +59,17 @@ from .bisect_types import (
 )
 from .fix_types import FixWorkflowInput, FixWorkflowResult
 from .signals import (
+    ACT_WF_LIFECYCLE,
     AbortPayload,
     QUERY_STATUS,
     SIGNAL_ABORT,
     SIGNAL_REQUEST_STOP,
     StopPayload,
+    WorkflowLifecycleInput,
     WorkflowStatus,
+    stage_for_fail_status,
 )
+from .wf_ids import child_fix_workflow_id
 
 T = TypeVar('T')
 
@@ -92,6 +96,8 @@ class BisectWorkflow:
         self._abort_reason: str = ''
         self._active_handle: workflow.ActivityHandle[Any] | None = None
         self._active_child: workflow.ChildWorkflowHandle[Any, Any] | None = None
+        self._current_stage: str = 'setup'
+        self._continued: bool = False
 
     async def _forward_child_signal(
         self,
@@ -226,6 +232,56 @@ class BisectWorkflow:
     async def run(self, inp: BisectWorkflowInput) -> BisectWorkflowResult:
         info = workflow.info()
         det_attempts = max(1, int(inp.deterministic_max_attempts))
+        track_lifecycle = getattr(info, 'parent', None) is None and bool(inp.repo_root or inp.db_path)
+        self._current_stage = 'runtime' if (inp.setup_done or inp.embedded_in_edd) else 'setup'
+        self._continued = False
+        res: BisectWorkflowResult | None = None
+        err_reason = ''
+        try:
+            res = await self._run_inner(inp)
+            return res
+        except CancelledError as exc:
+            err_reason = str(exc) or self._abort_reason or 'cancelled'
+            raise
+        except Exception as exc:
+            err_reason = str(exc) or type(exc).__name__
+            raise
+        finally:
+            if track_lifecycle and not self._continued:
+                try:
+                    st_val = (
+                        res.status.lower()
+                        if res is not None
+                        else ('aborted' if self._abort_requested else 'failed')
+                    )
+                    reason = res.reason if res is not None else err_reason
+                    code = int(res.exit_code) if res is not None else 1
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='exit',
+                            workflow_type='bisect',
+                            corpus=inp.corpus,
+                            stage=self._current_stage,
+                            action='bisect',
+                            agent=inp.agent,
+                            status=st_val,
+                            reason=reason,
+                            exit_code=code,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
+                    )
+                except BaseException:
+                    pass
+
+    async def _run_inner(self, inp: BisectWorkflowInput) -> BisectWorkflowResult:
+        info = workflow.info()
+        det_attempts = max(1, int(inp.deterministic_max_attempts))
         build_timeout = float(inp.build_timeout) if inp.build_timeout > 0 else 3600.0
         bench_timeout = float(inp.bench_timeout) if inp.bench_timeout > 0 else 3600.0
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
@@ -243,7 +299,7 @@ class BisectWorkflow:
                     return ctrl
 
                 # Crash reconciliation on fresh start (Plan §4.3)
-                if inp.repo_root:
+                if inp.repo_root and not inp.embedded_in_edd:
                     await self._run_act(
                         ACT_RECONCILE_CRASH,
                         BisectReconcileInput(
@@ -255,36 +311,55 @@ class BisectWorkflow:
                         start_to_close_s=120.0,
                         max_attempts=det_attempts,
                     )
-                    ctrl = self._check_control()
-                    if ctrl is not None:
-                        return ctrl
-
-                # Unit 1: u_bisect_ensure_origin
-                origin_res = await self._run_act(
-                    ACT_BISECT_ENSURE_ORIGIN,
-                    BisectEnsureOriginInput(
-                        config_path=inp.config_path,
-                        repo_root=inp.repo_root,
-                        db_path=inp.db_path,
-                        corpus=inp.corpus,
-                        mode=inp.mode,
-                        jobs=inp.jobs,
-                        dry_run=inp.dry_run,
-                    ),
-                    BisectEnsureOriginResult,
-                    start_to_close_s=build_timeout,
-                    heartbeat_timeout_s=hb_timeout,
-                    max_attempts=det_attempts,
-                )
-                if not origin_res.ok:
-                    return self._finish(
-                        WorkflowStatus.FAILED,
-                        exit_code=1,
-                        reason=origin_res.reason or 'ensure_origin failed',
+                if getattr(info, 'parent', None) is None and (inp.repo_root or inp.db_path):
+                    await self._run_act(
+                        ACT_WF_LIFECYCLE,
+                        WorkflowLifecycleInput(
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            config_path=inp.config_path,
+                            phase='enter',
+                            workflow_type='bisect',
+                            corpus=inp.corpus,
+                            stage='setup',
+                            action='bisect',
+                            agent=inp.agent,
+                        ),
+                        dict,
+                        start_to_close_s=60.0,
+                        max_attempts=det_attempts,
                     )
                 ctrl = self._check_control()
                 if ctrl is not None:
                     return ctrl
+
+                # Unit 1: u_bisect_ensure_origin (skipped when embedded in EddWorkflow)
+                if not inp.embedded_in_edd:
+                    origin_res = await self._run_act(
+                        ACT_BISECT_ENSURE_ORIGIN,
+                        BisectEnsureOriginInput(
+                            config_path=inp.config_path,
+                            repo_root=inp.repo_root,
+                            db_path=inp.db_path,
+                            corpus=inp.corpus,
+                            mode=inp.mode,
+                            jobs=inp.jobs,
+                            dry_run=inp.dry_run,
+                        ),
+                        BisectEnsureOriginResult,
+                        start_to_close_s=build_timeout,
+                        heartbeat_timeout_s=hb_timeout,
+                        max_attempts=det_attempts,
+                    )
+                    if not origin_res.ok:
+                        return self._finish(
+                            WorkflowStatus.FAILED,
+                            exit_code=1,
+                            reason=origin_res.reason or 'ensure_origin failed',
+                        )
+                    ctrl = self._check_control()
+                    if ctrl is not None:
+                        return ctrl
 
                 # Unit 2: u_bisect_prepare
                 prep_res = await self._run_act(
@@ -304,6 +379,8 @@ class BisectWorkflow:
                         jobs=inp.jobs,
                         strategy=inp.strategy,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        embedded_in_edd=inp.embedded_in_edd,
                     ),
                     BisectPrepareResult,
                     start_to_close_s=build_timeout,
@@ -328,6 +405,7 @@ class BisectWorkflow:
 
                 # Units 3 & 4: u_bisect_all_cpp_probe_build -> bench (fresh --all-cpp)
                 if inp.all_cpp and not prep_res.resume_mode:
+                    self._current_stage = 'runtime' if inp.embedded_in_edd else 'build'
                     pbuild_res = await self._run_act(
                         ACT_BISECT_ALL_CPP_PROBE_BUILD,
                         BisectAllCppProbeBuildInput(
@@ -340,6 +418,8 @@ class BisectWorkflow:
                             jobs=inp.jobs,
                             strategy=inp.strategy,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            embedded_in_edd=inp.embedded_in_edd,
                         ),
                         BisectAllCppProbeBuildResult,
                         start_to_close_s=build_timeout,
@@ -350,6 +430,7 @@ class BisectWorkflow:
                     if ctrl is not None:
                         return ctrl
 
+                    self._current_stage = 'runtime'
                     pbench_res = await self._run_act(
                         ACT_BISECT_ALL_CPP_PROBE_BENCH,
                         BisectAllCppProbeBenchInput(
@@ -365,6 +446,8 @@ class BisectWorkflow:
                             jobs=inp.jobs,
                             strategy=inp.strategy,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            embedded_in_edd=inp.embedded_in_edd,
                         ),
                         BisectAllCppProbeBenchResult,
                         start_to_close_s=bench_timeout,
@@ -378,6 +461,7 @@ class BisectWorkflow:
 
                 # Unit 5: u_bisect_baseline (conditional, --resume only)
                 if prep_res.resume_mode:
+                    self._current_stage = 'runtime'
                     bl_res = await self._run_act(
                         ACT_BISECT_BASELINE,
                         BisectBaselineInput(
@@ -389,6 +473,8 @@ class BisectWorkflow:
                             jobs=inp.jobs,
                             strategy=inp.strategy,
                             dry_run=inp.dry_run,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            embedded_in_edd=inp.embedded_in_edd,
                         ),
                         BisectBaselineResult,
                         start_to_close_s=build_timeout + bench_timeout,
@@ -419,6 +505,7 @@ class BisectWorkflow:
                     inp.continue_as_new_every > 0
                     and batches_this_run >= inp.continue_as_new_every
                 ):
+                    self._continued = True
                     workflow.continue_as_new(
                         BisectWorkflowInput(
                             config_path=inp.config_path,
@@ -449,10 +536,14 @@ class BisectWorkflow:
                             setup_done=True,
                             batches_processed=self._batches_processed,
                             fix_round=self._fix_round,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            parent_unit_key=inp.parent_unit_key,
+                            embedded_in_edd=inp.embedded_in_edd,
                         )
                     )
 
                 # Unit 6: u_bisect_batch_build
+                self._current_stage = 'runtime'
                 bbuild_res = await self._run_act(
                     ACT_BISECT_BATCH_BUILD,
                     BisectBatchBuildInput(
@@ -465,6 +556,8 @@ class BisectWorkflow:
                         jobs=inp.jobs,
                         strategy=inp.strategy,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        embedded_in_edd=inp.embedded_in_edd,
                     ),
                     BisectBatchBuildResult,
                     start_to_close_s=build_timeout,
@@ -480,6 +573,7 @@ class BisectWorkflow:
                     return ctrl
 
                 # Unit 7: u_bisect_batch_bench_classify
+                self._current_stage = 'runtime'
                 cls_res = await self._run_act(
                     ACT_BISECT_BATCH_BENCH_CLASSIFY,
                     BisectBatchBenchClassifyInput(
@@ -501,6 +595,8 @@ class BisectWorkflow:
                         fail_details=bbuild_res.fail_details,
                         log_path=bbuild_res.log_path,
                         dry_run=inp.dry_run,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        embedded_in_edd=inp.embedded_in_edd,
                     ),
                     BisectBatchBenchClassifyResult,
                     start_to_close_s=bench_timeout,
@@ -531,7 +627,13 @@ class BisectWorkflow:
                         return ctrl
 
                     self._fix_round += 1
-                    child_wf_id = f'{info.workflow_id}-fix-{self._fix_round}'
+                    child_wf_id = child_fix_workflow_id(
+                        info.workflow_id,
+                        corpus=inp.corpus or inp.config_path,
+                        phase='bisect',
+                        stem_or_key=cls_res.stem or cls_res.key,
+                        fix_round=self._fix_round,
+                    )
                     self._child_workflow_id = child_wf_id
                     self._current_unit = 'FixWorkflow'
                     fix_input = FixWorkflowInput(
@@ -559,6 +661,8 @@ class BisectWorkflow:
                         heartbeat_interval=inp.heartbeat_interval,
                         heartbeat_timeout=hb_timeout,
                         deterministic_max_attempts=det_attempts,
+                        parent_workflow_id=info.workflow_id,
+                        stage=stage_for_fail_status(cls_res.fail_status, phase='bisect'),
                     )
                     child_handle = await workflow.start_child_workflow(
                         'FixWorkflow',
@@ -681,6 +785,8 @@ class BisectWorkflow:
                     jobs=inp.jobs,
                     strategy=inp.strategy,
                     dry_run=inp.dry_run,
+                    parent_workflow_id=inp.parent_workflow_id,
+                    embedded_in_edd=inp.embedded_in_edd,
                 ),
                 BisectFinalProbeResult,
                 start_to_close_s=build_timeout + bench_timeout,
@@ -745,6 +851,8 @@ def register_bisect_cli(parser: argparse.ArgumentParser) -> None:
 def build_bisect_input(args: argparse.Namespace) -> BisectWorkflowInput:
     """Build a :class:`BisectWorkflowInput` from parsed CLI arguments."""
     from pathlib import Path
+    from edd.config import fix_attempt_budget
+    from edd.store import resolve_corpus
 
     config_path = (
         str(Path(args.config).resolve())
@@ -779,7 +887,7 @@ def build_bisect_input(args: argparse.Namespace) -> BisectWorkflowInput:
         config_path=config_path,
         repo_root=repo_root,
         db_path=db_path,
-        corpus=getattr(args, 'corpus', '') or '',
+        corpus=resolve_corpus(getattr(args, 'corpus', '') or '', config_path, fallback=''),
         mode=getattr(args, 'mode', 'release') or 'release',
         agent=getattr(args, 'agent', '') or '',
         fix=bool(getattr(args, 'fix', False)),
@@ -787,6 +895,7 @@ def build_bisect_input(args: argparse.Namespace) -> BisectWorkflowInput:
         all_cpp=bool(getattr(args, 'all_cpp', False)),
         target=target_list,
         batch_size=int(batch_size),
+        max_fix_attempts=fix_attempt_budget(getattr(args, 'max_fix_attempts', None)),
         max_batches=int(getattr(args, 'max_batches', 0) or 0),
         dry_run=bool(getattr(args, 'dry_run', False)),
         jobs=int(getattr(args, 'jobs', 16) or 16),

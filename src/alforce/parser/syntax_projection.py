@@ -407,6 +407,7 @@ def project_guarded_syntax(
     active_guard: Any = None,
     active_arm_path: tuple[Any, ...] = (),
     record_expr_slots: bool = True,
+    guard_arena: Any = None,
 ) -> Any:
     """Project a ProductionMachine result preserving SyntaxChoice as guarded choices."""
     if type(value) is StatementProductionResult:
@@ -415,7 +416,7 @@ def project_guarded_syntax(
                 project_guarded_syntax(
                     item, choice_factory=choice_factory, source_file=source_file,
                     slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
-                    record_expr_slots=record_expr_slots,
+                    record_expr_slots=record_expr_slots, guard_arena=guard_arena,
                 )
                 for item in cast(SyntaxSequence, value.value).items
             )
@@ -425,7 +426,7 @@ def project_guarded_syntax(
             value.value, allow_nested_choice=True,
             choice_factory=choice_factory, source_file=source_file,
             slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
-            record_expr_slots=record_expr_slots,
+            record_expr_slots=record_expr_slots, guard_arena=guard_arena,
         )
     return _project_value(
         cast(SyntaxBuildValue, value),
@@ -436,6 +437,7 @@ def project_guarded_syntax(
         active_guard=active_guard,
         active_arm_path=active_arm_path,
         record_expr_slots=record_expr_slots,
+        guard_arena=guard_arena,
     )
 
 
@@ -693,12 +695,13 @@ def _proj_ast_only(
     ctx: tuple[Any, ...],
 ) -> Any:
     if depth > 180:
-        allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path = ctx
+        (allow_nested_choice, choice_factory, slot_sink, active_guard,
+         active_arm_path, guard_arena) = ctx
         return _project_value(
             val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
             source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
             active_arm_path=active_arm_path, record_expr_slots=False,
-            _skip_ast_fast=True, _ast_depth=depth)
+            _skip_ast_fast=True, _ast_depth=depth, guard_arena=guard_arena)
     vt = type(val)
     if vt is SyntaxScalar:
         return val.value
@@ -734,11 +737,13 @@ def _proj_ast_only(
                 elif type(fv) is SyntaxScalar and isinstance(fv.value, str):
                     res = Identifier(name=fv.value)
                 else:
-                    allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path = ctx
+                    (allow_nested_choice, choice_factory, slot_sink, active_guard,
+                     active_arm_path, guard_arena) = ctx
                     return _project_value(
                         val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
                         source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
-                        active_arm_path=active_arm_path, record_expr_slots=False, _skip_ast_fast=True)
+                        active_arm_path=active_arm_path, record_expr_slots=False,
+                        _skip_ast_fast=True, guard_arena=guard_arena)
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     res.line = sp.start_line
@@ -1707,12 +1712,13 @@ def _proj_ast_only(
             for f in fields:
                 eqkw[f.key] = _proj_ast_only(f.value, source_file, depth + 1, ctx)
             return {"__type__": "Equivalence", **eqkw}
-    allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path = ctx
+    (allow_nested_choice, choice_factory, slot_sink, active_guard,
+     active_arm_path, guard_arena) = ctx
     return _project_value(
         val, allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
         source_file=source_file, slot_sink=slot_sink, active_guard=active_guard,
         active_arm_path=active_arm_path, record_expr_slots=False,
-        _skip_ast_fast=True, _ast_depth=depth + 1)
+        _skip_ast_fast=True, _ast_depth=depth + 1, guard_arena=guard_arena)
 
 
 def _project_ast_only_fast(
@@ -1725,13 +1731,15 @@ def _project_ast_only_fast(
     slot_sink: Any = None,
     active_guard: Any = None,
     active_arm_path: tuple[Any, ...] = (),
+    guard_arena: Any = None,
 ) -> Any:
     """Direct recursive AST-only projector; delegates unhandled sub-nodes to _project_value."""
     return _proj_ast_only(
         val,
         source_file,
         depth,
-        (allow_nested_choice, choice_factory, slot_sink, active_guard, active_arm_path),
+        (allow_nested_choice, choice_factory, slot_sink, active_guard,
+         active_arm_path, guard_arena),
     )
 
 def _project_value(
@@ -1749,12 +1757,14 @@ def _project_value(
     record_expr_slots: bool = True,
     _skip_ast_fast: bool = False,
     _ast_depth: int = 0,
+    guard_arena: Any = None,
 ) -> ASTNode | Any | None:
     if not record_expr_slots and not _skip_ast_fast:
         return _project_ast_only_fast(
             value, source_file, 0,
             allow_nested_choice=allow_nested_choice, choice_factory=choice_factory,
-            slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+            slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path,
+            guard_arena=guard_arena)
     expr_sink = slot_sink if record_expr_slots else None
     work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any, bool]] = [
         (value, allow_nested_choice, False, None, False),
@@ -2480,7 +2490,18 @@ def _project_value(
                 projected_arms: list[tuple[Any, tuple[Any, ...], SourceDiagnostic]] = []
                 for arm in current.alternatives:
                     arm_path_next = (*active_arm_path, (arm.arm_id, arm.guard))
-                    arm_guard_next = arm.guard
+                    # An arm's guard is relative to the enclosing choice context:
+                    # the effective guard of everything inside the arm is the
+                    # conjunction of both, matching how the source builder
+                    # accumulates inherited guards down a choice path.
+                    if active_guard is None:
+                        arm_guard_next = arm.guard
+                    elif guard_arena is None:
+                        raise ValueError(
+                            "nested guarded choice needs its GuardArena to "
+                            "combine the enclosing and arm guards")
+                    else:
+                        arm_guard_next = guard_arena.and_(active_guard, arm.guard)
                     av = arm.value
                     if type(av) is StatementProductionResult:
                         if av.kind is StatementResultKind.NO_STATEMENT:
@@ -2490,27 +2511,27 @@ def _project_value(
                                 project_guarded_syntax(
                                     it, choice_factory=choice_factory, source_file=source_file,
                                     slot_sink=arm_slot_sink, active_guard=arm_guard_next,
-                                    active_arm_path=arm_path_next)
+                                    active_arm_path=arm_path_next, guard_arena=guard_arena)
                                 for it in cast(SyntaxSequence, av.value).items
                             )
                         else:
                             arm_items = (project_guarded_syntax(
                                 av.value, choice_factory=choice_factory, source_file=source_file,
                                 slot_sink=arm_slot_sink, active_guard=arm_guard_next,
-                                active_arm_path=arm_path_next),)
+                                active_arm_path=arm_path_next, guard_arena=guard_arena),)
                     elif type(av) is SyntaxSequence:
                         arm_items = tuple(
                             project_guarded_syntax(
                                 it, choice_factory=choice_factory, source_file=source_file,
                                 slot_sink=arm_slot_sink, active_guard=arm_guard_next,
-                                active_arm_path=arm_path_next)
+                                active_arm_path=arm_path_next, guard_arena=guard_arena)
                             for it in av.items
                         )
                     else:
                         arm_items = (project_guarded_syntax(
                             av, choice_factory=choice_factory, source_file=source_file,
                             slot_sink=arm_slot_sink, active_guard=arm_guard_next,
-                            active_arm_path=arm_path_next),)
+                            active_arm_path=arm_path_next, guard_arena=guard_arena),)
                     projected_arms.append((arm.guard, arm_items, arm.diagnostic))
                 results.append(choice_factory(current.continuation_key, tuple(projected_arms)))
             else:
@@ -2538,7 +2559,8 @@ def _project_value(
                     _project_ast_only_fast(
                         item, source_file, _ast_depth + 1,
                         allow_nested_choice=allow_choice, choice_factory=choice_factory,
-                        slot_sink=slot_sink, active_guard=active_guard, active_arm_path=active_arm_path)
+                        slot_sink=slot_sink, active_guard=active_guard,
+                        active_arm_path=active_arm_path, guard_arena=guard_arena)
                     for item in items
                 ])
                 continue
@@ -2714,7 +2736,7 @@ def _project_value(
                             and current.fields[3].key == "paren_args"))):
                     work.append((current, allow_choice, True,
                                  ("funccall", 1, (current, f0.value.value)), in_expr))
-                    work.append((f1.value, False, False, None, True))
+                    work.append((f1.value, allow_choice, False, None, True))
                     continue
             if sc is SourceSyntaxClass.ASSIGNMENT and 3 <= len(current.fields) <= 6:
                 f0, f1, f2 = current.fields[0], current.fields[1], current.fields[2]
@@ -3389,10 +3411,6 @@ def _project_value(
                     or sc is SourceSyntaxClass.DATASTMT
                 )
                 for _idx, key, child in reversed(pending_items):
-                    is_call_actuals = (
-                        sc in (SourceSyntaxClass.FUNCTIONCALL, SourceSyntaxClass.CALL)
-                        and key == "args"
-                        and type(child) is SyntaxActualArgumentSequence)
                     is_assign_lhs_ident = (
                         current.syntax_class in (SourceSyntaxClass.ASSIGNMENT, SourceSyntaxClass.POINTERASSIGNMENT)
                         and key == "target"
@@ -3419,14 +3437,11 @@ def _project_value(
                          or (current.syntax_class is SourceSyntaxClass.ALLOCATE
                              and key == "length_selector"))
                         and type(child) is SelectorProductionResult)
-                    # A CALL statement's actuals are statement-level source
-                    # fields: each actual keeps its own expression slot and may
-                    # be a guarded choice. Function-call actuals live inside an
-                    # enclosing expression and stay on the unguarded path.
-                    is_expr_call_actuals = (
-                        is_call_actuals
-                        and current.syntax_class is SourceSyntaxClass.FUNCTIONCALL)
-                    child_allow_choice = not is_expr_call_actuals
+                    # Actual arguments on a CALL statement or a function call
+                    # may be guarded choices: the expression kernel preserves
+                    # a branch inside an actual as a SyntaxChoice and the
+                    # enclosing call keeps the arm provenance.
+                    child_allow_choice = True
                     if key == "value" and complex_value:
                         child_allow_choice = False
                     is_assign_rhs_choice = (
@@ -3435,7 +3450,7 @@ def _project_value(
                         and type(child) is SyntaxChoice)
                     work.append((
                         child, child_allow_choice, False, None,
-                        child_in_expr or is_expr_call_actuals or is_assign_lhs_ident or is_assign_rhs_choice or is_decl_selector or is_iface_pdims,
+                        child_in_expr or is_assign_lhs_ident or is_assign_rhs_choice or is_decl_selector or is_iface_pdims,
                     ))
         else:
             raise TypeError("unregistered syntax value reached AST projection")

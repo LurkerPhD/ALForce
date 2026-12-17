@@ -28,6 +28,7 @@ from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
     IntrinsicTypeExpr,
     EntityID,
+    InvalidSubdomainRecord,
     ScopeID,
     EntityKind,
     GuardedValue,
@@ -188,6 +189,22 @@ def _plan_calls(state: OperationPlanState) -> None:
     _classify_procedure_actual = state.classify_procedure_actual
     source_actuals = state.source_actuals
     alternate_labels = state.alternate_labels
+    input_missing_by_scope: dict[ScopeID, list[GuardID]] = {}
+    for rec in builder.invalid_subdomains():
+        if rec.status is ConfigDomainStatus.INPUT_MISSING:
+            input_missing_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
+
+    def _guard_in_input_missing(sc_id: ScopeID, g: GuardID) -> bool:
+        if g == arena.true() or not input_missing_by_scope:
+            return False
+        guards_im: list[GuardID] = []
+        cur: ScopeID | None = sc_id
+        while cur is not None:
+            guards_im.extend(input_missing_by_scope.get(cur, ()))
+            cur = builder.parent_scope_of(cur) or cur.parent
+        if not guards_im:
+            return False
+        return arena.implies(g, arena.or_(*guards_im)) is Proof.YES
 
     construct_assoc_names_by_origin: dict[object, set[str]] = {}
     if builder.has_syntax_class(SourceSyntaxClass.SELECTTYPE, SourceSyntaxClass.ASSOCIATECONSTRUCT):
@@ -471,29 +488,32 @@ def _plan_calls(state: OperationPlanState) -> None:
                         call.scope_id, call.callee_name, rem_call_g
                     )
                     if not proc_candidates:
-                        cand_ext = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
                         cand_iface = iface_hits_op[0][1] if iface_hits_op else builder.find_interface_proc(call.scope_id, call.callee_name)
-                        if cand_iface is not None and cand_ext is not None:
-                            iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
-                            ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
-                            if (
-                                (cand_iface.is_bind_c != cand_ext.is_bind_c)
-                                or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
-                                or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
-                            ):
-                                cand_ext = None
-                        if cand_ext is not None:
+                        matched_any_ext = False
+                        for cand_ext in builder.resolve_procedure_units(call.scope_id, call.callee_name):
+                            if cand_iface is not None:
+                                iface_lbl = (cand_iface.bind_c_name or cand_iface.proc_name).lower() if cand_iface.is_bind_c else ""
+                                ext_lbl = (cand_ext.bind_c_name or cand_ext.name).lower() if cand_ext.is_bind_c else ""
+                                if (
+                                    (cand_iface.is_bind_c != cand_ext.is_bind_c)
+                                    or (cand_iface.is_bind_c and iface_lbl != ext_lbl)
+                                    or (len(cand_iface.param_names) != len(cand_ext.dummy_names))
+                                ):
+                                    continue
                             ext_p = builder.procedure_plan_for_scope(cand_ext.unit_scope)
                             if ext_p is not None:
                                 _add_proc_cand(rem_call_g, ext_p)
+                                matched_any_ext = True
                                 rem_call_g = arena.and_(call.guard, arena.not_(proc_covered_g))
+                                if arena.satisfiable(rem_call_g) is Proof.NO:
+                                    break
                         if arena.satisfiable(rem_call_g) is not Proof.NO:
                             if iface_hits_op:
                                 for ig_h, ip_h in iface_hits_op:
                                     ig_rem = arena.and_(rem_call_g, ig_h)
                                     if arena.satisfiable(ig_rem) is not Proof.NO:
                                         iface_candidates.append((ig_rem, ip_h))
-                            elif cand_iface is not None and cand_ext is None:
+                            elif cand_iface is not None and not matched_any_ext:
                                 iface_candidates.append((rem_call_g, cand_iface))
                     elif iface_hits_op:
                         iface_candidates.extend(iface_hits_op)
@@ -946,7 +966,22 @@ def _plan_calls(state: OperationPlanState) -> None:
                                             )
                                             if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
                                                     and actual_node and not arg_plan.actual_is_definable):
-                                                dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
+                                                if (
+                                                    _guard_in_input_missing(call.scope_id, case_guard)
+                                                    and arena.satisfiable(arena.not_(case_guard)) is Proof.YES
+                                                ):
+                                                    builder.add_invalid_subdomain(
+                                                        InvalidSubdomainRecord(
+                                                            guard=case_guard,
+                                                            node_id=call.node_id,
+                                                            scope_id=call.scope_id,
+                                                            status=ConfigDomainStatus.INPUT_MISSING,
+                                                            reason=f"non-definable argument for '{formal_names[position]}' under guarded INPUT_MISSING subdomain",
+                                                            candidate_entities=(),
+                                                        )
+                                                    )
+                                                else:
+                                                    dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
                                             argument_cases.append(GuardedCase(case_guard, arg_plan, (source.origin,)))
             # Equal descriptions can arise from intersecting a formal's
             # type, role and shape guards.  Merge them within this slot;

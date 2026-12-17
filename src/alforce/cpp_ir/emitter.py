@@ -52,6 +52,7 @@ from alforce.cpp_ir._emit_io import (
 )
 from alforce.cpp_ir._emit_stmts import (
     _bind_c_boundary_type,
+    _bind_c_pointer_type,
     _emit_function,
     _emit_function_name,
     _emit_statement,
@@ -576,7 +577,7 @@ def _fmt_fwd_param(p: CppParam, used_names: Set[str],
             return f"{emit_type(p.type)} {pname}"
         pname = param_void_ptr_name(p, used_names)
         used_names.add(pname)
-        return f"{emit_type(_bind_c_boundary_type(p))}* {pname}"
+        return f"{_bind_c_pointer_type(p)} {pname}"
     if p.alloc_char_len_name:
         pname = param_void_ptr_name(p, used_names)
         used_names.add(pname)

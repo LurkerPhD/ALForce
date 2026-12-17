@@ -42,6 +42,7 @@ from edd import f2c as f2c_mod
 from edd import reconcile as reconcile_mod
 from edd import state as st
 from edd import store as store_mod
+from edd.store import resolve_corpus as _resolve_corpus
 from edd.gitguard import check_critical_clean, corpus_guard_paths, git_status_all
 from edd.modules import edd_mods
 from edd.stem import _copy_curr_to_latest
@@ -130,23 +131,7 @@ def _resolve_root_and_db(
                 return root, store_mod.db_path_for_artifact(Path(tdir) / st.STATE_FILE)
         except (OSError, json.JSONDecodeError, TypeError):
             pass
-    return root, store_mod.db_path_for_artifact(root / 'todo_v2.yml')
-
-
-def _resolve_corpus(corpus: str, config_path: str) -> str:
-    if corpus:
-        return corpus
-    if config_path:
-        p = Path(config_path)
-        try:
-            raw = json.loads(p.read_text(encoding='utf-8'))
-            tdir = raw.get('target_dir')
-            if tdir:
-                return store_mod.corpus_name_for_state_path(Path(tdir) / st.STATE_FILE)
-        except (OSError, json.JSONDecodeError, TypeError):
-            pass
-        return p.stem
-    return 'default'
+    return root, store_mod.db_path_for_repo(root)
 
 
 def _make_sink(s: store_mod.Store, unit_key: str) -> events.EventSink:
@@ -159,15 +144,45 @@ def _make_sink(s: store_mod.Store, unit_key: str) -> events.EventSink:
     )
 
 
+def _record_stage_pass(
+    db_path: Path,
+    corpus: str,
+    stage: str,
+    *,
+    n_pass: int,
+    n_total: int,
+) -> None:
+    """Record a first-class ``stage_gate`` milestone unit in ``state.db``."""
+    wf_id, run_id, attempt_no = _activity_meta()
+    unit_key = f'edd:stage_pass:{corpus}:{stage}'
+    payload = {'passed': True, 'stage': stage, 'n_pass': int(n_pass), 'n_total': int(n_total)}
+    with store_mod.Store(db_path) as s:
+        s.units.start(
+            unit_key,
+            workflow_id=wf_id,
+            run_id=run_id,
+            corpus=corpus,
+            stage=stage,
+            kind='stage_gate',
+            attempt=attempt_no,
+        )
+        s.units.finish(
+            unit_key,
+            status='completed',
+            result=payload,
+            corpus=corpus,
+            stage=stage,
+        )
+
+
 def _save_stems_to_store(
     ctx: Any,
     db_path: Path,
     corpus: str,
 ) -> None:
-    """Persist ``ctx.stem_status`` to *db_path* and atomically export ``f2c_state.json``."""
+    """Persist ``ctx.stem_status`` to *db_path*."""
     with store_mod.Store(db_path) as s:
         s.stems.replace_all(corpus, ctx.stem_status, target_dir=str(ctx.target_dir))
-        s.export_f2c_state(corpus, ctx.state_path)
 
 
 def _load_stems_from_store_or_file(
@@ -175,15 +190,38 @@ def _load_stems_from_store_or_file(
     db_path: Path,
     corpus: str,
 ) -> dict[str, str]:
-    """Read stems from *db_path* first, falling back to ``ctx.state_path``."""
+    """Read stems from *db_path*, falling back to ``ctx.stem_status``."""
     if db_path.exists():
         with store_mod.Store(db_path) as s:
             stems = s.stems.get_all(corpus)
             if stems:
                 return dict(stems)
-    if ctx.state_path.exists():
-        return dict(st.load_state(ctx.state_path))
     return dict(getattr(ctx, 'stem_status', {}) or {})
+
+
+def _bootstrap_stems_from_artifacts(
+    ctx: Any,
+    *,
+    reset: bool,
+) -> dict[str, str]:
+    """Derive stem states from generated ``.cpp`` artifacts when ``stems`` is empty."""
+    cfg = getattr(ctx, 'cfg', None)
+    if not isinstance(cfg, dict) or 'sources' not in cfg or 'source_to_dir' not in cfg:
+        return {}
+    from scripts_v2.build_plan import from_plan
+
+    all_sources, stem_to_subdir = from_plan(cfg)
+    if not all_sources:
+        return {}
+    status, _, _, _ = f2c_mod.judge_stems_from_artifacts(
+        ctx.cpp_candidates,
+        cfg,
+        all_sources,
+        stem_to_subdir,
+        {},
+        reset=reset,
+    )
+    return status
 
 
 def _build_ctx(
@@ -277,19 +315,17 @@ def _compute_candidate_fp(
 
 
 def _failure_signature(output: str, fail_status: str) -> str:
-    """Fingerprint a sweep build/bench failure (mirrors ``full_cpp_sweep._failure_signature``)."""
-    lines = sorted({
-        line.strip()
-        for line in output.splitlines()
-        if ': error:' in line
-    })
-    if lines:
-        return f'{fail_status}|' + '\n'.join(lines)
-    digest = hashlib.sha1(output.encode('utf-8', errors='replace'), usedforsecurity=False).hexdigest()
-    return f'{fail_status}|{digest}'
+    """Fingerprint a sweep build/bench failure via ``full_cpp_sweep._failure_signature``."""
+    import full_cpp_sweep
+    status, detail = full_cpp_sweep._failure_signature(output, fail_status)
+    return f'{status}|{detail}'
 
 
 def _extract_error_summary(output: str, fail_status: str) -> str:
+    import full_cpp_sweep
+    specific = full_cpp_sweep._extract_diagnostic_lines(output)
+    if specific:
+        return '; '.join(specific[:10])[:2000]
     err_lines = [
         line.strip()
         for line in output.splitlines()
@@ -445,6 +481,8 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
         kind=ACT_EDD_ENSURE_ORIGIN,
         db_path=db_path,
         repo_root=root,
+        corpus=corpus,
+        stage='setup',
     )
     payload = dict(res.data or {})
     return EddEnsureOriginResult(
@@ -512,8 +550,14 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
             )
             ok = sentinel.exists()
             reason = '' if ok else '_pipeline_done sentinel missing after conversion'
-            if ok and ctx.state_path.exists():
+            if ok:
                 loaded = st.load_state(ctx.state_path)
+                if not loaded:
+                    loaded = _load_stems_from_store_or_file(ctx, db_path, corpus)
+                if not loaded:
+                    loaded = _bootstrap_stems_from_artifacts(
+                        ctx, reset=(inp.action != 'resume'),
+                    )
                 if loaded:
                     ctx.stem_status = loaded
                     _save_stems_to_store(ctx, db_path, corpus)
@@ -528,6 +572,7 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
                 src_tree_hash=src_hash,
                 converted=converted,
                 reason=reason,
+                unit_key=unit_key,
             )
         )
 
@@ -542,6 +587,8 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
         kind=ACT_CONVERT_CANDIDATES,
         db_path=db_path,
         repo_root=root,
+        corpus=corpus,
+        stage='convert',
     )
     payload = dict(res.data or {})
     return ConvertCandidatesResult(
@@ -550,6 +597,7 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
         converted=bool(payload.get('converted', False)),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -580,23 +628,37 @@ def u_f2c_scan_pending(inp: F2cScanPendingInput) -> F2cScanPendingResult:
     if not f2c_failed:
         return F2cScanPendingResult(enabled=True, pending=[], total_f2c_fail=0)
 
+    # Reconcile stale marks at scan time. The exit gate only reads the
+    # resulting snapshot. Never clear a failure contradicted by the pipeline log.
+    recovered = [k for k in f2c_failed if f2c_mod.converted(ctx.cpp_candidates, k)]
     attempts: dict[str, int] = {}
     if db_path.exists():
         with store_mod.Store(db_path) as s:
+            if recovered:
+                with s.tx():
+                    for key in recovered:
+                        row = s.stems.get(corpus, key)
+                        if row and row['status'] == st.STATE_F2C_FAIL:
+                            s.stems.set_status(corpus, key, st.STATE_TODO)
+                    f2c_failed = [k for k, v in s.stems.get_all(corpus).items()
+                                  if v == st.STATE_F2C_FAIL]
             attempts = s.stems.get_fix_attempts(corpus)
 
     max_att = inp.max_fix_attempts if inp.max_fix_attempts > 0 else ctx.tuning.max_fix_attempts
     log_path = f2c_mod.pipeline_log_path(ctx.cpp_candidates)
     errors = f2c_mod.parse_pipeline_errors(log_path)
 
+    eligible = [k for k in f2c_failed if attempts.get(k, 0) < max_att]
+    ordered_keys, triaged_details = f2c_mod.triage_f2c_failures(
+        ctx.cpp_candidates,
+        eligible,
+        log_path=log_path,
+    )
+
     pending: list[F2cPendingStem] = []
-    for key in f2c_failed:
-        if f2c_mod.translated(ctx.cpp_candidates, key):
-            continue
-        if attempts.get(key, 0) >= max_att:
-            continue
+    for key in ordered_keys:
         stem = Path(key.split('/', 1)[1]).stem if '/' in key else Path(key).stem
-        detail = errors.get(f2c_mod.failure_key(key), '')[:2000]
+        detail = (triaged_details.get(key) or errors.get(f2c_mod.failure_key(key), ''))[:2000]
         pending.append(
             F2cPendingStem(
                 key=key,
@@ -626,23 +688,19 @@ def u_f2c_check_fatal(inp: F2cCheckFatalInput) -> F2cCheckFatalResult:
         resolve_plan=True,
     )
     stems = _load_stems_from_store_or_file(ctx, db_path, corpus)
-    if stems and not ctx.state_path.exists():
-        _save_stems_to_store(ctx, db_path, corpus)
-
-    # Check both Store stems and f2c_state.json; re-sync Store -> file if needed.
     failed = sorted(k for k, v in stems.items() if v == st.STATE_F2C_FAIL)
     if not failed:
+        if stems:
+            _record_stage_pass(
+                db_path, corpus, 'convert', n_pass=len(stems), n_total=len(stems),
+            )
         return F2cCheckFatalResult(ok=True, failed_keys=[])
 
-    # Run edd_mods.edd_f2c_failures_are_fatal for consistent logging & re-marking.
-    ctx.stem_status = dict(stems)
-    _save_stems_to_store(ctx, db_path, corpus)
-    sig = edd_mods.edd_f2c_failures_are_fatal(ctx)
-    ok = sig != edd_mods.ABORT
+    edd_mods.log_conversion_failures(ctx.cpp_candidates, failed)
     return F2cCheckFatalResult(
-        ok=ok,
-        failed_keys=[] if ok else failed,
-        reason='' if ok else f'{len(failed)} stem(s) failed f2c conversion',
+        ok=False,
+        failed_keys=failed,
+        reason=f'{len(failed)} stem(s) failed f2c conversion',
     )
 
 
@@ -714,6 +772,14 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
                     'n_stems': len(all_pass_overlay),
                 },
             )
+        if ok and all_pass_overlay:
+            _record_stage_pass(
+                db_path,
+                corpus,
+                'build',
+                n_pass=len(all_pass_overlay),
+                n_total=len(all_pass_overlay),
+            )
         return asdict(
             SweepBuildResult(
                 enabled=True,
@@ -724,6 +790,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
                 failure_sig=sig,
                 log_path=str(log_path),
                 n_stems=len(all_pass_overlay),
+                unit_key=unit_key,
             )
         )
 
@@ -733,6 +800,8 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         kind=ACT_SWEEP_BUILD_ALL_CPP,
         db_path=db_path,
         repo_root=root,
+        corpus=corpus,
+        stage='build',
     )
     payload = dict(res.data or {})
     return SweepBuildResult(
@@ -746,6 +815,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         n_stems=int(payload.get('n_stems', len(all_pass_overlay))),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -831,6 +901,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
                 fail_details=fail_details,
                 failure_sig=sig,
                 log_path=str(log_path),
+                unit_key=unit_key,
             )
         )
 
@@ -840,6 +911,8 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
         kind=ACT_SWEEP_BENCH_ALL_CPP,
         db_path=db_path,
         repo_root=root,
+        corpus=corpus,
+        stage='runtime',
     )
     payload = dict(res.data or {})
     return SweepBenchResult(
@@ -850,6 +923,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
         log_path=str(payload.get('log_path', '')),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -909,43 +983,68 @@ def u_baseline_build(inp: BaselineBuildInput) -> BaselineBuildResult:
     )
     edd_mods.bl_setup(ctx)
     n_pass = int(getattr(ctx, 'bl_n_pass', 0))
+    src_hash = src_tree_hash(_root, 'src') or 'nosrc'
+    unit_key = f'edd:baseline_build:{corpus}:{src_hash}:{n_pass}'
 
-    if inp.dry_run:
-        build_ok, build_out = True, ''
-    elif n_pass == 0:
-        build_ok, build_out = ctx.builder._build_fort(
-            ctx.build_curr, ctx.args.jobs, ctx.fflags, clean=True
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        handle.heartbeat({'phase': 'baseline_build', 'corpus': corpus, 'n_pass': n_pass})
+        if inp.dry_run:
+            build_ok, build_out = True, ''
+        elif n_pass == 0:
+            build_ok, build_out = ctx.builder._build_fort(
+                ctx.build_curr, ctx.args.jobs, ctx.fflags, clean=True
+            )
+        else:
+            reconcile_mod.ensure_current(ctx)
+            build_mod._purge_stale_module_files(ctx)
+            build_ok, build_out = ctx.builder._build_mixed(
+                ctx.build_curr,
+                {'stem_status': ctx.stem_status},
+                ctx.args.jobs,
+                ctx.fflags,
+                ctx.cxxflags,
+                clean=False,
+                incremental=ctx.incr,
+                cpp_candidates_dir=ctx.cpp_candidates,
+            )
+
+        ctx.log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = ctx.log_dir / 'baseline.log'
+        log.write_log(log_path, build_out)
+        fail_details = '' if build_ok else _extract_error_summary(build_out, _state_str(st.STATE_BUILD))
+
+        with store_mod.Store(db_path) as s:
+            _make_sink(s, unit_key).emit(
+                'edd.baseline_build', {'corpus': corpus, 'build_ok': build_ok, 'n_pass': n_pass}
+            )
+
+        return asdict(
+            BaselineBuildResult(
+                build_ok=bool(build_ok),
+                bl_n_pass=n_pass,
+                fail_details=fail_details,
+                log_path=str(log_path),
+                output_tail=build_out[-2000:],
+            )
         )
-    else:
-        reconcile_mod.ensure_current(ctx)
-        build_mod._purge_stale_module_files(ctx)
-        build_ok, build_out = ctx.builder._build_mixed(
-            ctx.build_curr,
-            {'stem_status': ctx.stem_status},
-            ctx.args.jobs,
-            ctx.fflags,
-            ctx.cxxflags,
-            clean=False,
-            incremental=ctx.incr,
-            cpp_candidates_dir=ctx.cpp_candidates,
-        )
 
-    ctx.log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = ctx.log_dir / 'baseline.log'
-    log.write_log(log_path, build_out)
-    fail_details = '' if build_ok else _extract_error_summary(build_out, _state_str(st.STATE_BUILD))
-
-    with store_mod.Store(db_path) as s:
-        _make_sink(s, f'edd:baseline_build:{corpus}').emit(
-            'edd.baseline_build', {'corpus': corpus, 'build_ok': build_ok, 'n_pass': n_pass}
-        )
-
+    res = run_unit(
+        unit_key,
+        _body,
+        kind=ACT_BASELINE_BUILD,
+        db_path=db_path,
+        repo_root=_root,
+        skip_if_completed=False,
+        corpus=corpus,
+        stage='runtime',
+    )
+    payload = dict(res.data or {})
     return BaselineBuildResult(
-        build_ok=bool(build_ok),
-        bl_n_pass=n_pass,
-        fail_details=fail_details,
-        log_path=str(log_path),
-        output_tail=build_out[-2000:],
+        build_ok=bool(payload.get('build_ok', False)),
+        bl_n_pass=int(payload.get('bl_n_pass', n_pass)),
+        fail_details=str(payload.get('fail_details', '')),
+        log_path=str(payload.get('log_path', '')),
+        output_tail=str(payload.get('output_tail', '')),
     )
 
 
@@ -966,27 +1065,13 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
     )
     log_path = Path(inp.log_path) if inp.log_path else (ctx.log_dir / 'baseline.log')
     build_out = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
+    src_hash = src_tree_hash(_root, 'src') or 'nosrc'
+    unit_key = f'edd:baseline_bench:{corpus}:{src_hash}'
 
-    if inp.build_ok and not inp.dry_run:
-        import contextvars as _contextvars
-        import threading as _threading
-        _hb_stop = _threading.Event()
-        _act_ctx = _contextvars.copy_context()
-
-        def _hb_loop() -> None:
-            while not _hb_stop.wait(15.0):
-                try:
-                    _act_ctx.run(
-                        activity.heartbeat,
-                        {'stage': 'baseline_bench', 'corpus': corpus},
-                    )
-                except Exception:
-                    break
-
-        _hb_t = _threading.Thread(target=_hb_loop, daemon=True)
-        _hb_t.start()
-        t0 = time.monotonic()
-        try:
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        handle.heartbeat({'phase': 'baseline_bench', 'corpus': corpus})
+        if inp.build_ok and not inp.dry_run:
+            t0 = time.monotonic()
             bench_out, bench_ok = bench.run_benchmark_suite(
                 None,
                 timeout=int(inp.bench_timeout),
@@ -994,56 +1079,73 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
                 origin_dir=ctx.origin_dir,
                 build_dir=ctx.build_curr,
             )
-        finally:
-            _hb_stop.set()
-            _hb_t.join(timeout=2.0)
-        wall_s = time.monotonic() - t0
-        ctx.bl_output = (build_out + '\n' + bench_out) if build_out else bench_out
-        ctx.bl_fail_details = bench.extract_fail_details(bench_out, bench_ok)
-        log.write_log(log_path, ctx.bl_output)
-        n_total = len(ctx.stem_status)
-        n_cpp = sum(
-            1 for v in ctx.stem_status.values()
-            if v in (st.STATE_PASS, st.STATE_WIP)
-        )
-        side = 'cpp' if (n_total > 0 and n_cpp == n_total) else 'mixed'
-        wf_id, r_id, _ = _activity_meta()
-        bench_metrics.record_bench_run(
-            db_path,
-            corpus=corpus,
-            stage='baseline',
-            side=side,
-            ok=bool(bench_ok),
-            bench_out=bench_out,
-            build_dir=ctx.build_curr,
-            wall_seconds=wall_s,
-            repo_root=_root,
-            workflow_id=wf_id,
-            run_id=r_id,
-            unit_key=f'edd:baseline_apply:{corpus}',
-            n_cpp_stems=n_cpp,
-            n_total_stems=n_total,
-        )
-    else:
-        ctx.bl_output = build_out
-        ctx.bl_fail_details = ''
+            wall_s = time.monotonic() - t0
+            ctx.bl_output = (build_out + '\n' + bench_out) if build_out else bench_out
+            ctx.bl_fail_details = bench.extract_fail_details(bench_out, bench_ok)
+            log.write_log(log_path, ctx.bl_output)
+            n_total = len(ctx.stem_status)
+            n_cpp = sum(
+                1 for v in ctx.stem_status.values()
+                if v in (st.STATE_PASS, st.STATE_WIP)
+            )
+            side = 'cpp' if (n_total > 0 and n_cpp == n_total) else 'mixed'
+            wf_id, r_id, _ = _activity_meta()
+            bench_metrics.record_bench_run(
+                db_path,
+                corpus=corpus,
+                stage='baseline',
+                side=side,
+                ok=bool(bench_ok),
+                bench_out=bench_out,
+                build_dir=ctx.build_curr,
+                wall_seconds=wall_s,
+                repo_root=_root,
+                workflow_id=wf_id,
+                run_id=r_id,
+                unit_key=unit_key,
+                n_cpp_stems=n_cpp,
+                n_total_stems=n_total,
+            )
+        else:
+            ctx.bl_output = build_out
+            ctx.bl_fail_details = ''
 
-    ctx.bl_ok = bool(inp.build_ok)
-    edd_mods.bl_classify(ctx)
-    sig = edd_mods.bl_apply(ctx)
-    bl_status = _state_str(getattr(ctx, 'bl_status', ''))
+        ctx.bl_ok = bool(inp.build_ok)
+        edd_mods.bl_classify(ctx)
+        sig = edd_mods.bl_apply(ctx)
+        bl_status = _state_str(getattr(ctx, 'bl_status', ''))
 
-    with store_mod.Store(db_path) as s:
-        _make_sink(s, f'edd:baseline_apply:{corpus}').emit(
-            'edd.baseline_apply',
-            {'corpus': corpus, 'bl_status': bl_status, 'done': sig == edd_mods.EXIT},
+        with store_mod.Store(db_path) as s:
+            _make_sink(s, unit_key).emit(
+                'edd.baseline_apply',
+                {'corpus': corpus, 'bl_status': bl_status, 'done': sig == edd_mods.EXIT},
+            )
+
+        return asdict(
+            BaselineBenchApplyResult(
+                bl_status=bl_status,
+                ok=sig != edd_mods.ABORT,
+                done=sig == edd_mods.EXIT,
+                reason='' if sig != edd_mods.ABORT else f'baseline {bl_status}',
+            )
         )
 
+    res = run_unit(
+        unit_key,
+        _body,
+        kind=ACT_BASELINE_BENCH_APPLY,
+        db_path=db_path,
+        repo_root=_root,
+        skip_if_completed=False,
+        corpus=corpus,
+        stage='runtime',
+    )
+    payload = dict(res.data or {})
     return BaselineBenchApplyResult(
-        bl_status=bl_status,
-        ok=sig != edd_mods.ABORT,
-        done=sig == edd_mods.EXIT,
-        reason='' if sig != edd_mods.ABORT else f'baseline {bl_status}',
+        bl_status=str(payload.get('bl_status', '')),
+        ok=bool(payload.get('ok', False)),
+        done=bool(payload.get('done', False)),
+        reason=str(payload.get('reason', '')),
     )
 
 
@@ -1119,9 +1221,7 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
         resolve_plan=True,
         load_deps=True,
     )
-    fp = inp.candidate_fp or _compute_candidate_fp(root, ctx, inp.key)
-    suffix = f':r{inp.fix_round}' if inp.fix_round > 0 else ''
-    unit_key = f'edd:stem_build:{corpus}:{inp.key}:{fp}{suffix}'
+    unit_key = f'edd:stem_build:{corpus}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'stem_build', 'key': inp.key})
@@ -1146,13 +1246,18 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
             _make_sink(s, unit_key).emit(
                 'edd.stem_build', {'corpus': corpus, 'key': inp.key, 'build_ok': ok}
             )
-        return asdict(
+        n_total = len(ctx.stem_status)
+        n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
+        out = asdict(
             StemBuildResult(
                 build_ok=bool(ok),
                 fail_details=fail_details,
                 log_path=str(log_path),
+                unit_key=unit_key,
             )
         )
+        out.update({'latest_key': inp.key, 'n_pass': n_pass, 'n_total': n_total})
+        return out
 
     res = run_unit(
         unit_key,
@@ -1160,6 +1265,9 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
         kind=ACT_STEM_BUILD,
         db_path=db_path,
         repo_root=root,
+        skip_if_completed=False,
+        corpus=corpus,
+        stage='runtime',
     )
     payload = dict(res.data or {})
     return StemBuildResult(
@@ -1168,6 +1276,7 @@ def u_stem_build(inp: StemBuildInput) -> StemBuildResult:
         log_path=str(payload.get('log_path', '')),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -1185,9 +1294,7 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
         resolve_plan=True,
         load_deps=True,
     )
-    fp = inp.candidate_fp or _compute_candidate_fp(root, ctx, inp.key)
-    suffix = f':r{inp.fix_round}' if inp.fix_round > 0 else ''
-    unit_key = f'edd:stem_bench:{corpus}:{inp.key}:{fp}{suffix}'
+    unit_key = f'edd:stem_bench:{corpus}'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'stem_bench', 'key': inp.key})
@@ -1256,14 +1363,19 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
                     'bench_elapsed': round(bench_elapsed, 3),
                 },
             )
-        return asdict(
+        n_total = len(ctx.stem_status)
+        n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
+        out = asdict(
             StemBenchClassifyResult(
                 stem_result=stem_result,
                 fail_details=fail_details[:2000],
                 log_path=str(log_path),
                 bench_elapsed=round(bench_elapsed, 3),
+                unit_key=unit_key,
             )
         )
+        out.update({'latest_key': inp.key, 'n_pass': n_pass, 'n_total': n_total})
+        return out
 
     res = run_unit(
         unit_key,
@@ -1271,6 +1383,9 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
         kind=ACT_STEM_BENCH_CLASSIFY,
         db_path=db_path,
         repo_root=root,
+        skip_if_completed=False,
+        corpus=corpus,
+        stage='runtime',
     )
     payload = dict(res.data or {})
     return StemBenchClassifyResult(
@@ -1280,6 +1395,7 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
         bench_elapsed=float(payload.get('bench_elapsed', 0.0)),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
+        unit_key=str(payload.get('unit_key') or unit_key),
     )
 
 
@@ -1451,6 +1567,8 @@ def u_edd_summary(inp: EddSummaryInput) -> EddSummaryResult:
         _make_sink(s, f'edd:summary:{corpus}').emit(
             'edd.summary', {'corpus': corpus, 'pass': n_pass, 'fail': n_fail, 'total': total}
         )
+    if total > 0 and n_pass == total and n_fail == 0:
+        _record_stage_pass(db_path, corpus, 'runtime', n_pass=n_pass, n_total=total)
     return EddSummaryResult(n_pass=n_pass, n_fail=n_fail, total=total)
 
 

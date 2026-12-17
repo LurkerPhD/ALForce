@@ -112,7 +112,11 @@ from alforce.lowering.bound_array import (
     type_expr_to_cpp,
     type_expr_to_cpp as _type_expr_to_cpp,
 )
-from alforce.lowering.bound_expr import lower_bound_expr
+from alforce.lowering.bound_expr import (
+    lower_bound_expr,
+    lower_bound_field_expr,
+    operand_field_arms,
+)
 
 from typing import TYPE_CHECKING
 
@@ -259,10 +263,10 @@ def _lower_if_block(
     emitted_entities: set[EntityID],
     state: BoundLoweringState,
 ) -> list[CppStatement]:
+    domain_g = program.node(syntax.node_id).source_guard
     cond_fld = source_single_field(syntax, "condition")
-    assert isinstance(cond_fld, SourceChild)
-    cond = lower_bound_expr(
-        program, cond_fld.node_id, int_width, real_width,
+    cond = lower_bound_field_expr(
+        program, arena, cond_fld, domain_g, int_width, real_width,
         local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
         non_ptr_shadows=state.non_ptr_shadows,
     )
@@ -278,9 +282,9 @@ def _lower_if_block(
             continue
         eif_syntax = program.node(eif_item.node_id).syntax.source
         eif_cond_fld = source_single_field(eif_syntax, "condition")
-        assert isinstance(eif_cond_fld, SourceChild)
-        eif_cond = lower_bound_expr(
-            program, eif_cond_fld.node_id, int_width, real_width,
+        eif_g = program.node(eif_item.node_id).source_guard
+        eif_cond = lower_bound_field_expr(
+            program, arena, eif_cond_fld, eif_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
         )
@@ -678,15 +682,16 @@ def _lower_do_loop(
 
     cname = source_scalar_str(syntax, "construct_name").strip()
     is_while = source_scalar_bool(syntax, "is_do_while", False)
+    do_domain_g = program.node(syntax.node_id).source_guard
     if is_while:
         wcond_fld = source_single_field(syntax, "while_condition")
         cond_expr = (
-            lower_bound_expr(
-                program, wcond_fld.node_id, int_width, real_width,
+            lower_bound_field_expr(
+                program, arena, wcond_fld, do_domain_g, int_width, real_width,
                 local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
                 non_ptr_shadows=state.non_ptr_shadows,
             )
-            if isinstance(wcond_fld, SourceChild)
+            if isinstance(wcond_fld, (SourceChild, SourceChoice))
             else CppLiteral(value="true")
         )
         return _wrap_construct_name_while([CppWhile(cond_obj=cond_expr, body=body)], cname)
@@ -763,31 +768,31 @@ def _lower_do_loop(
     end_fld = source_single_field(syntax, "end")
     step_fld = source_single_field(syntax, "step")
     start_s = (
-        lower_bound_expr(
-            program, start_fld.node_id, int_width, real_width,
+        lower_bound_field_expr(
+            program, arena, start_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
         ).render()
-        if isinstance(start_fld, SourceChild)
+        if isinstance(start_fld, (SourceChild, SourceChoice))
         else "1"
     )
     end_expr = (
-        lower_bound_expr(
-            program, end_fld.node_id, int_width, real_width,
+        lower_bound_field_expr(
+            program, arena, end_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
         )
-        if isinstance(end_fld, SourceChild)
+        if isinstance(end_fld, (SourceChild, SourceChoice))
         else CppLiteral(value="1")
     )
     end_s = end_expr.render()
     step_s = (
-        lower_bound_expr(
-            program, step_fld.node_id, int_width, real_width,
+        lower_bound_field_expr(
+            program, arena, step_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
         ).render()
-        if isinstance(step_fld, SourceChild)
+        if isinstance(step_fld, (SourceChild, SourceChoice))
         else None
     )
 
@@ -989,11 +994,16 @@ def _lower_select_case(
     emitted_entities: set[EntityID],
     state: BoundLoweringState,
 ) -> list[CppStatement]:
+    sc_domain_g = program.node(syntax.node_id).source_guard
     expr_fld = source_single_field(syntax, "expression")
-    assert isinstance(expr_fld, SourceChild)
-    expr_obj = lower_bound_expr(
+    expr_arms = operand_field_arms(program, arena, expr_fld, sc_domain_g)
+    if not expr_arms:
+        raise ValueError(f"select case under {sc_domain_g} has no live selector arm")
+    expr_obj = lower_bound_field_expr(
         program,
-        expr_fld.node_id,
+        arena,
+        expr_fld,
+        sc_domain_g,
         int_width,
         real_width,
         local_vars=state.local_vars or None,
@@ -1008,7 +1018,7 @@ def _lower_select_case(
         for sels, _ in case_pairs
         for low_id, high_id in sels
     )
-    is_char = _node_is_character_expr(program, expr_fld.node_id) or any(
+    is_char = any(_node_is_character_expr(program, nid_sc) for _g_sc, nid_sc in expr_arms) or any(
         (low_id is not None and _node_is_character_expr(program, low_id))
         or (high_id is not None and _node_is_character_expr(program, high_id))
         for sels, _ in case_pairs
@@ -1545,10 +1555,14 @@ def _lower_where_construct(
     """Lower a WHERE / ELSEWHERE construct to CppWhereStmt."""
     loop_var = "_f2c_wi"
     prelude: list[CppStatement] = []
+    where_g = program.node(syntax.node_id).source_guard
     mask_f = source_single_field(syntax, "mask_expr")
-    assert isinstance(mask_f, SourceChild)
+    mask_arms = operand_field_arms(program, arena, mask_f, where_g)
+    if not mask_arms:
+        raise ValueError(f"where construct under {where_g} has no live mask arm")
+    mask_node_id = mask_arms[0][1]
     mask_elem, size_owner = _lower_where_elem(
-        program, mask_f.node_id, loop_var, prelude, state, int_width, real_width
+        program, mask_node_id, loop_var, prelude, state, int_width, real_width
     )
     body_stmts = _lower_where_branch_stmts(
         program, arena, source_field(syntax, "body"), loop_var, prelude, int_width, real_width, emitted_entities, state

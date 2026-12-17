@@ -33,7 +33,7 @@ def _head(root):
 
 def _new_ctx(tmp_project):
     ctx = FlowCtx(args=fake_args(), root=tmp_project,
-                  todo_path=tmp_project / 'todo_v2.yml')
+                  todo_path=tmp_project / '.alforce/state.db')
     return ctx
 
 

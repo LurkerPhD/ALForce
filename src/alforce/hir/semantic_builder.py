@@ -52,6 +52,7 @@ from alforce.hir.semantic_values import (
     CoverageState,
     EntityID,
     EntityKind,
+    ExpansionID,
     ExplicitCharacterLength,
     ExplicitKind,
     FileID,
@@ -117,6 +118,7 @@ from alforce.hir.source_model import (
     SourceTextEvent,
     SourceToken,
     SourceTokenSlice,
+    SourceTypeSelectorSyntax,
     SourceUnitBodySyntax,
 )
 
@@ -505,6 +507,67 @@ def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
 
 _NO_SOURCE_VALUE = NoSourceValue()
 _NO_SHAPE = NoShape()
+
+
+def source_subtree_has_macro_operand(
+    builder: "SemanticBuilder", node_id: NodeID,
+    *,
+    active_guard: GuardID | None = None,
+) -> bool:
+    """Whether *node_id*'s syntax subtree holds a symbolic macro operand.
+
+    A macro the source layer left symbolic keeps its spelling as a token
+    OriginID recorded in the macro-invocation inventory; that origin is the
+    authority for "this identifier is a preprocessor macro, not a Fortran
+    object" (never an all-caps name heuristic).  With *active_guard*, only an
+    operand whose node guard is satisfiable together with the guard counts:
+    a guarded macro-expansion choice spells the macro in its externally
+    supplied arm and a literal in its source arm, and the declaration arm
+    under consideration owns only one of them.
+    """
+    operands = builder.macro_operand_origins()
+    if not operands:
+        return False
+    arena = builder.guard_arena()
+    stack: list[object] = [SourceChild(node_id)]
+    seen_nodes: set[NodeID] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, SourceChild):
+            if item.node_id in seen_nodes or not builder.has_source_node(item.node_id):
+                continue
+            seen_nodes.add(item.node_id)
+            node = builder.source_node(item.node_id)
+            live = (
+                active_guard is None
+                or arena.satisfiable(
+                    arena.and_(active_guard, builder.node_guard(item.node_id)))
+                is not Proof.NO
+            )
+            if node.origin in operands and live:
+                return True
+            for fld in node.fields:
+                stack.extend(fld.items)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                stack.extend(alt.items)
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(item.items)
+        elif isinstance(item, SourceMappingValue):
+            for entry in item.entries:
+                stack.append(entry.value)
+        elif isinstance(item, SourceActual):
+            stack.append(item.value)
+        elif isinstance(item, GuardedExpressionActual):
+            stack.append(item.choice)
+        elif isinstance(item, SourceFieldValueChoice):
+            for val_alt in item.alternatives:
+                stack.append(val_alt.value)
+        elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
+            stack.append(getattr(item, "choice"))
+        elif hasattr(item, "expression_node") and isinstance(getattr(item, "expression_node"), NodeID):
+            stack.append(SourceChild(getattr(item, "expression_node")))
+    return False
 _STR_TO_FIELD_NAME: dict[str, SourceFieldName] = {m.value: m for m in SourceFieldName}
 
 
@@ -849,100 +912,238 @@ def _decode_dim_bound_slot(
     return None, None, "unsupported"
 
 
-def source_decl_dimensions(
+def _decode_dim_parts(
+    parts: tuple[object, ...],
+    fb_parts: tuple[object, ...],
+) -> SourceDimSpec:
+    """Decode one concrete dimension slot's parts into a SourceDimSpec."""
+    if not parts:
+        return SourceDimSpec(form_hint="unsupported")
+    if len(parts) == 1:
+        fb0 = fb_parts[0] if len(fb_parts) == 1 else None
+        u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
+        if hint == "assumed_size":
+            return SourceDimSpec(lower_scalar=1, form_hint="assumed_size")
+        if hint != "explicit":
+            return SourceDimSpec(form_hint=hint)
+        return SourceDimSpec(
+            lower_scalar=1,
+            upper_node=u_node,
+            upper_scalar=u_scalar,
+            form_hint="explicit",
+        )
+    if len(parts) == 2:
+        p0, p1 = parts[0], parts[1]
+        fb0 = fb_parts[0] if len(fb_parts) == 2 else None
+        fb1 = fb_parts[1] if len(fb_parts) == 2 else None
+        if isinstance(p1, NoSourceValue) or (
+            isinstance(p1, SourceScalarValue) and p1.value == ":"
+        ):
+            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+            if l_hint == "explicit":
+                return SourceDimSpec(
+                    lower_node=l_node,
+                    lower_scalar=l_scalar,
+                    form_hint="assumed_shape",
+                )
+            return SourceDimSpec(form_hint=l_hint)
+        if isinstance(p1, SourceScalarValue) and p1.value == "*":
+            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+            if l_hint == "explicit":
+                return SourceDimSpec(
+                    lower_node=l_node,
+                    lower_scalar=l_scalar,
+                    form_hint="assumed_size",
+                )
+            return SourceDimSpec(form_hint=l_hint)
+        l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+        u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
+        if l_hint != "explicit":
+            return SourceDimSpec(form_hint=l_hint)
+        if u_hint != "explicit":
+            return SourceDimSpec(form_hint=u_hint)
+        return SourceDimSpec(
+            lower_node=l_node,
+            upper_node=u_node,
+            lower_scalar=l_scalar,
+            upper_scalar=u_scalar,
+            form_hint="explicit",
+        )
+    return SourceDimSpec(form_hint="unsupported")
+
+
+def source_decl_dimension_arms(
+    builder: SemanticBuilder,
     var_node: SourceNode,
     decl_node: SourceNode | None = None,
-) -> tuple[SourceDimSpec, ...]:
-    """Decode declared array dimensions from VariableInfo and/or Declaration."""
+) -> tuple[tuple[GuardID, tuple[SourceDimSpec, ...]], ...]:
+    """Decode declared array dimensions per guard arm from VariableInfo and/or Declaration."""
     var_dims = source_field(var_node, "dimension")
     decl_dims = source_field(decl_node, "dimension") if decl_node is not None else ()
     raw_dims = var_dims if var_dims else decl_dims
-    if not raw_dims:
+    owner_node = var_node if var_dims else decl_node
+    if not raw_dims or owner_node is None:
         return ()
     use_decl_fallback = (
         bool(var_dims)
         and len(var_dims) == len(decl_dims)
     )
-    specs: list[SourceDimSpec] = []
+    arena = builder.guard_arena()
+    prog_idx = builder.node_program_index(owner_node.node_id)
+    decl_prog_idx = builder.node_program_index(decl_node.node_id) if decl_node is not None else prog_idx
+    owner_guard = builder.node_guard(owner_node.node_id)
+    prune_owner = arena.satisfiable(owner_guard) is not Proof.NO
+
+    def _is_live(g: GuardID) -> bool:
+        return arena.satisfiable(arena.and_(owner_guard, g) if prune_owner else g) is not Proof.NO
+
+    def _expand_choice_value(
+        val: object,
+        p_idx: int,
+        active_g: GuardID,
+    ) -> list[tuple[GuardID, object]]:
+        if isinstance(val, SourceChoice):
+            out: list[tuple[GuardID, object]] = []
+            for alt in val.alternatives:
+                inter = arena.and_(active_g, builder.remap_guard(alt.guard, p_idx))
+                if not _is_live(inter):
+                    continue
+                if len(alt.items) == 1:
+                    out.extend(_expand_choice_value(alt.items[0], p_idx, inter))
+                else:
+                    out.append((inter, alt.items))
+            return out
+        return [(active_g, val)]
+
+    def _expand_dim_item(
+        item: object,
+        fb_raw: object | None,
+        active_g: GuardID,
+    ) -> list[tuple[GuardID, tuple[SourceDimSpec, ...]]]:
+        out: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = []
+        for item_g, concrete_item in _expand_choice_value(item, prog_idx, active_g):
+            if isinstance(concrete_item, tuple):
+                if not concrete_item:
+                    out.append((item_g, (SourceDimSpec(form_hint="unsupported"),)))
+                    continue
+                sub_combos: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = [(item_g, ())]
+                for sub in concrete_item:
+                    sub_arms = _expand_dim_item(sub, None, item_g)
+                    next_sub: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = []
+                    for cg, cur_specs in sub_combos:
+                        for sg, s_specs in sub_arms:
+                            ig = arena.and_(cg, sg)
+                            if _is_live(ig):
+                                next_sub.append((ig, (*cur_specs, *s_specs)))
+                    sub_combos = next_sub
+                    if not sub_combos:
+                        break
+                out.extend(sub_combos)
+                continue
+            parts = concrete_item.items if isinstance(concrete_item, SourceSequenceValue) else (concrete_item,)
+            fb_parts = (
+                fb_raw.items
+                if isinstance(fb_raw, SourceSequenceValue)
+                else ((fb_raw,) if fb_raw is not None else ())
+            )
+            if not parts:
+                out.append((item_g, (SourceDimSpec(form_hint="unsupported"),)))
+                continue
+            part_combos: list[tuple[GuardID, tuple[object, ...], tuple[object, ...]]] = [
+                (item_g, (), ())
+            ]
+            for p_idx_slot, part in enumerate(parts):
+                fb_p = fb_parts[p_idx_slot] if len(fb_parts) == len(parts) else None
+                expanded_parts = _expand_choice_value(part, prog_idx, item_g)
+                if isinstance(fb_p, SourceChoice):
+                    expanded_fbs = _expand_choice_value(fb_p, decl_prog_idx, item_g)
+                else:
+                    expanded_fbs = [(item_g, fb_p)]
+                next_parts: list[tuple[GuardID, tuple[object, ...], tuple[object, ...]]] = []
+                for pg, acc_p, acc_fb in part_combos:
+                    for ep_g, ep_val in expanded_parts:
+                        for ef_g, ef_val in expanded_fbs:
+                            ig = arena.and_(pg, ep_g, ef_g)
+                            if _is_live(ig):
+                                next_parts.append((ig, (*acc_p, ep_val), (*acc_fb, ef_val)))
+                part_combos = next_parts
+                if not part_combos:
+                    break
+            for pg, c_parts, c_fb_parts in part_combos:
+                out.append((pg, (_decode_dim_parts(c_parts, c_fb_parts),)))
+        return out
+
+    combos: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = [(arena.true(), ())]
     for idx, item in enumerate(raw_dims):
-        parts = item.items if isinstance(item, SourceSequenceValue) else (item,)
         fb_raw = decl_dims[idx] if (use_decl_fallback and idx < len(decl_dims)) else None
-        fb_parts = (
-            fb_raw.items
-            if isinstance(fb_raw, SourceSequenceValue)
-            else ((fb_raw,) if fb_raw is not None else ())
-        )
-        if not parts:
-            specs.append(SourceDimSpec(form_hint="unsupported"))
-            continue
-        if len(parts) == 1:
-            fb0 = fb_parts[0] if len(fb_parts) == 1 else None
-            u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
-            if hint == "assumed_size":
-                specs.append(SourceDimSpec(lower_scalar=1, form_hint="assumed_size"))
-            elif hint != "explicit":
-                specs.append(SourceDimSpec(form_hint=hint))
-            else:
-                specs.append(
-                    SourceDimSpec(
-                        lower_scalar=1,
-                        upper_node=u_node,
-                        upper_scalar=u_scalar,
-                        form_hint="explicit",
-                    )
+        dim_arms = _expand_dim_item(item, fb_raw, arena.true())
+        next_combos: list[tuple[GuardID, tuple[SourceDimSpec, ...]]] = []
+        for cg, cur_specs in combos:
+            for dg, d_specs in dim_arms:
+                ig = arena.and_(cg, dg)
+                if _is_live(ig):
+                    next_combos.append((ig, (*cur_specs, *d_specs)))
+        combos = next_combos
+        if not combos:
+            break
+    return tuple(combos)
+
+
+def source_char_len_selector_arms(
+    builder: SemanticBuilder,
+    selector: SourceTypeSelectorSyntax,
+    owner_node_id: NodeID,
+) -> tuple[tuple[GuardID, object], ...]:
+    """Expand a CHARACTER length selector into per-guard written LEN port items.
+
+    A guarded preprocessor macro at the length position reaches the source
+    layer as a ``SourceChoice`` whose alternatives spell the build-supplied
+    macro operand and its source-expanded sibling value.  The alternative's
+    guard is the guard under which that written length applies, so a consumer
+    must collect one declaration arm per returned choice rather than pick one
+    spelling.  Nested choices inside an expression node stay inside that node:
+    the constant evaluator walks them under the same guard, so only a choice
+    that owns the LEN port itself is expanded here.
+    """
+    arena = builder.guard_arena()
+    prog_idx = builder.node_program_index(owner_node_id)
+    owner_guard = builder.node_guard(owner_node_id)
+    expr = selector.expression
+    length_port = (
+        expr.items[0]
+        if isinstance(expr, SourceSequenceValue) and expr.items
+        else expr
+    )
+
+    def _live(g: GuardID) -> bool:
+        return arena.satisfiable(arena.and_(owner_guard, g)) is not Proof.NO
+
+    out: list[tuple[GuardID, object]] = []
+
+    def _expand(val: object, active_g: GuardID) -> None:
+        if isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                child = next(
+                    (it for it in alt.items if isinstance(it, SourceChild)), None
                 )
-            continue
-        if len(parts) == 2:
-            p0, p1 = parts[0], parts[1]
-            fb0 = fb_parts[0] if len(fb_parts) == 2 else None
-            fb1 = fb_parts[1] if len(fb_parts) == 2 else None
-            if isinstance(p1, NoSourceValue) or (
-                isinstance(p1, SourceScalarValue) and p1.value == ":"
-            ):
-                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
-                if l_hint == "explicit":
-                    specs.append(
-                        SourceDimSpec(
-                            lower_node=l_node,
-                            lower_scalar=l_scalar,
-                            form_hint="assumed_shape",
-                        )
-                    )
+                if child is not None and builder.has_source_node(child.node_id):
+                    arm_g = builder.node_guard(child.node_id)
                 else:
-                    specs.append(SourceDimSpec(form_hint=l_hint))
-                continue
-            if isinstance(p1, SourceScalarValue) and p1.value == "*":
-                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
-                if l_hint == "explicit":
-                    specs.append(
-                        SourceDimSpec(
-                            lower_node=l_node,
-                            lower_scalar=l_scalar,
-                            form_hint="assumed_size",
-                        )
-                    )
+                    arm_g = builder.remap_guard(alt.guard, prog_idx)
+                inter = arena.and_(active_g, arm_g)
+                if not _live(inter):
+                    continue
+                if len(alt.items) == 1:
+                    _expand(alt.items[0], inter)
                 else:
-                    specs.append(SourceDimSpec(form_hint=l_hint))
-                continue
-            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
-            u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
-            if l_hint != "explicit":
-                specs.append(SourceDimSpec(form_hint=l_hint))
-            elif u_hint != "explicit":
-                specs.append(SourceDimSpec(form_hint=u_hint))
-            else:
-                specs.append(
-                    SourceDimSpec(
-                        lower_node=l_node,
-                        upper_node=u_node,
-                        lower_scalar=l_scalar,
-                        upper_scalar=u_scalar,
-                        form_hint="explicit",
-                    )
-                )
-            continue
-        specs.append(SourceDimSpec(form_hint="unsupported"))
-    return tuple(specs)
+                    out.append((inter, alt.items))
+            return
+        out.append((active_g, val))
+
+    _expand(length_port, arena.true())
+    if not out:
+        return ((arena.true(), length_port),)
+    return tuple(out)
 
 
 def _decode_triplet_items(
@@ -2113,6 +2314,7 @@ class SemanticBuilder:
     _file_compilers: dict[FileID, str] = field(default_factory=dict)
     _arm_directives: dict[ArmID, str] = field(default_factory=dict)
     _macro_operand_origins: set[OriginID] = field(default_factory=set)
+    _macro_operand_names: set[str] = field(default_factory=set)
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _file_macro_directives: dict[FileID, list[tuple[tuple[str, ...], str, str]]] = field(default_factory=dict)
@@ -2769,21 +2971,27 @@ class SemanticBuilder:
         if isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 if isinstance(alt.arm_id, ArmID):
-                    self._record_group_arm(
-                        alt.arm_id.conditional_origin,
-                        alt.arm_id,
-                        self.remap_guard(alt.guard, prog_idx),
-                    )
+                    if alt.arm_id.is_implicit_else:
+                        self._arm_directives.setdefault(alt.arm_id, "#else")
+                    else:
+                        self._record_group_arm(
+                            alt.arm_id.conditional_origin,
+                            alt.arm_id,
+                            self.remap_guard(alt.guard, prog_idx),
+                        )
                 for item in alt.items:
                     self._scan_choice_guards(item, prog_idx)
         elif isinstance(val, SourceFieldValueChoice):
             for fv_alt in val.alternatives:
                 if isinstance(fv_alt.arm_id, ArmID):
-                    self._record_group_arm(
-                        fv_alt.arm_id.conditional_origin,
-                        fv_alt.arm_id,
-                        self.remap_guard(fv_alt.guard, prog_idx),
-                    )
+                    if fv_alt.arm_id.is_implicit_else:
+                        self._arm_directives.setdefault(fv_alt.arm_id, "#else")
+                    else:
+                        self._record_group_arm(
+                            fv_alt.arm_id.conditional_origin,
+                            fv_alt.arm_id,
+                            self.remap_guard(fv_alt.guard, prog_idx),
+                        )
         elif isinstance(val, SourceUnitBodySyntax):
             for body_item in val.source_order:
                 self._scan_choice_guards(body_item.child, prog_idx)
@@ -2811,8 +3019,9 @@ class SemanticBuilder:
         for program in programs:
             for invocation in getattr(program, "macro_invocations", ()):
                 self._macro_operand_origins.add(invocation.invocation_origin)
+                self._macro_operand_names.add(invocation.macro_name)
         for prog_idx, program in enumerate(programs):
-            line_guards: dict[tuple[FileID, int], GuardID] = {}
+            line_guards: dict[tuple[FileID, ExpansionID, int], GuardID] = {}
             for sf in program.files:
                 self._file_source_forms[sf.file_id] = program.normalization.form
                 self._file_compilers[sf.file_id] = program.normalization.fc
@@ -2889,12 +3098,19 @@ class SemanticBuilder:
                                 pending_end = None
                         elif text:
                             ev_guard = self.remap_guard(ev.guard, prog_idx)
-                            if ev_guard != self._arena.true():
-                                for tok in payload.tokens:
-                                    if tok.spelling.strip():
-                                        line_guards[
-                                            (tok.origin.file_id, tok.origin.source_span.start_line)
-                                        ] = ev_guard
+                            for tok in payload.tokens:
+                                if tok.spelling.strip():
+                                    key = (
+                                        tok.origin.file_id,
+                                        tok.origin.expansion_id,
+                                        tok.origin.source_span.start_line,
+                                    )
+                                    prev = line_guards.get(key)
+                                    line_guards[key] = (
+                                        ev_guard
+                                        if prev is None
+                                        else self._arena.or_(prev, ev_guard)
+                                    )
             for node in program.nodes:
                 remapped = self.remap_guard(node.source_guard, prog_idx)
                 if (
@@ -2903,7 +3119,11 @@ class SemanticBuilder:
                     and node.origin.source_span.start_line > 0
                 ):
                     lguard = line_guards.get(
-                        (node.origin.file_id, node.origin.source_span.start_line)
+                        (
+                            node.origin.file_id,
+                            node.origin.expansion_id,
+                            node.origin.source_span.start_line,
+                        )
                     )
                     if lguard is not None and lguard != self._arena.true():
                         remapped = lguard
@@ -3007,6 +3227,10 @@ class SemanticBuilder:
     def macro_operand_origins(self) -> frozenset[OriginID]:
         self._require_open_read()
         return frozenset(self._macro_operand_origins)
+
+    def macro_operand_names(self) -> tuple[str, ...]:
+        self._require_open_read()
+        return tuple(sorted(self._macro_operand_names))
 
     def is_macro_operand(self, node_id: NodeID) -> bool:
         self._require_open_read()
@@ -3137,6 +3361,23 @@ class SemanticBuilder:
         if len(candidates) == 1:
             return candidates[0]
         return min(candidates, key=lambda pair: self._nearest_unit_order_key(caller, pair[0]))
+
+    def resolve_procedure_units(
+        self, caller_scope: ScopeID, name: str
+    ) -> tuple[CollectedUnitRecord, ...]:
+        """Resolve all compilation-local external procedure variants ordered by nearest source tree."""
+        self._require_open_read()
+        caller = self._enclosing_unit_for_scope(caller_scope)
+        if caller is None:
+            return ()
+        candidates = self._ext_proc_units_by_name.get(name.lower())
+        if not candidates:
+            return ()
+        if len(candidates) == 1:
+            return (candidates[0],)
+        return tuple(
+            sorted(candidates, key=lambda unit: self._nearest_unit_order_key(caller, unit))
+        )
 
     def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
         """Resolve a compilation-local external procedure by file, then nearest source tree."""

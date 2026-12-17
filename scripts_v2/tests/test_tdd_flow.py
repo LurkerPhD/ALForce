@@ -73,7 +73,7 @@ def flow_env(tmp_project, fake_args, monkeypatch):
     entries = todo_v2.generate(
         {'gap_demo': {'configs': ['i8_gfortran'], 'fail_type': 'BUILD_FAIL',
                       'kind': 'e2e_single'}}, [], None)
-    todo_path = tmp_project / 'todo_v2.md'
+    todo_path = tmp_project / '.alforce/state.db'
     todo_v2.write(todo_path, entries)
 
     ctx = FlowCtx(args=fake_args, root=tmp_project, todo_path=todo_path)
@@ -126,10 +126,10 @@ def test_blacklisted_entry_not_dispatched(flow_env, monkeypatch):
     any src/ change — and never hand them to the agent."""
     from edd import runner as runner_mod
     # gap_demo is blacklisted in the gfortran group (entry is open in
-    # todo_v2.md from the flow_env fixture)
+    # .alforce/state.db from the flow_env fixture)
     monkeypatch.setattr(runner_mod, 'load_blacklist',
                         lambda: {'gfortran': {'gap_demo'}})
-    entries = todo_v2.parse(flow_env[1] / 'todo_v2.md')
+    entries = todo_v2.parse(flow_env[1] / '.alforce/state.db')
     assert tdd_mods._dispatchable_open(entries) is None
 
 
@@ -142,7 +142,7 @@ def test_focus_entry_not_found(flow_env):
 
 def test_focus_entry_done_skips(flow_env):
     ctx, root = flow_env
-    todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+    todo_v2.mark_done(root / '.alforce/state.db', 'gap_demo')
     ctx.args.entry = 'gap_demo'
     sig = run_flow(ctx, ['todo_parse', 'todo_focus_entry'])
     assert sig == EXIT
@@ -156,10 +156,10 @@ def test_full_success_path_commits_and_marks_done(flow_env):
     f.write_text('fixed')
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     assert entries[0].status == 'done'
     # committed by the flow; only src/ must be clean (tdd_log/ and
-    # todo_v2.md are expected flow artifacts, untracked by design)
+    # .alforce/state.db are expected flow artifacts, untracked by design)
     out = subprocess.run(['git', '-C', str(root), 'log', '--oneline'],
                          capture_output=True, text=True).stdout
     assert 'fix: gap_demo' in out
@@ -178,7 +178,7 @@ def test_missing_report_retries_until_success(flow_env, monkeypatch):
     f.write_text('fixed')
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     # verified in one run — sync marks done
     assert entries[0].status == 'done'
 
@@ -213,7 +213,7 @@ def test_bad_report_conclusion_retries_until_fixed(flow_env, monkeypatch):
     f = root / 'src' / 'passes' / 'a.py'
     f.write_text('fixed')
     run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     assert entries[0].status == 'done'
     assert 'fix: gap_demo' in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],
@@ -266,7 +266,7 @@ def test_need_help_dispatches_repair_and_loops(flow_env, monkeypatch):
     assert 'test-infra fix' in log
     assert 'fix: gap_demo' in log
     # entry went through repair and reached done — never skipped
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'done'
 
 
 def test_need_help_repair_agent_failure_stops(flow_env, monkeypatch):
@@ -287,7 +287,7 @@ def test_need_help_repair_agent_failure_stops(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == AGENT_FAILED
     assert calls['n'] == 2
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
     assert 'fix: gap_demo' not in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],
         capture_output=True, text=True).stdout  # nothing committed
@@ -328,12 +328,12 @@ def test_need_help_preserves_verified_src_fix_same_round(flow_env,
     monkeypatch.setattr(agent_mod, 'run', fake)
     # fake the regression verify to pass: the module verify_regression calls
     # verify.verify_regression(entry, ...), and run_full_regression syncs
-    # todo_v2.yml (the entry's status authority).
+    # .alforce/state.db (the entry's status authority).
     monkeypatch.setattr(verify, 'verify_regression',
                         lambda entry, **kw: True)
     monkeypatch.setattr(verify, 'run_full_regression',
                         lambda **kw: todo_v2.mark_done(
-                            root / 'todo_v2.md', 'gap_demo'))
+                            root / '.alforce/state.db', 'gap_demo'))
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
     # ONE tdd fix, ONE repair — NO second tdd fix (no RETRY round)
@@ -346,11 +346,11 @@ def test_need_help_preserves_verified_src_fix_same_round(flow_env,
     assert 'test-infra fix' in log       # infra repaired
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout
-    # workspace clean for src/ and tests/ (todo_v2.md is untracked in the
+    # workspace clean for src/ and tests/ (.alforce/state.db is untracked in the
     # fixture tree and unrelated)
     assert not any(line.strip().startswith(('src/', 'tests/'))
                    for line in status.splitlines())
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'done'
 
 
 def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
@@ -395,7 +395,7 @@ def test_out_of_scope_files_retries_until_valid(flow_env, monkeypatch):
     f = root / 'src' / 'passes' / 'a.py'
     f.write_text('fixed')
     run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     assert entries[0].status == 'done'
 
 
@@ -410,7 +410,7 @@ def test_no_src_changes_done_entry_finishes(flow_env, monkeypatch):
 
     def fake(*a, **k):
         calls['n'] += 1
-        todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+        todo_v2.mark_done(root / '.alforce/state.db', 'gap_demo')
         _write_report(root, 'gap_demo')   # fixed, but no src/ change
         return 0
 
@@ -418,7 +418,7 @@ def test_no_src_changes_done_entry_finishes(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
     assert calls['n'] == 1          # never blind-retried
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'done'
 
 
 def test_no_src_changes_open_entry_stops_loop_stays_open(flow_env, monkeypatch):
@@ -438,7 +438,7 @@ def test_no_src_changes_open_entry_stops_loop_stays_open(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == EXIT
     assert calls['n'] == 1
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
     # nothing committed for an abandoned attempt
     assert 'fix: gap_demo' not in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],
@@ -461,7 +461,7 @@ def test_unfixed_reports_hit_max_iterations(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == NEXT
     assert len(calls) == 3
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     assert entries[0].status == 'open'   # never skipped, still open
 
 
@@ -477,7 +477,7 @@ def test_commit_failure_keeps_done(flow_env, monkeypatch):
                         lambda *a, **k: (1, 'boom'))
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     assert entries[0].status == 'done'
 
 
@@ -515,7 +515,7 @@ def test_a_refused_commit_reports_the_whole_reason(flow_env, monkeypatch,
                         lambda *a, **k: (1, reason))
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT                      # contract: still non-fatal
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'done'
     out = capsys.readouterr().out
     assert detail in out, out                # what to fix, not just "FAILED"
     assert 'UNCOMMITTED' in out, out
@@ -560,7 +560,7 @@ def test_new_test_file_undeclared_stops_round(flow_env, monkeypatch):
     assert sig == EXIT
     assert new.exists(), 'new test file must be preserved, not deleted'
     assert new.read_text() == 'program p\nend program\n'
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
     log = _git_log_names(root)
     assert 'fix: gap_demo' not in log
     assert 'discriminating variant' not in log
@@ -592,7 +592,7 @@ def test_staged_new_test_stops_round(flow_env, monkeypatch):
     assert sig == EXIT
     assert new.exists()
     assert 'fix: gap_demo' not in _git_log_names(root)
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
 
 
 def test_preexisting_untracked_test_is_preserved_and_not_committed(
@@ -616,7 +616,7 @@ def test_preexisting_untracked_test_is_preserved_and_not_committed(
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
 
     assert sig != ABORT
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'done'
     assert 'fix: gap_demo' in _git_log_names(root)
     assert pre.read_text() == '* someone else untracked\n'
     assert 'gap_existing.f90' not in _git_log_names(root)
@@ -646,7 +646,7 @@ def test_verify_only_with_new_test_still_stops(flow_env, monkeypatch):
 
     assert sig == EXIT
     assert new.exists()
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
 
 
 def test_prematurely_done_with_new_test_reopens(flow_env, monkeypatch):
@@ -661,7 +661,7 @@ def test_prematurely_done_with_new_test_reopens(flow_env, monkeypatch):
         (root / 'src' / 'passes' / 'a.py').write_text('fixed')
         new.parent.mkdir(parents=True, exist_ok=True)
         new.write_text('program p\nend program\n')
-        todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+        todo_v2.mark_done(root / '.alforce/state.db', 'gap_demo')
         _write_report(root, 'gap_demo')
         return 0
 
@@ -670,21 +670,21 @@ def test_prematurely_done_with_new_test_reopens(flow_env, monkeypatch):
 
     assert sig == EXIT
     assert new.exists()
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
 
 
 def test_unit_kind_dispatch(flow_env):
     ctx, root = flow_env
     # replace the entry kind with unit
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     entries[0].kind = 'unit'
-    todo_v2.write(root / 'todo_v2.md', entries)
+    todo_v2.write(root / '.alforce/state.db', entries)
     _write_report(root, 'gap_demo')
     f = root / 'src' / 'passes' / 'a.py'
     f.write_text('fixed')
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'done'
 
 
 def test_unit_pytest_dispatches_by_test_not_id(flow_env, monkeypatch):
@@ -693,11 +693,11 @@ def test_unit_pytest_dispatches_by_test_not_id(flow_env, monkeypatch):
     (gap_xxx_2) while `test` stays the real name; dispatching by id would
     pytest a nonexistent tests/unit/<id>.py and never pass."""
     ctx, root = flow_env
-    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries = todo_v2.parse(root / '.alforce/state.db')
     entries[0].id = 'test_gap_abc_2'     # collision-suffixed id
     entries[0].test = 'test_gap_abc'     # real unit test file name
     entries[0].kind = 'unit'
-    todo_v2.write(root / 'todo_v2.md', entries)
+    todo_v2.write(root / '.alforce/state.db', entries)
     # only the real unit test file exists on disk
     (root / 'tests' / 'unit').mkdir(parents=True, exist_ok=True)
     real = root / 'tests' / 'unit' / 'test_gap_abc.py'
@@ -712,14 +712,14 @@ def test_unit_pytest_dispatches_by_test_not_id(flow_env, monkeypatch):
 
 
 def test_full_regression_syncs_todo(tmp_project, monkeypatch):
-    """Full-regression results reconcile todo_v2.yml: an entry that PASSes
+    """Full-regression results reconcile .alforce/state.db: an entry that PASSes
     on all configs moves to done, one with any failing config stays open.
     This is exactly the "fixed stem lands in done on the next test.py
     update" mechanism (gap_dschk_2 case): verification output drives the
     todo table, so a green entry is never re-dispatched."""
     from edd import verify
     from edd import runner as runner_mod
-    tp = tmp_project / 'todo_v2.yml'
+    tp = tmp_project / '.alforce/state.db'
     todo_v2.write(tp, todo_v2.generate(
         {'gap_passed': {'configs': ['i4_gfortran'], 'fail_type': 'BUILD_FAIL',
                         'kind': 'e2e_single'},
@@ -759,7 +759,7 @@ def test_full_regression_unrelated_open_failure_does_not_retry(
     subprocess.run(['git', '-C', str(tmp_project), 'add', '-A'], check=True)
     subprocess.run(['git', '-C', str(tmp_project), 'commit', '-qm', 'base'],
                    check=True)
-    tp = tmp_project / 'todo_v2.yml'
+    tp = tmp_project / '.alforce/state.db'
     todo_v2.write(tp, todo_v2.generate(
         {'gap_demo': {'configs': ['i4_gfortran'], 'fail_type': 'BUILD_FAIL',
                       'kind': 'e2e_single'},
@@ -840,13 +840,6 @@ def test_full_regression_unrelated_open_failure_does_not_retry(
     assert by_id['gap_other'].status == 'open'  # 留给下一轮 TDD
 
 
-def test_todo_parse_format_error_aborts(flow_env):
-    ctx, root = flow_env
-    (root / 'todo_v2.md').write_text('### broken\n\nno yaml\n')
-    sig = run_flow(ctx, ['todo_parse'])
-    assert sig == ABORT
-
-
 def test_build_task_uses_config_template(tmp_path):
     """The TDD task is the user-owned config.json prompt.tdd template,
     filled with {first_todo} — no invented content, no gap-extraction
@@ -888,7 +881,7 @@ def test_missing_report_polluted_entry_still_commits(flow_env, monkeypatch):
         (root / 'src' / 'passes' / 'a.py').write_text('fixed')
         # Side effect of the agent running test.py: incremental sync
         # flips the entry to done.
-        todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+        todo_v2.mark_done(root / '.alforce/state.db', 'gap_demo')
         if calls['n'] >= 2:
             _write_report(root, 'gap_demo')   # only the 2nd pass reports
         return 0
@@ -944,7 +937,7 @@ def test_need_help_with_staged_new_test_stops_before_commit(flow_env,
     # The staged test is preserved, not committed, entry stays open
     assert new.exists()
     assert 'gap_generated.f90' in _git_status(root)
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
 
 
 def test_need_help_with_am_new_test_stops_before_commit(flow_env,
@@ -986,7 +979,7 @@ def test_need_help_with_am_new_test_stops_before_commit(flow_env,
     assert committed == []                       # no commit (need_help or src)
     assert calls == ['tdd fix gap_demo']         # repair agent never dispatched
     assert new.exists()                          # file preserved
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
 
 
 def test_new_test_with_non_ascii_name_is_detected(flow_env, monkeypatch):
@@ -1009,5 +1002,5 @@ def test_new_test_with_non_ascii_name_is_detected(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == EXIT
     assert new.exists()
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert todo_v2.parse(root / '.alforce/state.db')[0].status == 'open'
     assert 'fix: gap_demo' not in _git_log_names(root)

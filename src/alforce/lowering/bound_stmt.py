@@ -100,7 +100,12 @@ from alforce.intrinsics import runtime_name
 from alforce.lowering.bound_array import (
     type_expr_to_cpp,
 )
-from alforce.lowering.bound_expr import lower_bound_expr, lower_proc_target_expr
+from alforce.lowering.bound_expr import (
+    lower_bound_expr,
+    lower_bound_field_expr,
+    lower_proc_target_expr,
+    operand_field_arms,
+)
 from alforce.lowering.bound_context import OptionalBindings
 
 
@@ -969,510 +974,552 @@ def _lower_bound_stmt_body(
                 program, arena, node_id, assign_plan, int_width, real_width, active_state
             )
         else:
-            if tag == "DataStmt":
-                data_tgts = source_field(syntax, "targets")
-                tgt = data_tgts[0]
-                val = data_tgts[2]
-            else:
-                tgt = source_single_field(syntax, "target")
-                val = source_single_field(syntax, "value")
-            assert isinstance(tgt, SourceChild) and isinstance(val, SourceChild)
-            tgt_syn_raw = program.node(tgt.node_id).syntax.source
-            tgt_sp_raw = tgt_syn_raw.node_id.structural_path
-            tgt_tag_raw = str(tgt_sp_raw[1]) if len(tgt_sp_raw) > 1 else ""
-            if tag == "Assignment" and source_scalar_bool(syntax, "is_assign_stmt", False):
-                assign_var = source_scalar_str(tgt_syn_raw, "name").strip().lower()
-                if program.fortran_compiler == "ifort" and int_width == 8:
-                    code_map = _assign_label_code_map(active_state.assign_labels.get(assign_var, ()))
-                    val_syn_a = program.node(val.node_id).syntax.source
-                    lbl_num = source_scalar_int(val_syn_a, "value", 0)
-                    code_val = code_map.get(lbl_num, lbl_num)
-                    lhs_assign = CppVariableRef(name=active_state.local_vars.get(assign_var, assign_var))
-                    rhs_assign: CppExpression = CppLiteral(value=str(code_val), lit_type="INTEGER")
-                else:
-                    lhs_assign = CppVariableRef(name=f"_f2c_assign_{assign_var}")
-                    rhs_assign = lower_bound_expr(
+            def _lower_single_assignment(
+                tgt: SourceChild,
+                val: SourceChild,
+                active_g: GuardID | None = None,
+            ) -> list[CppStatement]:
+                tgt_syn_raw = program.node(tgt.node_id).syntax.source
+                tgt_sp_raw = tgt_syn_raw.node_id.structural_path
+                tgt_tag_raw = str(tgt_sp_raw[1]) if len(tgt_sp_raw) > 1 else ""
+                expr_arena = arena if active_g is not None else None
+                if tag == "Assignment" and source_scalar_bool(syntax, "is_assign_stmt", False):
+                    assign_var = source_scalar_str(tgt_syn_raw, "name").strip().lower()
+                    if program.fortran_compiler == "ifort" and int_width == 8:
+                        code_map = _assign_label_code_map(active_state.assign_labels.get(assign_var, ()))
+                        val_syn_a = program.node(val.node_id).syntax.source
+                        lbl_num = source_scalar_int(val_syn_a, "value", 0)
+                        code_val = code_map.get(lbl_num, lbl_num)
+                        lhs_assign = CppVariableRef(name=active_state.local_vars.get(assign_var, assign_var))
+                        rhs_assign: CppExpression = CppLiteral(value=str(code_val), lit_type="INTEGER")
+                    else:
+                        lhs_assign = CppVariableRef(name=f"_f2c_assign_{assign_var}")
+                        rhs_assign = lower_bound_expr(
+                            program,
+                            val.node_id,
+                            int_width,
+                            real_width,
+                            local_vars=active_state.local_vars or None,
+                            optional_bindings=active_state.optional_bindings,
+                            arena=expr_arena,
+                            active_guard=active_g,
+                        )
+                    return [
+                        CppExprStmt(
+                            expr_obj=CppBinaryOp(
+                                left=lhs_assign,
+                                op=" = ",
+                                right=rhs_assign,
+                            )
+                        )
+                    ]
+                pair_stmts: list[CppStatement] = []
+                if tgt_tag_raw == "SubstringRef":
+                    pair_stmts = _try_lower_elem_substr_write(
+                        program,
+                        tgt_syn_raw,
+                        val.node_id,
+                        active_state.local_vars or None,
+                        active_state.local_vars or None,
+                        int_width,
+                        real_width,
+                        active_state=active_state,
+                    ) or []
+                if not pair_stmts:
+                    lhs = lower_bound_expr(
+                        program,
+                        tgt.node_id,
+                        int_width,
+                        real_width,
+                        local_vars=active_state.local_vars or None,
+                        is_lhs=True,
+                        optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                        arena=expr_arena,
+                        active_guard=active_g,
+                    )
+                    rhs = lower_bound_expr(
                         program,
                         val.node_id,
                         int_width,
                         real_width,
                         local_vars=active_state.local_vars or None,
                         optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                        arena=expr_arena,
+                        active_guard=active_g,
                     )
-                stmts = [
-                    CppExprStmt(
-                        expr_obj=CppBinaryOp(
-                            left=lhs_assign,
-                            op=" = ",
-                            right=rhs_assign,
-                        )
-                    )
-                ]
-            elif tgt_tag_raw == "SubstringRef":
-                stmts = _try_lower_elem_substr_write(
-                    program,
-                    tgt_syn_raw,
-                    val.node_id,
-                    active_state.local_vars or None,
-                    active_state.local_vars or None,
-                    int_width,
-                    real_width,
-                    active_state=active_state,
-                ) or []
-            else:
-                stmts = []
-            if not stmts:
-                lhs = lower_bound_expr(
-                    program,
-                    tgt.node_id,
-                    int_width,
-                    real_width,
-                    local_vars=active_state.local_vars or None,
-                    is_lhs=True,
-                    optional_bindings=active_state.optional_bindings,
-                    non_ptr_shadows=active_state.non_ptr_shadows,
-                )
-                rhs = lower_bound_expr(
-                    program,
-                    val.node_id,
-                    int_width,
-                    real_width,
-                    local_vars=active_state.local_vars or None,
-                    optional_bindings=active_state.optional_bindings,
-                    non_ptr_shadows=active_state.non_ptr_shadows,
-                )
-                if isinstance(lhs, CppSubstringRef):
-                    lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
-                    len_target: CppExpression = (
-                        CppFortranArrayRef(
-                            name=lhs.name,
-                            safe_name=lhs.safe_name,
-                            indices=lhs.indices,
-                            module_name=lhs.module_name,
-                        )
-                        if lhs.indices
-                        else CppVariableRef(
-                            name=lhs.name,
-                            safe_name=lhs.safe_name,
-                            module_name=lhs.module_name,
-                        )
-                    )
-                    hi_w = (
-                        lhs.hi
-                        if lhs.hi is not None
-                        else CppStaticCast(
-                            target_type="int",
-                            inner=CppMethodCall(target=len_target, method="len"),
-                        )
-                    )
-                    stmts = [
-                        CppExprStmt(
-                            expr_obj=CppSubstringWrite(
+                    if isinstance(lhs, CppSubstringRef):
+                        lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
+                        len_target: CppExpression = (
+                            CppFortranArrayRef(
+                                name=lhs.name,
+                                safe_name=lhs.safe_name,
+                                indices=lhs.indices,
+                                module_name=lhs.module_name,
+                            )
+                            if lhs.indices
+                            else CppVariableRef(
                                 name=lhs.name,
                                 safe_name=lhs.safe_name,
                                 module_name=lhs.module_name,
-                                lo=lo_w,
-                                hi=hi_w,
-                                value=rhs,
-                                indices=list(lhs.indices),
-                                fortran_style_indices=lhs.fortran_style_indices,
-                                flat_0based_indices=lhs.flat_0based_indices,
-                                elem_form=lhs.elem_form,
-                                raw_array_elem=lhs.raw_array_elem,
-                                raw_array_lb=lhs.raw_array_lb,
                             )
                         )
-                    ]
-                elif (
-                    isinstance(lhs, CppMethodCall)
-                    and lhs.method in ("substr", "substr_from")
-                    and lhs.args
-                ):
-                    lo_w = lhs.args[0]
-                    hi_w = (
-                        lhs.args[1]
-                        if lhs.method == "substr" and len(lhs.args) >= 2
-                        else CppStaticCast(
-                            target_type="int",
-                            inner=CppMethodCall(target=lhs.target, method="len"),
-                        )
-                    )
-                    stmts = [
-                        CppExprStmt(
-                            expr_obj=CppMethodCall(
-                                target=lhs.target,
-                                method="write_substr",
-                                args=[lo_w, hi_w, rhs],
+                        hi_w = (
+                            lhs.hi
+                            if lhs.hi is not None
+                            else CppStaticCast(
+                                target_type="int",
+                                inner=CppMethodCall(target=len_target, method="len"),
                             )
                         )
-                    ]
-                elif (
-                    isinstance(lhs, CppFunctionCall)
-                    and lhs.name
-                    in (
-                        runtime_name("SUBSTRING_VALUE", int_width, real_width),
-                        runtime_name("SUBSTRING_FROM_VALUE", int_width, real_width),
-                    )
-                    and len(lhs.args) >= 2
-                ):
-                    sub_target = lhs.args[0]
-                    lo_w = lhs.args[1]
-                    hi_w = (
-                        lhs.args[2]
-                        if lhs.name == runtime_name("SUBSTRING_VALUE", int_width, real_width)
-                        and len(lhs.args) >= 3
-                        else CppStaticCast(
-                            target_type="int",
-                            inner=CppMethodCall(target=sub_target, method="len"),
-                        )
-                    )
-                    stmts = [
-                        CppExprStmt(
-                            expr_obj=CppMethodCall(
-                                target=sub_target,
-                                method="write_substr",
-                                args=[lo_w, hi_w, rhs],
+                        pair_stmts = [
+                            CppExprStmt(
+                                expr_obj=CppSubstringWrite(
+                                    name=lhs.name,
+                                    safe_name=lhs.safe_name,
+                                    module_name=lhs.module_name,
+                                    lo=lo_w,
+                                    hi=hi_w,
+                                    value=rhs,
+                                    indices=list(lhs.indices),
+                                    fortran_style_indices=lhs.fortran_style_indices,
+                                    flat_0based_indices=lhs.flat_0based_indices,
+                                    elem_form=lhs.elem_form,
+                                    raw_array_elem=lhs.raw_array_elem,
+                                    raw_array_lb=lhs.raw_array_lb,
+                                )
                             )
-                        )
-                    ]
-                else:
-                    lt_a = expr_type_in_domain(program, tgt.node_id)
-                    rt_a = expr_type_in_domain(program, val.node_id)
-                    lr_a = expr_rank_in_domain(program, tgt.node_id)
-                    rr_a = expr_rank_in_domain(program, val.node_id)
-                    if (
-                        isinstance(lt_a, IntrinsicTypeExpr)
-                        and lt_a.category is not IntrinsicCategory.CHARACTER
+                        ]
+                    elif (
+                        isinstance(lhs, CppMethodCall)
+                        and lhs.method in ("substr", "substr_from")
+                        and lhs.args
                     ):
-                        val_syn = program.node(val.node_id).syntax.source
-                        val_st = val_syn.node_id.structural_path
-                        val_tag = str(val_st[1]) if len(val_st) > 1 else ""
-                        val_lit_t = source_scalar_str(val_syn, "lit_type").strip().upper()
-                        if val_tag == "Literal" and val_lit_t in ("HOLLERITH", "CHARACTER", "STRING"):
-                            from alforce.cpp_ir.emitter import emit_type
-                            from alforce.lowering.bound_expr import lower_hollerith_expr
-                            raw_hv = source_single_field(val_syn, "value")
-                            raw_hs = raw_hv.value if isinstance(raw_hv, SourceScalarValue) and isinstance(raw_hv.value, str) else ""
-                            if val_lit_t != "HOLLERITH" and len(raw_hs) >= 2 and raw_hs[0] == raw_hs[-1] and raw_hs[0] in ("'", '"'):
-                                raw_hs = raw_hs[1:-1].replace(raw_hs[0] * 2, raw_hs[0])
-                            tcpp = emit_type(type_expr_to_cpp(lt_a, int_width, real_width, program=program))
-                            rhs = lower_hollerith_expr(raw_hs, tcpp)
-                    def _expr_descriptor_flags(nid_d: NodeID) -> tuple[bool, bool]:
-                        a_d, p_d, _ = _expr_descriptor_info(program, arena, bnode.source_guard, nid_d)
-                        return a_d, p_d
-
-                    orig_l_alloc_da, orig_l_ptr_da, lhs_is_ashape_dummy = _expr_descriptor_info(
-                        program, arena, bnode.source_guard, tgt.node_id
-                    )
-                    lhs_ident_name = (
-                        source_scalar_str(tgt_syn_raw, "name").strip().lower()
-                        if tgt_tag_raw == "Identifier"
-                        else ""
-                    )
-                    is_assoc_lhs = lhs_ident_name in active_state.assoc_entities
-                    is_assoc_conform = (
-                        lhs_ident_name in active_state.assoc_conform_entities
-                        or (is_assoc_lhs and (orig_l_alloc_da or orig_l_ptr_da or lhs_is_ashape_dummy))
-                    )
-                    l_alloc_da = False if is_assoc_lhs else orig_l_alloc_da
-                    l_ptr_da = False if is_assoc_lhs else orig_l_ptr_da
-                    from alforce.lowering.bound_final import (
-                        emit_finalize_and_dealloc_subcomponents,
-                        emit_finalize_object,
-                        has_finalizable_subcomp,
-                        is_finalizable_type,
-                    )
-                    is_poly_lhs_f = isinstance(lt_a, UnlimitedPolymorphicTypeExpr) or (
-                        isinstance(lt_a, DerivedTypeExpr) and lt_a.polymorphic
-                    )
-                    need_lhs_obj_fin = not l_ptr_da and (
-                        is_poly_lhs_f
-                        or (isinstance(lt_a, DerivedTypeExpr) and is_finalizable_type(program, lt_a.type_id))
-                    )
-                    need_lhs_sub_fin = (
-                        not l_ptr_da
-                        and isinstance(lt_a, DerivedTypeExpr)
-                        and not lt_a.polymorphic
-                        and has_finalizable_subcomp(program, lt_a.type_id)
-                    )
-                    lhs_fin_pre: list[CppStatement] = []
-                    poly_rhs_clone_tmp: str | None = None
-                    if need_lhs_obj_fin or need_lhs_sub_fin:
-                        if rr_a > 0:
-                            val_bnode_f = program.node(val.node_id)
-                            val_sp_f = val_bnode_f.syntax.source.node_id.structural_path
-                            val_tag_f = str(val_sp_f[1]) if len(val_sp_f) > 1 else ""
-                            is_poly_rhs_f = (
-                                (
-                                    isinstance(rt_a, UnlimitedPolymorphicTypeExpr)
-                                    or (isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic)
-                                )
-                                and val_tag_f != "ArrayConstructor"
-                                and (val_tag_f != "FunctionCall" or program.call_plan_for_node(val.node_id) is not None)
+                        lo_w = lhs.args[0]
+                        hi_w = (
+                            lhs.args[1]
+                            if lhs.method == "substr" and len(lhs.args) >= 2
+                            else CppStaticCast(
+                                target_type="int",
+                                inner=CppMethodCall(target=lhs.target, method="len"),
                             )
-                            active_state.call_temp_counter += 1
-                            rtmp_n = f"_f2c_asgn_rhs_{active_state.call_temp_counter}"
-                            lhs_fin_pre.append(
-                                CppVarDecl(
-                                    name=rtmp_n,
-                                    type=CppFundamentalType("auto", 0),
-                                    init_expr=CppMethodCall(
-                                        target=rhs,
-                                        method="clone" if is_poly_rhs_f else "to_arr",
-                                        args=[],
-                                    ),
-                                )
-                            )
-                            if is_poly_rhs_f:
-                                poly_rhs_clone_tmp = rtmp_n
-                            rhs = CppVariableRef(name=rtmp_n)
-                        elif not isinstance(rhs, (CppLiteral, CppInitializerList)):
-                            active_state.call_temp_counter += 1
-                            rtmp_n = f"_f2c_asgn_rhs_{active_state.call_temp_counter}"
-                            lhs_fin_pre.append(
-                                CppVarDecl(name=rtmp_n, type=CppFundamentalType("auto", 0), init_expr=rhs)
-                            )
-                            rhs = CppVariableRef(name=rtmp_n)
-                        fin_body_a: list[CppStatement] = []
-                        if need_lhs_obj_fin and lt_a is not None:
-                            fin_body_a.extend(
-                                emit_finalize_object(
-                                    program,
-                                    lhs,
-                                    lt_a,
-                                    lr_a,
-                                    is_alloc=l_alloc_da,
-                                    is_poly=is_poly_lhs_f,
-                                    expr_is_abi_desc=False,
-                                    expr_is_poly_scalar_desc=(lr_a == 0 and is_poly_lhs_f),
-                                    int_width=int_width,
-                                    real_width=real_width,
-                                    counter=active_state.res_tmp_counter,
-                                )
-                            )
-                        if need_lhs_sub_fin and isinstance(lt_a, DerivedTypeExpr):
-                            fin_body_a.extend(
-                                emit_finalize_and_dealloc_subcomponents(
-                                    program,
-                                    lhs,
-                                    lt_a.type_id,
-                                    lr_a,
-                                    is_alloc_outer=(l_alloc_da and lr_a == 0),
-                                    int_width=int_width,
-                                    real_width=real_width,
-                                    counter=active_state.res_tmp_counter,
-                                )
-                            )
-                        if fin_body_a:
-                            if l_alloc_da:
-                                lhs_fin_pre.append(
-                                    CppIf(
-                                        cond_obj=CppFunctionCall(
-                                            name=runtime_name("ALLOCATED"), args=[lhs], is_intrinsic=True
-                                        ),
-                                        then_body=fin_body_a,
-                                    )
-                                )
-                            else:
-                                lhs_fin_pre.extend(fin_body_a)
-
-                    if (
-                        isinstance(lt_a, DerivedTypeExpr)
-                        and isinstance(rt_a, DerivedTypeExpr)
-                        and lt_a.type_id == rt_a.type_id
-                        and not lt_a.polymorphic
-                        and (lr_a == rr_a or (lr_a > 0 and rr_a == 0))
-                        and lr_a == rr_a
-                        and _has_any_comp_defined_assign(program, lt_a.type_id)
-                    ):
-                        r_alloc_da, r_ptr_da = _expr_descriptor_flags(val.node_id)
-                        active_state.where_tmp_counter += 1
-                        stmts = _lower_componentwise_defined_assign(
-                            program, lt_a.type_id, lhs, rhs, int_width, real_width, active_state.where_tmp_counter,
-                            rank=lr_a,
-                            lhs_is_allocatable=l_alloc_da,
-                            lhs_is_pointer=l_ptr_da,
-                            rhs_is_scalar_ptr=(r_alloc_da or r_ptr_da),
                         )
-                        if lhs_fin_pre:
-                            stmts = [*lhs_fin_pre, *stmts]
-                        if poly_rhs_clone_tmp is not None:
-                            stmts.append(
-                                CppExprStmt(
-                                    expr_obj=CppMethodCall(
-                                        target=CppVariableRef(name=poly_rhs_clone_tmp),
-                                        method="deallocate",
-                                        args=[],
-                                    )
+                        pair_stmts = [
+                            CppExprStmt(
+                                expr_obj=CppMethodCall(
+                                    target=lhs.target,
+                                    method="write_substr",
+                                    args=[lo_w, hi_w, rhs],
                                 )
                             )
+                        ]
+                    elif (
+                        isinstance(lhs, CppFunctionCall)
+                        and lhs.name
+                        in (
+                            runtime_name("SUBSTRING_VALUE", int_width, real_width),
+                            runtime_name("SUBSTRING_FROM_VALUE", int_width, real_width),
+                        )
+                        and len(lhs.args) >= 2
+                    ):
+                        sub_target = lhs.args[0]
+                        lo_w = lhs.args[1]
+                        hi_w = (
+                            lhs.args[2]
+                            if lhs.name == runtime_name("SUBSTRING_VALUE", int_width, real_width)
+                            and len(lhs.args) >= 3
+                            else CppStaticCast(
+                                target_type="int",
+                                inner=CppMethodCall(target=sub_target, method="len"),
+                            )
+                        )
+                        pair_stmts = [
+                            CppExprStmt(
+                                expr_obj=CppMethodCall(
+                                    target=sub_target,
+                                    method="write_substr",
+                                    args=[lo_w, hi_w, rhs],
+                                )
+                            )
+                        ]
                     else:
+                        lt_a = expr_type_in_domain(program, tgt.node_id)
+                        rt_a = expr_type_in_domain(program, val.node_id)
+                        lr_a = expr_rank_in_domain(program, tgt.node_id)
+                        rr_a = expr_rank_in_domain(program, val.node_id)
+                        if (
+                            isinstance(lt_a, IntrinsicTypeExpr)
+                            and lt_a.category is not IntrinsicCategory.CHARACTER
+                        ):
+                            val_syn = program.node(val.node_id).syntax.source
+                            val_st = val_syn.node_id.structural_path
+                            val_tag = str(val_st[1]) if len(val_st) > 1 else ""
+                            val_lit_t = source_scalar_str(val_syn, "lit_type").strip().upper()
+                            if val_tag == "Literal" and val_lit_t in ("HOLLERITH", "CHARACTER", "STRING"):
+                                from alforce.cpp_ir.emitter import emit_type
+                                from alforce.lowering.bound_expr import lower_hollerith_expr
+                                raw_hv = source_single_field(val_syn, "value")
+                                raw_hs = raw_hv.value if isinstance(raw_hv, SourceScalarValue) and isinstance(raw_hv.value, str) else ""
+                                if val_lit_t != "HOLLERITH" and len(raw_hs) >= 2 and raw_hs[0] == raw_hs[-1] and raw_hs[0] in ("'", '"'):
+                                    raw_hs = raw_hs[1:-1].replace(raw_hs[0] * 2, raw_hs[0])
+                                tcpp = emit_type(type_expr_to_cpp(lt_a, int_width, real_width, program=program))
+                                rhs = lower_hollerith_expr(raw_hs, tcpp)
 
-                        if isinstance(lt_a, UnlimitedPolymorphicTypeExpr) and lr_a == 0:
-                            if isinstance(rt_a, UnlimitedPolymorphicTypeExpr):
-                                stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                            elif isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic:
-                                stmts = [
-                                    CppExprStmt(
-                                        expr_obj=CppMethodCall(
-                                            target=lhs,
-                                            method="assign_tagged",
-                                            args=[
-                                                CppMethodCall(target=rhs, method="ptr", args=[]),
-                                                CppMethodCall(target=rhs, method="resolved_tag", args=[]),
-                                                CppLiteral(value="0"),
-                                            ],
+                        def _expr_descriptor_flags(nid_d: NodeID) -> tuple[bool, bool]:
+                            a_d, p_d, _ = _expr_descriptor_info(program, arena, bnode.source_guard, nid_d)
+                            return a_d, p_d
+
+                        orig_l_alloc_da, orig_l_ptr_da, lhs_is_ashape_dummy = _expr_descriptor_info(
+                            program, arena, bnode.source_guard, tgt.node_id
+                        )
+                        lhs_ident_name = (
+                            source_scalar_str(tgt_syn_raw, "name").strip().lower()
+                            if tgt_tag_raw == "Identifier"
+                            else ""
+                        )
+                        is_assoc_lhs = lhs_ident_name in active_state.assoc_entities
+                        is_assoc_conform = (
+                            lhs_ident_name in active_state.assoc_conform_entities
+                            or (is_assoc_lhs and (orig_l_alloc_da or orig_l_ptr_da or lhs_is_ashape_dummy))
+                        )
+                        l_alloc_da = False if is_assoc_lhs else orig_l_alloc_da
+                        l_ptr_da = False if is_assoc_lhs else orig_l_ptr_da
+                        from alforce.lowering.bound_final import (
+                            emit_finalize_and_dealloc_subcomponents,
+                            emit_finalize_object,
+                            has_finalizable_subcomp,
+                            is_finalizable_type,
+                        )
+                        is_poly_lhs_f = isinstance(lt_a, UnlimitedPolymorphicTypeExpr) or (
+                            isinstance(lt_a, DerivedTypeExpr) and lt_a.polymorphic
+                        )
+                        need_lhs_obj_fin = not l_ptr_da and (
+                            is_poly_lhs_f
+                            or (isinstance(lt_a, DerivedTypeExpr) and is_finalizable_type(program, lt_a.type_id))
+                        )
+                        need_lhs_sub_fin = (
+                            not l_ptr_da
+                            and isinstance(lt_a, DerivedTypeExpr)
+                            and not lt_a.polymorphic
+                            and has_finalizable_subcomp(program, lt_a.type_id)
+                        )
+                        lhs_fin_pre: list[CppStatement] = []
+                        poly_rhs_clone_tmp: str | None = None
+                        if need_lhs_obj_fin or need_lhs_sub_fin:
+                            if rr_a > 0:
+                                val_bnode_f = program.node(val.node_id)
+                                val_sp_f = val_bnode_f.syntax.source.node_id.structural_path
+                                val_tag_f = str(val_sp_f[1]) if len(val_sp_f) > 1 else ""
+                                is_poly_rhs_f = (
+                                    (
+                                        isinstance(rt_a, UnlimitedPolymorphicTypeExpr)
+                                        or (isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic)
+                                    )
+                                    and val_tag_f != "ArrayConstructor"
+                                    and (val_tag_f != "FunctionCall" or program.call_plan_for_node(val.node_id) is not None)
+                                )
+                                active_state.call_temp_counter += 1
+                                rtmp_n = f"_f2c_asgn_rhs_{active_state.call_temp_counter}"
+                                lhs_fin_pre.append(
+                                    CppVarDecl(
+                                        name=rtmp_n,
+                                        type=CppFundamentalType("auto", 0),
+                                        init_expr=CppMethodCall(
+                                            target=rhs,
+                                            method="clone" if is_poly_rhs_f else "to_arr",
+                                            args=[],
+                                        ),
+                                    )
+                                )
+                                if is_poly_rhs_f:
+                                    poly_rhs_clone_tmp = rtmp_n
+                                rhs = CppVariableRef(name=rtmp_n)
+                            elif not isinstance(rhs, (CppLiteral, CppInitializerList)):
+                                active_state.call_temp_counter += 1
+                                rtmp_n = f"_f2c_asgn_rhs_{active_state.call_temp_counter}"
+                                lhs_fin_pre.append(
+                                    CppVarDecl(name=rtmp_n, type=CppFundamentalType("auto", 0), init_expr=rhs)
+                                )
+                                rhs = CppVariableRef(name=rtmp_n)
+                            fin_body_a: list[CppStatement] = []
+                            if need_lhs_obj_fin and lt_a is not None:
+                                fin_body_a.extend(
+                                    emit_finalize_object(
+                                        program,
+                                        lhs,
+                                        lt_a,
+                                        lr_a,
+                                        is_alloc=l_alloc_da,
+                                        is_poly=is_poly_lhs_f,
+                                        expr_is_abi_desc=False,
+                                        expr_is_poly_scalar_desc=(lr_a == 0 and is_poly_lhs_f),
+                                        int_width=int_width,
+                                        real_width=real_width,
+                                        counter=active_state.res_tmp_counter,
+                                    )
+                                )
+                            if need_lhs_sub_fin and isinstance(lt_a, DerivedTypeExpr):
+                                fin_body_a.extend(
+                                    emit_finalize_and_dealloc_subcomponents(
+                                        program,
+                                        lhs,
+                                        lt_a.type_id,
+                                        lr_a,
+                                        is_alloc_outer=(l_alloc_da and lr_a == 0),
+                                        int_width=int_width,
+                                        real_width=real_width,
+                                        counter=active_state.res_tmp_counter,
+                                    )
+                                )
+                            if fin_body_a:
+                                if l_alloc_da:
+                                    lhs_fin_pre.append(
+                                        CppIf(
+                                            cond_obj=CppFunctionCall(
+                                                name=runtime_name("ALLOCATED"), args=[lhs], is_intrinsic=True
+                                            ),
+                                            then_body=fin_body_a,
                                         )
                                     )
-                                ]
-                            else:
-                                from alforce.type_mapping import poly_tag_for_cpp_type
-                                rhs_cpp_a = type_expr_to_cpp(rt_a, int_width, real_width, program=program) if rt_a is not None else None
-                                rhs_tag_a = poly_tag_for_cpp_type(rhs_cpp_a) if rhs_cpp_a is not None else None
-                                if rhs_tag_a is not None:
-                                    stmts = [
+                                else:
+                                    lhs_fin_pre.extend(fin_body_a)
+
+                        if (
+                            isinstance(lt_a, DerivedTypeExpr)
+                            and isinstance(rt_a, DerivedTypeExpr)
+                            and lt_a.type_id == rt_a.type_id
+                            and not lt_a.polymorphic
+                            and (lr_a == rr_a or (lr_a > 0 and rr_a == 0))
+                            and lr_a == rr_a
+                            and _has_any_comp_defined_assign(program, lt_a.type_id)
+                        ):
+                            r_alloc_da, r_ptr_da = _expr_descriptor_flags(val.node_id)
+                            active_state.where_tmp_counter += 1
+                            pair_stmts = _lower_componentwise_defined_assign(
+                                program, lt_a.type_id, lhs, rhs, int_width, real_width, active_state.where_tmp_counter,
+                                rank=lr_a,
+                                lhs_is_allocatable=l_alloc_da,
+                                lhs_is_pointer=l_ptr_da,
+                                rhs_is_scalar_ptr=(r_alloc_da or r_ptr_da),
+                            )
+                            if lhs_fin_pre:
+                                pair_stmts = [*lhs_fin_pre, *pair_stmts]
+                            if poly_rhs_clone_tmp is not None:
+                                pair_stmts.append(
+                                    CppExprStmt(
+                                        expr_obj=CppMethodCall(
+                                            target=CppVariableRef(name=poly_rhs_clone_tmp),
+                                            method="deallocate",
+                                            args=[],
+                                        )
+                                    )
+                                )
+                        else:
+                            if isinstance(lt_a, UnlimitedPolymorphicTypeExpr) and lr_a == 0:
+                                if isinstance(rt_a, UnlimitedPolymorphicTypeExpr):
+                                    pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                                elif isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic:
+                                    pair_stmts = [
                                         CppExprStmt(
                                             expr_obj=CppMethodCall(
                                                 target=lhs,
-                                                method="assign_value",
-                                                args=[rhs, CppLiteral(value=rhs_tag_a[0])],
+                                                method="assign_tagged",
+                                                args=[
+                                                    CppMethodCall(target=rhs, method="ptr", args=[]),
+                                                    CppMethodCall(target=rhs, method="resolved_tag", args=[]),
+                                                    CppLiteral(value="0"),
+                                                ],
                                             )
                                         )
                                     ]
                                 else:
-                                    stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                        elif (
-                            isinstance(lt_a, UnlimitedPolymorphicTypeExpr)
-                            or (isinstance(lt_a, DerivedTypeExpr) and lt_a.polymorphic)
-                        ) and lr_a > 0:
-                            from alforce.type_mapping import poly_tag_for_cpp_type
-
-                            rhs_cpp_a = type_expr_to_cpp(rt_a, int_width, real_width, program=program) if rt_a is not None else None
-                            rhs_tag_a = poly_tag_for_cpp_type(rhs_cpp_a) if rhs_cpp_a is not None else None
-                            rhs_is_poly = isinstance(rt_a, UnlimitedPolymorphicTypeExpr) or (
-                                isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic
-                            )
-                            if rr_a == 0:
-                                if isinstance(lt_a, DerivedTypeExpr) and lt_a.polymorphic:
-                                    if isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic:
-                                        stmts = [
-                                            CppExprStmt(
-                                                expr_obj=CppMethodCall(target=lhs, method="assign_scalar_class", args=[rhs])
-                                            )
-                                        ]
-                                    elif rhs_tag_a is not None:
-                                        stmts = [
+                                    from alforce.type_mapping import poly_tag_for_cpp_type
+                                    rhs_cpp_a = type_expr_to_cpp(rt_a, int_width, real_width, program=program) if rt_a is not None else None
+                                    rhs_tag_a = poly_tag_for_cpp_type(rhs_cpp_a) if rhs_cpp_a is not None else None
+                                    if rhs_tag_a is not None:
+                                        pair_stmts = [
                                             CppExprStmt(
                                                 expr_obj=CppMethodCall(
                                                     target=lhs,
-                                                    method="assign_scalar",
+                                                    method="assign_value",
                                                     args=[rhs, CppLiteral(value=rhs_tag_a[0])],
                                                 )
                                             )
                                         ]
                                     else:
-                                        stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                                else:
-                                    stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                            elif rhs_is_poly:
-                                if (
-                                    isinstance(lt_a, DerivedTypeExpr)
-                                    and isinstance(rt_a, DerivedTypeExpr)
-                                    and lt_a.type_id != rt_a.type_id
-                                ):
-                                    stmts = [
-                                        CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="assign_poly", args=[rhs]))
+                                        pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                            elif (
+                                isinstance(lt_a, UnlimitedPolymorphicTypeExpr)
+                                or (isinstance(lt_a, DerivedTypeExpr) and lt_a.polymorphic)
+                            ) and lr_a > 0:
+                                from alforce.type_mapping import poly_tag_for_cpp_type
+
+                                rhs_cpp_a = type_expr_to_cpp(rt_a, int_width, real_width, program=program) if rt_a is not None else None
+                                rhs_tag_a = poly_tag_for_cpp_type(rhs_cpp_a) if rhs_cpp_a is not None else None
+                                rhs_is_poly = isinstance(rt_a, UnlimitedPolymorphicTypeExpr) or (
+                                    isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic
+                                )
+                                if rr_a == 0:
+                                    if isinstance(lt_a, DerivedTypeExpr) and lt_a.polymorphic:
+                                        if isinstance(rt_a, DerivedTypeExpr) and rt_a.polymorphic:
+                                            pair_stmts = [
+                                                CppExprStmt(
+                                                    expr_obj=CppMethodCall(target=lhs, method="assign_scalar_class", args=[rhs])
+                                                )
+                                            ]
+                                        elif rhs_tag_a is not None:
+                                            pair_stmts = [
+                                                CppExprStmt(
+                                                    expr_obj=CppMethodCall(
+                                                        target=lhs,
+                                                        method="assign_scalar",
+                                                        args=[rhs, CppLiteral(value=rhs_tag_a[0])],
+                                                    )
+                                                )
+                                            ]
+                                        else:
+                                            pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                                    else:
+                                        pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                                elif rhs_is_poly:
+                                    if (
+                                        isinstance(lt_a, DerivedTypeExpr)
+                                        and isinstance(rt_a, DerivedTypeExpr)
+                                        and lt_a.type_id != rt_a.type_id
+                                    ):
+                                        pair_stmts = [
+                                            CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="assign_poly", args=[rhs]))
+                                        ]
+                                    else:
+                                        pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                                elif rhs_tag_a is not None:
+                                    pair_stmts = [
+                                        CppExprStmt(
+                                            expr_obj=CppMethodCall(
+                                                target=lhs,
+                                                method="assign_from",
+                                                args=[rhs, CppLiteral(value=rhs_tag_a[0])],
+                                            )
+                                        )
                                     ]
                                 else:
-                                    stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                            elif rhs_tag_a is not None:
-                                stmts = [
+                                    pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                            else:
+                                r_alloc_da, r_ptr_da = _expr_descriptor_flags(val.node_id)
+                                val_tag_pa = str(program.node(val.node_id).syntax.source.node_id.structural_path[1]) if len(program.node(val.node_id).syntax.source.node_id.structural_path) > 1 else ""
+                                if is_assoc_conform and lr_a > 0:
+                                    pair_stmts = [
+                                        CppExprStmt(
+                                            expr_obj=CppMethodCall(target=lhs, method="assign_conforming", args=[rhs])
+                                        )
+                                    ]
+                                elif (
+                                    lr_a > 0
+                                    and rr_a > 0
+                                    and l_ptr_da
+                                    and r_ptr_da
+                                    and val_tag_pa in ("Identifier", "MemberAccess", "MemberArrayRef")
+                                ):
+                                    pair_stmts = [
+                                        CppExprStmt(
+                                            expr_obj=CppMethodCall(target=lhs, method="assign_elements", args=[rhs])
+                                        )
+                                    ]
+                                elif (
+                                    isinstance(lhs, CppSliceRef)
+                                    and len(lhs.slices) == 1
+                                    and lhs.slices[0].kind == "range"
+                                    and lhs.slices[0].step is None
+                                    and isinstance(lt_a, IntrinsicTypeExpr)
+                                    and lt_a.category is IntrinsicCategory.CHARACTER
+                                    and rr_a == 0
+                                ):
+                                    from alforce.abi.names import default_int_type_name as _ditn_csa
+                                    from alforce.intrinsics import runtime_name as _rn_csa
+
+                                    _sl0 = lhs.slices[0]
+                                    _tgt_var = CppVariableRef(
+                                        name=lhs.name, safe_name=lhs.safe_name, module_name=lhs.module_name
+                                    )
+                                    _lo_s = _sl0.lo or "1"
+                                    _hi_s = _sl0.hi or CppFunctionCall(
+                                        name=_rn_csa("UBOUND"),
+                                        args=[_tgt_var, CppLiteral(value="1", lit_type="INTEGER")],
+                                        is_intrinsic=True,
+                                    ).render()
+                                    _lv_t = _ditn_csa(int_width)
+                                    _elem_lhs = CppFortranArrayRef(
+                                        name=lhs.name,
+                                        safe_name=lhs.safe_name,
+                                        indices=[CppVariableRef(name="_lv0")],
+                                        module_name=lhs.module_name,
+                                    )
+                                    pair_stmts = [
+                                        CppFor(
+                                            init=f"{_lv_t} _lv0 = {_lo_s}",
+                                            cond_obj=CppBinaryOp(
+                                                left=CppVariableRef(name="_lv0"),
+                                                op=" <= ",
+                                                right=CppLiteral(value=_hi_s),
+                                            ),
+                                            incr="++_lv0",
+                                            body=[CppExprStmt(expr_obj=CppBinaryOp(left=_elem_lhs, op=" = ", right=rhs))],
+                                        )
+                                    ]
+                                else:
+                                    pair_stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+                            if lhs_fin_pre:
+                                pair_stmts = [*lhs_fin_pre, *pair_stmts]
+                            if poly_rhs_clone_tmp is not None:
+                                pair_stmts.append(
                                     CppExprStmt(
                                         expr_obj=CppMethodCall(
-                                            target=lhs,
-                                            method="assign_from",
-                                            args=[rhs, CppLiteral(value=rhs_tag_a[0])],
+                                            target=CppVariableRef(name=poly_rhs_clone_tmp),
+                                            method="deallocate",
+                                            args=[],
                                         )
                                     )
-                                ]
-                            else:
-                                stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                        else:
-                            r_alloc_da, r_ptr_da = _expr_descriptor_flags(val.node_id)
-                            val_tag_pa = str(program.node(val.node_id).syntax.source.node_id.structural_path[1]) if len(program.node(val.node_id).syntax.source.node_id.structural_path) > 1 else ""
-                            if is_assoc_conform and lr_a > 0:
-                                stmts = [
-                                    CppExprStmt(
-                                        expr_obj=CppMethodCall(target=lhs, method="assign_conforming", args=[rhs])
-                                    )
-                                ]
-                            elif (
-                                lr_a > 0
-                                and rr_a > 0
-                                and l_ptr_da
-                                and r_ptr_da
-                                and val_tag_pa in ("Identifier", "MemberAccess", "MemberArrayRef")
-                            ):
-                                stmts = [
-                                    CppExprStmt(
-                                        expr_obj=CppMethodCall(target=lhs, method="assign_elements", args=[rhs])
-                                    )
-                                ]
-                            elif (
-                                isinstance(lhs, CppSliceRef)
-                                and len(lhs.slices) == 1
-                                and lhs.slices[0].kind == "range"
-                                and lhs.slices[0].step is None
-                                and isinstance(lt_a, IntrinsicTypeExpr)
-                                and lt_a.category is IntrinsicCategory.CHARACTER
-                                and rr_a == 0
-                            ):
-                                from alforce.abi.names import default_int_type_name as _ditn_csa
-                                from alforce.intrinsics import runtime_name as _rn_csa
+                                )
+                return pair_stmts
 
-                                _sl0 = lhs.slices[0]
-                                _tgt_var = CppVariableRef(
-                                    name=lhs.name, safe_name=lhs.safe_name, module_name=lhs.module_name
-                                )
-                                _lo_s = _sl0.lo or "1"
-                                _hi_s = _sl0.hi or CppFunctionCall(
-                                    name=_rn_csa("UBOUND"),
-                                    args=[_tgt_var, CppLiteral(value="1", lit_type="INTEGER")],
-                                    is_intrinsic=True,
-                                ).render()
-                                _lv_t = _ditn_csa(int_width)
-                                _elem_lhs = CppFortranArrayRef(
-                                    name=lhs.name,
-                                    safe_name=lhs.safe_name,
-                                    indices=[CppVariableRef(name="_lv0")],
-                                    module_name=lhs.module_name,
-                                )
-                                stmts = [
-                                    CppFor(
-                                        init=f"{_lv_t} _lv0 = {_lo_s}",
-                                        cond_obj=CppBinaryOp(
-                                            left=CppVariableRef(name="_lv0"),
-                                            op=" <= ",
-                                            right=CppLiteral(value=_hi_s),
-                                        ),
-                                        incr="++_lv0",
-                                        body=[CppExprStmt(expr_obj=CppBinaryOp(left=_elem_lhs, op=" = ", right=rhs))],
-                                    )
-                                ]
-                            else:
-                                stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-                        if lhs_fin_pre:
-                            stmts = [*lhs_fin_pre, *stmts]
-                        if poly_rhs_clone_tmp is not None:
-                            stmts.append(
-                                CppExprStmt(
-                                    expr_obj=CppMethodCall(
-                                        target=CppVariableRef(name=poly_rhs_clone_tmp),
-                                        method="deallocate",
-                                        args=[],
-                                    )
-                                )
-                            )
+            if tag == "DataStmt":
+                data_tgts = source_field(syntax, "targets")
+                tgt_f = data_tgts[0]
+                val_f = data_tgts[2]
+            else:
+                tgt_f = source_single_field(syntax, "target")
+                val_f = source_single_field(syntax, "value")
+            if isinstance(tgt_f, SourceChild) and isinstance(val_f, SourceChild):
+                stmts = _lower_single_assignment(tgt_f, val_f)
+            else:
+                tgt_arms = operand_field_arms(program, arena, tgt_f, bnode.source_guard)
+                val_arms = operand_field_arms(program, arena, val_f, bnode.source_guard)
+                if not tgt_arms or not val_arms:
+                    raise ValueError(f"assignment under {bnode.source_guard} has no live operand arm")
+                if len(tgt_arms) == 1 and len(val_arms) == 1:
+                    eff_ag = arena.and_(tgt_arms[0][0], val_arms[0][0])
+                    stmts = _lower_single_assignment(
+                        SourceChild(tgt_arms[0][1]),
+                        SourceChild(val_arms[0][1]),
+                        eff_ag,
+                    )
+                else:
+                    arm_cases: list[tuple[GuardID, list[CppStatement]]] = []
+                    for tg, tn in tgt_arms:
+                        for vg, vn in val_arms:
+                            cg = arena.and_(tg, vg)
+                            if arena.satisfiable(cg) is Proof.NO:
+                                continue
+                            arm_cases.append((cg, _lower_single_assignment(SourceChild(tn), SourceChild(vn), cg)))
+                    if not arm_cases:
+                        raise ValueError(f"assignment under {bnode.source_guard} has no satisfiable operand pair")
+                    if all(cs == arm_cases[0][1] for _cg, cs in arm_cases[1:]):
+                        stmts = arm_cases[0][1]
+                    else:
+                        from alforce.lowering.bound_guards import guarded_statements
+
+                        stmts = guarded_statements(program, arena, bnode.source_guard, arm_cases)
 
 
     elif tag == "IoStatement":
@@ -1595,9 +1642,8 @@ def _lower_bound_stmt_body(
 
     elif tag == "ComputedGoto":
         expr_fld = source_single_field(syntax, "expression")
-        assert isinstance(expr_fld, SourceChild)
-        idx_expr = lower_bound_expr(
-            program, expr_fld.node_id, int_width, real_width,
+        idx_expr = lower_bound_field_expr(
+            program, arena, expr_fld, bnode.source_guard, int_width, real_width,
             local_vars=active_state.local_vars or None,
             optional_bindings=active_state.optional_bindings,
         )
@@ -1617,9 +1663,8 @@ def _lower_bound_stmt_body(
 
     elif tag == "ArithmeticIf":
         expr_fld = source_single_field(syntax, "expression")
-        assert isinstance(expr_fld, SourceChild)
-        cond_expr = lower_bound_expr(
-            program, expr_fld.node_id, int_width, real_width,
+        cond_expr = lower_bound_field_expr(
+            program, arena, expr_fld, bnode.source_guard, int_width, real_width,
             local_vars=active_state.local_vars or None,
             optional_bindings=active_state.optional_bindings,
         )

@@ -11,7 +11,7 @@ from alforce.hir.semantic_builder import (
     SemanticBuilder,
     is_assignment_shaped_data_stmt,
     source_array_subscripts,
-    source_decl_dimensions,
+    source_decl_dimension_arms,
     source_field,
     source_implied_do_all_parts,
     source_scalar_int,
@@ -608,6 +608,14 @@ def _collect_refs_recursive(
             return
         dummy_entity = (stmt_func_dummies or {}).get(raw_name.lower())
         owner = dummy_entity.scope if dummy_entity is not None else scope_id
+        if (
+            builder.is_macro_operand(node_id)
+            and (owner, raw_name.lower()) not in (decls_by_key or {})
+            and not builder.resolve_name_in_scope(
+                owner, raw_name.lower(), builder.node_guard(node_id)
+            ).cases
+        ):
+            return
         ref_id = ReferenceID(owner=owner, node_id=node_id, field_path=("name",))
         rec = CollectedRefRecord(
             reference_id=ref_id,
@@ -850,19 +858,20 @@ def _collect_decl_refs(
                 local_vars=local_vars,
                 call_keys=call_keys,
             )
-            for dspec in source_decl_dimensions(vnode, decl_node):
-                for cid in (dspec.lower_node, dspec.upper_node):
-                    if cid is not None:
-                        _collect_refs_recursive(
-                            builder,
-                            scope_id,
-                            cid,
-                            dc,
-                            eff_seen,
-                            decls_by_key=eff_decls,
-                            local_vars=local_vars,
-                            call_keys=call_keys,
-                        )
+            for _dim_g, dim_specs_arm in source_decl_dimension_arms(builder, vnode, decl_node):
+                for dspec in dim_specs_arm:
+                    for cid in (dspec.lower_node, dspec.upper_node):
+                        if cid is not None:
+                            _collect_refs_recursive(
+                                builder,
+                                scope_id,
+                                cid,
+                                dc,
+                                eff_seen,
+                                decls_by_key=eff_decls,
+                                local_vars=local_vars,
+                                call_keys=call_keys,
+                            )
             init_v = source_single_field(vnode, "initial_value")
             if isinstance(init_v, SourceChild):
                 _collect_refs_recursive(
@@ -969,13 +978,14 @@ class ReferenceInventoryPass(Pass):
                                 builder, unit.unit_scope, source_single_field(mnode, "length_selector"),
                                 dc, seen_nodes, decls_by_key, call_keys=call_keys,
                             )
-                            for dspec in source_decl_dimensions(mnode, mnode):
-                                for cid in (dspec.lower_node, dspec.upper_node):
-                                    if cid is not None:
-                                        _collect_refs_recursive(
-                                            builder, unit.unit_scope, cid, dc, seen_nodes,
-                                            decls_by_key=decls_by_key, call_keys=call_keys,
-                                        )
+                            for _dim_g, dim_specs_arm in source_decl_dimension_arms(builder, mnode, mnode):
+                                for dspec in dim_specs_arm:
+                                    for cid in (dspec.lower_node, dspec.upper_node):
+                                        if cid is not None:
+                                            _collect_refs_recursive(
+                                                builder, unit.unit_scope, cid, dc, seen_nodes,
+                                                decls_by_key=decls_by_key, call_keys=call_keys,
+                                            )
                             init_m = source_single_field(mnode, "initial_value")
                             if isinstance(init_m, SourceChild):
                                 _collect_refs_recursive(

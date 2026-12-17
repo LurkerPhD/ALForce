@@ -379,3 +379,151 @@ def export_from_store(
         ''.join(json.dumps(ev) + '\n' for ev in ev_list),
     )
     return {'ckpt': ckpt_path, 'events': events_path}
+
+
+def _count_corpus_lines(
+    tree: Path,
+    corpus_root: str | None,
+    keys: list[str],
+    cache: Dict[str, Any],
+) -> int | None:
+    """Resolve every stem in *keys* under *corpus_root* and sum source line counts."""
+    import os
+    if not corpus_root or not os.path.isdir(corpus_root) or not keys:
+        return None
+    graph_path = tree / GRAPH_NAME
+    try:
+        st_info = graph_path.stat()
+    except OSError:
+        return None
+    sig = f'{st_info.st_mtime_ns}:{st_info.st_size}:{len(keys)}'
+    tree_key = str(tree)
+    hit = cache.get(tree_key)
+    if isinstance(hit, dict) and hit.get('sig') == sig:
+        return hit.get('lines')
+
+    idx: dict[str, list[str]] = {}
+    for dirpath, dirnames, filenames in os.walk(corpus_root):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full, corpus_root).replace(os.sep, '/')
+            parts = rel.split('/')
+            for i in range(len(parts)):
+                idx.setdefault('/'.join(parts[i:]), []).append(full)
+
+    total = 0
+    resolved = 0
+    for key in keys:
+        cand = idx.get(key)
+        if not cand:
+            continue
+        cand.sort(key=lambda p: (p.count('/'), len(p)))
+        try:
+            with open(cand[0], 'r', errors='replace') as fh:
+                total += sum(1 for _ in fh)
+            resolved += 1
+        except OSError:
+            pass
+
+    if resolved == len(keys):
+        cache[tree_key] = {'sig': sig, 'lines': total}
+        return total
+    return None
+
+
+def _stem_keys_from_graph(graph_path: Path) -> list[str]:
+    """Extract stem keys from ``progress_graph.json`` ``layers``."""
+    try:
+        data = json.loads(graph_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return []
+    keys: list[str] = []
+    for layer in data.get('layers') or ():
+        if isinstance(layer, list):
+            keys.extend(str(k) for k in layer)
+    return keys
+
+
+def discover_supervise_corpora(
+    repo_root: Path,
+    db_path: Path | str | None = None,
+    *,
+    cache_path: Path | None = Path('/tmp/supervise-lines-cache.json'),
+) -> list[Dict[str, Any]]:
+    """Discover all corpora with ``progress_graph.json``, refresh DB-backed progress, and count lines."""
+    import os
+    repo_root = Path(repo_root).resolve()
+    by_tree: dict[str, tuple[str, Path, str | None]] = {}
+
+    def _add(name: str, tree_raw: str | Path | None, corpus_root: str | None = None) -> None:
+        if not name or not tree_raw:
+            return
+        tpath = Path(tree_raw)
+        if not tpath.is_absolute():
+            tpath = repo_root / tpath
+        if not (tpath / GRAPH_NAME).is_file():
+            return
+        real = os.path.realpath(tpath)
+        by_tree.setdefault(real, (name, Path(real), corpus_root))
+
+    configs_dir = repo_root / 'configs'
+    if configs_dir.is_dir():
+        for cfg_path in sorted(configs_dir.glob('f2c_*.json')):
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                continue
+            name = cfg_path.name[len('f2c_'):-len('.json')]
+            _add(name, cfg.get('tree_root') or cfg.get('target_dir'), cfg.get('corpus_root'))
+
+    for bdir in sorted(repo_root.glob('build_*')):
+        if bdir.is_dir():
+            _add(bdir.name[len('build_'):], bdir)
+
+    cache: Dict[str, Any] = {}
+    if cache_path is not None and cache_path.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(cache_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                cache = loaded
+
+    with store.Store(db_path) as s:
+        corpus_rows = s.corpus.list_all()
+        for crow in corpus_rows:
+            if crow.get('target_dir'):
+                _add(str(crow['name']), str(crow['target_dir']))
+
+        by_target = {
+            os.path.realpath(c['target_dir']): str(c['name'])
+            for c in corpus_rows
+            if c.get('target_dir')
+        }
+
+        out: list[Dict[str, Any]] = []
+        for real_tree, (name, tpath, corpus_root) in by_tree.items():
+            db_corpus = by_target.get(real_tree)
+            if db_corpus is None:
+                for cand in (name, f'build_{name}', tpath.name):
+                    if s.corpus.get(cand) is not None:
+                        db_corpus = cand
+                        break
+            keys: list[str] = []
+            if db_corpus is not None:
+                stems = s.stems.get_all(db_corpus)
+                if stems:
+                    export_from_store(s, db_corpus, tpath)
+                    keys = list(stems.keys())
+            if not keys:
+                keys = _stem_keys_from_graph(tpath / GRAPH_NAME)
+            lines = _count_corpus_lines(tpath, corpus_root, keys, cache)
+            out.append({
+                'name': name,
+                'target_dir': str(tpath),
+                'lines': lines,
+            })
+
+    if cache_path is not None:
+        with suppress(OSError):
+            cache_path.write_text(json.dumps(cache), encoding='utf-8')
+    return out

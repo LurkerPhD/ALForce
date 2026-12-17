@@ -47,8 +47,7 @@ def test_empty_affected_selection_stays_empty_with_kind_filter(monkeypatch):
 
 def test_affected_mode_respects_explicit_fc_and_i(monkeypatch, tmp_path):
     calls = []
-    todo = tmp_path / 'todo_v2.yml'
-    todo.write_text('- open: []\n- done: []\n- skip: []\n')
+    todo = tmp_path / '.alforce/state.db'
     monkeypatch.setattr(test_cli, 'TODO_PATH', todo)
     monkeypatch.setattr(test_cli, '_apply_test_dir', lambda _a: 0)
     monkeypatch.setattr(test_cli, '_resolve_affected',
@@ -85,8 +84,7 @@ def test_affected_mode_respects_explicit_fc_and_i(monkeypatch, tmp_path):
 
 
 def test_affected_no_changes_exits_zero_without_running_all(monkeypatch, tmp_path):
-    todo = tmp_path / 'todo_v2.yml'
-    todo.write_text('- open: []\n- done: []\n- skip: []\n')
+    todo = tmp_path / '.alforce/state.db'
     monkeypatch.setattr(test_cli, 'TODO_PATH', todo)
     monkeypatch.setattr(test_cli, '_apply_test_dir', lambda _a: 0)
     monkeypatch.setattr(test_cli, '_resolve_affected',

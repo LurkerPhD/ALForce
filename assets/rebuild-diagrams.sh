@@ -19,6 +19,7 @@ echo "▶ ① drawio → SVG（drawio_render.py）"
 # 依赖：chromium（无头）、drawio 的 js/viewer-static.min.js、pdftocairo。
 # 三者由脚本自动探测；缺失时脚本会报出缺哪一个、去哪儿找。
 python3 "$HERE/drawio_render.py" "$HERE/corpus-pipeline.drawio" "$HERE/corpus-pipeline.svg"
+python3 "$HERE/drawio_render.py" "$HERE/harness-control-plane.drawio" "$HERE/harness-control-plane.svg"
 python3 "$HERE/drawio_render.py" "$HERE/test-verification.drawio" "$HERE/test-verification.svg"
 
 if [[ "$DO_WEBP" == "1" ]]; then

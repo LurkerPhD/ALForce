@@ -1,51 +1,17 @@
-"""todo_v2.yml: the full test-status table, pure YAML.
-
-Every test has one entry; ``test.py run`` only moves entries between
-open/done/skip; human-managed entries (kind=requirement, ...) are never
-touched.  The machine truth is the whole file — no prose sections.
-
-Layout (three editor-collapsible sections; the section is the status
-authority — no per-entry ``status`` field)::
-
-    - open:
-      - id: gap_fndpnt
-        kind: e2e_single
-        test: gap_fndpnt
-        fail_type: BUILD_FAIL
-        configs: [i4_gfortran]
-        created: '2026-08-06 10:57:24'
-      - id: req_manual_audit      # human-managed, untouched by update
-        kind: requirement
-        body: |
-          - [ ] 人工审计 COMMON 布局
-    - done:
-      - id: add_reals
-        kind: e2e_single
-        created: '2026-08-06 10:57:24'
-
-Format errors are fatal (never silently ignored), so a corrupted file
-stops the loop instead of derailing it.
-"""
-
-
+"""Todo status table backed by ``Store.todo`` in ``state.db``."""
 
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-import yaml
-
 from alcorpora.verify import log
 from . import runner
 from . import store
 
-# Track which todo path was last exported from a given DB so tests writing
-# multiple distinct YAML files in one tmp_path never cross-read.
-_LAST_TODO_PATH: dict[Path, Path] = {}
-
 
 class TodoStatus(str, Enum):
-    """Entry lifecycle status — the YAML *section* is the authority."""
+    """Lifecycle status stored in the todo table."""
+    PENDING = 'pending'
     OPEN = 'open'
     DONE = 'done'
     SKIP = 'skip'
@@ -87,43 +53,8 @@ class Entry:
     created: str = ''
     retries: int = 0
     body: str = ''  # human-readable prose, not parsed
-
-
-def _to_dict(e: Entry) -> dict:
-    """Serialize an entry, omitting default/empty/redundant fields.
-
-    - ``status`` is NOT written: the file's section (``- open:`` / ``- done:``
-      / ``- skip:``) is the status authority, and parse() infers status from
-      the section.
-    - ``test`` is omitted when it equals ``id`` (the normal case; it only
-      differs for suffixed error-to-test ids like ``gap_x_2``).  Consumers
-      read ``test or id``, so a missing test falls back to the id.
-    - ``fail_type``/``configs`` are failure-state fields: they are written
-      only for open entries.  A done entry carries no failure record —
-      writing one would be stale history (see legacy done entries that
-      kept CONVERT_FAIL after moving to done).
-    """
-    d = {'id': e.id, 'kind': e.kind}
-    if e.stem:
-        d['stem'] = e.stem
-    if e.test and e.test != e.id:
-        d['test'] = e.test
-    if e.status != 'done':
-        if e.fail_type and e.fail_type != 'OTHER':
-            # enum member → plain string for YAML (fall back to the raw
-            # value for hand-constructed str entries in tests).
-            d['fail_type'] = getattr(e.fail_type, 'value', e.fail_type)
-        if e.configs:
-            d['configs'] = e.configs
-    if e.log_path:
-        d['log_path'] = e.log_path
-    if e.created:
-        d['created'] = e.created
-    if e.retries:
-        d['retries'] = e.retries
-    if e.body:
-        d['body'] = e.body
-    return d
+    corpus: str = ''
+    stage: str = ''
 
 
 def _coerce_status(value: str) -> TodoStatus:
@@ -140,173 +71,18 @@ def _coerce_fail_type(value: str) -> FailType:
         return FailType.OTHER
 
 
-def _from_dict(d: dict, section: str) -> Entry:
-    """Build an Entry from a raw YAML mapping; status comes from the
-    *section* the entry lives in (the only status authority — the file
-    never carries per-entry ``status`` fields)."""
-    return Entry(
-        id=d['id'],
-        status=_coerce_status(section),
-        kind=d.get('kind', 'e2e_single'),
-        stem=d.get('stem', ''),
-        test=d.get('test', ''),
-        fail_type=_coerce_fail_type(d.get('fail_type', 'OTHER')),
-        configs=list(d.get('configs', [])),
-        log_path=d.get('log_path', ''),
-        created=d.get('created', ''),
-        retries=d.get('retries', 0),
-        body=d.get('body', ''),
-    )
-
-
-def parse_file(path: Path) -> list[Entry]:
-    """Parse the sectioned YAML table from disk.  Any structural problem is fatal.
-
-    Two layouts are accepted — sectioned list (``- open: [...]``, the
-    writer's output) and sectioned dict (``open: [...]``).  The section
-    name IS the status; an entry must NOT carry its own ``status`` field.
-    """
-    path = Path(path)
-    if not path.exists():
-        return []
-    try:
-        data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    except yaml.YAMLError as e:
-        raise TodoFormatError(f"{path.name} yaml parse error: {e}")
-    if isinstance(data, list):
-        # - open: [...]  - done: [...]  - skip: [...]
-        raw_all: list[tuple] = []
-        for i, item in enumerate(data):
-            if not isinstance(item, dict) or len(item) != 1:
-                raise TodoFormatError(
-                    f"{path.name}: section #{i} must be a single-key mapping")
-            section, section_raw = next(iter(item.items()))
-            if not isinstance(section_raw, list):
-                raise TodoFormatError(
-                    f"{path.name}: '{section}' must be a list")
-            raw_all += [(section, raw) for raw in section_raw]
-        entries_raw: list[tuple] = raw_all
-    elif isinstance(data, dict):
-        sections = [(k, data.get(k)) for k in ('open', 'done', 'skip')]
-        if not any(v for _, v in sections):
-            raise TodoFormatError(f"{path.name}: missing "
-                                  f"'open'/'done'/'skip' lists")
-        entries_raw = []
-        for section, section_raw in sections:
-            if section_raw is None:
-                continue
-            if not isinstance(section_raw, list):
-                raise TodoFormatError(
-                    f"{path.name}: '{section}' must be a list")
-            entries_raw += [(section, raw) for raw in section_raw]
-    else:
-        raise TodoFormatError(f"{path.name}: top level must be a list "
-                              f"or a mapping")
-    seen: set[str] = set()
-    entries: list[Entry] = []
-    for i, (section, raw) in enumerate(entries_raw):
-        if not isinstance(raw, dict):
-            raise TodoFormatError(
-                f"{path.name}: entry #{i} must be a mapping")
-        for f in REQUIRED_FIELDS:
-            if f not in raw:
-                raise TodoFormatError(
-                    f"{path.name}: entry #{i} missing required field '{f}'")
-        if section not in VALID_STATUS:
-            raise TodoFormatError(
-                f"{path.name}: entry '{raw['id']}' bad section: "
-                f"{section}")
-        if 'status' in raw:
-            raise TodoFormatError(
-                f"{path.name}: entry '{raw['id']}' carries a redundant "
-                f"'status' field — the section is the status")
-        if raw['kind'] not in VALID_KIND:
-            raise TodoFormatError(
-                f"{path.name}: entry '{raw['id']}' bad kind: "
-                f"{raw['kind']}")
-        if raw['id'] in seen:
-            raise TodoFormatError(
-                f"{path.name}: duplicate entry id: {raw['id']}")
-        seen.add(raw['id'])
-        entries.append(_from_dict(raw, section))
-    return entries
-
-
-def format_entries(entries: list[Entry], *,
-                   updated: str | None = None,
-                   generator: str = 'scripts_v2/test.py run') -> str:
-    """Serialize *entries* into the exact sectioned YAML format."""
-    rank = {'open': 0, 'done': 1, 'skip': 2}
-    ordered = sorted(entries, key=lambda e: (rank.get(e.status, 9), e.id))
-    sections: list[dict] = []
-    for status in ('open', 'done', 'skip'):
-        items = [e for e in ordered if e.status == status]
-        if items:
-            sections.append({status: [_to_dict(e) for e in items]})
-    n_open = sum(len(s.get('open', [])) for s in sections if 'open' in s)
-    n_done = sum(len(s.get('done', [])) for s in sections if 'done' in s)
-    n_skip = sum(len(s.get('skip', [])) for s in sections if 'skip' in s)
-    ts = log.now_str() if updated is None else updated
-    header = (f"# ALForce 待办列表 (v2) — open: {n_open}  "
-              f"done: {n_done}  skip: {n_skip}\n"
-              f"# updated: {ts}\n"
-              f"# generator: {generator}\n")
-    return header + yaml.safe_dump(sections, allow_unicode=True,
-                                   sort_keys=False,
-                                   default_flow_style=False)
-
-
-def _ensure_synced(path: Path) -> store.Store:
-    """Ensure the domain store reflects *path* before a read or mutation."""
-    path = Path(path)
-    db_path = store.db_path_for_artifact(path)
-    s = store.get_store(db_path)
-    resolved = path.resolve()
-    if not path.exists():
-        s.todo.replace_all([], updated=log.now_str())
-        _LAST_TODO_PATH[db_path] = resolved
-        return s
-    if (store.file_matches_last_export(path)
-            and _LAST_TODO_PATH.get(db_path) == resolved):
-        return s
-    entries = parse_file(path)
-    updated, generator = store._parse_todo_header(path)
-    s.todo.replace_all(
-        entries,
-        updated=updated or log.now_str(),
-        generator=generator or store.DEFAULT_TODO_GENERATOR,
-    )
-    _LAST_TODO_PATH[db_path] = resolved
-    return s
+def _store_for(path: Path) -> store.Store:
+    return store.get_store(path)
 
 
 def parse(path: Path) -> list[Entry]:
-    """Read the todo table from the domain store (synced with *path*).
-
-    Missing file → empty list.  Any structural error on disk raises
-    :class:`TodoFormatError`.
-    """
-    path = Path(path)
-    if not path.exists():
-        return []
-    s = _ensure_synced(path)
-    return s.todo.list_all()
+    """Read the todo table from the domain store."""
+    return _store_for(path).todo.list_all()
 
 
 def write(path: Path, entries: list[Entry]) -> None:
-    """Persist *entries* into the domain store and atomically export *path*.
-
-    Top level is a LIST of single-key mappings (``- open: [...]``, etc.)
-    because editors only show fold arrows on list items — a plain
-    ``open:`` mapping key does not fold.  Metadata lives in header
-    comments; the stats line shows the state at a glance.
-    """
-    path = Path(path)
-    db_path = store.db_path_for_artifact(path)
-    s = store.get_store(db_path)
-    s.todo.replace_all(entries, updated=log.now_str())
-    s.export_todo(path)
-    _LAST_TODO_PATH[db_path] = path.resolve()
+    """Persist *entries* into the domain store."""
+    _store_for(path).todo.replace_all(entries, updated=log.now_str())
 
 
 def next_open(entries: list[Entry]) -> Entry | None:
@@ -317,60 +93,32 @@ def next_open(entries: list[Entry]) -> Entry | None:
 
 
 def mark_done(path: Path, entry_id: str) -> None:
-    path = Path(path)
-    s = _ensure_synced(path)
-    s.todo.mark_done(entry_id)
-    s.export_todo(path)
+    _store_for(path).todo.mark_done(entry_id)
 
 
 def mark_skip(path: Path, entry_id: str) -> None:
-    path = Path(path)
-    s = _ensure_synced(path)
-    s.todo.mark_skip(entry_id)
-    s.export_todo(path)
+    _store_for(path).todo.mark_skip(entry_id)
 
 
 def mark_reopen(path: Path, entry_id: str) -> None:
     """Reopen a skipped entry (human decision) back to open."""
-    path = Path(path)
-    s = _ensure_synced(path)
-    s.todo.mark_reopen(entry_id)
-    s.export_todo(path)
+    _store_for(path).todo.mark_reopen(entry_id)
 
 
 def bump_retries(path: Path, entry_id: str) -> None:
-    path = Path(path)
-    s = _ensure_synced(path)
-    s.todo.bump_retries(entry_id)
-    s.export_todo(path)
+    _store_for(path).todo.bump_retries(entry_id)
 
 
 def add_entry(path: Path, entry: Entry) -> bool:
     """Append *entry* if its id is not already present. Returns True if added."""
-    path = Path(path)
-    s = _ensure_synced(path)
-    added = s.todo.add(entry)
-    if added:
-        s.export_todo(path)
-    return added
+    return _store_for(path).todo.add(entry)
 
 
 def upsert_entry(path: Path, entry: Entry) -> None:
     """Register *entry* by id: overwrite the existing entry with the same
     id, or append if absent.
-
-    A test file is globally unique (``tests/e2e_single/gap_foo.f`` can
-    exist at most once), so a same-id todo entry necessarily refers to
-    the same file — the new extraction's state (open + fresh failure)
-    replaces the old one.  Creating a second, suffixed record (``gap_foo_2``)
-    instead is broken: the suffixed id is not a real suite name, so
-    incremental sync (apply_incremental_results filters by id) drops it
-    and et_verify_tdd (which looks up ctx.et_entry_id) finds nothing.
     """
-    path = Path(path)
-    s = _ensure_synced(path)
-    s.todo.upsert(entry)
-    s.export_todo(path)
+    _store_for(path).todo.upsert(entry)
 
 
 # ── Generation from run results ───────────────────────────────
@@ -440,8 +188,8 @@ def sync_with_results(entries: list[Entry], results: list,
                       blacklist_tests: set[str]) -> list[Entry]:
     """Reconcile the full test-status table with the latest run results.
 
-    todo_v2.md is the status table of ALL tests: every known test has an
-    entry and ``run`` only moves entries between open/done/skip.
+    The todo table covers all tests. Every known test has an
+    entry and ``run`` only moves entries between pending/open/done/skip.
 
       - real failure in any config → open; all configs pass → done;
       - blacklisted tests (no real result) → skip;
@@ -474,8 +222,10 @@ def sync_with_results(entries: list[Entry], results: list,
     others = [e for e in entries if e.kind not in MANAGED_KINDS]
 
     new_list: list[Entry] = []
-    seen: set[str] = set()
     now = log.now_str()
+    existing = {e.test or e.id for e in managed}
+    managed.extend(Entry(id=t, kind=kind, created=now)
+                   for t, kind in sorted(known_tests.items()) if t not in existing)
     for e in managed:
         t = e.test or e.id
         if t in outcome:
@@ -501,19 +251,11 @@ def sync_with_results(entries: list[Entry], results: list,
             # another is handled by the `outcome` branch above (open/done
             # per the real result), so it never lands here.
             e.status = 'skip'
+        elif t in known_tests:
+            e.status = 'pending'
         else:
-            continue  # test no longer exists — drop its entry
-        seen.add(t)
+            continue  # No result and no longer discoverable.
         new_list.append(e)
-
-    for t, kind in sorted(known_tests.items()):
-        if t in seen:
-            continue
-        new_list.append(Entry(
-            id=t,
-            status='skip' if t in blacklist_tests else outcome.get(t, 'open'),
-            kind=kind, stem='', test='', fail_type='OTHER', configs=[],
-            log_path='', created=now, retries=0, body=''))
 
     return new_list + others
 
@@ -559,7 +301,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
         e = by_id.get(t)
         if e is None:
             e = Entry(
-                id=t, status='open',
+                id=t, status='pending',
                 kind=known_tests.get(t, 'e2e_single'),
                 stem='', test='', fail_type='OTHER', configs=[],
                 log_path='', created=now, retries=0, body='')
@@ -619,7 +361,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
             continue
         by_id[t] = Entry(
             id=t,
-            status='skip' if t in blacklist_tests else 'open',
+            status='skip' if t in blacklist_tests else 'pending',
             kind=kind, stem='', test='', fail_type='OTHER', configs=[],
             log_path='', created=now, retries=0, body='')
 

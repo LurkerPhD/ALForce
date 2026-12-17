@@ -30,19 +30,24 @@ from alforce.hir.semantic_builder import (
     StageToken,
     is_assignment_shaped_data_stmt,
     normalize_derived_type_spelling,
-    source_decl_dimensions,
+    source_char_len_selector_arms,
+    source_decl_dimension_arms,
     source_array_subscripts,
     source_field,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
     source_single_field,
+    source_subtree_has_macro_operand,
 )
 from alforce.hir.semantic_values import EntityID, EntityKind, FileID, GuardID, NodeID, ScopeID, ScopeKind
 from alforce.hir.source_model import (
+    GuardedExpressionActual,
     NoSourceValue,
+    SourceActual,
     SourceChild,
     SourceChoice,
+    SourceFieldValueChoice,
     SourceMappingEntry,
     SourceMappingValue,
     MacroExpansionArmID,
@@ -86,7 +91,7 @@ from alforce.passes._decl_collect_helpers import (
     _is_supported_decl_type,
     _iter_block_body_node_ids,
     _recover_generic_specs_from_tokens,
-    _resolve_decl_dimensions,
+    _resolve_decl_dimension_arms,
     _unsupported_family_for_attr,
     _unsupported_family_for_type,
     _validate_decl_dims,
@@ -100,43 +105,114 @@ __all__ = [
 ]
 
 
-def _subtree_has_macro_operand(
+def _iter_expression_choices(
     builder: SemanticBuilder, node_id: NodeID,
-) -> bool:
-    """Whether *node_id*'s expression subtree holds a symbolic macro operand.
-
-    A macro the source layer left symbolic keeps its spelling as a token
-    OriginID recorded in the macro-invocation inventory; that origin is the
-    authority for "this identifier is a preprocessor macro, not a Fortran
-    object" (never an all-caps name heuristic).
-    """
-    operands = builder.macro_operand_origins()
-    if not operands:
-        return False
-    stack: list[NodeID] = [node_id]
-    seen: set[NodeID] = set()
+) -> list[SourceChoice]:
+    """Return the guarded choices nested inside *node_id*'s expression subtree."""
+    choices: list[SourceChoice] = []
+    seen_nodes: set[NodeID] = set()
+    seen_choices: set[int] = set()
+    stack: list[object] = [SourceChild(node_id)]
     while stack:
-        cur = stack.pop()
-        if cur in seen or not builder.has_source_node(cur):
-            continue
-        seen.add(cur)
-        node = builder.source_node(cur)
-        if node.origin in operands:
-            return True
-        for fld in node.fields:
-            for item in fld.items:
-                if isinstance(item, SourceChild):
-                    stack.append(item.node_id)
-                elif isinstance(item, SourceChoice):
-                    for alt in item.alternatives:
-                        for sub in alt.items:
-                            if isinstance(sub, SourceChild):
-                                stack.append(sub.node_id)
-                elif isinstance(item, SourceMappingValue):
-                    for entry in item.entries:
-                        if isinstance(entry.value, SourceChild):
-                            stack.append(entry.value.node_id)
-    return False
+        item = stack.pop()
+        if isinstance(item, SourceChild):
+            if item.node_id in seen_nodes or not builder.has_source_node(item.node_id):
+                continue
+            seen_nodes.add(item.node_id)
+            node = builder.source_node(item.node_id)
+            for fld in node.fields:
+                stack.extend(fld.items)
+        elif isinstance(item, SourceChoice):
+            if id(item) in seen_choices:
+                continue
+            seen_choices.add(id(item))
+            choices.append(item)
+            for alt in item.alternatives:
+                stack.extend(alt.items)
+        elif isinstance(item, SourceSequenceValue):
+            stack.extend(item.items)
+        elif isinstance(item, SourceMappingValue):
+            stack.extend(entry.value for entry in item.entries)
+        elif isinstance(item, SourceActual):
+            stack.append(item.value)
+        elif isinstance(item, GuardedExpressionActual):
+            stack.append(item.choice)
+        elif isinstance(item, SourceFieldValueChoice):
+            stack.extend(val_alt.value for val_alt in item.alternatives)
+        elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
+            stack.append(getattr(item, "choice"))
+        elif hasattr(item, "expression_node") and isinstance(getattr(item, "expression_node"), NodeID):
+            stack.append(SourceChild(getattr(item, "expression_node")))
+    return choices
+
+
+def _nested_macro_choice_arms(
+    builder: SemanticBuilder, node_id: NodeID,
+) -> list[tuple[GuardID, NodeID, str, bool, "MacroExpansionArmID | None"]]:
+    """Split an initializer holding nested macro-expansion choices into arms.
+
+    Each macro-expansion choice inside the expression (for example the two
+    operand references in ``(M + M)``) is consumed by the parser in place,
+    so the initializer stays one expression node whose operand fields carry
+    the ``SourceChoice``.  The build-dependent side of every such choice is
+    spelled by the macro name, while its sibling arm is the source text.  A
+    declaration arm is one live combination of those arm guards; evaluating
+    the same initializer node under that guard selects exactly the arm's
+    operands.  Returns an empty list when the subtree holds no macro-expansion
+    choice (the initializer is unconditional).
+    """
+    arena = builder.guard_arena()
+    choices = [
+        choice for choice in _iter_expression_choices(builder, node_id)
+        if choice.alternatives and any(
+            isinstance(alt.arm_id, MacroExpansionArmID)
+            for alt in choice.alternatives)
+    ]
+    if not choices:
+        return []
+    options: list[list[tuple[GuardID, "MacroExpansionArmID | None", str]]] = []
+    for choice in choices:
+        choice_options: list[tuple[GuardID, MacroExpansionArmID | None, str]] = []
+        for alt in choice.alternatives:
+            child_ids = [it.node_id for it in alt.items if isinstance(it, SourceChild)]
+            if not child_ids:
+                continue
+            arm_guard = builder.node_guard(child_ids[0])
+            for cid in child_ids[1:]:
+                arm_guard = arena.and_(arm_guard, builder.node_guard(cid))
+            arm_id = alt.arm_id if isinstance(alt.arm_id, MacroExpansionArmID) else None
+            choice_options.append((arm_guard, arm_id, arm_id.macro_name if arm_id is not None else ""))
+        if not choice_options:
+            return []
+        options.append(choice_options)
+
+    combos: list[list[tuple[GuardID, MacroExpansionArmID | None, str]]] = [[]]
+    for choice_options in options:
+        nxt: list[list[tuple[GuardID, MacroExpansionArmID | None, str]]] = []
+        for combo in combos:
+            for option in choice_options:
+                merged: list[tuple[GuardID, MacroExpansionArmID | None, str]] = [*combo, option]
+                guard = option[0]
+                for prev in combo:
+                    guard = arena.and_(guard, prev[0])
+                if arena.satisfiable(guard) is Proof.NO:
+                    continue
+                nxt.append(merged)
+        combos = nxt
+        if not combos:
+            return []
+    arms: list[tuple[GuardID, NodeID, str, bool, MacroExpansionArmID | None]] = []
+    for combo in combos:
+        guard = combo[0][0]
+        for _g, _aid, _mn in combo[1:]:
+            guard = arena.and_(guard, _g)
+        names = {mn for _g, _aid, mn in combo if mn}
+        macro_name = next(iter(names)) if len(names) == 1 else ""
+        external = bool(macro_name) and source_subtree_has_macro_operand(
+            builder, node_id, active_guard=guard)
+        arm_id = next((aid for _g, aid, _mn in combo if aid is not None), None)
+        arms.append((guard, node_id, macro_name, external, arm_id))
+    return arms
 
 
 def _macro_initializer_arms(
@@ -144,14 +220,22 @@ def _macro_initializer_arms(
 ) -> list[tuple[GuardID | None, NodeID | None, str, bool, "MacroExpansionArmID | None"]]:
     """Split a PARAMETER initializer into its guarded source arms.
 
-    A plain ``SourceChild`` initializer is one unconditional arm.  A
-    ``SourceChoice`` initializer (a macro whose expansion differs per guard)
-    yields one arm per alternative, each carrying its *remapped* node guard,
-    the macro name that produced the choice, whether the arm is the
-    externally-supplied side (its subtree still spells the macro name), and
-    the producing ``MacroExpansionArmID`` (or ``None``).
+    A plain ``SourceChild`` initializer is one unconditional arm, unless its
+    expression subtree carries nested macro-expansion choices (an operand
+    reference the parser consumed in place); those choices partition the
+    initializer into a build-supplied arm and its source-spelled sibling.  A
+    top-level ``SourceChoice`` initializer (a macro whose expansion differs
+    per guard) yields one arm per alternative, each carrying its *remapped*
+    node guard, the macro name that produced the choice, whether the arm is
+    the externally-supplied side (its subtree still spells the macro name),
+    and the producing ``MacroExpansionArmID`` (or ``None``).
     """
     if isinstance(init_val, SourceChild):
+        nested_arms: list[
+            tuple[GuardID | None, NodeID | None, str, bool, MacroExpansionArmID | None]
+        ] = list(_nested_macro_choice_arms(builder, init_val.node_id))
+        if nested_arms:
+            return nested_arms
         return [(None, init_val.node_id, "", False, None)]
     if isinstance(init_val, SourceChoice):
         arms: list[tuple[GuardID | None, NodeID | None, str, bool, MacroExpansionArmID | None]] = []
@@ -163,12 +247,13 @@ def _macro_initializer_arms(
                 alt.arm_id.macro_name
                 if isinstance(alt.arm_id, MacroExpansionArmID) else ""
             )
-            external = bool(macro_name) and _subtree_has_macro_operand(builder, child.node_id)
+            child_guard = builder.node_guard(child.node_id)
+            external = bool(macro_name) and source_subtree_has_macro_operand(
+                builder, child.node_id, active_guard=child_guard)
             # The child node already carries the authoritatively remapped arm
             # guard (registration remapped its source guard).
             arm_id = alt.arm_id if isinstance(alt.arm_id, MacroExpansionArmID) else None
-            arms.append((builder.node_guard(child.node_id), child.node_id,
-                         macro_name, external, arm_id))
+            arms.append((child_guard, child.node_id, macro_name, external, arm_id))
         return arms
     return []
 
@@ -770,14 +855,17 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                        if not _validate_decl_dims(
-                            builder,
-                            dim_specs,
-                            var_item.node_id,
-                            raw_name,
-                            dc,
-                            is_dummy=var_name in dummy_set,
+                        dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                        if any(
+                            not _validate_decl_dims(
+                                builder,
+                                dspecs,
+                                var_item.node_id,
+                                raw_name,
+                                dc,
+                                is_dummy=var_name in dummy_set,
+                            )
+                            for _dg, dspecs in dim_arms
                         ):
                             continue
                         init_val = source_single_field(var_node, "initial_value")
@@ -803,37 +891,42 @@ class DeclarationCollectPass(Pass):
                             )
                             entity_counter[key] = (entity_id, raw_name)
                             builder.set_entity_name(entity_id, raw_name)
+                        arena_p = builder.guard_arena()
+                        eff_dim_arms = dim_arms if dim_arms else ((arena_p.true(), ()),)
                         _reg_ids: list[MacroExpansionArmID] = []
                         _reg_guards: list[GuardID] = []
                         _reg_external: list[bool] = []
-                        for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in init_arms:
-                            _full_guard = builder.guard_arena().and_(
-                                decl_guard, builder.node_guard(var_item.node_id),
-                                *(() if _arm_guard is None else (_arm_guard,)),
-                            )
-                            arm = CollectedDeclArm(
-                                entity_id=entity_id,
-                                scope_id=target_scope,
-                                var_name=var_name,
-                                guard=_full_guard,
-                                var_type="PARAMETER",
-                                kind_value=0,
-                                kind_name="",
-                                kind_selector_node=None,
-                                kind_selector_token="",
-                                is_parameter=True,
-                                initializer_node=_arm_init,
-                                decl_node_id=child_id,
-                                origin=var_node.origin,
-                                dim_specs=dim_specs,
-                                macro_arm_name=_macro_name,
-                                macro_arm_external=_macro_ext,
-                            )
-                            builder.add_decl_arm(arm)
-                            if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
-                                _reg_ids.append(_arm_id)
-                                _reg_guards.append(_full_guard)
-                                _reg_external.append(_macro_ext)
+                        for _dim_guard, dim_specs in eff_dim_arms:
+                            for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in init_arms:
+                                _full_guard = arena_p.and_(
+                                    decl_guard, builder.node_guard(var_item.node_id), _dim_guard,
+                                    *(() if _arm_guard is None else (_arm_guard,)),
+                                )
+                                if arena_p.satisfiable(_full_guard) is Proof.NO:
+                                    continue
+                                arm = CollectedDeclArm(
+                                    entity_id=entity_id,
+                                    scope_id=target_scope,
+                                    var_name=var_name,
+                                    guard=_full_guard,
+                                    var_type="PARAMETER",
+                                    kind_value=0,
+                                    kind_name="",
+                                    kind_selector_node=None,
+                                    kind_selector_token="",
+                                    is_parameter=True,
+                                    initializer_node=_arm_init,
+                                    decl_node_id=child_id,
+                                    origin=var_node.origin,
+                                    dim_specs=dim_specs,
+                                    macro_arm_name=_macro_name,
+                                    macro_arm_external=_macro_ext,
+                                )
+                                builder.add_decl_arm(arm)
+                                if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
+                                    _reg_ids.append(_arm_id)
+                                    _reg_guards.append(_full_guard)
+                                    _reg_external.append(_macro_ext)
                         if _reg_ids and len({a[2] for a in init_arms if a[2]}) == 1:
                             _register_macro_parameter_group(
                                 builder, _reg_ids, _reg_guards, _reg_external,
@@ -1011,7 +1104,7 @@ class DeclarationCollectPass(Pass):
                     and not attrs
                     and any(
                         isinstance(vi, SourceChild)
-                        and bool(source_decl_dimensions(builder.source_node(vi.node_id), child))
+                        and bool(source_decl_dimension_arms(builder, builder.source_node(vi.node_id), child))
                         for vi in source_field(child, "variables")
                     )
                 )
@@ -1042,8 +1135,8 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                        if not dim_specs:
+                        dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                        if not dim_arms:
                             err = builder.mark_unsupported(
                                 CellKey(var_item.node_id, "R3", "shape"),
                                 "R3",
@@ -1052,9 +1145,18 @@ class DeclarationCollectPass(Pass):
                             ).error
                             dc.error("E_UNSUP", str(err))
                             continue
-                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc,
-                                                   is_dummy=var_name in dummy_set,
-                                                   is_cray_pointee=var_name in cray_pointee_set):
+                        if any(
+                            not _validate_decl_dims(
+                                builder,
+                                dspecs,
+                                var_item.node_id,
+                                raw_name,
+                                dc,
+                                is_dummy=var_name in dummy_set,
+                                is_cray_pointee=var_name in cray_pointee_set,
+                            )
+                            for _dg, dspecs in dim_arms
+                        ):
                             continue
                         key = (target_scope, var_name)
                         if key in entity_counter:
@@ -1068,25 +1170,30 @@ class DeclarationCollectPass(Pass):
                             )
                             entity_counter[key] = (entity_id, raw_name)
                             builder.set_entity_name(entity_id, raw_name)
-                        arm = CollectedDeclArm(
-                            entity_id=entity_id,
-                            scope_id=target_scope,
-                            var_name=var_name,
-                            guard=builder.guard_arena().and_(
-                                decl_guard, builder.node_guard(var_item.node_id)
-                            ),
-                            var_type="DIMENSION",
-                            kind_value=0,
-                            kind_name="",
-                            kind_selector_node=None,
-                            kind_selector_token="",
-                            is_parameter=False,
-                            initializer_node=None,
-                            decl_node_id=child_id,
-                            origin=var_node.origin,
-                            dim_specs=dim_specs,
-                        )
-                        builder.add_decl_arm(arm)
+                        arena_d = builder.guard_arena()
+                        for _dim_guard, dim_specs in dim_arms:
+                            _full_dim_guard = arena_d.and_(
+                                decl_guard, builder.node_guard(var_item.node_id), _dim_guard
+                            )
+                            if arena_d.satisfiable(_full_dim_guard) is Proof.NO:
+                                continue
+                            arm = CollectedDeclArm(
+                                entity_id=entity_id,
+                                scope_id=target_scope,
+                                var_name=var_name,
+                                guard=_full_dim_guard,
+                                var_type="DIMENSION",
+                                kind_value=0,
+                                kind_name="",
+                                kind_selector_node=None,
+                                kind_selector_token="",
+                                is_parameter=False,
+                                initializer_node=None,
+                                decl_node_id=child_id,
+                                origin=var_node.origin,
+                                dim_specs=dim_specs,
+                            )
+                            builder.add_decl_arm(arm)
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
                     return
@@ -1181,15 +1288,18 @@ class DeclarationCollectPass(Pass):
                             continue
                         cb_names.append(var_name)
                         cb_nodes.append(var_item.node_id)
-                        dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                        if dim_specs:
-                            if not _validate_decl_dims(
-                                builder,
-                                dim_specs,
-                                var_item.node_id,
-                                raw_name,
-                                dc,
-                                is_dummy=var_name in dummy_set,
+                        dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                        if dim_arms:
+                            if any(
+                                not _validate_decl_dims(
+                                    builder,
+                                    dspecs,
+                                    var_item.node_id,
+                                    raw_name,
+                                    dc,
+                                    is_dummy=var_name in dummy_set,
+                                )
+                                for _dg, dspecs in dim_arms
                             ):
                                 continue
                             key = (target_scope, var_name)
@@ -1204,25 +1314,29 @@ class DeclarationCollectPass(Pass):
                                 )
                                 entity_counter[key] = (entity_id, raw_name)
                                 builder.set_entity_name(entity_id, raw_name)
-                            arm = CollectedDeclArm(
-                                entity_id=entity_id,
-                                scope_id=target_scope,
-                                var_name=var_name,
-                                guard=arena_cb.and_(
-                                    effective_cb_guard, builder.node_guard(var_item.node_id)
-                                ),
-                                var_type="DIMENSION",
-                                kind_value=0,
-                                kind_name="",
-                                kind_selector_node=None,
-                                kind_selector_token="",
-                                is_parameter=False,
-                                initializer_node=None,
-                                decl_node_id=child_id,
-                                origin=var_node.origin,
-                                dim_specs=dim_specs,
-                            )
-                            builder.add_decl_arm(arm)
+                            for _dim_guard, dim_specs in dim_arms:
+                                _full_cb_guard = arena_cb.and_(
+                                    effective_cb_guard, builder.node_guard(var_item.node_id), _dim_guard
+                                )
+                                if arena_cb.satisfiable(_full_cb_guard) is Proof.NO:
+                                    continue
+                                arm = CollectedDeclArm(
+                                    entity_id=entity_id,
+                                    scope_id=target_scope,
+                                    var_name=var_name,
+                                    guard=_full_cb_guard,
+                                    var_type="DIMENSION",
+                                    kind_value=0,
+                                    kind_name="",
+                                    kind_selector_node=None,
+                                    kind_selector_token="",
+                                    is_parameter=False,
+                                    initializer_node=None,
+                                    decl_node_id=child_id,
+                                    origin=var_node.origin,
+                                    dim_specs=dim_specs,
+                                )
+                                builder.add_decl_arm(arm)
                             builder.associate_node_record(var_item.node_id, entity_id)
                     if cb_names:
                         builder.add_common_block(
@@ -1295,6 +1409,11 @@ class DeclarationCollectPass(Pass):
                 decl_len_spec = False
                 decl_len_deferred = False
                 decl_len_expr_node: NodeID | None = None
+                # One entry per guarded LEN selector arm:
+                # (guard, value, name, inquiry, expr_node, deferred).
+                decl_len_port_arms: list[
+                    tuple[GuardID, int, str, bool, NodeID | None, bool]
+                ] | None = None
                 if var_type == "CHARACTER":
                     decl_len_deferred = source_scalar_bool(child, "length_deferred", False)
                     decl_len_val = source_scalar_int(child, "length", 0)
@@ -1304,22 +1423,40 @@ class DeclarationCollectPass(Pass):
                     ls_field = source_single_field(child, "length_selector")
                     if isinstance(ls_field, SourceTypeSelectorSyntax):
                         ls_expr = ls_field.expression
-                        if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items:
-                            len_part = ls_expr.items[0]
+                        port_arms = source_char_len_selector_arms(builder, ls_field, child_id)
+                        if isinstance(ls_expr, SourceSequenceValue) and len(ls_expr.items) >= 2:
+                            kind_part = ls_expr.items[1]
+                            if isinstance(kind_part, SourceChild) and kind_selector_node is None:
+                                kind_selector_node = kind_part.node_id
+                            elif isinstance(kind_part, SourceToken) and not kind_selector_token:
+                                kind_selector_token = kind_part.spelling.strip()
+                        if len(port_arms) > 1:
+                            decl_len_port_arms = []
+                            for _len_g, _len_item in port_arms:
+                                _lval = decl_len_val
+                                _lname = decl_len_name
+                                _linq = decl_len_inq
+                                _ldef = decl_len_deferred
+                                _lexpr: NodeID | None = None
+                                if isinstance(_len_item, SourceChild):
+                                    _lexpr = _len_item.node_id
+                                elif isinstance(_len_item, SourceToken):
+                                    _tok = _len_item.spelling.strip()
+                                    if _tok.isdigit():
+                                        _lval = int(_tok)
+                                    elif _tok == ":":
+                                        _ldef = True
+                                    elif _tok == "*":
+                                        _lval = -1
+                                decl_len_port_arms.append((_len_g, _lval, _lname, _linq, _lexpr, _ldef))
+                        else:
+                            len_part = port_arms[0][1]
                             if isinstance(len_part, SourceChild):
                                 decl_len_expr_node = len_part.node_id
                             elif isinstance(len_part, SourceToken) and len_part.spelling.strip().isdigit():
                                 decl_len_val = int(len_part.spelling.strip())
-                            if len(ls_expr.items) >= 2:
-                                kind_part = ls_expr.items[1]
-                                if isinstance(kind_part, SourceChild) and kind_selector_node is None:
-                                    kind_selector_node = kind_part.node_id
-                                elif isinstance(kind_part, SourceToken) and not kind_selector_token:
-                                    kind_selector_token = kind_part.spelling.strip()
-                        elif isinstance(ls_expr, SourceChild):
-                            decl_len_expr_node = ls_expr.node_id
-                        elif isinstance(ls_expr, SourceToken) and ls_expr.spelling.strip().isdigit():
-                            decl_len_val = int(ls_expr.spelling.strip())
+                            elif isinstance(len_part, SourceToken) and len_part.spelling.strip() == ":":
+                                decl_len_deferred = True
 
                 var_items = list(source_field(child, "variables"))
                 if (
@@ -1332,7 +1469,7 @@ class DeclarationCollectPass(Pass):
                     and all(isinstance(vi, SourceChild) and builder.has_source_node(vi.node_id) for vi in var_items)
                 ):
                     def _is_bare_decl(vn: SourceNode) -> bool:
-                        if source_decl_dimensions(vn, child):
+                        if source_decl_dimension_arms(builder, vn, child):
                             return False
                         if source_scalar_bool(vn, "length_specified", False):
                             return False
@@ -1420,16 +1557,19 @@ class DeclarationCollectPass(Pass):
                         ).error
                         dc.error("E_CONFLICT", str(cerr))
                         continue
-                    dim_specs = _resolve_decl_dimensions(builder, var_node, child)
-                    if not _validate_decl_dims(
-                        builder,
-                        dim_specs,
-                        var_item.node_id,
-                        raw_name,
-                        dc,
-                        is_dummy=var_name in dummy_set,
-                        is_parameter=is_parameter,
-                        is_cray_pointee=var_name in cray_pointee_set,
+                    dim_arms = _resolve_decl_dimension_arms(builder, var_node, child)
+                    if any(
+                        not _validate_decl_dims(
+                            builder,
+                            dspecs,
+                            var_item.node_id,
+                            raw_name,
+                            dc,
+                            is_dummy=var_name in dummy_set,
+                            is_parameter=is_parameter,
+                            is_cray_pointee=var_name in cray_pointee_set,
+                        )
+                        for _dg, dspecs in dim_arms
                     ):
                         continue
                     from_fn_hdr = False
@@ -1449,43 +1589,60 @@ class DeclarationCollectPass(Pass):
                     v_len_expr: NodeID | None = None
                     v_is_assumed = False
                     v_is_deferred = decl_len_deferred
+                    # One entry per guarded LEN selector arm:
+                    # (guard, value, name, inquiry, expr_node, assumed, deferred).
+                    v_len_arms: list[
+                        tuple[GuardID, int, str, bool, NodeID | None, bool, bool]
+                    ] | None = None
                     if var_type == "CHARACTER":
                         var_ls = source_single_field(var_node, "length_selector")
                         var_cl = source_scalar_int(var_node, "char_len", 0)
-                        if isinstance(var_ls, SourceTypeSelectorSyntax):
-                            v_ls_expr = var_ls.expression
-                            first = (
-                                v_ls_expr.items[0]
-                                if isinstance(v_ls_expr, SourceSequenceValue) and v_ls_expr.items
-                                else v_ls_expr
-                            )
+
+                        def _var_len_from_selector_item(
+                            first: object,
+                        ) -> tuple[int, str, bool, NodeID | None, bool, bool]:
+                            _vv = 0
+                            _vname = ""
+                            _vinq = False
+                            _vexpr: NodeID | None = None
+                            _vassumed = False
+                            _vdeferred = decl_len_deferred
                             if isinstance(first, SourceChild):
-                                v_len_expr = first.node_id
+                                _vexpr = first.node_id
                             elif isinstance(first, SourceToken) and first.spelling.strip() == ":":
-                                v_is_deferred = True
+                                _vdeferred = True
                             elif isinstance(first, SourceToken) and first.spelling.strip().isdigit():
-                                v_len_val = int(first.spelling.strip())
+                                _vv = int(first.spelling.strip())
                             elif (
                                 var_cl == -1
                                 or (isinstance(first, SourceToken) and first.spelling.strip() == "*")
                                 or isinstance(first, NoSourceValue)
                             ):
-                                v_is_assumed = True
-                        elif var_cl > 0 and (var_cl != decl_len_val or decl_len_val == 0):
-                            v_len_val = var_cl
-                        else:
-                            v_len_expr = decl_len_expr_node
-                            v_len_name = decl_len_name
-                            v_len_inq = decl_len_inq
-                            if decl_len_val > 0:
-                                v_len_val = decl_len_val
-                            elif decl_len_val == -1 or var_cl == -1:
-                                if v_len_expr is None and not v_len_name:
-                                    v_is_assumed = True
+                                _vassumed = True
+                            return (_vv, _vname, _vinq, _vexpr, _vassumed, _vdeferred)
+
+                        def _var_len_from_decl_arm(
+                            _dval: int,
+                            _dname: str,
+                            _dinq: bool,
+                            _dexpr: NodeID | None,
+                            _ddeferred: bool,
+                        ) -> tuple[int, str, bool, NodeID | None, bool, bool]:
+                            _vv = 0
+                            _vname = _dname
+                            _vinq = _dinq
+                            _vexpr = _dexpr
+                            _vassumed = False
+                            _vdeferred = _ddeferred
+                            if _dval > 0:
+                                _vv = _dval
+                            elif _dval == -1 or var_cl == -1:
+                                if _vexpr is None and not _vname:
+                                    _vassumed = True
                             elif (
                                 from_fn_hdr
-                                and v_len_expr is None
-                                and not v_len_name
+                                and _vexpr is None
+                                and not _vname
                                 and (
                                     unit.prefix_return_len_is_assumed
                                     or unit.prefix_return_len_node is not None
@@ -1493,13 +1650,56 @@ class DeclarationCollectPass(Pass):
                                 )
                             ):
                                 if unit.prefix_return_len_is_assumed:
-                                    v_is_assumed = True
+                                    _vassumed = True
                                 elif unit.prefix_return_len_node is not None:
-                                    v_len_expr = unit.prefix_return_len_node
+                                    _vexpr = unit.prefix_return_len_node
                                 elif unit.prefix_return_len > 0:
-                                    v_len_val = unit.prefix_return_len
-                            elif not decl_len_spec and v_len_expr is None and not v_len_name:
-                                v_len_val = 1
+                                    _vv = unit.prefix_return_len
+                            elif not decl_len_spec and _vexpr is None and not _vname:
+                                _vv = 1
+                            return (_vv, _vname, _vinq, _vexpr, _vassumed, _vdeferred)
+
+                        if isinstance(var_ls, SourceTypeSelectorSyntax):
+                            _port_arms = source_char_len_selector_arms(builder, var_ls, var_item.node_id)
+                            if len(_port_arms) > 1:
+                                v_len_arms = [
+                                    (_lg, *_var_len_from_selector_item(_litem))
+                                    for _lg, _litem in _port_arms
+                                ]
+                            else:
+                                (
+                                    v_len_val,
+                                    v_len_name,
+                                    v_len_inq,
+                                    v_len_expr,
+                                    v_is_assumed,
+                                    v_is_deferred,
+                                ) = _var_len_from_selector_item(_port_arms[0][1])
+                        elif var_cl > 0 and (var_cl != decl_len_val or decl_len_val == 0):
+                            v_len_val = var_cl
+                        elif decl_len_port_arms is not None:
+                            v_len_arms = [
+                                (
+                                    _lg,
+                                    *_var_len_from_decl_arm(_lv, _lnm, _liq, _lex, _ldf),
+                                )
+                                for _lg, _lv, _lnm, _liq, _lex, _ldf in decl_len_port_arms
+                            ]
+                        else:
+                            (
+                                v_len_val,
+                                v_len_name,
+                                v_len_inq,
+                                v_len_expr,
+                                v_is_assumed,
+                                v_is_deferred,
+                            ) = _var_len_from_decl_arm(
+                                decl_len_val,
+                                decl_len_name,
+                                decl_len_inq,
+                                decl_len_expr_node,
+                                decl_len_deferred,
+                            )
                     elif source_scalar_int(var_node, "char_len", 0) != 0:
                         err = builder.mark_unsupported(
                             CellKey(var_item.node_id, "R3", "char_len"),
@@ -1541,60 +1741,88 @@ class DeclarationCollectPass(Pass):
                         entity_counter[key] = (entity_id, preferred)
                         builder.set_entity_name(entity_id, preferred)
 
+                    arena_v = builder.guard_arena()
+                    eff_dim_arms2 = dim_arms if dim_arms else ((arena_v.true(), ()),)
                     _arm_specs = init_arms
+                    _len_arm_specs = (
+                        v_len_arms
+                        if v_len_arms is not None
+                        else [(
+                            arena_v.true(), v_len_val, v_len_name, v_len_inq,
+                            v_len_expr, v_is_assumed, v_is_deferred,
+                        )]
+                    )
                     _reg_ids2: list[MacroExpansionArmID] = []
                     _reg_guards2: list[GuardID] = []
                     _reg_external2: list[bool] = []
-                    for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in _arm_specs:
-                        _full_guard = builder.guard_arena().and_(
-                            decl_guard, builder.node_guard(var_item.node_id),
-                            *(() if _arm_guard is None else (_arm_guard,)),
-                        )
-                        arm = CollectedDeclArm(
-                            entity_id=entity_id,
-                            scope_id=target_scope,
-                            var_name=var_name,
-                            guard=_full_guard,
-                            var_type=var_type,
-                            kind_value=kind_value,
-                            kind_name=kind_name,
-                            kind_selector_node=kind_selector_node,
-                            kind_selector_token=kind_selector_token,
-                            is_parameter=is_parameter,
-                            initializer_node=_arm_init,
-                            decl_node_id=child_id,
-                            origin=var_node.origin,
-                            char_len_value=v_len_val,
-                            char_len_name=v_len_name,
-                            char_len_inquiry=v_len_inq,
-                            char_len_expr_node=v_len_expr,
-                            char_len_is_assumed=v_is_assumed,
-                            dim_specs=dim_specs,
-                            intent=intent_val,
-                            is_optional=is_opt_attr,
-                            is_value=is_val_attr,
-                            is_from_function_header=from_fn_hdr,
-                            is_external="EXTERNAL" in attrs,
-                            is_procedure=is_proc_var,
-                            is_pointer="POINTER" in attrs,
-                            is_allocatable="ALLOCATABLE" in attrs,
-                            is_target="TARGET" in attrs,
-                            is_contiguous="CONTIGUOUS" in attrs,
-                            char_len_deferred=v_is_deferred,
-                            is_save="SAVE" in attrs,
-                            macro_arm_name=_macro_name,
-                            macro_arm_external=_macro_ext,
-                        )
-                        builder.add_decl_arm(arm)
-                        if _macro_name and isinstance(_arm_id, MacroExpansionArmID):
-                            _reg_ids2.append(_arm_id)
-                            _reg_guards2.append(_full_guard)
-                            _reg_external2.append(_macro_ext)
+                    for _dim_guard, dim_specs in eff_dim_arms2:
+                        for _arm_guard, _arm_init, _macro_name, _macro_ext, _arm_id in _arm_specs:
+                            for (
+                                _len_guard, _lv_val, _lv_name, _lv_inq,
+                                _lv_expr, _lv_assumed, _lv_deferred,
+                            ) in _len_arm_specs:
+                                _full_guard = arena_v.and_(
+                                    decl_guard, builder.node_guard(var_item.node_id), _dim_guard,
+                                    _len_guard,
+                                    *(() if _arm_guard is None else (_arm_guard,)),
+                                )
+                                if arena_v.satisfiable(_full_guard) is Proof.NO:
+                                    continue
+                                arm = CollectedDeclArm(
+                                    entity_id=entity_id,
+                                    scope_id=target_scope,
+                                    var_name=var_name,
+                                    guard=_full_guard,
+                                    var_type=var_type,
+                                    kind_value=kind_value,
+                                    kind_name=kind_name,
+                                    kind_selector_node=kind_selector_node,
+                                    kind_selector_token=kind_selector_token,
+                                    is_parameter=is_parameter,
+                                    initializer_node=_arm_init,
+                                    decl_node_id=child_id,
+                                    origin=var_node.origin,
+                                    char_len_value=_lv_val,
+                                    char_len_name=_lv_name,
+                                    char_len_inquiry=_lv_inq,
+                                    char_len_expr_node=_lv_expr,
+                                    char_len_is_assumed=_lv_assumed,
+                                    dim_specs=dim_specs,
+                                    intent=intent_val,
+                                    is_optional=is_opt_attr,
+                                    is_value=is_val_attr,
+                                    is_from_function_header=from_fn_hdr,
+                                    is_external="EXTERNAL" in attrs,
+                                    is_procedure=is_proc_var,
+                                    is_pointer="POINTER" in attrs,
+                                    is_allocatable="ALLOCATABLE" in attrs,
+                                    is_target="TARGET" in attrs,
+                                    is_contiguous="CONTIGUOUS" in attrs,
+                                    char_len_deferred=_lv_deferred,
+                                    is_save="SAVE" in attrs,
+                                    macro_arm_name=_macro_name,
+                                    macro_arm_external=_macro_ext,
+                                )
+                                builder.add_decl_arm(arm)
+                                if (
+                                    _macro_name
+                                    and isinstance(_arm_id, MacroExpansionArmID)
+                                ):
+                                    if _arm_id in _reg_ids2:
+                                        _rgi = _reg_ids2.index(_arm_id)
+                                        _reg_guards2[_rgi] = arena_v.or_(
+                                            _reg_guards2[_rgi], _full_guard
+                                        )
+                                    else:
+                                        _reg_ids2.append(_arm_id)
+                                        _reg_guards2.append(_full_guard)
+                                        _reg_external2.append(_macro_ext)
                     if _reg_ids2 and len({a[2] for a in _arm_specs if a[2]}) == 1:
                         _register_macro_parameter_group(
                             builder, _reg_ids2, _reg_guards2, _reg_external2,
                             next(a[2] for a in _arm_specs if a[2]),
                         )
+                    var_full_guard = arena_v.and_(decl_guard, builder.node_guard(var_item.node_id))
                     if "PUBLIC" in attrs:
                         builder.add_accessibility_record(
                             CollectedAccessibilityRecord(
@@ -1602,7 +1830,7 @@ class DeclarationCollectPass(Pass):
                                 node_id=var_item.node_id,
                                 access="PUBLIC",
                                 names=(var_name,),
-                                guard=arm.guard,
+                                guard=var_full_guard,
                             )
                         )
                     if "PRIVATE" in attrs:
@@ -1612,7 +1840,7 @@ class DeclarationCollectPass(Pass):
                                 node_id=var_item.node_id,
                                 access="PRIVATE",
                                 names=(var_name,),
-                                guard=arm.guard,
+                                guard=var_full_guard,
                             )
                         )
                     builder.associate_node_record(var_item.node_id, entity_id)

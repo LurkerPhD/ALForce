@@ -15,6 +15,7 @@ from alforce.pipeline_utils import (
 )
 from alforce.lexer.lexer import FortranLexer
 from alforce.parser.parser import FortranParser, ParseError
+from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.source_event_builder import (
     source_event_bundle_from_data,
     source_token_dag_from_data,
@@ -174,19 +175,30 @@ def _parse_file_worker_live(
         }
     inline_dag = dag_data if include_checkpoint else None
     if dag.diagnostics:
-        diagnostics = [
-            f"{diagnostic.code}: {diagnostic.message}"
+        dag_arena = GuardArena.from_snapshot(dag.guard_domain)
+        fatal_diags = [
+            diagnostic
             for diagnostic in dag.diagnostics
+            if not (
+                diagnostic.code == "SOURCE_MACRO_CANDIDATE_INPUT_MISSING"
+                and diagnostic.guard != dag_arena.true()
+                and dag_arena.satisfiable(dag_arena.not_(diagnostic.guard)) is Proof.YES
+            )
         ]
-        failed: dict[str, Any] = {
-            "id": finfo["id"],
-            "source_path": source_path,
-            "status": "error",
-            "errors": diagnostics,
-        }
-        if inline_dag is not None:
-            failed["source_token_dag"] = inline_dag
-        return failed
+        if fatal_diags:
+            diagnostics = [
+                f"{diagnostic.code}: {diagnostic.message}"
+                for diagnostic in fatal_diags
+            ]
+            failed: dict[str, Any] = {
+                "id": finfo["id"],
+                "source_path": source_path,
+                "status": "error",
+                "errors": diagnostics,
+            }
+            if inline_dag is not None:
+                failed["source_token_dag"] = inline_dag
+            return failed
 
     fmt = finfo.get("format", "")
     if fmt == "fixed":

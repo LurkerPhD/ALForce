@@ -22,7 +22,7 @@
       "   - 禁止新建 sidecar 集合、从文本反推语义、加特判分支来绕过权威（src/AGENTS.md「Rules for any modification」第 8 条）。",
       "   - 禁止写入以下代理形态（code-review skill 铁律，审计已实证）：① 内建特判键在解析后的 C++ 运行时名上（c_name == \"strlen\" 类，铁律 6c）——必须键在 Fortran 内建名（expr.name.upper()），表值会改名且分支会静默死亡；② 对 .render() 输出做 regex/等值/包含判断（铁律 6）——用结构化谓词；③ 按 ABI 命名约定前缀匹配（name.startswith(\"_f2c_len_\") 类，铁律 6d）——用生成处的标记属性或约定所属模块的帮助函数；④ 硬编码裸运行时名（f2c_integer/f2c_real、\"f2c::xxx\" 等，铁律 2）——用 abi/names、type_mapping、intrinsics 的常量/帮助函数。",
       "6. 验证：重新运行 python3 scripts_v2/test.py run {entry_id}，必须在上面列出的全部配置下 PASS。可以再用 --filter 跑少量与改动相关的算例检查明显破坏（仍不得全量）。",
-      "7. 审计：调用 code-review skill 审查本次 diff，修掉全部 🔴 发现后再继续。",
+      "7. 审计：按仓库 .github/skills/code-review/SKILL.md 执行审查。先用 git diff HEAD -- src/ 和 git ls-files --others --exclude-standard -- src/ 确认范围。调用 code-review 时必须显式传入本轮改动文件清单、未提交 diff 与新增文件内容，限定本轮修复及其关联调用链。禁止无参数调用或用 origin/HEAD...HEAD、master...HEAD 等分支差异代替本轮改动。若工具无法限定范围，直接按仓库技能逐项审查并记录证据。修掉全部 🔴 发现后再继续。",
       "8. 静态门（必做）：外部脚本的提交走仓库 pre-commit 钩子，测试全绿但静态门不过 = 提交被拒 = 修复丢失（实测：整轮修复因此滞留数小时，一份被回滚销毁后重做）。逐条运行并全部修好（工具在 .venv/bin/ 或 PATH；确切命令以 .githooks/pre-commit 为准）：ruff check src/；PYTHONPATH=src lint-imports；vulture；bandit -c pyproject.toml -q <改动的 src 文件>；mypy src/；python3 scripts_v2/util/check_type_checking_runtime.py <改动的 src 文件>；python3 scripts_v2/util/check_no_scratch_debris.py。注意 bandit B105 会把含独立词 pass 的变量名（如 pass_dummy，Fortran 的 PASS 虚参）误判为硬编码密码，遇到就改名。",
       "9. 按下方契约写报告。",
       "",
@@ -47,6 +47,11 @@
       "- 递增替换模式（F2C_FAIL 除外）：前序 stem 都已处理完（要么 .cpp 晋级 PASS，要么失败回退到 .f），当前 stem 的 .f→.cpp 替换触发了构建或 benchmark 失败。",
       "- 失败类型为 F2C_FAIL 时，是转换本身失败、没有可构建的 .cpp：直接从转换报错缩减，按 f2c-error-to-test skill 的格式阶梯出案例，跳过下面的 benchmark/回归分析。",
       "- edd 循环严格按时间戳更新 cpp_candidates，不要怀疑生成代码是老版本。",
+      "",
+      "## 定位效率与白盒优先铁律（严禁盲目黑盒空转）",
+      "- **白盒优先（Read-first）**：看到具体报错消息（如 fail_summary 中的 [parse] / [transpile] / [transpile-bisect] 或构建错误）后，**前 5 次工具调用必须先 grep 并阅读 `src/alforce/` 中抛出该诊断的源码**，用单次轻量内存态探针（如 `parse_source_file` + 目标 pass）看清触发条件，再按语义手写 10–30 行最小复现。",
+      "- **禁止盲目黑盒 ddmin**：严禁在未读报错源码前反复拉起完整 `run_pipeline.py` 子进程对整文件做多轮黑盒逐行二分，也禁止在 `/tmp` 堆砌多套并发缩减脚本。",
+      "- **非确定性快检**：若完全一致的输入连续两次出现时过时不过，立即停止 ddmin，直接排查 `PYTHONHASHSEED`、无序集合遍历或求解器步数预算并按确定性触发条件固化复现案例。",
       "",
       "## 关键信息",
       "- stem: {stem}",
@@ -112,6 +117,7 @@
       "- baseline 失败没有可归因的单一 stem：它是一次混合构建（整批 PASS stem 作为 C++）+ benchmark 失败。",
       "- 可能原因包括：某个已 PASS stem 的回归（reconvert 全量重建 cpp_candidates 后行为改变）、",
       "  整批 C++ 之间的交互、或纯跨编译器浮点噪声被 benchmark 放大。目标：先归因，再提炼最小测试案例。",
+      "- **白盒优先（严禁盲目黑盒空转）**：先读构建日志与对应生成器源码，用最小对比验证确认归因；禁止未读报错源码前反复对大文件做多轮子进程黑盒 ddmin。",
       "",
       "## 严格流程（按顺序执行，不跳过）",
       "",
@@ -191,7 +197,9 @@
     ],
     "max_fix_attempts": 100,
     "max_verify_retries": 3,
-    "agent_timeout_min": 120
+    "agent_timeout_min": 120,
+    "agent_stall_timeout_s": 300,
+    "agent_tool_stall_timeout_s": 900
   },
   "agent": [
     {

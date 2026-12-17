@@ -88,7 +88,7 @@ def _compiler(cfg: str) -> str:
 
 
 def has_open_entry(ctx) -> bool:
-    """Loop condition: re-read todo_v2.yml each time (no snapshot) and
+    """Loop condition: re-read the todo table each time (no snapshot) and
     continue while any DISPATCHABLE entry is open.  This is the ONLY end
     condition of the TDD loop — it runs until the table has no open
     entries left."""
@@ -99,7 +99,7 @@ def has_open_entry(ctx) -> bool:
 
 
 def focus_still_open(ctx) -> bool:
-    """Focus-mode loop condition: re-read todo_v2.yml each time (no
+    """Focus-mode loop condition: re-read the todo table each time (no
     snapshot) and continue while the named entry is open."""
     try:
         entries = todo_v2.parse(ctx.todo_path)
@@ -122,7 +122,7 @@ def todo_parse(ctx) -> str:
         todo_v2.parse(ctx.todo_path)
         return NEXT
     except todo_v2.TodoFormatError as e:
-        log.action(f"todo_v2.md format: {e}", action=Action.ERROR)
+        log.action(f"Invalid todo entry: {e}", action=Action.ERROR)
         return ABORT
 
 
@@ -131,7 +131,7 @@ def todo_next_entry(ctx) -> str:
     entries = todo_v2.parse(ctx.todo_path)  # fresh — no state snapshot
     entry = _dispatchable_open(entries)
     if entry is None:
-        log.action(f"todo_v2.md 已无 open 条目{C['reset']}",
+        log.action(f"待修队列已无 open 条目{C['reset']}",
                    action=Action.OK)
         return EXIT
     if entry.kind == 'requirement':
@@ -327,7 +327,7 @@ def check_report_contract(ctx) -> str:
             f"intended reason, then commit ONLY the repaired test file(s) "
             f"as: git commit -m \"test: {ctx.entry.id} — test-infra fix\" "
             f"(English message, no src/ files, no .mod artifacts). Do NOT "
-            f"mark skip, do NOT touch todo_v2.yml.\n\n"
+            f"mark skip, do NOT touch the todo table.\n\n"
             f"===== repair-test-case SKILL.md =====\n{skill_doc}"
         )
         try:
@@ -560,9 +560,9 @@ def verify_regression(ctx) -> str:
 
 @register
 def verify_full_regression(ctx) -> str:
-    """Run the full suite; todo_v2.yml reconciliation decides the verdict.
+    """Run the full suite; the todo table reconciliation decides the verdict.
 
-    ``run_full_regression`` runs every test and syncs todo_v2.yml (PASS on
+    ``run_full_regression`` runs every test and syncs the todo table (PASS on
     all configs → done, any failing config → stays open).  No judgement is
     made here — the entry's post-sync status in the table is the truth;
     the next run simply re-reads it."""
@@ -607,7 +607,7 @@ def commit_src(ctx) -> str:
 def tdd_flow(args) -> list:
     """TDD flow: fix every open todo_v2 entry, looping until none remain.
 
-    The loop's ONLY end condition is todo_v2.yml having no open entries
+    The loop's ONLY end condition is the todo table having no open entries
     (``has_open_entry`` re-reads the table each iteration — no state
     snapshot).  Each iteration takes the FIRST open entry, runs one agent
     fix + full regression (which syncs the table: PASS → done, fail →

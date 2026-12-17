@@ -113,6 +113,32 @@ def _origin(file_id: FileID, expansion: ExpansionID, line: int,
     return OriginID(file_id, SourceSpan(line, start, line, end), expansion)
 
 
+def _command_macros(
+    operations: tuple[str, ...],
+) -> dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]]:
+    """Resolve ordered -D/-U operations before the first source token."""
+    operation_re = re.compile(
+        r"^-([DU])([A-Za-z_]\w*)(?:\(([^)]*)\))?(?:=(.*))?$", re.DOTALL)
+    final: dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]] = {}
+    for operation in operations:
+        match = operation_re.fullmatch(operation)
+        if match is None:
+            continue
+        kind, name, parameter_text, replacement_text = match.groups()
+        if kind == "U":
+            final[name] = (False, MacroForm.OBJECT, (), ())
+            continue
+        form = MacroForm.FUNCTION if parameter_text is not None else MacroForm.OBJECT
+        parameters = tuple(
+            part.strip() for part in (parameter_text or "").split(",")
+            if part.strip()) if form is MacroForm.FUNCTION else ()
+        replacement = replacement_text if replacement_text is not None else "1"
+        replacement_tokens = tuple(spelling for spelling, _start, _end
+                                   in _lexemes(replacement))
+        final[name] = (True, form, parameters, replacement_tokens)
+    return final
+
+
 def external_macro_candidates_from_operation_sets(
     source_id: SourceID,
     operation_sets: tuple[tuple[str, ...], ...],
@@ -134,28 +160,10 @@ def external_macro_candidates_from_operation_sets(
         source_path=source_path, source_digest=source_digest,
         candidate_universe_complete=candidate_universe_complete)
     candidates: list[ExternalMacroCandidate] = []
-    operation_re = re.compile(
-        r"^-([DU])([A-Za-z_]\w*)(?:\(([^)]*)\))?(?:=(.*))?$", re.DOTALL)
     for set_index, candidate_set in enumerate(candidate_sets):
         operations = candidate_set.operations
         selector = candidate_set.selector_guard
-        final: dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]] = {}
-        for operation in operations:
-            match = operation_re.fullmatch(operation)
-            if match is None:
-                continue
-            kind, name, parameter_text, replacement_text = match.groups()
-            if kind == "U":
-                final[name] = (False, MacroForm.OBJECT, (), ())
-                continue
-            form = MacroForm.FUNCTION if parameter_text is not None else MacroForm.OBJECT
-            parameters = tuple(
-                part.strip() for part in (parameter_text or "").split(",")
-                if part.strip()) if form is MacroForm.FUNCTION else ()
-            replacement = replacement_text if replacement_text is not None else "1"
-            replacement_tokens = tuple(spelling for spelling, _start, _end
-                                       in _lexemes(replacement))
-            final[name] = (True, form, parameters, replacement_tokens)
+        final = _command_macros(operations)
         for name in sorted(final):
             defined, form, parameters, replacement_tokens = final[name]
             candidates.append(ExternalMacroCandidate(
@@ -669,6 +677,7 @@ class _RecursiveEventScan:
         arena: GuardArena,
         fixed_form: bool | None = None,
         compiler_predefines: tuple[str, ...] = (),
+        active_operations: tuple[str, ...] = (),
     ) -> None:
         self.include_resolver = include_resolver
         self.source_loader = source_loader
@@ -678,6 +687,7 @@ class _RecursiveEventScan:
         self.arena = arena
         self.fixed_form = fixed_form
         self.compiler_predefines = compiler_predefines
+        self.active_operations = active_operations
         self.epoch: MacroEpochID | None = None
         self.environment_origin: OriginID | None = None
         self.macro_slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
@@ -727,24 +737,29 @@ class _RecursiveEventScan:
 
         record.expansion_entries.append(SourceExpansionEntry(expansion, self.epoch))
         if root:
-            for idx, predef in enumerate(self.compiler_predefines):
-                if predef in self.macro_slots:
-                    continue
-                predef_origin = _origin(file_id, expansion, 0, idx + 1, idx + 1)
-                record.origins.append(predef_origin)
-                repl_tok = (SourceToken("1", predef_origin, self.epoch),)
+            # Record build flags as ordinary epoch updates. The external
+            # candidate inventory and its uncovered domain remain intact.
+            macros = _command_macros(self.active_operations)
+            for predef in self.compiler_predefines:
+                if predef not in self.macro_slots:
+                    macros.setdefault(predef, (True, MacroForm.OBJECT, (), ("1",)))
+            for idx, (name, (defined, form, params, spellings)) in enumerate(macros.items()):
+                origin = _origin(file_id, expansion, 0, idx + 1, idx + 1)
+                record.origins.append(origin)
+                update: SourceMacroDefineEvent | SourceMacroUndefEvent
+                binding: MacroBindingValue
+                if defined:
+                    parameters = tuple(SourceToken(p, origin, self.epoch) for p in params)
+                    tokens = tuple(SourceToken(t, origin, self.epoch) for t in spellings)
+                    update = SourceMacroDefineEvent(name, form, parameters, tokens)
+                    binding = SourceMacroDefinitionValue(origin, form, parameters, tokens)
+                else:
+                    update = SourceMacroUndefEvent(name)
+                    binding = UndefinedMacroValue(origin)
+                record.events.append(SourceEvent(origin, self.arena.true(), self.epoch, update))
                 record.events.append(SourceEvent(
-                    predef_origin, self.arena.true(), self.epoch,
-                    SourceMacroDefineEvent(predef, MacroForm.OBJECT, (), repl_tok),
-                ))
-                record.events.append(SourceEvent(
-                    predef_origin, self.arena.true(), self.epoch,
-                    SourceTextEvent(()),
-                ))
-                self._advance_macro(
-                    predef_origin, predef, self.arena.true(),
-                    SourceMacroDefinitionValue(
-                        predef_origin, MacroForm.OBJECT, (), repl_tok))
+                    origin, self.arena.true(), self.epoch, SourceTextEvent(())))
+                self._advance_macro(origin, name, self.arena.true(), binding)
 
         # An included file has its own directive-stack boundary. It may be
         # expanded while the including file is inside a conditional, but its
@@ -1273,6 +1288,7 @@ def build_source_event_bundle(
     external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
     fixed_form: bool | None = None,
     compiler_predefines: tuple[str, ...] = (),
+    active_operations: tuple[str, ...] = (),
 ) -> SourceEventBundle:
     arena = guard_arena or GuardArena()
     root_file_id = _file_id(source_path)
@@ -1283,7 +1299,7 @@ def build_source_event_bundle(
         include_resolver, source_loader, external_macro_candidates,
         external_macro_candidate_universe_complete,
         candidate_sets, arena, fixed_form=fixed_form,
-        compiler_predefines=compiler_predefines)
+        compiler_predefines=compiler_predefines, active_operations=active_operations)
     root_expansion = ExpansionID(None, ("root", *root_file_id.key), 0)
     state.scan(source_text, source_path, root_expansion, root=True)
     if state.frames:
@@ -1489,6 +1505,10 @@ class _NormalizationCursor:
     include_stack: tuple[_IncludeNormalizationFrame, ...] = ()
     pending_prefix: MappedFreeLogicalLine | None = None
     physical_fragment: bool = False
+    # Pending fixed-form lines are branch-specific while normalization is
+    # guard-split; flushing them before the fork rejoins would emit a second
+    # SourceChoice under the fork's already-materialized continuation key.
+    defer_statement_flush: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1622,7 +1642,7 @@ def _normalize_expanded_source_items(
             return _NormalizationCursor(
                 branch_guard, state.normalizer.fork(branch_guard),
                 state.physical_line, state.include_stack,
-                state.pending_prefix, state.physical_fragment)
+                state.pending_prefix, state.physical_fragment, True)
         return _ForkedNormalizationCursor(
             state.continuation_key,
             tuple(_NormalizationBranch(
@@ -1658,7 +1678,8 @@ def _normalize_expanded_source_items(
             return _NormalizationCursor(
                 guard, replace(cursor.normalizer, guard=guard),
                 cursor.physical_line, cursor.include_stack,
-                cursor.pending_prefix, cursor.physical_fragment)
+                cursor.pending_prefix, cursor.physical_fragment,
+                cursor.defer_statement_flush)
         return _ForkedNormalizationCursor(key, branches)
 
     def factor_branch_outputs(
@@ -1754,7 +1775,13 @@ def _normalize_expanded_source_items(
                     directive.group(1).lower(), cursor.guard))
             return next_state, tuple(
                 item for completed in flushed.lines for item in line_items(completed))
-        cursor = replace(cursor, normalizer=cursor.normalizer.feed(line))
+        normalizer = cursor.normalizer
+        if isinstance(normalizer, FixedFormNormalizerState):
+            fixed_fed = normalizer.feed(
+                line, allow_statement_flush=not cursor.defer_statement_flush)
+            cursor = replace(cursor, normalizer=fixed_fed)
+        else:
+            cursor = replace(cursor, normalizer=normalizer.feed(line))
         return drain(cursor)
 
     def apply_include_boundary(
@@ -1898,28 +1925,112 @@ def _normalize_expanded_source_items(
 
     width_cache: dict[tuple[int, int], tuple[int, ...]] = {}
     width_sequences: dict[int, tuple[_NormalizationInputItem, ...]] = {}
+    comment_opener_cache: dict[int, frozenset[int]] = {}
+    comment_opener_sequences: dict[int, tuple[_NormalizationInputItem, ...]] = {}
+
+    def comment_opener_indices(
+        sequence: tuple[_NormalizationInputItem, ...],
+    ) -> frozenset[int]:
+        """Item positions whose ``!`` token opens an inline comment.
+
+        A ``!`` comment tail is not program text: fixed-form truncation at
+        column 72 can cut it without touching the statement, so it must not
+        extend the physical width bound.  The physical line is classified by
+        ``comment_free_spans`` — the shared comment authority — so a ``!``
+        inside a literal or Hollerith payload, or on a sentinelled directive
+        line, is program text and does not open a comment.
+        """
+        key = id(sequence)
+        cached = comment_opener_cache.get(key)
+        if cached is not None:
+            return cached
+        comment_opener_sequences[key] = sequence
+        openers: set[int] = set()
+        line_chars: list[str] = []
+        candidates: list[tuple[int, int]] = []
+        block_state = False
+
+        def flush() -> None:
+            nonlocal block_state
+            if not line_chars:
+                candidates.clear()
+                return
+            text = "".join(line_chars)
+            code_spans, block_state = comment_free_spans(
+                text, fixed_form=fixed_form, in_block_comment=block_state)
+            for item_index, offset in candidates:
+                if not _in_spans(offset, code_spans):
+                    openers.add(item_index)
+            line_chars.clear()
+            candidates.clear()
+
+        for index, item in enumerate(sequence):
+            if isinstance(item, SourceToken):
+                spelling = item.spelling
+                at_token_start = True
+                for char in spelling:
+                    if char in ("\n", "\r"):
+                        flush()
+                        at_token_start = True
+                        continue
+                    if at_token_start and char == "!":
+                        candidates.append((index, len(line_chars)))
+                    at_token_start = False
+                    line_chars.append(char)
+            elif line_chars:
+                # A mid-line choice expands to code between the line prefix
+                # and any later token.  A neutral non-quote character keeps
+                # the recorded offsets valid and lets the shared comment
+                # scanner judge only the fixed prefix and tokens we know.
+                line_chars.append("0")
+        flush()
+        result = frozenset(openers)
+        comment_opener_cache[key] = result
+        return result
 
     def remaining_physical_widths(
         sequence: tuple[_NormalizationInputItem, ...], following: int,
     ) -> tuple[int, ...]:
-        """Memoized suffix bounds over DAG edges, never configuration paths."""
+        """Memoized suffix bounds, in columns, over DAG edges.
+
+        The bound reaches the last non-blank, non-comment character of the
+        current physical line: fixed-form columns past 72 are discarded, so
+        neither trailing column filler nor an inline ``!`` comment tail can
+        carry program text across the column-72 cut.
+        """
         key = (id(sequence), following)
         cached = width_cache.get(key)
         if cached is not None:
             return cached
         width_sequences[id(sequence)] = sequence
+        comment_openers = comment_opener_indices(sequence)
         bounds = [following]
         width = following
-        for item in reversed(sequence):
+        for index in range(len(sequence) - 1, -1, -1):
+            item = sequence[index]
             if isinstance(item, SourceToken):
-                prefix = item.spelling.split("\n", 1)[0].split("\r", 1)[0]
-                if len(prefix) != len(item.spelling):
+                if index in comment_openers:
+                    # Program text ends before this token; the comment tail
+                    # contributes no code columns.
                     width = 0
-                # This suffix bound is consumed only after a proven code
-                # comma (column >= 7). Tabs there occupy one column under
-                # both existing compiler modes; the initial field is handled
-                # by _expand_fixed_form_tabs on the complete physical prefix.
-                width += len(prefix)
+                else:
+                    spelling = item.spelling
+                    newline = len(spelling)
+                    for marker in ("\n", "\r"):
+                        position = spelling.find(marker)
+                        if position != -1 and position < newline:
+                            newline = position
+                    if newline != len(spelling):
+                        # The line ends inside this token; trailing blanks before
+                        # the break are column filler, not code columns.
+                        width = len(spelling[:newline].rstrip())
+                    elif width:
+                        # Tabs in the statement field occupy one column under
+                        # both compiler modes; the initial field is handled by
+                        # _expand_fixed_form_tabs on the complete prefix.
+                        width += len(spelling)
+                    else:
+                        width = len(spelling.rstrip())
             elif isinstance(item, SourceChoice):
                 width = max((remaining_physical_widths(
                     cast(tuple[_NormalizationInputItem, ...], alternative.items), width)[0]
@@ -1932,8 +2043,19 @@ def _normalize_expanded_source_items(
         width_cache[key] = result
         return result
 
+    def safe_after_open_paren(item: SourceItem) -> bool:
+        """Every nested arm must prove that '(' cannot start '(/'."""
+        if isinstance(item, SourceChoice):
+            return bool(item.alternatives) and all(
+                arm.items and safe_after_open_paren(arm.items[0])
+                for arm in item.alternatives)
+        if not isinstance(item, SourceToken):
+            return False
+        leading = item.spelling.lstrip()
+        return bool(leading) and not leading.startswith("/")
+
     def partial_boundary_lines(
-        cursor: _NormalizationCursor, remaining_width: int,
+        cursor: _NormalizationCursor, remaining_width: int, choice: SourceChoice,
     ) -> tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]:
         if not cursor.physical_line or cursor.pending_prefix is not None:
             return ()
@@ -1954,7 +2076,11 @@ def _normalize_expanded_source_items(
             physical = (SourceToken("      ", anchor.origin, anchor.macro_epoch), *physical)
         lines: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]
         if isinstance(normalizer, FixedFormNormalizerState):
-            lines = normalizer.feed(physical)._flush_pending()
+            # Feeding the partial line may complete a batch of earlier statements.
+            lines = normalizer.feed(
+                physical,
+                allow_statement_flush=not cursor.defer_statement_flush,
+            ).finish().lines
         else:
             # This is not a physical EOL. A synthetic continuation suffix
             # uses the existing feeder without misreading a leading '&' as
@@ -1969,13 +2095,34 @@ def _normalize_expanded_source_items(
         tokens = FortranLexer(lines[-1].text, free_format=not fixed).tokenize()
         significant = [token for token in tokens
                        if token.kind not in (TokenKind.EOL, TokenKind.EOF)]
-        if (not significant or significant[-1].kind is not TokenKind.DELIMITER
-                or significant[-1].value != ","):
+        if not significant:
+            return ()
+        last = significant[-1]
+        if last.kind is TokenKind.OPERATOR and last.value in ("+", "-"):
+            # An exponent sign can become part of a literal when the next
+            # macro expands to digits. Only split a standalone operator.
+            preview_tokens = FortranLexer(
+                lines[-1].text[:-1] + "0\n", free_format=not fixed).tokenize()
+            if preview_tokens[:len(significant)] != significant:
+                return ()
+        elif (last.kind is not TokenKind.DELIMITER or last.value not in (",", "(")):
+            # Trailing whitespace already separates the prefix's last token
+            # from any arm's first token, so the two lexings cannot merge
+            # across the cut; keep a string or Hollerith body whole.
+            if not (raw and raw[-1] in " \t"):
+                return ()
+            line_text = lines[-1].text.rstrip("\r\n")
+            if _is_inside_string(line_text) or _is_inside_hollerith(line_text):
+                return ()
+        # The first list item needs the same independent choice as later
+        # items. Keep the prefix pending if an arm could complete "(/" or
+        # its leading token is not yet known.
+        if significant[-1].value == "(" and not safe_after_open_paren(choice):
             return ()
         return lines
 
     def factor_partial_boundary(
-        state: _NormalizationState, remaining_width: int,
+        state: _NormalizationState, remaining_width: int, choice: SourceChoice,
     ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
         if isinstance(state, _ForkedNormalizationCursor):
             # Every arm must establish the same safe lexical/physical state.
@@ -1983,18 +2130,18 @@ def _normalize_expanded_source_items(
                 if isinstance(value, _ForkedNormalizationCursor):
                     return bool(value.alternatives) and all(safe(branch.state)
                                                             for branch in value.alternatives)
-                return bool(partial_boundary_lines(value, remaining_width))
+                return bool(partial_boundary_lines(value, remaining_width, choice))
             if not safe(state):
                 return state, ()
             branches: list[_NormalizationBranch] = []
             outputs: list[tuple[SourceItem, ...]] = []
             for branch in state.alternatives:
-                child, emitted = factor_partial_boundary(branch.state, remaining_width)
+                child, emitted = factor_partial_boundary(branch.state, remaining_width, choice)
                 branches.append(_NormalizationBranch(branch.arm_id, branch.guard, child))
                 outputs.append(emitted)
             return collapse(state.continuation_key, tuple(branches)), factor_branch_outputs(
                 tuple(branches), tuple(outputs), state.continuation_key)
-        lines = partial_boundary_lines(state, remaining_width)
+        lines = partial_boundary_lines(state, remaining_width, choice)
         if not lines:
             return state, ()
         last = lines[-1]
@@ -2133,9 +2280,6 @@ def _normalize_expanded_source_items(
         res: bool | None = None
         while idx < n_seq:
             cur_item = seq[idx]
-            if isinstance(cur_item, _IncludeBoundary):
-                res = True
-                break
             if isinstance(cur_item, SourceChoice):
                 arm_results = [
                     _scan_first_fixed_continues(
@@ -2152,6 +2296,9 @@ def _normalize_expanded_source_items(
                 idx += 1
                 continue
             if not isinstance(cur_item, SourceToken):
+                # Textual include boundaries carry no column 6. Look through
+                # them for the next physical line, which may continue the
+                # pending statement on either side of the include.
                 idx += 1
                 continue
             # Scan physical lines within this contiguous SourceToken run.
@@ -2186,8 +2333,23 @@ def _normalize_expanded_source_items(
                 res = decided
                 break
             if line_chunks:
-                # Physical line spans into a following choice/include boundary.
-                res = True
+                # A physical line split by a guarded choice already fixes its
+                # own column-6 field once six expanded columns precede the
+                # choice; what follows the choice cannot change the marker.
+                prefix = "".join(line_chunks)
+                comment_line = (
+                    bool(prefix.strip())
+                    and prefix[0] in "Cc*!"
+                    and not is_omp_directive(prefix)
+                )
+                if comment_line or _is_cpp_directive(prefix):
+                    res = True
+                    break
+                expanded = _expand_fixed_form_tabs(prefix, fc_mode)
+                if len(expanded) >= 6:
+                    res = expanded[5] not in (" ", "0", "\t")
+                else:
+                    res = True
                 break
         first_fixed_cont_cache[key] = res
         return res
@@ -2246,13 +2408,63 @@ def _normalize_expanded_source_items(
     def normalize_sequence(
         sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,
         following_width: int = 0, following_continues: bool = False,
+        *,
+        boundary_decided: bool = False,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
+        """Consume DAG items into normalized source items.
+
+        ``boundary_decided`` marks the per-branch recursive call made after the
+        enclosing cursor already ran the statement-flush, partial-boundary and
+        comma-boundary factoring collectively over every live branch.  Running
+        those steps again per branch would let one arm commit a line prefix the
+        sibling arm could not, breaking the shared cursor invariant.
+        """
         output: list[SourceItem] = []
         has_choice = any(isinstance(it, SourceChoice) for it in sequence)
         widths = remaining_physical_widths(sequence, following_width) if has_choice else ()
+        entry_defer = (state.defer_statement_flush
+                       if isinstance(state, _NormalizationCursor) else False)
+
+        def flush_complete_fixed_state(
+            cur_state: _NormalizationState, start_pos: int,
+        ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+            """Flush complete pending fixed-form lines through any nested fork."""
+            if isinstance(cur_state, _NormalizationCursor):
+                if _pending_fixed_is_complete(
+                    cur_state, sequence, start_pos, following_continues,
+                ):
+                    return _flush_complete_fixed(cur_state)
+                return cur_state, ()
+            flushed_branches: list[_NormalizationBranch] = []
+            flushed_outputs: list[tuple[SourceItem, ...]] = []
+            changed = False
+            for br in cur_state.alternatives:
+                next_br_state, br_out = flush_complete_fixed_state(
+                    br.state, start_pos)
+                if next_br_state is not br.state or br_out:
+                    changed = True
+                flushed_branches.append(
+                    _NormalizationBranch(br.arm_id, br.guard, next_br_state))
+                flushed_outputs.append(br_out)
+            if not changed:
+                return cur_state, ()
+            factored = factor_branch_outputs(
+                tuple(flushed_branches),
+                tuple(flushed_outputs),
+                cur_state.continuation_key,
+                arena.or_(*(br.guard for br in flushed_branches)),
+            )
+            return collapse(
+                cur_state.continuation_key, tuple(flushed_branches)), factored
+
         position = 0
         seq_len = len(sequence)
         while position < seq_len:
+            # A nested fork returns a concrete cursor carrying its own defer
+            # flag; the flush policy of this sequence is the one that entered.
+            if (isinstance(state, _NormalizationCursor)
+                    and state.defer_statement_flush != entry_defer):
+                state = replace(state, defer_statement_flush=entry_defer)
             item = sequence[position]
             if isinstance(item, SourceToken):
                 if isinstance(state, _NormalizationCursor):
@@ -2352,47 +2564,19 @@ def _normalize_expanded_source_items(
                 output.append(item)
                 position += 1
                 continue
-            def _pre_flush_state(
-                cur_state: _NormalizationState,
-            ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
-                if isinstance(cur_state, _NormalizationCursor):
-                    if _pending_fixed_is_complete(
-                        cur_state, sequence, position, following_continues,
-                    ):
-                        return _flush_complete_fixed(cur_state)
-                    return cur_state, ()
-                flushed_branches: list[_NormalizationBranch] = []
-                flushed_outputs: list[tuple[SourceItem, ...]] = []
-                changed = False
-                for br in cur_state.alternatives:
-                    next_br_state, br_out = _pre_flush_state(br.state)
-                    if next_br_state is not br.state or br_out:
-                        changed = True
-                    flushed_branches.append(
-                        _NormalizationBranch(br.arm_id, br.guard, next_br_state))
-                    flushed_outputs.append(br_out)
-                if not changed:
-                    return cur_state, ()
-                factored = factor_branch_outputs(
-                    tuple(flushed_branches),
-                    tuple(flushed_outputs),
-                    cur_state.continuation_key,
-                    arena.or_(*(br.guard for br in flushed_branches)),
-                )
-                return collapse(cur_state.continuation_key, tuple(flushed_branches)), factored
-
             is_partial_choice = arena.implies(arena.true(), item.source_guard) is not Proof.YES
-            if is_partial_choice:
-                state, pre_flushed = _pre_flush_state(state)
-                output.extend(pre_flushed)
-            remaining_width = widths[position]
-            state, partial_output = factor_partial_boundary(state, remaining_width)
-            output.extend(partial_output)
-            if not fixed_form or _first_fixed_line_continues_at(
-                sequence, position, fc, following_continues,
-            ):
-                state, boundary_output = factor_choice_boundary(state)
-                output.extend(boundary_output)
+            if not boundary_decided:
+                if is_partial_choice:
+                    state, pre_flushed = flush_complete_fixed_state(state, position)
+                    output.extend(pre_flushed)
+                remaining_width = widths[position]
+                state, partial_output = factor_partial_boundary(state, remaining_width, item)
+                output.extend(partial_output)
+                if not fixed_form or _first_fixed_line_continues_at(
+                    sequence, position, fc, following_continues,
+                ):
+                    state, boundary_output = factor_choice_boundary(state)
+                    output.extend(boundary_output)
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
@@ -2403,7 +2587,7 @@ def _normalize_expanded_source_items(
                         continue
                     child_items, child_state = normalize_sequence(
                         (item,), branch.state, widths[position + 1],
-                        after_continues)
+                        after_continues, boundary_decided=True)
                     branch_outputs.append(child_items)
                     branches.append(_NormalizationBranch(
                         branch.arm_id, branch.guard, child_state))
@@ -2436,10 +2620,9 @@ def _normalize_expanded_source_items(
                     cast(tuple[_NormalizationInputItem, ...],
                          alternative.items), branch_state, widths[position + 1],
                     after_continues)
-                if is_partial_choice and isinstance(branch_state, _NormalizationCursor) and _pending_fixed_is_complete(
-                    branch_state, sequence, position + 1, following_continues,
-                ):
-                    branch_state, arm_flushed = _flush_complete_fixed(branch_state)
+                if is_partial_choice:
+                    branch_state, arm_flushed = flush_complete_fixed_state(
+                        branch_state, position + 1)
                     branch_items = (*branch_items, *arm_flushed)
                 if (arena.implies(entry_state.guard, item.source_guard) is not Proof.YES
                         and can_factor_choice_boundary(branch_state)):
@@ -2497,7 +2680,73 @@ def _normalize_expanded_source_items(
 
     validate_state(state)
     validate_items((*output, *final_output))
-    return (*output, *final_output)
+    return _merge_split_source_choices((*output, *final_output))
+
+
+def _merge_split_source_choices(
+    items: tuple[SourceItem, ...],
+) -> tuple[SourceItem, ...]:
+    """Recombine consecutive fragments of one split guarded choice.
+
+    A guarded choice whose arms leave pending fixed-form statements in
+    differing normalizer states is materialized lazily: the arm output
+    emitted at one boundary and the output flushed at a later boundary become
+    two adjacent ``SourceChoice`` nodes carrying the same continuation key
+    and matching arm identities.  Each fragment is a slice of the same choice,
+    so concatenating the corresponding arms restores the single choice its
+    key denotes.  Choices in different arms (repeated projections under
+    disjoint guards) are never adjacent siblings and stay distinct.
+    """
+    rebuilt: list[SourceItem] = []
+    for item in items:
+        if isinstance(item, SourceChoice):
+            merged_alternatives = tuple(
+                SourceAlternative(
+                    alternative.arm_id, alternative.guard,
+                    _merge_split_source_choices(alternative.items),
+                    alternative.diagnostic)
+                for alternative in item.alternatives)
+            if any(
+                    new_arm.items is not old_arm.items
+                    for new_arm, old_arm in zip(
+                        merged_alternatives, item.alternatives, strict=True)):
+                item = SourceChoice(
+                    merged_alternatives, item.continuation_key,
+                    item.source_guard)
+        if (isinstance(item, SourceChoice) and rebuilt
+                and isinstance(rebuilt[-1], SourceChoice)
+                and _same_split_choice_fragments(rebuilt[-1], item)):
+            previous = cast(SourceChoice, rebuilt[-1])
+            merged_items = tuple(
+                _merge_split_source_choices(
+                    (*previous_arm.items, *next_arm.items))
+                for previous_arm, next_arm in zip(
+                    previous.alternatives, item.alternatives, strict=True))
+            rebuilt[-1] = SourceChoice(
+                tuple(
+                    SourceAlternative(
+                        previous_arm.arm_id, previous_arm.guard, arm_items,
+                        previous_arm.diagnostic)
+                    for previous_arm, arm_items in zip(
+                        previous.alternatives, merged_items, strict=True)),
+                previous.continuation_key, previous.source_guard)
+        else:
+            rebuilt.append(item)
+    return tuple(rebuilt)
+
+
+def _same_split_choice_fragments(
+    first: SourceChoice, second: SourceChoice,
+) -> bool:
+    if (first.continuation_key != second.continuation_key
+            or first.source_guard != second.source_guard
+            or len(first.alternatives) != len(second.alternatives)):
+        return False
+    return all(
+        left.arm_id == right.arm_id and left.guard == right.guard
+        and left.diagnostic == right.diagnostic
+        for left, right in zip(
+            first.alternatives, second.alternatives, strict=True))
 
 def _code_token_mask(
     tokens: tuple[SourceToken, ...],
@@ -2815,7 +3064,10 @@ def _expand_macro_tokens_rec(
         bindings = snapshot.lookup(token.macro_epoch, token.spelling)
         if not bindings:
             if (not candidate_universe_complete
-                    and _is_declaration_prefix_macro(items, index)
+                    and _is_declaration_prefix_macro(
+                        items, index,
+                        arena=arena, active_guard=active_guard, code_mask=code_mask,
+                    )
                     and diagnostics is not None):
                 diagnostic = SourceMacroCandidateDiagnostic(
                     token.origin, active_guard, token.spelling,
@@ -2945,26 +3197,70 @@ _NON_MACRO_DECLARATION_PREFIXES = frozenset({
     "use", "generic", "final", "enumerator",
 })
 
+_NON_MACRO_STATEMENT_KEYWORDS = _NON_MACRO_DECLARATION_PREFIXES | frozenset({
+    "subroutine", "function", "program", "module", "submodule", "block",
+    "blockdata", "end", "call", "include", "common", "equivalence", "data",
+    "parameter", "implicit", "print", "read", "write", "open", "close",
+    "inquire", "backspace", "rewind", "endfile", "stop", "error", "return",
+    "goto", "go", "do", "if", "else", "elseif", "endif", "select", "case",
+    "where", "elsewhere", "endwhere", "forall", "endforall", "cycle", "exit",
+    "allocate", "deallocate", "nullify", "assign", "format", "entry",
+    "contains", "interface", "abstract", "enum", "sequence", "intent",
+    "bind", "pure", "elemental", "impure", "recursive", "non_recursive",
+    "byte", "sync", "lock", "unlock", "critical", "associate", "change",
+    "flush", "wait", "namelist", "structure", "record", "union", "map",
+    "automatic", "static", "continue", "pause", "enddo", "endselect",
+    "endtype", "endinterface", "endsubroutine", "endfunction", "endprogram",
+    "endmodule", "endsubmodule", "endblock", "endblockdata", "endenum",
+    "endassociate", "endcritical", "endprocedure", "then", "default",
+    "precision", "kind", "len", "only", "operator", "assignment",
+    "nopass", "pass", "deferred", "non_overridable", "extends", "bind",
+    "recursive", "result", "while", "concurrent", "do", "to", "forall",
+})
 
-def _is_declaration_prefix_macro(tokens: tuple[SourceToken, ...], index: int) -> bool:
-    """Recognize the bounded `DECL :: name` syntax-macro position.
 
-    This deliberately does not classify arbitrary uppercase identifiers as
-    missing macros. Other grammar positions are owned by the parser-stage
-    syntax-macro diagnostic once the guarded parser consumes the token DAG.
+def _is_declaration_prefix_macro(
+    tokens: tuple[SourceToken, ...],
+    index: int,
+    *,
+    arena: GuardArena | None = None,
+    active_guard: GuardID | None = None,
+    code_mask: tuple[bool, ...] | None = None,
+) -> bool:
+    """Recognize `DECL :: name` or guarded external type-spec `MACRO name`.
+
+    For the space-separated F77/F90 form (`MACRO name`), require that
+    *active_guard* strictly implies ``defined(MACRO)`` so ordinary undeclared
+    identifiers or bogus syntax outside a defining preprocessor guard are not
+    misclassified as missing macro inputs.
     """
     token = tokens[index]
-    if token.spelling.lower() in _NON_MACRO_DECLARATION_PREFIXES:
+    low = token.spelling.lower()
+    if low in _NON_MACRO_DECLARATION_PREFIXES:
         return False
     before = index - 1
     while before >= 0 and tokens[before].spelling.isspace():
         before -= 1
-    if before >= 0 and tokens[before].origin.source_span.start_line == token.origin.source_span.start_line:
+    if (before >= 0
+            and tokens[before].spelling != ";"
+            and tokens[before].origin.source_span.start_line == token.origin.source_span.start_line):
         return False
     after = index + 1
     while after < len(tokens) and tokens[after].spelling.isspace():
         after += 1
-    return after < len(tokens) and tokens[after].spelling == "::"
+    if after >= len(tokens):
+        return False
+    if code_mask is not None and not code_mask[after]:
+        return False
+    if tokens[after].spelling == "::":
+        return True
+    if (arena is not None and active_guard is not None
+            and low not in _NON_MACRO_STATEMENT_KEYWORDS
+            and tokens[after].origin.source_span.start_line == token.origin.source_span.start_line
+            and _IDENT_RE.fullmatch(tokens[after].spelling) is not None
+            and arena.implies_macro_defined(active_guard, token.spelling)):
+        return True
+    return False
 
 
 def _macro_expansion_token(

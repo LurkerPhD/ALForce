@@ -1,0 +1,45 @@
+{
+  "default_model": "deepseek-flash",
+  "models": {
+    "deepseek-flash": {
+      "display_name": "DeepSeek-Flash",
+      "aliases": [
+        "deepseek-v4-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-chat"
+      ],
+      "timezone_offset_hours": 8,
+      "peak_schedule": {
+        "weekdays": [0, 1, 2, 3, 4],
+        "windows": [
+          [9, 12],
+          [14, 18]
+        ]
+      },
+      "cny_per_1m": {
+        "off_peak": {
+          "cache_hit": 0.02,
+          "cache_miss": 1.0,
+          "output": 4.0
+        },
+        "peak": {
+          "cache_hit": 0.04,
+          "cache_miss": 2.0,
+          "output": 8.0
+        }
+      },
+      "usd_per_1m": {
+        "off_peak": {
+          "cache_hit": 0.003,
+          "cache_miss": 0.15,
+          "output": 0.6
+        },
+        "peak": {
+          "cache_hit": 0.006,
+          "cache_miss": 0.3,
+          "output": 1.2
+        }
+      }
+    }
+  }
+}

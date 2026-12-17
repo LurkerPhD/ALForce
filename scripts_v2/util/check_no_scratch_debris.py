@@ -62,7 +62,7 @@ FORTRAN_SUFFIXES = {".f", ".for", ".f77", ".f90", ".f95", ".f03", ".f08"}
 
 def _untracked() -> list[str]:
     r = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", ".", ":!.pi"],
         cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
         return []

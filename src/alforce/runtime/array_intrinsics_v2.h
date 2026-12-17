@@ -2644,6 +2644,15 @@ inline typename reduce_shape<T, Rank>::type norm2(
                          [](int) { return true; });
 }
 
+// Element-wise array expressions (``_ew_*``) expose ``to_arr()`` to
+// materialize their element values into an ``arr``, which the array-operand
+// and DIM-reduction overloads above accept directly.
+template<typename A, std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value, int> = 0>
+inline auto norm2(const A& a) { return f2c::norm2(a.to_arr()); }
+
+template<typename A, std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value, int> = 0>
+inline auto norm2(const A& a, int dim) { return f2c::norm2(a.to_arr(), dim); }
+
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
 inline f2c_c8 _dot_lhs(f2c_c8 v) { return {v.r, -v.i}; }
 inline f2c_c16 _dot_lhs(f2c_c16 v) { return {v.r, -v.i}; }

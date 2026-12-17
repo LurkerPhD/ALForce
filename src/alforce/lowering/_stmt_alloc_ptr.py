@@ -138,22 +138,33 @@ def _resolve_alloc_item_target(
             if isinstance(base_f, SourceChild):
                 base_t = expr_type_in_domain(program, base_f.node_id)
                 if isinstance(base_t, DerivedTypeExpr):
-                    ly = program.type_layout(base_t.type_id)
-                    for mgv in ly.members:
-                        if not mgv.cases:
+                    pending_tids: list[TypeID] = [base_t.type_id]
+                    seen_tids: set[TypeID] = set()
+                    while pending_tids:
+                        cur_tid = pending_tids.pop(0)
+                        if cur_tid in seen_tids:
                             continue
-                        comp = guarded_case_value(mgv, t_node.source_guard)
-                        cname = source_scalar_str(
-                            program.node(comp.entity.declaration_node).syntax.source, "name"
-                        ).strip().lower()
-                        if cname == mem_name:
-                            cdecls = program.entity(comp.entity).declarations
-                            if cdecls:
-                                c_t = guarded_comp_type_or_none(cdecls[0].type, t_node.source_guard, program.guard_arena())
-                                c_s = guarded_case_value(cdecls[0].shape, t_node.source_guard)
-                                c_r = guarded_case_value(cdecls[0].role, t_node.source_guard)
-                                if c_t is not None:
-                                    return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r, c_t
+                        seen_tids.add(cur_tid)
+                        ly = program.type_layout(cur_tid)
+                        for mgv in ly.members:
+                            if not mgv.cases:
+                                continue
+                            comp = guarded_case_value(mgv, t_node.source_guard)
+                            cname = source_scalar_str(
+                                program.node(comp.entity.declaration_node).syntax.source, "name"
+                            ).strip().lower()
+                            if cname == mem_name:
+                                cdecls = program.entity(comp.entity).declarations
+                                if cdecls:
+                                    c_t = guarded_comp_type_or_none(cdecls[0].type, t_node.source_guard, program.guard_arena())
+                                    c_s = guarded_case_value(cdecls[0].shape, t_node.source_guard)
+                                    c_r = guarded_case_value(cdecls[0].role, t_node.source_guard)
+                                    if c_t is not None:
+                                        return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r, c_t
+                        for pt_gv in ly.parent_types:
+                            pt_id = guarded_case_value_or_none(pt_gv, t_node.source_guard)
+                            if pt_id is not None and pt_id not in seen_tids:
+                                pending_tids.append(pt_id)
         if isinstance(t_node.records, tuple):
             ref_id = next((r for r in t_node.records if isinstance(r, ReferenceID)), None)
             if ref_id is not None:

@@ -570,6 +570,31 @@ inline const poly_type* poly_tag_scalar() {
 template<typename T>
 struct poly_parent { using type = void; };
 
+template<typename Derived, typename Base, typename = void>
+struct is_poly_extends : std::false_type {};
+
+template<typename Derived, typename Base>
+struct is_poly_extends<Derived, Base,
+    std::enable_if_t<!std::is_void_v<typename poly_parent<Derived>::type>>>
+    : std::conditional_t<
+        std::is_same_v<typename poly_parent<Derived>::type, Base>,
+        std::true_type,
+        is_poly_extends<typename poly_parent<Derived>::type, Base>> {};
+
+template<typename Derived, typename Base>
+inline constexpr bool is_poly_extends_v = is_poly_extends<Derived, Base>::value;
+
+template<typename Base, typename Derived>
+inline Base& poly_upcast_ref(Derived& obj) {
+    if constexpr (std::is_same_v<Derived, Base> || std::is_base_of_v<Base, Derived>) {
+        return static_cast<Base&>(obj);
+    } else {
+        using Parent = typename poly_parent<Derived>::type;
+        static_assert(!std::is_void_v<Parent>, "poly_upcast_ref: unrelated types");
+        return poly_upcast_ref<Base>(static_cast<Parent&>(obj));
+    }
+}
+
 // The operations a derived type implements, for the calls its dynamic type
 // decides.  Defaulted empty and specialised by the emitter BESIDE THE
 // STRUCT DECLARATION — the same arrangement, and for the same reason, as
@@ -899,9 +924,9 @@ struct class_desc {
     template<typename U, std::enable_if_t<
         !std::is_same_v<U, T>
         && (std::is_base_of_v<T, U>
-            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+            || is_poly_extends_v<U, T>), int> = 0>
     void bind_ptr(U* p, const poly_type* tag) {
-        data = p ? &static_cast<T&>(*p) : nullptr;
+        data = p ? &poly_upcast_ref<T>(*p) : nullptr;
         set_tag(tag);
     }
     void bind_ptr(const class_desc& other) {
@@ -948,13 +973,13 @@ struct class_desc {
     // struct types.
     template<typename U, std::enable_if_t<
         std::is_same_v<U, T> || std::is_base_of_v<T, U>
-        || std::is_same_v<typename poly_parent<U>::type, T>, int> = 0>
+        || is_poly_extends_v<U, T>, int> = 0>
     void bind_ptr(const f2c::scalar_ptr<U>& p, const poly_type* tag) {
         // The SAME conversion ``operator=(U*)`` uses — the pointee IS the
         // target object, and an ``EXTENDS`` child reaches its parent
         // through the struct's own converting operator.
         U* _u = const_cast<U*>(p.data());
-        data = _u ? &static_cast<T&>(*_u) : nullptr;
+        data = _u ? &poly_upcast_ref<T>(*_u) : nullptr;
         set_tag(tag);
     }
 
@@ -1008,7 +1033,7 @@ struct class_desc {
     template<typename U, std::enable_if_t<
         !std::is_same_v<U, T>
         && (std::is_base_of_v<T, U>
-            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+            || is_poly_extends_v<U, T>), int> = 0>
     class_desc& operator=(const U& v) {
         assign_value(v, poly_tag_derived<U>());
         return *this;
@@ -1017,7 +1042,7 @@ struct class_desc {
     template<typename U, std::enable_if_t<
         !std::is_same_v<U, T>
         && (std::is_base_of_v<T, U>
-            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+            || is_poly_extends_v<U, T>), int> = 0>
     class_desc& operator=(const class_desc<U>& rhs) {
         if (rhs.data == nullptr) {
             deallocate();
@@ -1079,7 +1104,7 @@ struct class_desc {
     // the same object either way.
     template<typename U>
     void assign_value(const U& v, const poly_type* tag) {
-        static_assert(std::is_convertible_v<U&, T&>,
+        static_assert(std::is_convertible_v<U&, T&> || is_poly_extends_v<U, T>,
                       "only the descriptor's declared type or an extension of "
                       "it can be stored into it");
         U* fresh = new U(v);

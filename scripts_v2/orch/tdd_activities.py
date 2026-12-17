@@ -759,10 +759,11 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
 
         newly_broken: list[str] = []
         pending: list[str] = []
+        ignored_open = set(inp.ignored_open_ids)
         for e in s.todo.list_all():
             if e.status == 'pending':
                 pending.append(e.id)
-            if e.status != 'open' or e.id == inp.entry_id:
+            if e.status != 'open' or e.id == inp.entry_id or e.id in ignored_open:
                 continue
             prev = before_open.get(e.id)
             if prev is None:

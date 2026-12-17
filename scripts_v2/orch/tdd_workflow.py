@@ -494,6 +494,7 @@ class TddWorkflow:
                         parent_workflow_id=inp.parent_workflow_id,
                         corpus=inp.corpus,
                         stage=inp.stage,
+                        ignored_open_ids=list(inp.ignored_open_ids),
                     ),
                     TddVerifyResult,
                     start_to_close_s=verify_timeout,

@@ -1451,3 +1451,29 @@ def test_edd_sweep_advances_fix_round_from_next_fix_round(
     assert len(seen_fix_inputs) == 1
     assert seen_fix_inputs[0].fix_round == 2
     assert seen_fix_inputs[0].max_fix_attempts >= 3
+
+
+def test_next_unfinalized_fix_round_advances_when_et_entries_settled(tmp_path: Path):
+    import orch.edd_activities as edd_acts
+    from edd import todo_v2
+
+    probe_db = tmp_path / 'settled.db'
+    with Store(probe_db) as ps:
+        ps.units.start('fix:finalize:demo:baseline/baseline:1', corpus='demo', kind='fix_finalize_stem')
+        ps.units.finish('fix:finalize:demo:baseline/baseline:1', status='completed', outcome='ok')
+
+        # Round 2 has fix:et_commit completed with two entries, one still open -> not settled.
+        ps.todo.upsert(todo_v2.Entry(id='g1', status='done', kind='unit', corpus='demo'))
+        ps.todo.upsert(todo_v2.Entry(id='g2', status='open', kind='unit', corpus='demo'))
+        ps.units.start('fix:et_commit:demo:baseline/baseline:2', corpus='demo', kind='et_commit_gap')
+        ps.units.finish(
+            'fix:et_commit:demo:baseline/baseline:2',
+            status='completed',
+            outcome='ok',
+            result={'et_entry_id': 'g1', 'et_entry_ids': ['g1', 'g2']},
+        )
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 2
+
+    with Store(probe_db) as ps:
+        ps.todo.mark_done('g2')
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 3

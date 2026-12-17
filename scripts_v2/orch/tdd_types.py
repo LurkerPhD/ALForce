@@ -43,6 +43,7 @@ class TddWorkflowInput:
     corpus: str = ''
     stage: str = ''
     supervisor_hint: str = ''
+    ignored_open_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -202,6 +203,7 @@ class TddFullRegInput:
     parent_workflow_id: str = ''
     corpus: str = ''
     stage: str = ''
+    ignored_open_ids: list[str] = field(default_factory=list)
 
 
 @dataclass

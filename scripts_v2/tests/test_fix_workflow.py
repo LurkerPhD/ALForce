@@ -1264,3 +1264,101 @@ def test_et_commit_gap_cleans_up_files_on_git_commit_failure(tmp_path, monkeypat
     assert res.ok is False
     assert res.et_done is False
     assert not gap_file.exists()
+
+
+def test_fix_workflow_multi_gap_tests_all_registered_and_fixed(temporal_server, tmp_path, monkeypatch):
+    """When error-to-test creates multiple gap tests, u_et_commit_gap must register all of them
+    and FixWorkflow must run TddWorkflow for every entry without false sibling-open regression fails."""
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    corpus = 'demo'
+    key = 'mis/foo.f'
+
+    with Store(db_path) as s:
+        s.stems.set_status(corpus, key, st.STATE_DIFF)
+
+    tdd_entries_seen: list[str] = []
+
+    def fake_agent_run(prompt, desc, cwd, **kw):
+        root_cwd = Path(cwd)
+        if desc.startswith('error-to-test'):
+            for name in ('gap_demo_alpha', 'gap_demo_beta'):
+                gap = root_cwd / 'tests' / 'e2e_single' / f'{name}.f'
+                gap.parent.mkdir(parents=True, exist_ok=True)
+                gap.write_text(f'      PROGRAM {name.upper()}\n      PRINT *, 1\n      END\n', encoding='utf-8')
+            return 0
+        entry_id = desc.split('tdd fix ', 1)[1].strip()
+        tdd_entries_seen.append(entry_id)
+        src_f = root_cwd / 'src' / 'passes' / 'a.py'
+        src_f.write_text(f'# fixed {entry_id}\n', encoding='utf-8')
+        _write_tdd_report(root_cwd, entry_id, conclusion='fixed', files=['src/passes/a.py'])
+        return 0
+
+    def fake_full_reg(*, jobs=None, todo_path=None):
+        with Store(todo_path) as s:
+            entries = s.todo.list_all()
+            if 'gap_demo_alpha' in tdd_entries_seen and 'gap_demo_beta' not in tdd_entries_seen:
+                # Sibling gap_demo_beta has configs=[] before its own TDD run and gets
+                # real failing config results during full regression; ignored_open_ids
+                # must stop alpha's fullreg from falsely flagging beta as newly_broken.
+                for e in entries:
+                    if e.id == 'gap_demo_alpha':
+                        s.todo.mark_done(e.id)
+                    elif e.id == 'gap_demo_beta':
+                        e.configs = ['i4_gfortran']
+                        s.todo.upsert(e)
+            else:
+                for e in entries:
+                    if e.status == 'open':
+                        s.todo.mark_done(e.id)
+        return True
+
+    def fake_reconvert(ctx, *args, **kwargs):
+        ctx.cpp_candidates.mkdir(parents=True, exist_ok=True)
+        (ctx.cpp_candidates / '_pipeline_done').write_text('', encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent_run)
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: a or 'claude')
+    monkeypatch.setattr(verify_mod, 'verify_test_fails', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_test_passes_fortran', lambda tn: True)
+    monkeypatch.setattr(verify_mod, 'verify_regression', lambda entry, jobs=16: True)
+    monkeypatch.setattr(verify_mod, 'run_full_regression', fake_full_reg)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', fake_reconvert)
+
+    inp = FixWorkflowInput(
+        config_path=str(corpus_cfg),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus=corpus,
+        key=key,
+        stem='foo.f',
+        fail_status=st.STATE_DIFF,
+        fail_details='output mismatch in foo',
+        agent='claude',
+        fix_round=1,
+    )
+    res = asyncio.run(
+        _run_fix_wf(
+            temporal_server,
+            inp,
+            wf_id=f'fix-multi-{os.getpid()}',
+            task_queue=f'tq-fix-multi-{os.getpid()}',
+        )
+    )
+
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.fix_outcome == 'done'
+    assert tdd_entries_seen == ['gap_demo_alpha', 'gap_demo_beta']
+
+    trailers = dict((ukey, sha) for sha, ukey in find_commits_with_unit_trailer(repo))
+    assert f'fix:et_commit:{corpus}:{key}:1' in trailers
+    assert 'tdd:commit:gap_demo_alpha:1' in trailers
+    assert 'tdd:commit:gap_demo_beta:1' in trailers
+
+    with Store(db_path) as s:
+        assert [e.id for e in s.todo.list_all() if e.status == 'open'] == []
+        for name in ('gap_demo_alpha', 'gap_demo_beta'):
+            entry = s.todo.get(name)
+            assert entry is not None and entry.status == 'done'
+            assert entry.corpus == corpus

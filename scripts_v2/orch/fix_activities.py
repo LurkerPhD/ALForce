@@ -436,7 +436,10 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
         if commit_row is not None:
             data['et_already_committed'] = True
             commit_data = dict(commit_row.get('result') or {})
-            data['et_entry_id'] = str(commit_data.get('et_entry_id') or '')
+            eid = str(commit_data.get('et_entry_id') or '')
+            data['et_entry_id'] = eid
+            eids = [str(x) for x in (commit_data.get('et_entry_ids') or []) if x]
+            data['et_entry_ids'] = eids or ([eid] if eid else [])
 
     return FixBeginResult(**{k: v for k, v in data.items() if k in FixBeginResult.__dataclass_fields__})
 
@@ -901,45 +904,53 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
         if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
             prev_data = dict(existing.get('result') or {})
             prev_entry_id = str(prev_data.get('et_entry_id') or '')
+            prev_entry_ids = [str(x) for x in (prev_data.get('et_entry_ids') or []) if x]
             prev_commit = str(existing.get('git_commit') or prev_data.get('git_commit') or '')
             if prev_entry_id:
                 prev_data['skipped'] = True
                 prev_data.setdefault('ok', True)
                 prev_data.setdefault('et_done', True)
                 prev_data.setdefault('git_commit', prev_commit)
+                prev_data['et_entry_ids'] = prev_entry_ids or [prev_entry_id]
                 return EtCommitGapResult(
                     **{k: v for k, v in prev_data.items() if k in EtCommitGapResult.__dataclass_fields__}
                 )
 
             # Backfilled from git trailer by u_reconcile_crash before Store.tx() ran:
-            # skip git commit, derive entry_id from the committed files, register todo.
+            # skip git commit, derive entry_id(s) from the committed files, register todo.
             et_tests = inp.et_tests or _extract_et_tests_from_commit(root, prev_commit)
             if et_tests:
-                first_fmt = sorted(et_tests)[0]
-                first_test = sorted(et_tests[first_fmt])[0]
-                entry_id = first_test
+                all_entries = [
+                    (fmt, tn)
+                    for fmt in sorted(et_tests)
+                    for tn in sorted(et_tests[fmt])
+                ]
+                entry_id = all_entries[0][1]
+                entry_ids = [tn for _, tn in all_entries]
                 res = EtCommitGapResult(
                     ok=True,
                     et_done=True,
                     et_entry_id=entry_id,
+                    et_entry_ids=entry_ids,
                     git_commit=prev_commit,
                     reason='recovered from git trailer backfill',
                     skipped=True,
                 )
                 with s.tx():
-                    if s.todo.get(entry_id) is None:
-                        s.todo.upsert(todo_v2.Entry(
-                            id=entry_id,
-                            status='open',
-                            kind=first_fmt,
-                            stem=inp.stem or inp.key,
-                            test='',
-                            fail_type=inp.fail_status or 'OTHER',
-                            configs=[],
-                            created=log.now_str(),
-                            corpus=corpus,
-                            stage=inp.stage or '',
-                        ))
+                    for fmt, tn in all_entries:
+                        if s.todo.get(tn) is None:
+                            s.todo.upsert(todo_v2.Entry(
+                                id=tn,
+                                status='open',
+                                kind=fmt,
+                                stem=inp.stem or inp.key,
+                                test='',
+                                fail_type=inp.fail_status or 'OTHER',
+                                configs=[],
+                                created=log.now_str(),
+                                corpus=corpus,
+                                stage=inp.stage or '',
+                            ))
                     s.units.finish(
                         unit_key,
                         status=UnitStatus.COMPLETED.value,
@@ -993,8 +1004,13 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 else []
             )
             commit_paths = gap_mod.collect_gap_commit_paths(inp.et_tests, untracked_tests, 'gap_')
-            first_fmt = sorted(inp.et_tests)[0]
-            first_test = sorted(inp.et_tests[first_fmt])[0]
+            all_entries = [
+                (fmt, tn)
+                for fmt in sorted(inp.et_tests)
+                for tn in sorted(inp.et_tests[fmt])
+            ]
+            first_fmt, first_test = all_entries[0]
+            entry_ids = [tn for _, tn in all_entries]
             base_msg = et_mods.gap_commit_message(first_test)
             msg = append_unit_trailer(base_msg, unit_key)
 
@@ -1032,24 +1048,33 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 ok=True,
                 et_done=True,
                 et_entry_id=entry_id,
+                et_entry_ids=entry_ids,
                 git_commit=commit_sha,
                 skipped=False,
             )
 
-            # Single atomic transaction: register todo entry + mark unit completed
+            # Single atomic transaction: register all extracted todo entries + mark unit completed
             with s.tx():
-                s.todo.upsert(todo_v2.Entry(
-                    id=entry_id,
-                    status='open',
-                    kind=first_fmt,
-                    stem=inp.stem or inp.key,
-                    test='',
-                    fail_type=inp.fail_status or 'OTHER',
-                    configs=[],
-                    created=log.now_str(),
-                    corpus=corpus,
-                    stage=inp.stage or '',
-                ))
+                for fmt, tn in all_entries:
+                    prev_entry = s.todo.get(tn)
+                    kept_configs = list(prev_entry.configs) if prev_entry is not None and prev_entry.configs else []
+                    kept_ft = (
+                        prev_entry.fail_type
+                        if prev_entry is not None and prev_entry.fail_type and prev_entry.fail_type != 'OTHER'
+                        else (inp.fail_status or 'OTHER')
+                    )
+                    s.todo.upsert(todo_v2.Entry(
+                        id=tn,
+                        status='open',
+                        kind=fmt,
+                        stem=inp.stem or inp.key,
+                        test='',
+                        fail_type=kept_ft,
+                        configs=kept_configs,
+                        created=(prev_entry.created if prev_entry is not None and prev_entry.created else log.now_str()),
+                        corpus=corpus,
+                        stage=inp.stage or '',
+                    ))
                 s.units.finish(
                     unit_key,
                     status=UnitStatus.COMPLETED.value,
@@ -1062,7 +1087,7 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 )
 
             gap_mod.archive_et_reports(root, entry_id)
-            log.action(f'registered todo entry {entry_id} ({first_fmt})', action=Action.INFO)
+            log.action(f'registered todo entry {", ".join(entry_ids)} ({first_fmt})', action=Action.INFO)
             events.emit_unit_finish(
                 sink,
                 unit_key,

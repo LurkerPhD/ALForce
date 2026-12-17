@@ -2556,16 +2556,31 @@ F2C_BIT_REDUCTION_LIST(iparity, bit_fold::parity)
 // 1.0 real(4) values and 3.1622776601683795E+00 for real(8), so the two
 // widths really are different computations and one shared double body would
 // print the wrong answer for the narrow one.
-template<typename A, typename = array_like_rank1<A>>
+// F2018 16.9.142 Case (i): the result is SCALAR of the same type as X and
+// the generalized L2 norm of X, whatever X's rank — written "NORM2(X)",
+// with DIM absent, there is no rank restriction on the argument.  The walk
+// therefore goes through the runtime's one pair for reading any array
+// representation (``array_operand_count`` / ``array_operand_at``), not
+// ``data()``/``capacity()``: the latter excludes the native descriptor
+// (``fortran_array``, the shape an assumed-shape rank-2 dummy like
+// ``real :: g(:, :)`` is emitted as), which ``data`` as a FIELD and addresses
+// its elements through ``flat_elem`` — measured as "no matching function
+// for call to norm2(f2c::array<f2c_r4, 2, f2c::abi>&)".
+template<typename A, typename = array_operand<A>>
 inline auto norm2(const A& a) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-    auto* d = a.data();
-    const int n = static_cast<int>(a.capacity());
+    using T = std::decay_t<decltype(array_operand_at(a, 0))>;
+    const int n = static_cast<int>(array_operand_count(a));
     T scale = T(0);
-    for (int i = 0; i < n; ++i) { const T v = std::abs(d[i]); if (v > scale) scale = v; }
+    for (int i = 0; i < n; ++i) {
+        const T v = std::abs(static_cast<T>(array_operand_at(a, i)));
+        if (v > scale) scale = v;
+    }
     if (scale == T(0)) return T(0);
     T s = T(0);
-    for (int i = 0; i < n; ++i) { const T q = d[i] / scale; s += q * q; }
+    for (int i = 0; i < n; ++i) {
+        const T q = static_cast<T>(array_operand_at(a, i)) / scale;
+        s += q * q;
+    }
     return static_cast<T>(scale * std::sqrt(s));
 }
 

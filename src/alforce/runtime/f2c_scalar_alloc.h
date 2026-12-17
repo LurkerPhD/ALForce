@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 namespace f2c {
@@ -58,6 +59,29 @@ inline E* scalar_new(Args&&... args) {
 #else
     return new E(std::forward<Args>(args)...);
 #endif
+}
+
+// Construct one scalar of type E holding a COPY of the Fortran value ``v``.
+//
+// Intrinsic assignment gives a derived-type value's ALLOCATABLE components
+// their own storage (F2018 10.2.1.3 p2).  The type's generated copy
+// ASSIGNMENT states that rule (``assign_component`` on a descriptor
+// component), while its C++ copy constructor is the compiler-generated one
+// and would memberwise-copy the descriptor fields, sharing the source's heap
+// block.  A value copy therefore default-constructs — leaving every
+// allocatable component unallocated — and assigns through the type's own
+// rule.  Only a type that cannot take that path (not default-constructible
+// or not assignable) falls back to its copy constructor.
+template<typename E, typename V>
+inline E* scalar_value_new(const V& v) {
+    if constexpr (std::is_default_constructible_v<E>
+                  && std::is_copy_assignable_v<E>) {
+        E* d = scalar_new<E>();
+        *d = v;
+        return d;
+    } else {
+        return scalar_new<E>(v);
+    }
 }
 
 // Destroy and release one scalar made by ``scalar_new`` (or by a native

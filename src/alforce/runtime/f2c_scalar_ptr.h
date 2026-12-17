@@ -99,7 +99,7 @@ struct scalar_ptr {
     // initializer had no way to reach the component's storage and the
     // whole constructor failed to compile (measured:
     // gap_dg_finalize_38's ``notfinalizable{simple{42}}``).
-    scalar_ptr(const T& v) : ptr_(scalar_new<T>(v)) {}
+    scalar_ptr(const T& v) : ptr_(scalar_value_new<T>(v)) {}
 
     // Fortran pointer assignment: p => target  →  p = &target
     scalar_ptr& operator=(T* p) { ptr_ = p; return *this; }
@@ -192,7 +192,7 @@ struct scalar_ptr {
     // program fails visibly instead of corrupting memory.
     scalar_ptr& operator=(const T& v) {
         if (ptr_) *ptr_ = v;
-        else ptr_ = scalar_new<T>(v);
+        else ptr_ = scalar_value_new<T>(v);
         return *this;
     }
 
@@ -267,7 +267,7 @@ struct scalar_ptr {
             return *this;
         }
         if (ptr_) *ptr_ = *rhs.ptr_;
-        else ptr_ = scalar_new<T>(*rhs.ptr_);
+        else ptr_ = scalar_value_new<T>(*rhs.ptr_);
         return *this;
     }
 

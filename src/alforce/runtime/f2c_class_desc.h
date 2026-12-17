@@ -345,13 +345,7 @@ inline void* poly_clone_scalar(const void* p, size_t n) {
         return d;
     } else {
         (void)n;
-        if constexpr (std::is_default_constructible_v<E> && std::is_copy_assignable_v<E>) {
-            E* d = scalar_new<E>();
-            *d = *static_cast<const E*>(p);
-            return d;
-        } else {
-            return scalar_new<E>(*static_cast<const E*>(p));
-        }
+        return scalar_value_new<E>(*static_cast<const E*>(p));
     }
 }
 
@@ -1352,7 +1346,7 @@ struct class_desc {
             data = static_cast<T*>(tag->clone(rhs.data, 1));
             set_tag(tag);
         } else {
-            data = reinterpret_cast<T*>(scalar_new<U>(*rhs.data));
+            data = reinterpret_cast<T*>(scalar_value_new<U>(*rhs.data));
             set_tag(poly_tag_derived<U>());
         }
         return *this;
@@ -1378,7 +1372,7 @@ struct class_desc {
             // No tag on the source: the value's DECLARED type is the only
             // type this descriptor knows, and a copy of exactly that type is
             // the declared-type answer.
-            data = scalar_new<T>(*rhs.data);
+            data = scalar_value_new<T>(*rhs.data);
             set_tag(tag_of<T>());
         }
     }
@@ -1398,7 +1392,7 @@ struct class_desc {
         static_assert(std::is_convertible_v<U&, T&> || is_poly_extends_v<U, T>,
                       "only the descriptor's declared type or an extension of "
                       "it can be stored into it");
-        U* fresh = scalar_new<U>(v);
+        U* fresh = scalar_value_new<U>(v);
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
         else scalar_delete<T>(data);

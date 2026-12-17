@@ -758,8 +758,28 @@ def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 
         if idx > 0:
             out.append('\n')
         total = int(info.get('total', 0) or 0)
+        dep = info.get('dependency_layers') or {}
         if name:
             out.append(f'{name}\n', style='bold bright_white')
+        dep_total = int(dep.get('total', total) or 0)
+        if dep_total > 0:
+            clean_n = int(dep.get('clean', 0) or 0)
+            bad_n = int(dep.get('bad', 0) or 0)
+            suspect_n = int(dep.get('suspect', 0) or 0)
+            ov_filled = bar_width * clean_n // dep_total if dep_total else 0
+            if zh:
+                out.append(f'  通过 {clean_n}', style='bold bright_green')
+                out.append(f'  失败 {bad_n}', style='bold bright_red')
+                out.append(f'  待排查 {suspect_n}', style='bold bright_yellow')
+                out.append(f'  共 {dep_total}  ', style='bold white')
+            else:
+                out.append(f'  clean {clean_n}', style='bold bright_green')
+                out.append(f'  bad {bad_n}', style='bold bright_red')
+                out.append(f'  suspect {suspect_n}', style='bold bright_yellow')
+                out.append(f'  total {dep_total}  ', style='bold white')
+            out.append('━' * ov_filled, style='bright_green')
+            out.append('┄' * max(0, bar_width - ov_filled), style='dim')
+            out.append('\n')
         for key, label, color in labels:
             passed = int((info.get('progress') or {}).get(key, 0) or 0)
             filled = bar_width * passed // total if total else 0
@@ -769,7 +789,41 @@ def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 
             out.append('━' * filled, style=color)
             out.append('┄' * max(0, bar_width - filled), style='dim')
             out.append(f'  {cnt_s:>7}  {pct_s}\n')
+
+    out.append('\n')
+    out.append(
+        '依赖层 (consumer -> producer)   ' if zh else 'Dependency layers (consumer -> producer)   ',
+        style='bold',
+    )
+    out.append('■ ', style='bright_green')
+    out.append('通过  ' if zh else 'clean  ')
+    out.append('■ ', style='bright_red')
+    out.append('失败  ' if zh else 'failed  ')
+    out.append('■ ', style='bright_yellow')
+    out.append('待排查  ' if zh else 'pending  ')
+    out.append('■ ', style='dim')
+    out.append('范围外' if zh else 'not in scope')
     return out
+
+
+_STEM_STATE_STYLE = {
+    'clean': 'bright_green',
+    'bad': 'bright_red',
+    'suspect': 'bright_yellow',
+    'other': 'dim',
+}
+_STEM_STATE_LABEL_ZH = {
+    'clean': '通过',
+    'bad': '失败',
+    'suspect': '待排查',
+    'other': '范围外',
+}
+_STEM_STATE_LABEL_EN = {
+    'clean': 'clean',
+    'bad': 'failed',
+    'suspect': 'pending',
+    'other': 'not in scope',
+}
 
 
 def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
@@ -1026,6 +1080,92 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             extra_txt = ', '.join(f'{k}={_fmt_kv_value(v, max_len=80)}' for k, v in extra_items[:4])
             _add_pair('附加字段', 'Payload', extra_txt, style='dim')
 
+    elif kind == 'overview_corpus':
+        cname = str(data.get('corpus') or '-')
+        dep = data.get('dependency_layers') or {}
+        layers = dep.get('layers') or []
+        _add_pair('类型', 'Type', '语料依赖总览' if zh else 'Corpus Dependency Overview', style='bold bright_magenta')
+        _add_pair('语料', 'Corpus', cname, style='bold white')
+        _add_pair('图谱来源', 'Graph mode', dep.get('mode') or '-', style='cyan')
+        _add_pair('依赖层数', 'Layers', len(layers), style='white')
+        _add_pair(
+            '状态统计',
+            'Counts',
+            (
+                f"通过={dep.get('clean', 0)} / 失败={dep.get('bad', 0)} / "
+                f"待排查={dep.get('suspect', 0)} / 共={dep.get('total', 0)}"
+                if zh
+                else f"clean={dep.get('clean', 0)} / bad={dep.get('bad', 0)} / "
+                f"suspect={dep.get('suspect', 0)} / total={dep.get('total', 0)}"
+            ),
+            style='bright_white',
+        )
+        prog = data.get('progress')
+        tot = int(data.get('total') or 0)
+        if isinstance(prog, dict) and tot:
+            _add_pair(
+                '阶段进度',
+                'Phase Progress',
+                f"F2C {prog.get('convert', 0)}/{tot} | "
+                f"C++ {prog.get('build', 0)}/{tot} | "
+                f"Run {prog.get('runtime', 0)}/{tot}",
+                style='bright_green',
+            )
+
+    elif kind == 'dep_layer':
+        cname = str(data.get('corpus') or '-')
+        lidx = data.get('index', 0)
+        tot = int(data.get('total', 0) or 0)
+        res = int(data.get('resolved', 0) or 0)
+        stems = data.get('stems') or []
+        _add_pair('类型', 'Type', '依赖层' if zh else 'Dependency Layer', style='bold bright_cyan')
+        _add_pair('语料', 'Corpus', cname, style='bold white')
+        _add_pair('层级', 'Layer', f'L{lidx} (consumer -> producer)', style='bright_white')
+        _add_pair('确认进度', 'Resolved', f'{res}/{tot}', style='bright_green' if res == tot and tot else 'yellow')
+        _add_pair(
+            '分布',
+            'Breakdown',
+            (
+                f"通过={data.get('clean', 0)} / 失败={data.get('bad', 0)} / "
+                f"待排查={data.get('suspect', 0)} / 范围外={data.get('other', 0)}"
+                if zh
+                else f"clean={data.get('clean', 0)} / failed={data.get('bad', 0)} / "
+                f"pending={data.get('suspect', 0)} / other={data.get('other', 0)}"
+            ),
+            style='white',
+        )
+        if stems:
+            lines.append('\n')
+            lines.append(('模块列表:\n' if zh else 'Stems:\n'), style='bold cyan')
+            for item in stems[:40]:
+                st_cat = str(item.get('state') or 'other')
+                st_style = _STEM_STATE_STYLE.get(st_cat, 'dim')
+                raw_st = str(item.get('raw_status') or st_cat)
+                cpp_tag = ' [C++]' if item.get('in_cpp') else ''
+                lines.append('  ■ ', style=st_style)
+                lines.append(f"{item.get('stem', '-')}", style='white')
+                lines.append(f' [{raw_st}]', style='dim')
+                if cpp_tag:
+                    lines.append(cpp_tag, style='cyan')
+                lines.append('\n')
+            if len(stems) > 40:
+                lines.append(
+                    f'  ... (+{len(stems) - 40})' if not zh else f'  ... (还有 {len(stems) - 40} 个)',
+                    style='dim',
+                )
+
+    elif kind == 'dep_stem':
+        st_cat = str(data.get('state') or 'other')
+        st_style = _STEM_STATE_STYLE.get(st_cat, 'dim')
+        st_lbl = (_STEM_STATE_LABEL_ZH if zh else _STEM_STATE_LABEL_EN).get(st_cat, st_cat)
+        _add_pair('类型', 'Type', '依赖图源文件' if zh else 'Dependency Stem', style='bold bright_yellow')
+        _add_pair('语料', 'Corpus', data.get('corpus') or '-', style='bold white')
+        _add_pair('层级', 'Layer', f"L{data.get('layer_index', 0)}", style='bright_cyan')
+        _add_pair('文件', 'Stem', data.get('stem') or '-', style='white')
+        _add_pair('归类', 'State', st_lbl, style=st_style)
+        _add_pair('原始状态', 'Raw status', data.get('raw_status') or '-', style='white')
+        _add_pair('当前C++侧', 'In C++ side', ('是' if zh else 'Yes') if data.get('in_cpp') else ('否' if zh else 'No'), style='cyan' if data.get('in_cpp') else 'dim')
+
     return lines
 
 
@@ -1040,6 +1180,172 @@ def _collect_collapsed_keys(node: Any, out: set[str]) -> None:
         out.add(str(node.data['_node_key']))
     for child in node.children:
         _collect_collapsed_keys(child, out)
+
+
+def _collect_expanded_keys(node: Any, out: set[str]) -> None:
+    if (
+        isinstance(node.data, dict)
+        and '_node_key' in node.data
+        and getattr(node, 'allow_expand', True)
+        and bool(node.children)
+        and node.is_expanded
+    ):
+        out.add(str(node.data['_node_key']))
+    for child in node.children:
+        _collect_expanded_keys(child, out)
+
+
+def _populate_overview_layers_tree(
+    tree: Tree[dict[str, Any]],
+    snapshot: dict[str, Any],
+    *,
+    lang: str,
+) -> None:
+    """Populate Tab 0 dependency-layer overview matching progress.html."""
+    zh = lang == 'zh'
+    had_nodes = bool(tree.root.children)
+    prev_key = (
+        tree.cursor_node.data.get('_node_key')
+        if tree.cursor_node is not None and isinstance(tree.cursor_node.data, dict)
+        else None
+    )
+    prev_scroll_y = float(tree.scroll_y) if tree.is_mounted else 0.0
+    collapsed: set[str] = set()
+    expanded: set[str] = set()
+    _collect_collapsed_keys(tree.root, collapsed)
+    _collect_expanded_keys(tree.root, expanded)
+
+    tree.clear()
+    tree.root.label = Text.from_markup(
+        f"[bold cyan]{'语料依赖层总览' if zh else 'Dependency Layers Overview'}[/bold cyan]"
+    )
+
+    corpora = snapshot.get('corpora') or {}
+    rendered_any = False
+    for cname, info in sorted(corpora.items()):
+        dep = info.get('dependency_layers') or {}
+        layers = dep.get('layers') or []
+        if not layers:
+            continue
+        rendered_any = True
+        tot = int(dep.get('total', 0) or 0)
+        cln = int(dep.get('clean', 0) or 0)
+        bad = int(dep.get('bad', 0) or 0)
+        sus = int(dep.get('suspect', 0) or 0)
+        pct = f'{(cln / tot):.1%}' if tot else '0.0%'
+
+        c_lbl = Text()
+        c_lbl.append(cname, style='bold bright_magenta')
+        if zh:
+            c_lbl.append(f'  通过 {cln}', style='bright_green')
+            c_lbl.append(f'  失败 {bad}', style='bright_red')
+            c_lbl.append(f'  待排查 {sus}', style='bright_yellow')
+            c_lbl.append(f'  共 {tot}  ({pct})', style='dim')
+        else:
+            c_lbl.append(f'  clean {cln}', style='bright_green')
+            c_lbl.append(f'  bad {bad}', style='bright_red')
+            c_lbl.append(f'  suspect {sus}', style='bright_yellow')
+            c_lbl.append(f'  total {tot}  ({pct})', style='dim')
+
+        c_key = f'ov:corpus:{cname}'
+        c_node = tree.root.add(
+            c_lbl,
+            data={
+                '_node_key': c_key,
+                'kind': 'overview_corpus',
+                'data': {
+                    'corpus': cname,
+                    'total': info.get('total', tot),
+                    'progress': info.get('progress'),
+                    'dependency_layers': dep,
+                },
+            },
+            expand=(c_key not in collapsed),
+        )
+
+        for layer in layers:
+            lidx = int(layer.get('index', 0))
+            ltot = int(layer.get('total', 0))
+            lres = int(layer.get('resolved', 0))
+            stems = layer.get('stems') or []
+
+            l_lbl = Text()
+            l_lbl.append(f'L{lidx}', style='bold bright_white')
+            l_lbl.append(
+                f' ({ltot} 文件, {lres} 已确认)  ' if zh else f' ({ltot} stems, {lres} resolved)  ',
+                style='dim',
+            )
+            sep = ' ' if len(stems) <= 30 else ''
+            for s_idx, item in enumerate(stems):
+                if sep and s_idx > 0:
+                    l_lbl.append(sep)
+                st_cat = str(item.get('state') or 'other')
+                l_lbl.append('■', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
+
+            l_key = f'ov:layer:{cname}:{lidx}'
+            l_node = c_node.add(
+                l_lbl,
+                data={
+                    '_node_key': l_key,
+                    'kind': 'dep_layer',
+                    'data': {
+                        'corpus': cname,
+                        'index': lidx,
+                        'total': ltot,
+                        'resolved': lres,
+                        'clean': int(layer.get('clean', 0)),
+                        'bad': int(layer.get('bad', 0)),
+                        'suspect': int(layer.get('suspect', 0)),
+                        'other': int(layer.get('other', 0)),
+                        'stems': stems,
+                    },
+                },
+                expand=(l_key in expanded),
+            )
+
+            for item in stems:
+                sname = str(item.get('stem') or '')
+                st_cat = str(item.get('state') or 'other')
+                raw_st = str(item.get('raw_status') or st_cat)
+                s_lbl = Text()
+                s_lbl.append('■ ', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
+                s_lbl.append(sname, style='white')
+                s_lbl.append(f' [{raw_st}]', style='dim')
+                if item.get('in_cpp'):
+                    s_lbl.append(' [C++]', style='cyan')
+                l_node.add_leaf(
+                    s_lbl,
+                    data={
+                        '_node_key': f'ov:stem:{cname}:{lidx}:{sname}',
+                        'kind': 'dep_stem',
+                        'data': {
+                            'corpus': cname,
+                            'layer_index': lidx,
+                            **item,
+                        },
+                    },
+                )
+
+    if not rendered_any:
+        empty_msg = '(暂无语料依赖层)' if zh else '(no corpus dependency layers yet)'
+        tree.root.add_leaf(
+            Text.from_markup(f'[dim]{empty_msg}[/dim]'),
+            data={'_node_key': 'ov:empty', 'kind': None, 'data': {}},
+        )
+
+    tree._build()
+    if had_nodes and prev_key:
+        target = _find_node_by_key(tree.root, prev_key)
+        restored = target is not None
+        if target is None and tree.root.children:
+            target = tree.root.children[0]
+        if target is not None:
+            tree.move_cursor(target, animate=False)
+        if restored and tree.is_mounted:
+            tree.scroll_to(y=prev_scroll_y, animate=False)
+            tree.call_after_refresh(tree.scroll_to, y=prev_scroll_y, animate=False)
+    elif tree.root.children:
+        tree.move_cursor(tree.root.children[0], animate=False)
 
 
 def _find_node_by_key(node: Any, target_key: str) -> Any | None:
@@ -1316,12 +1622,18 @@ class AlforceWatchApp(App[None]):
     }
     #overview-summary {
         height: auto;
-        max-height: 42%;
+        max-height: 36%;
+        border-bottom: solid $primary;
+        padding: 0 1;
+    }
+    #units-progress-pane {
+        height: auto;
+        max-height: 36%;
         border-top: solid $primary;
         padding: 0 1;
     }
-    #overview-progress {
-        margin-bottom: 1;
+    #units-progress-pane.hidden {
+        display: none;
     }
     #hover-pane {
         width: 44;
@@ -1347,6 +1659,8 @@ class AlforceWatchApp(App[None]):
         Binding('escape', 'quit', 'Quit', show=False, priority=True),
         Binding('l', 'toggle_lang', 'Lang', show=False, priority=True),
         Binding('L', 'toggle_lang', 'Lang', show=False, priority=True),
+        Binding('p', 'toggle_progress', 'Progress', show=False, priority=True),
+        Binding('P', 'toggle_progress', 'Progress', show=False, priority=True),
         Binding('i', 'toggle_hover', 'Hover', show=False, priority=True),
         Binding('I', 'toggle_hover', 'Hover', show=False, priority=True),
         Binding('0', 'show_tab("tab-page")', 'Overview', show=False, priority=True),
@@ -1380,6 +1694,7 @@ class AlforceWatchApp(App[None]):
         self.unit_limit = max(20, int(unit_limit))
         self.tool_limit = max(20, int(tool_limit))
         self.show_detail = True
+        self.show_progress = True
         self.snapshot: dict[str, Any] = {}
         self._tool_items: dict[str, dict[str, Any]] = {}
         self._tool_order: list[str] = []
@@ -1393,17 +1708,18 @@ class AlforceWatchApp(App[None]):
         with Horizontal(id='body'):
             with Vertical(id='main-pane'):
                 with TabbedContent(initial='tab-page', id='tabs'):
-                    with TabPane('0:整页' if self.lang == 'zh' else '0:Overview', id='tab-page'):
+                    with TabPane('0:总览' if self.lang == 'zh' else '0:Overview', id='tab-page'):
+                        with VerticalScroll(id='overview-summary'):
+                            yield Static(id='overview-corpus')
                         ov_tree: Tree[dict[str, Any]] = Tree('', id='overview-tree')
                         ov_tree.show_root = False
                         yield ov_tree
-                        with VerticalScroll(id='overview-summary'):
-                            yield Static(id='overview-progress')
-                            yield Static(id='overview-corpus')
                     with TabPane('1:工作流树' if self.lang == 'zh' else '1:Workflow Tree', id='tab-units'):
                         u_tree: Tree[dict[str, Any]] = Tree('', id='units-tree')
                         u_tree.show_root = False
                         yield u_tree
+                        with VerticalScroll(id='units-progress-pane'):
+                            yield Static(id='units-progress')
                     with TabPane('2:工具历史' if self.lang == 'zh' else '2:Tool Calls', id='tab-tools'):
                         table: DataTable[Any] = DataTable(id='tools-table', cursor_type='row')
                         yield table
@@ -1453,7 +1769,7 @@ class AlforceWatchApp(App[None]):
         zh = self.lang == 'zh'
         tabs = self.query_one('#tabs', TabbedContent)
         tab_titles = (
-            ('tab-page', '0:整页' if zh else '0:Overview'),
+            ('tab-page', '0:总览' if zh else '0:Overview'),
             ('tab-units', '1:工作流树' if zh else '1:Workflow Tree'),
             ('tab-tools', '2:工具历史' if zh else '2:Tool Calls'),
         )
@@ -1469,9 +1785,9 @@ class AlforceWatchApp(App[None]):
                 parts.append(f'[dim]  {lbl}  [/dim]')
         tab_bar = ' '.join(parts)
         if zh:
-            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
+            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  p:实时进度  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
         else:
-            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
+            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  p:Progress  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
         self.query_one('#footer-bar', Static).update(Text.from_markup(f'{tab_bar}\n{keys}'))
 
     def _populate_tools_table(self) -> None:
@@ -1570,7 +1886,7 @@ class AlforceWatchApp(App[None]):
         header_bar.update(_build_header_text(self.snapshot))
         header_bar.set_class(bool(self.snapshot.get('stop_requested')), 'stop-active')
 
-        _populate_workflow_tree(
+        _populate_overview_layers_tree(
             self.query_one('#overview-tree', Tree),
             self.snapshot,
             lang=self.lang,
@@ -1580,8 +1896,8 @@ class AlforceWatchApp(App[None]):
             self.snapshot,
             lang=self.lang,
         )
-        self.query_one('#overview-progress', Static).update(_build_progress_text(self.snapshot, self.lang))
         self.query_one('#overview-corpus', Static).update(_build_corpus_text(self.snapshot, self.lang))
+        self.query_one('#units-progress', Static).update(_build_progress_text(self.snapshot, self.lang))
         self._populate_tools_table()
         self._render_tab_labels_and_footer()
         self._sync_hover_from_active()
@@ -1635,6 +1951,10 @@ class AlforceWatchApp(App[None]):
     def action_toggle_hover(self) -> None:
         self.show_detail = not self.show_detail
         self.query_one('#hover-pane', VerticalScroll).set_class(not self.show_detail, 'hidden')
+
+    def action_toggle_progress(self) -> None:
+        self.show_progress = not self.show_progress
+        self.query_one('#units-progress-pane', VerticalScroll).set_class(not self.show_progress, 'hidden')
 
     def action_show_tab(self, tab_id: str) -> None:
         tabs = self.query_one('#tabs', TabbedContent)

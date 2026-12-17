@@ -364,8 +364,9 @@ class TestStatusAndWatch:
                 text = '\n'.join([
                     _static_text(app, '#header-bar'),
                     _textual_tree_text(app.query_one('#overview-tree', Tree)),
-                    _static_text(app, '#overview-progress'),
                     _static_text(app, '#overview-corpus'),
+                    _textual_tree_text(app.query_one('#units-tree', Tree)),
+                    _static_text(app, '#units-progress'),
                     _static_text(app, '#hover-content'),
                 ])
                 await pilot.press('q')
@@ -599,8 +600,9 @@ class TestWatchTreeScrollingAndBilingual:
                 out_zh = '\n'.join([
                     _static_text(app, '#header-bar'),
                     _textual_tree_text(app.query_one('#overview-tree', Tree)),
-                    _static_text(app, '#overview-progress'),
                     _static_text(app, '#overview-corpus'),
+                    _textual_tree_text(app.query_one('#units-tree', Tree)),
+                    _static_text(app, '#units-progress'),
                     _static_text(app, '#hover-content'),
                     _static_text(app, '#footer-bar'),
                 ])
@@ -610,8 +612,9 @@ class TestWatchTreeScrollingAndBilingual:
                 out_en = '\n'.join([
                     _static_text(app, '#header-bar'),
                     _textual_tree_text(app.query_one('#overview-tree', Tree)),
-                    _static_text(app, '#overview-progress'),
                     _static_text(app, '#overview-corpus'),
+                    _textual_tree_text(app.query_one('#units-tree', Tree)),
+                    _static_text(app, '#units-progress'),
                     _static_text(app, '#hover-content'),
                     _static_text(app, '#footer-bar'),
                 ])
@@ -658,20 +661,29 @@ class TestWatchTreeScrollingAndBilingual:
                 await pilot.pause()
                 assert app._active_tab_id() == 'tab-page'
                 ov = app.query_one('#overview-tree', Tree)
-                last_node = ov.cursor_node
-                assert last_node is watch._last_expanded_node(ov.root.children[-1])
-                await pilot.press('k')
-                await pilot.pause()
-                assert ov.cursor_node is not last_node
-
+                first_node = ov.cursor_node
+                assert first_node is ov.root.children[0]
                 await pilot.press('j')
                 await pilot.pause()
-                assert ov.cursor_node is last_node
+                assert ov.cursor_node is not first_node
+
+                await pilot.press('k')
+                await pilot.pause()
+                assert ov.cursor_node is first_node
 
                 # Tab cycles tab-page -> tab-units -> tab-tools -> tab-page
                 await pilot.press('tab')
                 await pilot.pause()
                 assert app._active_tab_id() == 'tab-units'
+                utree = app.query_one('#units-tree', Tree)
+                last_node = utree.cursor_node
+                assert last_node is watch._last_expanded_node(utree.root.children[-1])
+                await pilot.press('k')
+                await pilot.pause()
+                assert utree.cursor_node is not last_node
+                await pilot.press('j')
+                await pilot.pause()
+                assert utree.cursor_node is last_node
 
                 await pilot.press('tab')
                 await pilot.pause()
@@ -1879,9 +1891,10 @@ def test_watch_overview_tab_jk_highlights_and_toggles_detail(tmp_path: Path):
 
             ov = app.query_one('#overview-tree', Tree)
             n0 = ov.cursor_node
-            await pilot.press('k')
+            await pilot.press('j')
             await pilot.pause()
             assert ov.cursor_node is not n0
+            assert '依赖层' in _static_text(app, '#hover-content')
 
             await pilot.press('i')
             await pilot.pause()
@@ -1920,29 +1933,28 @@ def test_textual_watch_refresh_preserves_selected_tree_node_and_tool_row(tmp_pat
         app = watch.AlforceWatchApp(db_path, interval=60.0)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            for tab_key, tree_sel in (('0', '#overview-tree'), ('1', '#units-tree')):
-                await pilot.press(tab_key)
-                await pilot.pause()
-                tree = app.query_one(tree_sel, Tree)
-                last_line = tree.cursor_line
-                assert last_line >= 5
-                for _ in range(4):
-                    await pilot.press('k')
-                await pilot.pause()
-                expected_line = tree.cursor_line
-                expected_key = tree.cursor_node.data['_node_key']
-                expected_hover = _static_text(app, '#hover-content')
-                assert 0 < expected_line < last_line
+            await pilot.press('1')
+            await pilot.pause()
+            tree = app.query_one('#units-tree', Tree)
+            last_line = tree.cursor_line
+            assert last_line >= 5
+            for _ in range(4):
+                await pilot.press('k')
+            await pilot.pause()
+            expected_line = tree.cursor_line
+            expected_key = tree.cursor_node.data['_node_key']
+            expected_hover = _static_text(app, '#hover-content')
+            assert 0 < expected_line < last_line
 
-                app.refresh_snapshot()
-                await pilot.pause()
-                app.refresh_snapshot()
-                await pilot.pause()
+            app.refresh_snapshot()
+            await pilot.pause()
+            app.refresh_snapshot()
+            await pilot.pause()
 
-                assert tree.cursor_line == expected_line
-                assert tree.cursor_node is not None
-                assert tree.cursor_node.data['_node_key'] == expected_key
-                assert _static_text(app, '#hover-content') == expected_hover
+            assert tree.cursor_line == expected_line
+            assert tree.cursor_node is not None
+            assert tree.cursor_node.data['_node_key'] == expected_key
+            assert _static_text(app, '#hover-content') == expected_hover
 
             await pilot.press('2')
             await pilot.pause()
@@ -2139,13 +2151,7 @@ def test_watch_workflow_trees_default_to_latest_and_auto_follow(tmp_path: Path):
         app = watch.AlforceWatchApp(db_path, interval=60.0)
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
-            # 1) Initial mount on tab 0 defaults to latest unit at bottom
-            ov = app.query_one('#overview-tree', Tree)
-            assert ov.cursor_node is watch._last_expanded_node(ov.root.children[-1])
-            assert 'f_29.f90' in _static_text(app, '#hover-content')
-            assert ov.scroll_y > 0
-
-            # 2) Switching to tab 1 also opens at the latest unit at bottom
+            # 1) Switching to tab 1 opens at the latest unit at bottom
             await pilot.press('1')
             await pilot.pause()
             utree = app.query_one('#units-tree', Tree)
@@ -2153,7 +2159,7 @@ def test_watch_workflow_trees_default_to_latest_and_auto_follow(tmp_path: Path):
             assert 'f_29.f90' in _static_text(app, '#hover-content')
             assert utree.scroll_y > 0
 
-            # 3) While pinned at latest + bottom, new incoming unit auto-follows
+            # 2) While pinned at latest + bottom, new incoming unit auto-follows
             _add_unit(30)
             app.refresh_snapshot()
             await pilot.pause()
@@ -2210,18 +2216,20 @@ def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
             assert 'Ctrl-u/d' in footer
             assert 'q/Esc' in footer
 
-            ov = app.query_one('#overview-tree', Tree)
+            await pilot.press('1')
+            await pilot.pause()
+            utree = app.query_one('#units-tree', Tree)
             await pilot.press('g')
             await pilot.pause()
-            start_line = ov.cursor_line
+            start_line = utree.cursor_line
             assert start_line == 0
             await pilot.press('ctrl+d')
             await pilot.pause()
-            down_line = ov.cursor_line
+            down_line = utree.cursor_line
             assert down_line > start_line + 1
             await pilot.press('ctrl+u')
             await pilot.pause()
-            assert ov.cursor_line == 0
+            assert utree.cursor_line == 0
 
             await pilot.press('2')
             await pilot.pause()
@@ -2762,3 +2770,116 @@ def test_leaf_becoming_branch_stays_expanded_while_user_collapsed_branch_stays_c
     sweep_node_after = watch._find_node_by_key(tree_widget.root, 'unit:1')
     assert sweep_node_after is not None
     assert sweep_node_after.is_expanded is False
+
+
+def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_path: Path):
+    target_dir = tmp_path / 'build_demo'
+    target_dir.mkdir()
+    graph = {
+        'total': 4,
+        'mode': 'target',
+        'layers': [
+            ['app/main.f90', 'test/main.f90'],
+            ['src/core.f90', 'src/extra_unscoped.f90'],
+        ],
+    }
+    (target_dir / 'progress_graph.json').write_text(json.dumps(graph), encoding='utf-8')
+
+    db_path = tmp_path / 'ov.db'
+    with store.Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(target_dir))
+        s.stems.replace_all(
+            'demo',
+            {
+                'app/main.f90': 'PASS',
+                'test/main.f90': 'CRASHED',
+                'src/core.f90': 'TODO',
+                store.BASELINE_KEY: 'PASS',
+            },
+        )
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert app._active_tab_id() == 'tab-page'
+            corp_txt = _static_text(app, '#overview-corpus')
+            assert '通过 1' in corp_txt
+            assert '失败 1' in corp_txt
+            assert '待排查 1' in corp_txt
+            assert '依赖层 (consumer -> producer)' in corp_txt
+
+            ov = app.query_one('#overview-tree', Tree)
+            tree_txt = _textual_tree_text(ov)
+            assert 'L0 (2 文件, 2 已确认)' in tree_txt
+            assert 'L1 (2 文件, 0 已确认)' in tree_txt
+            assert '■' in tree_txt
+
+            c_node = ov.root.children[0]
+            l0_node = c_node.children[0]
+            assert l0_node.is_expanded is False
+            ov.move_cursor(l0_node, animate=False)
+            await pilot.pause()
+            hover_l0 = _static_text(app, '#hover-content')
+            assert 'L0 (consumer -> producer)' in hover_l0
+            assert 'app/main.f90' in hover_l0
+            assert 'test/main.f90' in hover_l0
+
+            l0_node.expand()
+            await pilot.pause()
+            app.refresh_snapshot()
+            await pilot.pause()
+            l0_after = watch._find_node_by_key(ov.root, 'ov:layer:demo:0')
+            assert l0_after is not None
+            assert l0_after.is_expanded is True
+
+            await pilot.press('l')
+            await pilot.pause()
+            assert 'Dependency layers (consumer -> producer)' in _static_text(app, '#overview-corpus')
+            await pilot.press('q')
+
+    asyncio.run(_run())
+
+
+def test_watch_tab1_live_progress_toggle_with_p_key(tmp_path: Path):
+    db_path = tmp_path / 'prog_toggle.db'
+    with store.Store(db_path) as s:
+        s.units.start(
+            'edd:convert:demo',
+            workflow_id='EDD主流程-demo-1217_120000',
+            corpus='demo',
+            stage='convert',
+            kind='convert',
+            started='2026-12-17 12:00:01',
+        )
+        sink = events.EventSink(s, unit_key='edd:convert:demo', workflow_id='EDD主流程-demo-1217_120000')
+        events.make_heartbeat_cb(sink)(HeartbeatInfo(
+            elapsed_s=12.0,
+            last_tool_call='Read',
+            output_lines=50,
+            output_bytes=1024,
+        ))
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert 'p:实时进度' in _static_text(app, '#footer-bar')
+
+            await pilot.press('1')
+            await pilot.pause()
+            assert app._active_tab_id() == 'tab-units'
+            pane = app.query_one('#units-progress-pane')
+            assert not pane.has_class('hidden')
+            assert '实时进度' in _static_text(app, '#units-progress')
+
+            await pilot.press('p')
+            await pilot.pause()
+            assert pane.has_class('hidden')
+
+            await pilot.press('p')
+            await pilot.pause()
+            assert not pane.has_class('hidden')
+            await pilot.press('q')
+
+    asyncio.run(_run())

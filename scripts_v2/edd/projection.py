@@ -19,6 +19,9 @@ from . import pricing, store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
+_FAIL_STEM_STATUSES = frozenset({
+    'CONVERT_FAIL', 'BUILD_FAIL', 'DIFF', 'TIMEOUT', 'SLOW', 'CRASHED', 'FAIL',
+})
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -315,6 +318,165 @@ def _safe_rows(
         return conn.execute(sql, params).fetchall()
     except sqlite3.OperationalError:
         return []
+
+
+def _parse_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def _corpus_dependency_layers(
+    conn: sqlite3.Connection,
+    corpus: str,
+    target_dir: str,
+) -> dict[str, Any]:
+    """Build consumer-to-producer dependency layer view for one corpus."""
+    stem_rows = _safe_rows(
+        conn,
+        'SELECT stem, status FROM stems '
+        'WHERE corpus = ? AND status != "" AND stem != ? '
+        'ORDER BY sort_order ASC, stem ASC',
+        (corpus, store.BASELINE_KEY),
+    )
+    stem_raw: dict[str, str] = {
+        str(r['stem']): str(r['status'] or '')
+        for r in stem_rows
+        if r['stem']
+    }
+
+    bs_rows = _safe_rows(
+        conn,
+        'SELECT clean_json, suspect_json, bad_json, layer_queue_json, cur_converted_json '
+        'FROM bisect_state WHERE corpus = ?',
+        (corpus,),
+    )
+    clean_set: set[str] = set()
+    bad_set: set[str] = set()
+    suspect_set: set[str] = set()
+    cur_converted_set: set[str] = set()
+    layer_queue: list[Any] = []
+    if bs_rows:
+        bs = bs_rows[0]
+        clean_set = {str(s) for s in _parse_json_list(bs['clean_json']) if s}
+        bad_set = {str(s) for s in _parse_json_list(bs['bad_json']) if s}
+        suspect_set = {str(s) for s in _parse_json_list(bs['suspect_json']) if s}
+        cur_converted_set = {str(s) for s in _parse_json_list(bs['cur_converted_json']) if s}
+        layer_queue = _parse_json_list(bs['layer_queue_json'])
+
+    raw_layers: list[list[str]] = []
+    mode = ''
+    if target_dir:
+        graph_path = Path(target_dir) / 'progress_graph.json'
+        if graph_path.is_file():
+            try:
+                gdata = json.loads(graph_path.read_text(encoding='utf-8'))
+                if isinstance(gdata, dict) and isinstance(gdata.get('layers'), list):
+                    candidate = [
+                        [str(s) for s in grp if s]
+                        for grp in gdata['layers']
+                        if isinstance(grp, list)
+                    ]
+                    if candidate:
+                        raw_layers = candidate
+                        mode = str(gdata.get('mode') or 'target')
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    if not raw_layers and layer_queue:
+        by_idx: dict[int, list[str]] = {}
+        seen_in_q: set[str] = set()
+        for entry in layer_queue:
+            if not (isinstance(entry, (list, tuple)) and len(entry) >= 2):
+                continue
+            try:
+                lidx = int(entry[0])
+            except (TypeError, ValueError):
+                continue
+            stems_in_layer = [str(s) for s in entry[1] if s] if isinstance(entry[1], list) else []
+            if stems_in_layer:
+                by_idx[lidx] = stems_in_layer
+                seen_in_q.update(stems_in_layer)
+        known_ordered = list(stem_raw.keys()) + sorted(
+            (clean_set | bad_set | suspect_set) - set(stem_raw)
+        )
+        missing = [s for s in known_ordered if s not in seen_in_q]
+        if missing:
+            by_idx[0] = missing + by_idx.get(0, [])
+        if by_idx:
+            raw_layers = [by_idx[k] for k in sorted(by_idx)]
+            mode = 'bisect'
+
+    if not raw_layers:
+        ordered = list(stem_raw.keys()) + sorted(
+            (clean_set | bad_set | suspect_set) - set(stem_raw)
+        )
+        if ordered:
+            raw_layers = [ordered]
+            mode = 'flat'
+
+    layers_out: list[dict[str, Any]] = []
+    tot_clean = 0
+    tot_bad = 0
+    tot_suspect = 0
+    tot_other = 0
+    tot_stems = 0
+
+    for idx, grp in enumerate(raw_layers):
+        l_clean = 0
+        l_bad = 0
+        l_suspect = 0
+        l_other = 0
+        items: list[dict[str, Any]] = []
+        for s in grp:
+            raw_st = stem_raw.get(s, '')
+            if s in bad_set or raw_st in _FAIL_STEM_STATUSES:
+                st_cat = 'bad'
+                l_bad += 1
+            elif s in clean_set or raw_st == 'PASS':
+                st_cat = 'clean'
+                l_clean += 1
+            elif s in suspect_set or s in stem_raw:
+                st_cat = 'suspect'
+                l_suspect += 1
+            else:
+                st_cat = 'other'
+                l_other += 1
+            items.append({
+                'stem': s,
+                'state': st_cat,
+                'raw_status': raw_st,
+                'in_cpp': s in cur_converted_set,
+            })
+        tot_clean += l_clean
+        tot_bad += l_bad
+        tot_suspect += l_suspect
+        tot_other += l_other
+        tot_stems += len(items)
+        layers_out.append({
+            'index': idx,
+            'total': len(items),
+            'resolved': l_clean + l_bad,
+            'clean': l_clean,
+            'bad': l_bad,
+            'suspect': l_suspect,
+            'other': l_other,
+            'stems': items,
+        })
+
+    return {
+        'mode': mode,
+        'total': tot_stems,
+        'clean': tot_clean,
+        'bad': tot_bad,
+        'suspect': tot_suspect,
+        'other': tot_other,
+        'layers': layers_out,
+    }
 
 
 def _corpus_progress(conn: sqlite3.Connection, corpus: str,
@@ -736,10 +898,13 @@ def collect_snapshot(
                 (cname,),
             )
             latest_bench = dict(br_rows[0]) if br_rows else None
+            target_dir = str(cr['target_dir'] or '')
             corpora[cname] = {
                 'total': sum(scounts.values()),
                 'counts': scounts,
                 'progress': _corpus_progress(conn, cname, scounts),
+                'target_dir': target_dir,
+                'dependency_layers': _corpus_dependency_layers(conn, cname, target_dir),
                 'origin_ok': bool(cr['origin_ok']),
                 'updated': cr['updated'],
                 'latest_bench': latest_bench,

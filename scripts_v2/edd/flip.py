@@ -96,14 +96,28 @@ def _state_for_stems(state: dict[str, str], by_stem: dict) -> dict[str, str]:
         comps = [c.lower() for c in _comps(stem)]
         by_tail.setdefault(comps[-1], []).append((stem, comps))
     out: dict[str, str] = {}
+    best_rank: dict[str, tuple[int, int]] = {}
     for key, value in state.items():
         kc = [c.lower() for c in _comps(key)]
         cands = by_tail.get(kc[-1], ())
-        picks = [stem for stem, comps in cands if _is_suffix(comps, kc)]
-        if not picks:
-            picks = [stem for stem, _ in cands]
+        if not cands:
+            continue
+        exact = [stem for stem, comps in cands if comps == kc]
+        if exact:
+            picks = exact
+            rank = (2, len(kc))
+        else:
+            suffix = [stem for stem, comps in cands if _is_suffix(comps, kc)]
+            if suffix:
+                picks = suffix
+                rank = (1, len(kc))
+            else:
+                picks = [stem for stem, _ in cands]
+                rank = (0, 1)
         for stem in picks:
-            out[stem] = value
+            if best_rank.get(stem, (-1, -1)) <= rank:
+                best_rank[stem] = rank
+                out[stem] = value
     return out
 
 

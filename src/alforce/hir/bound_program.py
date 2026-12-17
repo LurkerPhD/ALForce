@@ -10,7 +10,7 @@ import operator
 from types import MappingProxyType
 from typing import Any, TypeAlias
 
-from alforce.hir.guards import GuardArena
+from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_plans import (
     AccessKind,
     AccessPlan,
@@ -50,6 +50,7 @@ from alforce.hir.semantic_plans import (
 from alforce.hir.semantic_values import (
     AssumedCharacterLength,
     AssumedTypeExpr,
+    DerivedTypeExpr,
     BoundReference,
     CompilationID,
     ConfigDomainStatus,
@@ -563,6 +564,118 @@ class BoundProgram:
             arena = GuardArena.from_snapshot(self.guard_domain)
             self._lazy["arena"] = arena
         return arena  # type: ignore[no-any-return]
+
+    def derived_type_is_empty_layout(self, type_id: TypeID) -> bool:
+        """True when *type_id*'s emitted C++ struct has no data member at all.
+
+        A derived type whose component part is empty and whose EXTENDS parent
+        is itself empty occupies ZERO bytes in a Fortran record (both gfortran
+        and ifort give an empty abstract parent 0 bytes), so a struct that
+        embeds it as a value subobject must keep it zero-width or every
+        following component is shifted by the class's one pinning byte.
+
+        This is the single traversal of the HIR layout graph that answers the
+        question, over EVERY file of the conversion set: a type's parent may
+        be declared in another source file with its own generated header, and
+        the layout records are program-wide, so emptiness is recognized across
+        that TU split (measured: gap_empty_abstract_parent_layout,
+        gap_empty_abstract_parent_cross_file_layout).
+
+        "Empty" is about the EMITTED struct being truly empty — no member in
+        any satisfiable case and an absent or empty parent — not about a zero
+        HIR byte count: a ``character(len=0)`` component has Fortran size 0
+        but its C++ member is still 1 byte and stays unmarked.
+        """
+        if type_id.defining_entity.kind is not EntityKind.DERIVED_TYPE:
+            # Synthetic intrinsic-module layouts (e.g. c_ptr) have no members
+            # but are emitted as pointers, not as empty classes.
+            return False
+        cache: dict[TypeID, bool] = self._lazy.setdefault("empty_layout_types", {})
+        in_progress: set[TypeID] = self._lazy.setdefault("empty_layout_in_progress", set())
+        arena = self.guard_arena()
+
+        def _member_is_zero_width(mc: GuardedCase[Any], active_guard: GuardID) -> bool:
+            comp = mc.value
+            m_decls = self.entity(comp.entity).declarations
+            role = (
+                _guarded_value_for(arena, m_decls[0].role, active_guard)
+                if m_decls
+                else None
+            )
+            if role is None or role.allocatable or role.pointer:
+                return False
+            shape = _guarded_value_for(arena, comp.shape, active_guard)
+            if not isinstance(shape, NoShape):
+                # An array of an empty type still occupies array extent in C++.
+                return False
+            for tc in comp.type.cases:
+                if arena.satisfiable(arena.and_(tc.guard, active_guard)) is Proof.NO:
+                    continue
+                if not isinstance(tc.value, DerivedTypeExpr):
+                    return False
+                if not _is_empty(tc.value.type_id):
+                    return False
+            return True
+
+        def _guarded_value_for(
+            arena_: GuardArena, gv: GuardedValue[Any], active_guard: GuardID,
+        ) -> Any:
+            matched = [
+                c.value for c in gv.cases
+                if arena_.satisfiable(arena_.and_(c.guard, active_guard)) is not Proof.NO
+            ]
+            if not matched:
+                return None
+            first = matched[0]
+            if all(v == first for v in matched):
+                return first
+            return None
+
+        def _is_empty(tid: TypeID) -> bool:
+            cached = cache.get(tid)
+            if cached is not None:
+                return cached
+            if tid in in_progress or not self.has_type_layout(tid):
+                # A cycle is not a valid Fortran derivation; refuse emptiness
+                # rather than loop, so the attribute is never minted on guess.
+                return False
+            if tid.defining_entity.kind is not EntityKind.DERIVED_TYPE:
+                return False
+            in_progress.add(tid)
+            try:
+                ly = self.type_layout(tid)
+                # Same effective domain lowering narrows the struct's members
+                # by (`eff_ly_guard`), so a member that only lives in an
+                # excluded arm is not counted as data.
+                eff_guard = ly.size.domain
+                empty = True
+                for m_gv in ly.members:
+                    for mc in m_gv.cases:
+                        active_guard = arena.and_(mc.guard, eff_guard)
+                        if arena.satisfiable(active_guard) is Proof.NO:
+                            continue
+                        if not _member_is_zero_width(mc, active_guard):
+                            empty = False
+                            break
+                    if not empty:
+                        break
+                if empty and ly.parent_types:
+                    parent_cases = [
+                        pc for pc in ly.parent_types[0].cases
+                        if arena.satisfiable(arena.and_(pc.guard, eff_guard)) is not Proof.NO
+                    ]
+                    # Every active parent arm must itself be empty; an absent
+                    # arm leaves the struct's parent undecided, so refuse.
+                    if not parent_cases or not all(
+                        _is_empty(pc.value) for pc in parent_cases
+                    ):
+                        empty = False
+                cache[tid] = empty
+                return empty
+            finally:
+                in_progress.discard(tid)
+
+        return _is_empty(type_id)
 
     def storage_plan_or_none(self, storage_id: StorageID) -> StoragePlan | None:
         return self._storage_map.get(storage_id)

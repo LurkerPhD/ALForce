@@ -53,6 +53,7 @@
 // slice() returns f2c::arr<T,1> views for arithmetic expressions — the
 // unified array type must be visible before the descriptor header is used.
 #include "array_v2.h"
+#include "f2c_scalar_alloc.h"
 
 #include "f2c_implied_do.h"
 
@@ -282,28 +283,6 @@ arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected,
 // in the header that owns the descriptor, and reused by ``fstrs_view`` so the
 // cap has one statement.
 inline constexpr int f2c_max_rank = 15;
-
-#ifdef F2C_ABI_IFORT
-namespace detail {
-inline void* ifort_alloc_block(size_t bytes) {
-    constexpr size_t align = 32;
-    const size_t total = bytes + align + sizeof(void*);
-    if (total < bytes) return nullptr;
-    void* raw = std::malloc(total);
-    if (!raw) return nullptr;
-    const uintptr_t addr =
-        (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + (align - 1)) & ~(align - 1);
-    void* aligned = reinterpret_cast<void*>(addr);
-    reinterpret_cast<void**>(aligned)[-1] = raw;
-    return aligned;
-}
-
-inline void ifort_free_block(void* ptr) {
-    if (!ptr) return;
-    std::free(reinterpret_cast<void**>(ptr)[-1]);
-}
-}  // namespace detail
-#endif
 
 template <typename T, int Rank>
 struct fortran_array {

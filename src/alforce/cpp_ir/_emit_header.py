@@ -104,13 +104,19 @@ def emit_header(tu: CppTranslationUnit) -> str:
     return "\n".join(lines)
 
 
-def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
-    """Emit the include guard and runtime includes; returns the guard name."""
+def _header_guard_name(tu: CppTranslationUnit) -> str:
+    """The include-guard identifier for this header (also a unique suffix)."""
     guard_src = tu.header_guard_path or tu.header_name
     guard = re.sub(r"[^A-Za-z0-9_]", "_", guard_src.upper()) \
         if guard_src else "HEADER_H"
     if guard and guard[0].isdigit():
         guard = "F2C_" + guard
+    return guard
+
+
+def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
+    """Emit the include guard and runtime includes; returns the guard name."""
+    guard = _header_guard_name(tu)
     lines.append(f"// Header for: {tu.source_path}")
     lines.append("#pragma once")
     lines.append(f"#ifndef {guard}")
@@ -574,6 +580,27 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
         poly_lines.append(
             f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
             f"{{ using type = ::{sd.extends}; }}; }}")
+    native_types = list(dict.fromkeys(
+        sd.name for sd in tu.struct_defs if sd.module))
+    if native_types:
+        # A native TYPE's token registers its compiler vtab/dyntype, and
+        # ``resolve_poly_tag`` resolves a descriptor's native type_info only
+        # through that registration.  Template tokens are built lazily, so a
+        # type named only in an imported module (never named by a guard or a
+        # value in this TU) would otherwise never register its native vtab,
+        # and SELECT TYPE over a native actual of that dynamic type would
+        # take the "unregistered foreign tag" abort instead of CLASS DEFAULT
+        # (F2018 11.1.3.3).  Registration is a fact about the type
+        # DECLARATION in this TU, not about the call sites that happen to
+        # mention it, so instantiate every module type's token once here.
+        # The registrar template lives in the runtime; each header gets its
+        # own instance identifier (its include guard) so two headers with
+        # module types can be included in one translation unit.
+        type_args = ", ".join(f"::{name}" for name in native_types)
+        inst = f"_f2c_poly_register_native_types_{_header_guard_name(tu)}"
+        poly_lines.extend([
+            f"static const f2c::poly_register_native_types<{type_args}> {inst};",
+        ])
     if poly_lines:
         lines.append(f"#ifndef {POLY_OPT_OUT_MACRO}")
         lines.extend(poly_lines)

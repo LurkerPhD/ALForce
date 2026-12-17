@@ -96,6 +96,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace f2c {
@@ -328,7 +329,7 @@ inline void poly_destroy_scalar(void* p, size_t n) {
         delete[] static_cast<char*>(p);
     } else {
         (void)n;
-        delete static_cast<E*>(p);
+        scalar_delete<E>(static_cast<E*>(p));
     }
 }
 
@@ -342,11 +343,11 @@ inline void* poly_clone_scalar(const void* p, size_t n) {
     } else {
         (void)n;
         if constexpr (std::is_default_constructible_v<E> && std::is_copy_assignable_v<E>) {
-            E* d = new E();
+            E* d = scalar_new<E>();
             *d = *static_cast<const E*>(p);
             return d;
         } else {
-            return new E(*static_cast<const E*>(p));
+            return scalar_new<E>(*static_cast<const E*>(p));
         }
     }
 }
@@ -378,7 +379,7 @@ inline void* poly_create_scalar() {
     if constexpr (std::is_same_v<E, char>) {
         return new char[1]();
     } else {
-        return new E();
+        return scalar_new<E>();
     }
 }
 
@@ -776,6 +777,18 @@ inline const poly_type* poly_tag_derived() {
     return &tag;
 }
 
+// Instantiate each given type's token once, so its native compiler vtab or
+// dyntype is registered in the process even when no call site in the
+// translation unit names that type (needed by a converted SELECT TYPE over
+// a native actual whose dynamic type only an imported module declares —
+// F2018 11.1.3.3 falls to CLASS DEFAULT instead of an abort).  A generated
+// header emits one static instance per translation unit with its own
+// identifier, because the type set belongs to that header's declaration.
+template<typename... Ts>
+struct poly_register_native_types {
+    poly_register_native_types() { ((void)poly_tag_derived<Ts>(), ...); }
+};
+
 // The DECLARED type of a polymorphic entity (``class(t)``): its own token,
 // which is what ALLOCATE without a type-spec makes the dynamic type.
 // Defined after ``poly_tag_derived`` (its definition), declared here for the
@@ -1052,7 +1065,7 @@ struct class_desc {
         if (data != nullptr && self_tag != nullptr) {
             self_tag->destroy(data, 1);
         } else {
-            delete data;
+            scalar_delete<T>(data);
         }
         data = nullptr;
         const poly_type* rtag = rhs.resolved_tag();
@@ -1061,7 +1074,7 @@ struct class_desc {
             data = static_cast<T*>(tag->clone(rhs.data, 1));
             set_tag(tag);
         } else {
-            data = reinterpret_cast<T*>(new U(*rhs.data));
+            data = reinterpret_cast<T*>(scalar_new<U>(*rhs.data));
             set_tag(poly_tag_derived<U>());
         }
         return *this;
@@ -1076,7 +1089,7 @@ struct class_desc {
         if (data != nullptr && self_tag != nullptr) {
             self_tag->destroy(data, 1);
         } else {
-            delete data;
+            scalar_delete<T>(data);
         }
         data = nullptr;
         const poly_type* rtag = rhs.resolved_tag();
@@ -1087,7 +1100,7 @@ struct class_desc {
             // No tag on the source: the value's DECLARED type is the only
             // type this descriptor knows, and a copy of exactly that type is
             // the declared-type answer.
-            data = new T(*rhs.data);
+            data = scalar_new<T>(*rhs.data);
             set_tag(tag_of<T>());
         }
     }
@@ -1107,10 +1120,10 @@ struct class_desc {
         static_assert(std::is_convertible_v<U&, T&> || is_poly_extends_v<U, T>,
                       "only the descriptor's declared type or an extension of "
                       "it can be stored into it");
-        U* fresh = new U(v);
+        U* fresh = scalar_new<U>(v);
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = reinterpret_cast<T*>(fresh);
         if (tag != nullptr) set_tag(tag);
         else set_tag(tag_of<U>());
@@ -1131,10 +1144,10 @@ struct class_desc {
     // 9.7.1.2 p3 — the type is the declared one unless the type-spec or
     // MOLD/SOURCE states another).
     int resize() {
-        T* fresh = new T();
+        T* fresh = scalar_new<T>();
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = fresh;
         set_tag(tag_of<T>());
         return 0;
@@ -1156,7 +1169,7 @@ struct class_desc {
     // ``scalar_ptr::resize_ptr``: the previous target stays allocated, so
     // this allocates without releasing it.
     int resize_ptr() {
-        data = new T();
+        data = scalar_new<T>();
         set_tag(tag_of<T>());
         return 0;
     }
@@ -1172,7 +1185,7 @@ struct class_desc {
         T* fresh = static_cast<T*>(tag->create());
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = fresh;
         set_tag(tag);
         return 0;
@@ -1195,7 +1208,7 @@ struct class_desc {
         const bool was = (data != nullptr);
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = nullptr;
         clear_tag();
         return was ? 0 : 1;
@@ -1574,7 +1587,7 @@ struct poly {
                 for (size_t k = cp; k < el; ++k) d[k] = ' ';
                 fresh = d;
             } else {
-                fresh = new E(v);
+                fresh = scalar_new<E>(v);
             }
             const poly_type* old_tag = resolved_tag();
             if (data != nullptr && old_tag != nullptr) {
@@ -2257,6 +2270,51 @@ struct poly_array {
     // is about to take, before any is held.
     size_t bytes() const { return count_of_shape() * stride(); }
 
+    // The STORAGE DISCIPLINE of this descriptor's buffer.  A rank-0
+    // descriptor designates ONE scalar value (``poly_scalar_assoc`` /
+    // ``poly_class_assoc`` / ``make_poly_scalar`` — an assumed-rank dummy
+    // bound to a scalar actual), and its storage is the tag's SCALAR
+    // storage (``create``/``clone``/``destroy``), which matches the ABI's
+    // scalar allocator.  Every other descriptor holds the tag's ARRAY
+    // storage (``alloc_array``/``clone_array``/``destroy_array``).  Mixing
+    // the two hands an ifort aligned scalar block to ``delete[]`` (measured:
+    // gap_dg_intent_out_19's ``_f2c_arg_1_ar.deallocate()`` after
+    // ``poly_scalar_assoc`` aborted with "double free or corruption").  The
+    // rank read is the object's own, so the rank-erased form answers it the
+    // same way every other walk here does.
+    bool _scalar_storage() const { return rank() == 0; }
+    size_t _scalar_units() const {
+        return (type != nullptr && type->category == poly_character)
+                   ? len : static_cast<size_t>(1);
+    }
+    void _destroy_storage() {
+        if (_data == nullptr || type == nullptr) return;
+        if (_scalar_storage()) {
+            type->destroy(_data, _scalar_units());
+        } else {
+            type->destroy_array(_data);
+        }
+    }
+    void* _clone_storage() const {
+        if (_data == nullptr || type == nullptr) return nullptr;
+        if (_scalar_storage()) {
+            return type->clone ? type->clone(_data, _scalar_units())
+                               : nullptr;
+        }
+        return type->clone_array(_data, bytes());
+    }
+    void* _alloc_storage() const {
+        if (type == nullptr) return nullptr;
+        if (_scalar_storage()) {
+            if (type->category == poly_character) {
+                const size_t n = len > 0 ? len : 1;
+                return new char[n]();
+            }
+            return type->create();
+        }
+        return type->alloc_array(bytes());
+    }
+
     // FINALIZE every element by its DYNAMIC type (F2018 7.5.6.2(1)).
     //
     // The sequence is decided by each element's dynamic type, which the
@@ -2334,7 +2392,7 @@ struct poly_array {
 
     void deallocate() {
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         type = nullptr;
@@ -2373,7 +2431,7 @@ struct poly_array {
 
     int resize(std::initializer_list<ptrdiff_t> dims) {
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         const int nd = _nd();
@@ -2381,7 +2439,7 @@ struct poly_array {
         for (ptrdiff_t e : dims) { if (d < nd) { _ext[d] = e; _lb[d] = 1; } ++d; }
         for (; d < nd; ++d) { _ext[d] = 1; _lb[d] = 1; }
         has_lower = false;
-        if (type != nullptr) _data = type->alloc_array(bytes());
+        if (type != nullptr) _data = _alloc_storage();
         return 0;
     }
 
@@ -2400,7 +2458,7 @@ struct poly_array {
     // Fortran declaration), exactly as ``assign_from`` receives it.
     int resize_as(const poly_type* t, std::initializer_list<ptrdiff_t> dims) {
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         type = resolve_poly_tag(t);
@@ -2423,9 +2481,9 @@ struct poly_array {
             deallocate();
             return;
         }
-        void* fresh = rhs.type->clone_array(rhs._data, rhs.bytes());
+        void* fresh = rhs._clone_storage();
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = fresh;
         type = rhs.type;
@@ -2491,7 +2549,7 @@ struct poly_array {
     void _assign_dense(const A& a, const poly_type* tag) {
         const size_t n = poly_count_of(a);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         type = tag;
         len = 0;
@@ -2561,7 +2619,7 @@ struct poly_array {
         }
         const size_t n = poly_count_of(a);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         type = tag;
         // The storage allocated below is DENSE (this copy is
@@ -2628,7 +2686,7 @@ struct poly_array {
                     size_t elen = POLY_LEN_FROM_VALUE) {
         const auto& a = poly_arr_of(src);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         type = tag;
         // The storage this allocates is DENSE — MOLD= copies no value, it
@@ -2649,7 +2707,7 @@ struct poly_array {
             for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
         }
         has_lower = true;
-        _data = type->alloc_array(bytes());
+        _data = _alloc_storage();
         owns = true;
     }
 
@@ -3063,12 +3121,12 @@ struct poly_array {
         } else if (type != tag || stride() != tag->size) {
             // The dynamic type is changing (or the storage was sized for a
             // different one): the existing buffer cannot hold these elements.
-            if (type != nullptr && owns) type->destroy_array(_data);
+            if (type != nullptr && owns) _destroy_storage();
             _data = nullptr;
         }
         type = tag;
         if (_data == nullptr) {
-            _data = tag->alloc_array(bytes());
+            _data = _alloc_storage();
             owns = true;
         }
         char* base = static_cast<char*>(_data);
@@ -3153,12 +3211,12 @@ struct poly_array {
             for (int d = 1; d < _nd(); ++d) { _ext[d] = 1; _lb[d] = 1; }
             has_lower = false;
         } else if (type != t_src || stride() != t_src->size) {
-            if (type != nullptr && owns) type->destroy_array(_data);
+            if (type != nullptr && owns) _destroy_storage();
             _data = nullptr;
         }
         type = t_src;
         if (_data == nullptr) {
-            _data = t_src->alloc_array(bytes());
+            _data = _alloc_storage();
             owns = true;
         }
         const size_t n = count_of_shape();
@@ -3167,8 +3225,12 @@ struct poly_array {
         for (size_t i = 0; i < n; ++i) {
             void* cloned = t_src->clone ? t_src->clone(src.data, 1) : nullptr;
             if (cloned != nullptr) {
+                // Ownership of the clone's members transfers BITWISE to the
+                // element slot; the clone's destructor must not run (the
+                // slot's element destructor owns that value now), so only
+                // the allocation is handed back.
                 std::memcpy(base + i * st, cloned, t_src->size);
-                ::operator delete(cloned);
+                scalar_free_raw(cloned);
             } else {
                 std::memcpy(base + i * st, src.data, t_src->size);
             }
@@ -3179,7 +3241,7 @@ struct poly_array {
     int resize_like(const A& a) {
         const auto& av = poly_arr_of(a);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         _stride = 1;
@@ -3194,7 +3256,7 @@ struct poly_array {
         }
         has_lower = true;
         if (type != nullptr) {
-            _data = type->alloc_array(bytes());
+            _data = _alloc_storage();
             owns = true;
         }
         return 0;
@@ -3237,7 +3299,7 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N, P>& s) {
 template <int N, typename T, int M, typename U>
 inline void ptr_array_bind_section(poly_array<N, T>& p, const poly_array<M, U>& s) {
     if (p._data != nullptr && p.type != nullptr && p.owns) {
-        p.type->destroy_array(p._data);
+        p._destroy_storage();
     }
     p._data = s._data;
     p.type = s.type;

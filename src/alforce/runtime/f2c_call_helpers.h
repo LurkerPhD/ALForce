@@ -10,6 +10,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "f2c_scalar_alloc.h"
+
 namespace f2c {
 
 #ifdef F2C_ABI_IFORT

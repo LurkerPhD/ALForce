@@ -1,0 +1,6 @@
+# gap_scalar_alloc_component_layout
+#
+# Only conv_use.f90 is converted.  mod_scalar_alloc_layout.f90 (the
+# type-defining module) and driver.f90 stay native Fortran, mirroring the EDD
+# layering (a MODULE producer stays Fortran while its consumer is converted).
+conv_use.f90

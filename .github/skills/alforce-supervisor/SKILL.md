@@ -34,6 +34,8 @@ user-invocable: true
    - 严禁放宽 `--timeout`、容差或 `PASS` 判定标准；
    - 严禁跳过/屏蔽失败用例；
    - 同一时间**只运行一个语料的主流程**，避免并发写 `src/`、`tests/` 或竞争 git 工作区；
+   - **一语料一分支铁律**：每个语料必须使用独立分支（如 `fix/<corpus>`）；严禁把新语料继续叠在上一语料的分支上。上一个语料通关并按仓库规则合入 `master`（并删除旧分支）后，再从 `master` 切出新分支推进下一个语料；
+   - **停止语义铁律**：除非用户明确说「强行停止」或「强行终止」，否则用户说「停止 / 停下主流程」一律指**干净停止**（调用 `stop_workflow` / `alforce_cli.py stop` 等待当前活跃单元自然收尾），禁止擅自 `abort_workflow` 强停；
    - **默认代理引擎铁律**：所有 `alforce_cli.py run edd` / `run fix` / `run tdd` / `run bisect` **必须使用默认 `--agent claude`**；除非用户当场明确要求，否则**绝对不允许自动传 `--agent agy`**；
    - 严禁触碰 `.pi/` 或回退不属于本任务的既有改动。
 5. **汇报规范**：
@@ -57,7 +59,7 @@ user-invocable: true
   - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> [--supervisor-hint "<定向定位提示>"] --agent claude`
   - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> [--supervisor-hint "<定向定位提示>"] --agent claude`
   - 说明：标准派发不带 `--wait`（拿到输出的 `workflow_id` / `run_id` 即返回），避免将 CLI 客户端长连接挂在某个 LLM 宿主进程树下；后台由 `monitor --daemon` 自动巡检所有运行中工作流
-  - `python3 scripts_v2/alforce_cli.py stop [<wf_id>|--all]` / `abort [<wf_id>|--all]`
+  - `python3 scripts_v2/alforce_cli.py stop [<wf_id>|--all]` / `abort [<wf_id>|--all]`（默认干净停止用 `stop` / `stop_workflow`；仅当用户明确要求强行停止/强行终止，或确认卡死需应急止损时才用 `abort` / `abort_workflow`）
 
 ---
 
@@ -117,10 +119,10 @@ user-invocable: true
 
 ## 5. 单语料推进与通关门禁
 
-1. **进入新语料前**：检查 `git status` 干净、`Todo: open == 0 且 pending == 0`，并向用户输出简明语料简报（规模、协议用例数、优化级别）。
+1. **进入新语料前**：确认上一语料分支已合入 `master`；从最新 `master` 切出本语料专属分支（如 `fix/<corpus>`，禁止沿用上一语料的分支）；检查 `git status` 干净、`Todo: open == 0 且 pending == 0`，并向用户输出简明语料简报（规模、协议用例数、优化级别）。
 2. **推进顺序**：先小后大、先易后难；依次经历 ① 转译阶段（`stage_gate:convert`）→ ② 全 C++ 编译阶段（`stage_gate:build`）→ ③ 运行验证阶段（`stage_gate:runtime`）。
 3. **通关门禁（缺一不可）**：
    - `state.db` 中该语料所有 stem 均为 `PASS`（0 个 `TODO`/`WIP`/`F2C_FAIL`/`BUILD_FAIL`/`DIFF`/`CRASHED`/`TIMEOUT`）；
    - 独立运行 `alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp --wait` 退出码为 0（纯 C++ 全量构建 + 100% PASS）；
    - `Todo: open == 0 且 pending == 0` 且全量 4 配置回归全绿；
-   - 按仓库规则合入 `master`（多提交分支 `git merge --no-ff`，单提交快进），随后自动切入队列中的下一个语料，直到全部完成或用户喊停。
+   - 按仓库规则合入 `master`（多提交分支 `git merge --no-ff`，单提交快进），删除已合入的旧语料分支（`git branch -d`），再从最新 `master` 切出下一个语料的新分支并自动切入队列中的下一个语料，直到全部完成或用户喊停。

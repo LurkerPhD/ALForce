@@ -91,10 +91,12 @@
 // by address (``is_abi_descriptor``).
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -788,6 +790,187 @@ struct poly_gfortran_vtab {
 static_assert(sizeof(poly_gfortran_vtab) == 56,
               "gfortran vtable header is seven 8-byte words");
 
+// gfortran emits a vtype's procedure-pointer components in the post-order of
+// its type-bound-procedure symtree (``add_procs_to_declared_vtab1`` in
+// class.cc), a binary search tree keyed by ``strcmp`` of the lowercased
+// binding names: for a subtree over the sorted keys [lo, hi) placed at slots
+// [off, off + hi - lo), the root is the last slot of that range, the keys
+// below the root form the left post-order in the range's prefix, and the
+// keys above it form the right post-order in the remaining prefix.
+//
+// ``fixed[k]`` is the slot already attributed to sorted key k (-1 unknown)
+// and ``slot_key[s]`` the sorted key already placed at slot s (-1 unknown).
+// ``solve`` pushes the solutions (at most two, each a sorted-key ->
+// absolute-slot vector) and returns their count, or -1 when the search
+// budget runs out.
+struct poly_vtab_postorder {
+    int n = 0;
+    const int* fixed = nullptr;
+    const int* slot_key = nullptr;
+    int budget = 4096;
+
+    bool range_ok(int lo, int hi, int off) const {
+        const int end = off + (hi - lo);
+        for (int k = lo; k < hi; ++k) {
+            const int s = fixed[k];
+            if (s >= 0 && (s < off || s >= end)) return false;
+        }
+        for (int s = off; s < end; ++s) {
+            const int k = slot_key[s];
+            if (k >= 0 && (k < lo || k >= hi)) return false;
+        }
+        return true;
+    }
+
+    int solve(int lo, int hi, int off, std::vector<std::vector<int>>& out) {
+        if (budget-- <= 0) return -1;
+        if (!range_ok(lo, hi, off)) return 0;
+        if (lo == hi) {
+            out.emplace_back(static_cast<size_t>(n), -1);
+            return 1;
+        }
+        const int root_pos = off + (hi - lo) - 1;
+        const int forced = slot_key[root_pos];
+        int total = 0;
+        auto try_root = [&](int r) {
+            if (total < 0 || total >= 2) return;
+            std::vector<std::vector<int>> left;
+            const int nl = solve(lo, r, off, left);
+            if (nl < 0) { total = -1; return; }
+            if (nl == 0) return;
+            std::vector<std::vector<int>> right;
+            const int nr = solve(r + 1, hi, off + (r - lo), right);
+            if (nr < 0) { total = -1; return; }
+            if (nr == 0) return;
+            for (const auto& a : left) {
+                for (const auto& b : right) {
+                    std::vector<int> sol(static_cast<size_t>(n), -1);
+                    for (int k = lo; k < r; ++k)
+                        sol[static_cast<size_t>(k)] = a[static_cast<size_t>(k)];
+                    for (int k = r + 1; k < hi; ++k)
+                        sol[static_cast<size_t>(k)] = b[static_cast<size_t>(k)];
+                    sol[static_cast<size_t>(r)] = root_pos;
+                    out.push_back(std::move(sol));
+                    ++total;
+                    if (total >= 2) return;
+                }
+            }
+        };
+        if (forced >= 0) {
+            if (forced < lo || forced >= hi) return 0;
+            try_root(forced);
+        } else {
+            for (int r = lo; r < hi; ++r) {
+                if (fixed[r] >= 0) continue;
+                try_root(r);
+                if (total < 0 || total >= 2) break;
+            }
+        }
+        return total;
+    }
+};
+
+// Reorder the parent's effective bindings (name/address, currently in the
+// declaration-merge order ``poly_collect_tbps`` produced) into the slot order
+// gfortran's NATIVE vtable for that parent uses.  The parent's own vtable is
+// the authority: every binding whose procedure address appears in it is put
+// at that exact slot.  Bindings whose parent slot is null (DEFERRED on the
+// abstract parent) carry no address to match, so they are placed by
+// completing the BST post-order when that completion is unique; otherwise
+// they keep declaration order in the remaining slots.
+inline void poly_gfortran_order_parent(const poly_type* parent,
+                                       std::vector<const char*>& names,
+                                       std::vector<const void*>& addrs) {
+    const size_t n = names.size();
+    if (parent == nullptr || parent->native_vtab == nullptr || n == 0)
+        return;
+    const void* const* pslots = reinterpret_cast<const void* const*>(
+        static_cast<const unsigned char*>(parent->native_vtab)
+        + sizeof(poly_gfortran_vtab));
+    std::vector<int> slot_src(n, -1);   // slot -> original binding index
+    std::vector<char> used(n, 0);
+    for (size_t s = 0; s < n; ++s) {
+        const void* p = pslots[s];
+        if (p == nullptr) continue;
+        for (size_t k = 0; k < n; ++k) {
+            if (used[k] || addrs[k] == nullptr || addrs[k] != p) continue;
+            slot_src[s] = static_cast<int>(k);
+            used[k] = 1;
+            break;
+        }
+    }
+    std::vector<size_t> free_keys;
+    for (size_t k = 0; k < n; ++k) {
+        if (!used[k]) free_keys.push_back(k);
+    }
+    bool placed = free_keys.empty();
+    if (!placed) {
+        std::vector<size_t> ord(n);
+        for (size_t i = 0; i < n; ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+            return std::strcmp(names[a], names[b]) < 0;
+        });
+        std::vector<int> fixed(n, -1);
+        std::vector<int> slot_key(n, -1);
+        for (size_t s = 0; s < n; ++s) {
+            if (slot_src[s] < 0) continue;
+            const size_t orig = static_cast<size_t>(slot_src[s]);
+            for (size_t q = 0; q < n; ++q) {
+                if (ord[q] != orig) continue;
+                fixed[q] = static_cast<int>(s);
+                slot_key[s] = static_cast<int>(q);
+                break;
+            }
+        }
+        poly_vtab_postorder solver;
+        solver.n = static_cast<int>(n);
+        solver.fixed = fixed.data();
+        solver.slot_key = slot_key.data();
+        std::vector<std::vector<int>> sols;
+        const int nsol = solver.solve(0, static_cast<int>(n), 0, sols);
+        if (nsol == 1 && sols.size() == 1) {
+            std::vector<int> new_src(n, -1);
+            bool ok = true;
+            for (size_t q = 0; q < n; ++q) {
+                const int s = sols[0][q];
+                if (s < 0 || static_cast<size_t>(s) >= n
+                        || new_src[static_cast<size_t>(s)] >= 0) {
+                    ok = false;
+                    break;
+                }
+                new_src[static_cast<size_t>(s)] =
+                    static_cast<int>(ord[q]);
+            }
+            for (size_t s = 0; ok && s < n; ++s) {
+                if (slot_src[s] >= 0 && new_src[s] != slot_src[s])
+                    ok = false;
+            }
+            if (ok) {
+                slot_src.swap(new_src);
+                placed = true;
+            }
+        }
+    }
+    if (!placed) {
+        size_t j = 0;
+        for (size_t s = 0; s < n; ++s) {
+            if (slot_src[s] < 0) {
+                slot_src[s] = static_cast<int>(free_keys[j++]);
+            }
+        }
+    }
+    std::vector<const char*> onames(n, nullptr);
+    std::vector<const void*> oaddrs(n, nullptr);
+    for (size_t s = 0; s < n; ++s) {
+        const int k = slot_src[s];
+        if (k < 0) return;
+        onames[s] = names[static_cast<size_t>(k)];
+        oaddrs[s] = addrs[static_cast<size_t>(k)];
+    }
+    names.swap(onames);
+    addrs.swap(oaddrs);
+}
+
 // The native compiler's vtable for a derived type that only exists in this
 // build's converted code: no native object emits ``__vtab_<mod>_<Type>``
 // (the weak extern resolves to null), yet a NATIVE module procedure receiving
@@ -795,13 +978,13 @@ static_assert(sizeof(poly_gfortran_vtab) == 56,
 // as a gfortran vtable and calls through its binding slots.  Handing it the
 // f2c ``poly_type*`` token instead makes it interpret token fields as a
 // function pointer and jump into data.  Build the compiler-layout vtable from
-// the type's declared bindings: inherited slots first (so an overridden
-// binding replaces the parent's entry at the same index), then new ones, in
-// declaration order, with the header a native ``class`` consumer also reads
-// (``_size``, ``_extends``, ``_hash``).  gfortran's own within-type binding
-// order follows its internal symtree treap, which is not derivable from the
-// declaration; this matches it for the common one-binding case and keeps the
-// parent-relative layout.  ``_def_init``/``_copy``/``_final``/``_deallocate``
+// the type's declared bindings: inherited slots first in the order the
+// parent's native vtable lays them out (so an overridden binding replaces the
+// parent's entry at the same index), then new ones in declaration order, with
+// the header a native ``class`` consumer also reads (``_size``, ``_extends``,
+// ``_hash``).  A converted-only parent already carries its own synthetic
+// vtable in ``native_vtab``, in the same wire layout, so the same ordering
+// applies recursively.  ``_def_init``/``_copy``/``_final``/``_deallocate``
 // stay null, as they are on an abstract native type's own vtable.
 template<typename T>
 inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
@@ -810,6 +993,7 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
     std::vector<const char*> names;
     std::vector<const void*> addrs;
     poly_collect_tbps(parent, names, addrs);
+    poly_gfortran_order_parent(parent, names, addrs);
     poly_apply_bindings(own_bt, own_nb, names, addrs);
     const size_t n = addrs.size();
     unsigned char* mem =

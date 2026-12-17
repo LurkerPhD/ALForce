@@ -205,6 +205,12 @@ def git_commit(cwd: Path | str, paths: list[str], message: str,
     """
     if not paths:
         return 1, 'no paths supplied for commit'
+    # Track which paths were not staged before so a rejected commit leaves the
+    # index as it found it rather than stranding newly staged files in it.
+    prior_staged = set(
+        git(cwd, 'diff', '--cached', '--name-only', '--', *paths).stdout.splitlines()
+    )
+    newly_staged = [p for p in paths if p not in prior_staged]
     added = git(cwd, 'add', '--', *paths)
     if added.returncode:
         return added.returncode, (added.stdout + added.stderr).strip()
@@ -217,6 +223,11 @@ def git_commit(cwd: Path | str, paths: list[str], message: str,
         args += ['--trailer', attribution]
     args += ['--', *paths]
     r = git(cwd, *args)
+    if r.returncode != 0 and newly_staged:
+        if git(cwd, 'rev-parse', '--verify', '-q', 'HEAD').returncode == 0:
+            git(cwd, 'reset', '-q', 'HEAD', '--', *newly_staged)
+        else:
+            git(cwd, 'rm', '--cached', '-q', '--ignore-unmatch', '--', *newly_staged)
     return r.returncode, (r.stdout + r.stderr).strip()
 
 

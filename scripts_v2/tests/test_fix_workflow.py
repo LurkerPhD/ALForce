@@ -1203,3 +1203,64 @@ def test_supervisor_hint_injected_into_et_and_tdd_prompts(tmp_path, monkeypatch)
     ))
     assert res.outcome == 'next'
     assert seen_prompts == ['## Supervisor 干预与定位提示\nFocus on guards.py line 300\n\nTASK:gap_h']
+
+
+def test_et_verify_structure_rejects_and_cleans_unit_gap_failing_ruff(tmp_path):
+    """Unit gap tests that fail ruff (e.g. E741 `l = ...`) must be rejected
+    before et_commit_gap so pre-commit never blocks commit after verify PASS."""
+    if not shutil.which('ruff'):
+        pytest.skip('ruff not installed')
+    from orch.fix_activities import u_et_verify_structure
+    from orch.fix_types import EtVerifyStructureInput
+
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'ruff_repo')
+    db = repo / '.alforce' / 'state.db'
+    head_before = _git(repo, 'rev-parse', 'HEAD').stdout.strip()
+
+    bad_test = repo / 'tests' / 'unit' / 'test_gap_bad_lint.py'
+    bad_test.parent.mkdir(parents=True, exist_ok=True)
+    bad_test.write_text('l = 1\n', encoding='utf-8')
+
+    res = u_et_verify_structure(EtVerifyStructureInput(
+        repo_root=str(repo),
+        config_path=str(corpus_cfg),
+        db_path=str(db),
+        corpus='demo',
+        key='foo.f90',
+        fail_status='BUILD_FAIL',
+        head_before=head_before,
+        fix_round=1,
+        verify_attempt=1,
+    ))
+    assert res.ok is False
+    assert 'failed ruff check' in res.reason
+    assert not bad_test.exists()
+
+
+def test_et_commit_gap_cleans_up_files_on_git_commit_failure(tmp_path, monkeypatch):
+    """When git_commit fails (e.g. pre-commit hook), u_et_commit_gap removes the
+    un-committed gap test files so subsequent retries start clean."""
+    from orch import fix_activities
+    from orch.fix_types import EtCommitGapInput
+
+    repo, corpus_cfg = _init_fix_repo(tmp_path / 'commit_fail_repo')
+    db = repo / '.alforce' / 'state.db'
+    gap_file = repo / 'tests' / 'unit' / 'test_gap_failing_hook.py'
+    gap_file.parent.mkdir(parents=True, exist_ok=True)
+    gap_file.write_text('def test_x():\n    assert False\n', encoding='utf-8')
+
+    monkeypatch.setattr(fix_activities, 'git_commit', lambda *a, **kw: (1, 'pre-commit failed'))
+
+    res = fix_activities.u_et_commit_gap(EtCommitGapInput(
+        repo_root=str(repo),
+        db_path=str(db),
+        corpus='demo',
+        key='foo.f90',
+        stem='foo',
+        fail_status='BUILD_FAIL',
+        fix_round=1,
+        et_tests={'unit': {'test_gap_failing_hook': 'tests/unit/test_gap_failing_hook.py'}},
+    ))
+    assert res.ok is False
+    assert res.et_done is False
+    assert not gap_file.exists()

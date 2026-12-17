@@ -681,9 +681,11 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
 
-        # 4. Structural check (e2e_multi requires CMakeLists.txt + f2c_convert.txt)
+        # 4. Structural check (e2e_multi requires CMakeLists.txt + f2c_convert.txt;
+        #    unit gap tests must pass ruff check so pre-commit will not reject commit)
         struct_ok = True
         struct_reasons: list[str] = []
+        ruff_bin = shutil.which('ruff')
         for fmt in sorted(et_tests):
             for _tn, cp in sorted(et_tests[fmt].items()):
                 if fmt == 'e2e_multi':
@@ -694,6 +696,17 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                     ]
                     if missing:
                         msg = f'{cp} missing: {", ".join(missing)}'
+                        log.action(msg, action=Action.FAIL)
+                        struct_ok = False
+                        struct_reasons.append(msg)
+                elif fmt == 'unit' and ruff_bin:
+                    rp = subprocess.run(
+                        [ruff_bin, 'check', str(root / cp)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if rp.returncode != 0:
+                        detail = (rp.stdout + rp.stderr).strip().splitlines()[:5]
+                        msg = f'{cp} failed ruff check: {" | ".join(detail)}'
                         log.action(msg, action=Action.FAIL)
                         struct_ok = False
                         struct_reasons.append(msg)
@@ -993,6 +1006,8 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 rc, out_msg = git_commit(root, commit_paths, msg, author=author)
                 if rc != 0:
                     log.action(f'git commit gap failed: {out_msg[-200:]}', action=Action.WARN)
+                    _cleanup_et_tests(root, inp.et_tests)
+                    _cleanup_untracked_tests(root, [p for p in commit_paths if p.startswith('tests/')])
                     res = EtCommitGapResult(
                         ok=False,
                         et_done=False,

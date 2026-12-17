@@ -118,3 +118,30 @@ def test_automation_preserves_unit_and_adds_one_attribution(tmp_path):
         lines = _git(tmp_path, 'log', '-1', '--format=%B').stdout.splitlines()
         assert unit in lines
         assert lines.count(attribution) == 1
+
+
+def test_failed_commit_unstages_only_newly_added_paths(tmp_path):
+    """A pre-commit rejection must not leave newly added files stranded in stage."""
+    _git(tmp_path, 'init', '-q')
+    _git(tmp_path, 'config', 'user.email', 't@t.t')
+    _git(tmp_path, 'config', 'user.name', 't')
+    (tmp_path / 'base.txt').write_text('base\n')
+    _git(tmp_path, 'add', 'base.txt')
+    _git(tmp_path, 'commit', '-qm', 'base')
+
+    (tmp_path / 'peer.txt').write_text('pre-staged\n')
+    _git(tmp_path, 'add', 'peer.txt')
+
+    hook = tmp_path / '.git' / 'hooks' / 'pre-commit'
+    hook.write_text('#!/bin/sh\necho hook fail >&2\nexit 1\n')
+    hook.chmod(0o755)
+
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests' / 'gap_bad.py').write_text('l = 1\n')
+
+    rc, _out = git_commit(tmp_path, ['tests/gap_bad.py'], 'gap: bad')
+    assert rc != 0
+    staged = _git(tmp_path, 'diff', '--cached', '--name-only').stdout.split()
+    assert staged == ['peer.txt']
+    untracked = _git(tmp_path, 'ls-files', '--others', '--exclude-standard').stdout.split()
+    assert 'tests/gap_bad.py' in untracked

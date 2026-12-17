@@ -5970,6 +5970,71 @@ inline auto merge(const A& tsource, const B& fsource, const L& mask) {
     return merge(tsource.to_arr(), fsource.to_arr(), mask);
 }
 
+// SCALAR BROADCAST with ANY array representation as the array operand.
+// MERGE is elemental (F2018 16.9.129, 10.1.10), so one source may be a
+// scalar broadcast over the array's shape, and the result takes its shape
+// from MASK when MASK is an array (16.9.129 p4 says "same type and type
+// parameters as TSOURCE"; its elemental shape comes from whichever operand
+// is an array).  The overloads above name ``arr`` for the array side, so an
+// assumed-shape dummy / view / native descriptor (``fortran_array``, a
+// section, a part reference) had no candidate when the OTHER source was a
+// scalar — measured: gap_merge_array_scalar_mask's
+// ``merge(en, 1.30, num < 90)`` with ``en(:)`` an assumed-shape dummy.
+// Each array-representation operand materializes through the one
+// ``to_arr()`` hook and the call delegates to the ``arr`` overloads above.
+template<typename L>
+struct _merge_logical_mask
+    : std::integral_constant<bool,
+          is_logical_mask<L>::value
+          || (_has_to_arr<std::decay_t<L>>::value
+              && is_logical_elem<_to_arr_elem_t<std::decay_t<L>>>::value)> {};
+
+template<typename A, typename U, typename L,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                          && (!_is_arr_type<std::decay_t<A>>::value
+                              || (_has_to_arr<std::decay_t<L>>::value
+                                  && !_is_arr_type<std::decay_t<L>>::value))
+                          && !_is_bounded_array<std::decay_t<U>>::value
+                          && !_has_to_arr<std::decay_t<U>>::value
+                          && _merge_logical_mask<std::decay_t<L>>::value,
+                          int> = 0>
+inline auto merge(const A& tsource, const U& fsource, const L& mask) {
+    if constexpr (_has_to_arr<std::decay_t<L>>::value)
+        return merge(tsource.to_arr(), fsource, mask.to_arr());
+    else
+        return merge(tsource.to_arr(), fsource, mask);
+}
+
+template<typename U, typename A, typename L,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                          && (!_is_arr_type<std::decay_t<A>>::value
+                              || (_has_to_arr<std::decay_t<L>>::value
+                                  && !_is_arr_type<std::decay_t<L>>::value))
+                          && !_is_bounded_array<std::decay_t<U>>::value
+                          && !_has_to_arr<std::decay_t<U>>::value
+                          && _merge_logical_mask<std::decay_t<L>>::value,
+                          int> = 0>
+inline auto merge(const U& tsource, const A& fsource, const L& mask) {
+    if constexpr (_has_to_arr<std::decay_t<L>>::value)
+        return merge(tsource, fsource.to_arr(), mask.to_arr());
+    else
+        return merge(tsource, fsource.to_arr(), mask);
+}
+
+// ... and the same mirror for a pair of SCALAR sources with an array MASK
+// of any representation: MASK decides the result's shape (F2018 16.9.129),
+// so the two scalar values are broadcast over it.
+template<typename T, typename U, typename M,
+         std::enable_if_t<!_has_to_arr<std::decay_t<T>>::value
+                          && !_has_to_arr<std::decay_t<U>>::value
+                          && _has_to_arr<std::decay_t<M>>::value
+                          && !_is_arr_type<std::decay_t<M>>::value
+                          && is_logical_elem<_to_arr_elem_t<std::decay_t<M>>>::value,
+                          int> = 0>
+inline auto merge(const T& tsource, const U& fsource, const M& mask) {
+    return merge(tsource, fsource, mask.to_arr());
+}
+
 // ── MERGE's arguments, evaluated in SOURCE ORDER ─────────────────────
 // F2018 16.9.129 makes every argument of MERGE evaluated — the mask does
 // not choose WHICH source is evaluated, it only chooses which value is

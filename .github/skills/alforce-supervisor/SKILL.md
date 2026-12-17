@@ -35,6 +35,7 @@ user-invocable: true
    - 严禁跳过/屏蔽失败用例；
    - 同一时间**只运行一个语料的主流程**，避免并发写 `src/`、`tests/` 或竞争 git 工作区；
    - **一语料一分支铁律**：每个语料必须使用独立分支（如 `fix/<corpus>`）；严禁把新语料继续叠在上一语料的分支上。上一个语料通关并按仓库规则合入 `master`（并删除旧分支）后，再从 `master` 切出新分支推进下一个语料；
+   - **主干准线性增长铁律**：所有有价值的改动最终都必须合回 `master`，`master` 保持准线性：单提交的功能直接生长在 `master` 上（快进 / cherry-pick）；多提交的功能分支先 `rebase` 到最新 `master`，再 `git merge --no-ff` 合回 `master`。重构分支与语料分支一律从最新 `master` 切出，合入后删除；严禁让有价值的改动长期滞留在未合并的分支上；
    - **停止语义铁律**：除非用户明确说「强行停止」或「强行终止」，否则用户说「停止 / 停下主流程」一律指**干净停止**（调用 `stop_workflow` / `alforce_cli.py stop` 等待当前活跃单元自然收尾），禁止擅自 `abort_workflow` 强停；
    - **默认代理引擎铁律**：所有 `alforce_cli.py run edd` / `run fix` / `run tdd` / `run bisect` **必须使用默认 `--agent claude`**；除非用户当场明确要求，否则**绝对不允许自动传 `--agent agy`**；
    - 严禁触碰 `.pi/` 或回退不属于本任务的既有改动。

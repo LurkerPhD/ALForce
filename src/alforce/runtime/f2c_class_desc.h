@@ -92,6 +92,7 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -668,19 +669,18 @@ inline const poly_type* poly_tag_derived_parent() {
     }
 }
 
-#ifdef F2C_ABI_IFORT
-template<typename T>
-inline const ifort_dyntype_t* poly_ifort_dyntype(const poly_type* parent) {
-    static const ifort_dyntype_t dt = {
-        poly_ifort_type_name<T>::value(),
-        parent ? parent->ifort_dyntype : nullptr,
-    };
-    return &dt;
-}
-
-inline void poly_apply_ifort_bindings(const poly_binding* bt, size_t nb,
-                                      std::vector<const char*>& names,
-                                      std::vector<const void*>& addrs) {
+// The inherited type-bound bindings of a type: its PARENT's effective list
+// (recursively, in the parent's own order) with this type's own bindings
+// applied on top — an overridden binding replaces the parent's entry IN
+// PLACE and a new binding is appended.  That is the order a native compiler's
+// vtable lays the procedure-pointer components in (gfortran
+// ``copy_vtab_proc_comps`` then ``add_procs_to_declared_vtab1``; ifort's
+// ``_TBPLIST_PACK``), so every consumer that must present the type's
+// bindings to a native compiler — the gfortran synthetic vtable below and
+// the ifort tbplist — reads this ONE traversal instead of re-deriving it.
+inline void poly_apply_bindings(const poly_binding* bt, size_t nb,
+                                std::vector<const char*>& names,
+                                std::vector<const void*>& addrs) {
     for (size_t k = 0; k < nb; ++k) {
         const char* bname = bt[k].name;
         const void* baddr = bt[k].addr;
@@ -700,14 +700,24 @@ inline void poly_apply_ifort_bindings(const poly_binding* bt, size_t nb,
     }
 }
 
-inline void poly_collect_ifort_tbps(const poly_type* t,
-                                    std::vector<const char*>& names,
-                                    std::vector<const void*>& addrs) {
+inline void poly_collect_tbps(const poly_type* t,
+                              std::vector<const char*>& names,
+                              std::vector<const void*>& addrs) {
     if (t == nullptr) return;
     if (t->extends != nullptr) {
-        poly_collect_ifort_tbps(t->extends, names, addrs);
+        poly_collect_tbps(t->extends, names, addrs);
     }
-    poly_apply_ifort_bindings(t->bindings, t->n_bindings, names, addrs);
+    poly_apply_bindings(t->bindings, t->n_bindings, names, addrs);
+}
+
+#ifdef F2C_ABI_IFORT
+template<typename T>
+inline const ifort_dyntype_t* poly_ifort_dyntype(const poly_type* parent) {
+    static const ifort_dyntype_t dt = {
+        poly_ifort_type_name<T>::value(),
+        parent ? parent->ifort_dyntype : nullptr,
+    };
+    return &dt;
 }
 
 template<typename T>
@@ -717,8 +727,8 @@ inline const void* const* poly_ifort_tbplist(const poly_type* parent,
     static auto* tbl = [&]() {
         std::vector<const char*> names;
         std::vector<const void*> addrs;
-        poly_collect_ifort_tbps(parent, names, addrs);
-        poly_apply_ifort_bindings(own_bt, own_nb, names, addrs);
+        poly_collect_tbps(parent, names, addrs);
+        poly_apply_bindings(own_bt, own_nb, names, addrs);
         return new std::vector<const void*>(std::move(addrs));
     }();
     return tbl->empty() ? nullptr : tbl->data();
@@ -738,6 +748,87 @@ inline const ifort_info_list_t* poly_ifort_infolist() {
 }
 #endif
 
+#ifdef F2C_ABI_IFORT
+#else
+// The gfortran unique type string (``<module>_<Type>`` with the type name's
+// first letter capitalised, ``get_unique_type_string`` in gfortran class.cc)
+// of a derived type, specialised by the emitter BESIDE THE STRUCT DECLARATION
+// exactly like ``poly_native_vtab``.  Its SDBM hash is the vtable's ``_hash``
+// field, which a native ``SELECT TYPE`` compares.
+template<typename T>
+struct poly_gfortran_type_name {
+    static const char* value() { return ""; }
+};
+
+inline int32_t poly_gfortran_type_hash(const char* c) {
+    uint32_t hash = 0;
+    for (; c != nullptr && *c != '\0'; ++c) {
+        hash = (hash << 6) + (hash << 16) - hash
+               + static_cast<unsigned char>(*c);
+    }
+    return static_cast<int32_t>(hash % 100000000u);
+}
+
+// The wire layout gfortran reads through a ``class(t)`` descriptor's second
+// word: the fixed vtable header followed by one function-pointer component
+// per specific type-bound procedure, in the order ``poly_collect_tbps``
+// produces (measured against ``gfortran -S``: ``_hash`` 4 bytes + 4 pad at
+// 0, ``_size`` at 8, ``_extends`` at 16, ``_def_init`` at 24, ``_copy`` at
+// 32, ``_final`` at 40, ``_deallocate`` at 48, first binding at 56).
+struct poly_gfortran_vtab {
+    int32_t hash;
+    int32_t pad;
+    uint64_t size;
+    const void* extends;
+    const void* def_init;
+    const void* copy;
+    const void* final;
+    const void* deallocate;
+};
+static_assert(sizeof(poly_gfortran_vtab) == 56,
+              "gfortran vtable header is seven 8-byte words");
+
+// The native compiler's vtable for a derived type that only exists in this
+// build's converted code: no native object emits ``__vtab_<mod>_<Type>``
+// (the weak extern resolves to null), yet a NATIVE module procedure receiving
+// the type as a ``class(parent)`` actual reads the descriptor's second word
+// as a gfortran vtable and calls through its binding slots.  Handing it the
+// f2c ``poly_type*`` token instead makes it interpret token fields as a
+// function pointer and jump into data.  Build the compiler-layout vtable from
+// the type's declared bindings: inherited slots first (so an overridden
+// binding replaces the parent's entry at the same index), then new ones, in
+// declaration order, with the header a native ``class`` consumer also reads
+// (``_size``, ``_extends``, ``_hash``).  gfortran's own within-type binding
+// order follows its internal symtree treap, which is not derivable from the
+// declaration; this matches it for the common one-binding case and keeps the
+// parent-relative layout.  ``_def_init``/``_copy``/``_final``/``_deallocate``
+// stay null, as they are on an abstract native type's own vtable.
+template<typename T>
+inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
+                                            const poly_binding* own_bt,
+                                            size_t own_nb) {
+    std::vector<const char*> names;
+    std::vector<const void*> addrs;
+    poly_collect_tbps(parent, names, addrs);
+    poly_apply_bindings(own_bt, own_nb, names, addrs);
+    const size_t n = addrs.size();
+    unsigned char* mem =
+        new unsigned char[sizeof(poly_gfortran_vtab) + n * sizeof(const void*)]();
+    poly_gfortran_vtab* vt = reinterpret_cast<poly_gfortran_vtab*>(mem);
+    vt->hash = poly_gfortran_type_hash(poly_gfortran_type_name<T>::value());
+    vt->pad = 0;
+    vt->size = static_cast<uint64_t>(sizeof(T));
+    vt->extends = parent != nullptr ? parent->native_vtab : nullptr;
+    vt->def_init = nullptr;
+    vt->copy = nullptr;
+    vt->final = nullptr;
+    vt->deallocate = nullptr;
+    const void** slots = reinterpret_cast<const void**>(mem + sizeof(poly_gfortran_vtab));
+    for (size_t k = 0; k < n; ++k) slots[k] = addrs[k];
+    return mem;
+}
+#endif
+
 // One token per derived type.  ``extends`` is part of the DECLARATION's
 // trait, so every site that tags a value of this type gets the same chain.
 template<typename T>
@@ -751,6 +842,9 @@ inline const poly_type* poly_tag_derived() {
     const ifort_info_list_t* il = poly_ifort_infolist<T>();
 #else
     const void* nv = poly_native_vtab<T>::ptr();
+    if (nv == nullptr) {
+        nv = poly_gfortran_synth_vtab<T>(parent, bt, nb);
+    }
 #endif
     static const poly_type tag = {
         POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),

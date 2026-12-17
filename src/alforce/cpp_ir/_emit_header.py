@@ -564,6 +564,8 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
         if sd.module:
             ft_name = sd.fortran_name or sd.name
             vtab_sym = DEFAULT_TARGET.gfortran_vtab_symbol(sd.module, ft_name)
+            gfortran_type_name = DEFAULT_TARGET.gfortran_unique_type_string(
+                sd.module, ft_name)
             ifort_name = DEFAULT_TARGET.ifort_dyntype_name(sd.module, ft_name)
             poly_lines.extend([
                 "#ifdef F2C_ABI_IFORT",
@@ -573,6 +575,8 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 f'extern "C" {{ extern const char {vtab_sym} __attribute__((weak)); }}',
                 f"namespace f2c {{ template<> struct poly_native_vtab<::{sd.name}> "
                 f"{{ static const void* ptr() {{ return static_cast<const void*>(&{vtab_sym}); }} }}; }}",
+                f'namespace f2c {{ template<> struct poly_gfortran_type_name<::{sd.name}> '
+                f'{{ static const char* value() {{ return "{gfortran_type_name}"; }} }}; }}',
                 "#endif",
             ])
         if not sd.extends:

@@ -32,7 +32,7 @@ from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _SOURCE = """\
-subroutine gap_norm2_rank2(g, n, r)
+subroutine gap_norm2_rank2(g, r)
   implicit none
   real, intent(in) :: g(:, :)
   real, intent(out) :: r

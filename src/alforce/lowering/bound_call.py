@@ -376,12 +376,29 @@ def _hoist_non_trivial_arg_for_intent_out(
     real_width: int,
 ) -> CppExpression:
     """Hoist a non-trivial argument expression before caller-side INTENT(OUT) deallocation."""
+    from alforce.abi.names import alloc_char_dummy_arg_macro_name
     from alforce.cpp_ir.cpp_types import CppFundamentalType
-    from alforce.cpp_ir.expressions import CppF2CArg, CppLiteral, CppStringLiteral, CppVariableRef
+    from alforce.cpp_ir.expressions import (
+        CppF2CArg,
+        CppFunctionCall,
+        CppLiteral,
+        CppStringLiteral,
+        CppVariableRef,
+    )
     from alforce.cpp_ir.nodes import CppVarDecl
 
     simple = (CppVariableRef, CppLiteral, CppStringLiteral)
     if isinstance(arg_expr, simple):
+        return arg_expr
+    if (
+        isinstance(arg_expr, CppFunctionCall)
+        and arg_expr.is_intrinsic
+        and arg_expr.name == alloc_char_dummy_arg_macro_name()
+    ):
+        # This ABI macro expands to one call argument per ABI slot (two for
+        # gfortran).  Its operand is already a hoisted adapter variable, so the
+        # macro itself has no side effects to sequence ahead of the deallocs and
+        # must stay at the call site to produce both slots.
         return arg_expr
     if isinstance(arg_expr, CppUnaryOp) and arg_expr.op == "&":
         if isinstance(arg_expr.operand, CppVariableRef):

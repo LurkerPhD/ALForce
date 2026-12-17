@@ -1657,9 +1657,9 @@ class AlforceWatchApp(App[None]):
         Binding('L', 'toggle_lang', 'Lang', show=False, priority=True),
         Binding('i', 'toggle_hover', 'Hover', show=False, priority=True),
         Binding('I', 'toggle_hover', 'Hover', show=False, priority=True),
-        Binding('0', 'show_tab("tab-page")', 'Overview', show=False, priority=True),
-        Binding('1', 'show_tab("tab-units")', 'Tree', show=False, priority=True),
-        Binding('2', 'show_tab("tab-tools")', 'Tools', show=False, priority=True),
+        Binding('1', 'show_tab("tab-page")', 'Overview', show=False, priority=True),
+        Binding('2', 'show_tab("tab-units")', 'Tree', show=False, priority=True),
+        Binding('3', 'show_tab("tab-tools")', 'Tools', show=False, priority=True),
         Binding('tab', 'cycle_tab', 'Cycle tab', show=False, priority=True),
         Binding('j', 'cursor_down', 'Down', show=False),
         Binding('k', 'cursor_up', 'Up', show=False),
@@ -1701,17 +1701,17 @@ class AlforceWatchApp(App[None]):
         with Horizontal(id='body'):
             with Vertical(id='main-pane'):
                 with TabbedContent(initial='tab-page', id='tabs'):
-                    with TabPane('0:总览' if self.lang == 'zh' else '0:Overview', id='tab-page'):
+                    with TabPane('1:总览' if self.lang == 'zh' else '1:Overview', id='tab-page'):
                         with VerticalScroll(id='overview-summary'):
                             yield Static(id='overview-corpus')
                         ov_tree: Tree[dict[str, Any]] = Tree('', id='overview-tree')
                         ov_tree.show_root = False
                         yield ov_tree
-                    with TabPane('1:工作流树' if self.lang == 'zh' else '1:Workflow Tree', id='tab-units'):
+                    with TabPane('2:工作流树' if self.lang == 'zh' else '2:Workflow Tree', id='tab-units'):
                         u_tree: Tree[dict[str, Any]] = Tree('', id='units-tree')
                         u_tree.show_root = False
                         yield u_tree
-                    with TabPane('2:工具历史' if self.lang == 'zh' else '2:Tool Calls', id='tab-tools'):
+                    with TabPane('3:工具历史' if self.lang == 'zh' else '3:Tool Calls', id='tab-tools'):
                         table: DataTable[Any] = DataTable(id='tools-table', cursor_type='row')
                         yield table
             with VerticalScroll(id='hover-pane'):
@@ -1760,9 +1760,9 @@ class AlforceWatchApp(App[None]):
         zh = self.lang == 'zh'
         tabs = self.query_one('#tabs', TabbedContent)
         tab_titles = (
-            ('tab-page', '0:总览' if zh else '0:Overview'),
-            ('tab-units', '1:工作流树' if zh else '1:Workflow Tree'),
-            ('tab-tools', '2:工具历史' if zh else '2:Tool Calls'),
+            ('tab-page', '1:总览' if zh else '1:Overview'),
+            ('tab-units', '2:工作流树' if zh else '2:Workflow Tree'),
+            ('tab-tools', '3:工具历史' if zh else '3:Tool Calls'),
         )
         for pid, lbl in tab_titles:
             tabs.get_tab(pid).label = lbl
@@ -1776,9 +1776,9 @@ class AlforceWatchApp(App[None]):
                 parts.append(f'[dim]  {lbl}  [/dim]')
         tab_bar = ' '.join(parts)
         if zh:
-            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
+            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  i:详情栏  Tab/1/2/3:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
         else:
-            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
+            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  i:Inspector  Tab/1/2/3:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
         self.query_one('#footer-bar', Static).update(Text.from_markup(f'{tab_bar}\n{keys}'))
 
     def _populate_tools_table(self) -> None:

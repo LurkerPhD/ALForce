@@ -705,7 +705,19 @@ class TestWatchTreeScrollingAndBilingual:
                 await pilot.pause()
                 assert not hp.has_class('hidden')
 
-                await pilot.press('0')
+                footer = _static_text(app, '#footer-bar')
+                assert 'Tab/1/2/3' in footer
+                assert '1:总览' in footer and '2:工作流树' in footer and '3:工具历史' in footer
+
+                await pilot.press('2')
+                await pilot.pause()
+                assert app._active_tab_id() == 'tab-units'
+
+                await pilot.press('3')
+                await pilot.pause()
+                assert app._active_tab_id() == 'tab-tools'
+
+                await pilot.press('1')
                 await pilot.pause()
                 assert app._active_tab_id() == 'tab-page'
                 await pilot.press('q')
@@ -760,7 +772,7 @@ class TestWatchTreeScrollingAndBilingual:
             app = watch.AlforceWatchApp(db_path, unit_limit=2000, interval=60.0)
             async with app.run_test(size=(100, 20)) as pilot:
                 await pilot.pause()
-                await pilot.press('1')
+                await pilot.press('2')
                 await pilot.pause()
                 utree = app.query_one('#units-tree', Tree)
                 out = _textual_tree_text(utree)
@@ -1785,7 +1797,7 @@ def test_watch_jk_selection_and_event_specific_hover_details(tmp_path: Path):
         seen_en: list[str] = []
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            await pilot.press('1')
+            await pilot.press('2')
             await pilot.pause()
             main_pane = app.query_one('#main-pane')
             hover_pane = app.query_one('#hover-pane')
@@ -1849,7 +1861,7 @@ def test_watch_tools_tab_jk_selection_and_hover_full_detail(tmp_path: Path):
         app = watch.AlforceWatchApp(db_path, interval=60.0)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            await pilot.press('2')
+            await pilot.press('3')
             await pilot.pause()
             tbl = app.query_one('#tools-table', DataTable)
             assert tbl.cursor_row == 2
@@ -1931,7 +1943,7 @@ def test_textual_watch_refresh_preserves_selected_tree_node_and_tool_row(tmp_pat
         app = watch.AlforceWatchApp(db_path, interval=60.0)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            await pilot.press('1')
+            await pilot.press('2')
             await pilot.pause()
             tree = app.query_one('#units-tree', Tree)
             last_line = tree.cursor_line
@@ -1954,7 +1966,7 @@ def test_textual_watch_refresh_preserves_selected_tree_node_and_tool_row(tmp_pat
             assert tree.cursor_node.data['_node_key'] == expected_key
             assert _static_text(app, '#hover-content') == expected_hover
 
-            await pilot.press('2')
+            await pilot.press('3')
             await pilot.pause()
             tbl = app.query_one('#tools-table', DataTable)
             assert tbl.cursor_row == 4
@@ -2073,8 +2085,8 @@ def test_watch_tools_defaults_to_latest_preserves_scroll_and_auto_follows(tmp_pa
         app = watch.AlforceWatchApp(db_path, interval=60.0, tool_limit=60)
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
-            # 1) Entering tab 2 defaults to the newest row at the bottom
-            await pilot.press('2')
+            # 1) Entering tab 3 defaults to the newest row at the bottom
+            await pilot.press('3')
             await pilot.pause()
             tbl = app.query_one('#tools-table', DataTable)
             assert tbl.cursor_row == 59
@@ -2149,8 +2161,8 @@ def test_watch_workflow_trees_default_to_latest_and_auto_follow(tmp_path: Path):
         app = watch.AlforceWatchApp(db_path, interval=60.0)
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
-            # 1) Switching to tab 1 opens at the latest unit at bottom
-            await pilot.press('1')
+            # 1) Switching to tab 2 opens at the latest unit at bottom
+            await pilot.press('2')
             await pilot.pause()
             utree = app.query_one('#units-tree', Tree)
             assert utree.cursor_node is watch._last_expanded_node(utree.root.children[-1])
@@ -2214,7 +2226,7 @@ def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
             assert 'Ctrl-u/d' in footer
             assert 'q/Esc' in footer
 
-            await pilot.press('1')
+            await pilot.press('2')
             await pilot.pause()
             utree = app.query_one('#units-tree', Tree)
             await pilot.press('g')
@@ -2229,7 +2241,7 @@ def test_watch_ctrl_u_d_half_page_navigation_and_esc_quit(tmp_path: Path):
             await pilot.pause()
             assert utree.cursor_line == 0
 
-            await pilot.press('2')
+            await pilot.press('3')
             await pilot.pause()
             tbl = app.query_one('#tools-table', DataTable)
             await pilot.press('g')
@@ -2867,7 +2879,7 @@ def test_watch_tab1_has_no_live_progress_pane(tmp_path: Path):
             footer_zh = _static_text(app, '#footer-bar')
             assert 'p:实时进度' not in footer_zh
 
-            await pilot.press('1')
+            await pilot.press('2')
             await pilot.pause()
             assert app._active_tab_id() == 'tab-units'
             assert list(app.query('#units-progress-pane')) == []

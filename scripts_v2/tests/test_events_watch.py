@@ -366,8 +366,8 @@ class TestStatusAndWatch:
                     _textual_tree_text(app.query_one('#overview-tree', Tree)),
                     _static_text(app, '#overview-corpus'),
                     _textual_tree_text(app.query_one('#units-tree', Tree)),
-                    _static_text(app, '#units-progress'),
                     _static_text(app, '#hover-content'),
+                    watch._build_progress_text(app.snapshot, app.lang).plain,
                 ])
                 await pilot.press('q')
             return elapsed, text
@@ -602,7 +602,6 @@ class TestWatchTreeScrollingAndBilingual:
                     _textual_tree_text(app.query_one('#overview-tree', Tree)),
                     _static_text(app, '#overview-corpus'),
                     _textual_tree_text(app.query_one('#units-tree', Tree)),
-                    _static_text(app, '#units-progress'),
                     _static_text(app, '#hover-content'),
                     _static_text(app, '#footer-bar'),
                 ])
@@ -614,7 +613,6 @@ class TestWatchTreeScrollingAndBilingual:
                     _textual_tree_text(app.query_one('#overview-tree', Tree)),
                     _static_text(app, '#overview-corpus'),
                     _textual_tree_text(app.query_one('#units-tree', Tree)),
-                    _static_text(app, '#units-progress'),
                     _static_text(app, '#hover-content'),
                     _static_text(app, '#footer-bar'),
                 ])
@@ -2850,8 +2848,8 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
     asyncio.run(_run())
 
 
-def test_watch_tab1_live_progress_toggle_with_p_key(tmp_path: Path):
-    db_path = tmp_path / 'prog_toggle.db'
+def test_watch_tab1_has_no_live_progress_pane(tmp_path: Path):
+    db_path = tmp_path / 'no_prog_tab1.db'
     with store.Store(db_path) as s:
         s.units.start(
             'edd:convert:demo',
@@ -2861,34 +2859,23 @@ def test_watch_tab1_live_progress_toggle_with_p_key(tmp_path: Path):
             kind='convert',
             started='2026-12-17 12:00:01',
         )
-        sink = events.EventSink(s, unit_key='edd:convert:demo', workflow_id='EDD主流程-demo-1217_120000')
-        events.make_heartbeat_cb(sink)(HeartbeatInfo(
-            elapsed_s=12.0,
-            last_tool_call='Read',
-            output_lines=50,
-            output_bytes=1024,
-        ))
 
     async def _run() -> None:
         app = watch.AlforceWatchApp(db_path, interval=60.0)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            assert 'p:实时进度' in _static_text(app, '#footer-bar')
+            footer_zh = _static_text(app, '#footer-bar')
+            assert 'p:实时进度' not in footer_zh
 
             await pilot.press('1')
             await pilot.pause()
             assert app._active_tab_id() == 'tab-units'
-            pane = app.query_one('#units-progress-pane')
-            assert not pane.has_class('hidden')
-            assert '实时进度' in _static_text(app, '#units-progress')
+            assert list(app.query('#units-progress-pane')) == []
+            assert list(app.query('#units-progress')) == []
 
-            await pilot.press('p')
+            await pilot.press('l')
             await pilot.pause()
-            assert pane.has_class('hidden')
-
-            await pilot.press('p')
-            await pilot.pause()
-            assert not pane.has_class('hidden')
+            assert 'p:Progress' not in _static_text(app, '#footer-bar')
             await pilot.press('q')
 
     asyncio.run(_run())

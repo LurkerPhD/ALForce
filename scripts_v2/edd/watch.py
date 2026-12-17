@@ -1631,15 +1631,6 @@ class AlforceWatchApp(App[None]):
         border-bottom: solid $primary;
         padding: 0 1;
     }
-    #units-progress-pane {
-        height: auto;
-        max-height: 36%;
-        border-top: solid $primary;
-        padding: 0 1;
-    }
-    #units-progress-pane.hidden {
-        display: none;
-    }
     #hover-pane {
         width: 44;
         min-width: 34;
@@ -1664,8 +1655,6 @@ class AlforceWatchApp(App[None]):
         Binding('escape', 'quit', 'Quit', show=False, priority=True),
         Binding('l', 'toggle_lang', 'Lang', show=False, priority=True),
         Binding('L', 'toggle_lang', 'Lang', show=False, priority=True),
-        Binding('p', 'toggle_progress', 'Progress', show=False, priority=True),
-        Binding('P', 'toggle_progress', 'Progress', show=False, priority=True),
         Binding('i', 'toggle_hover', 'Hover', show=False, priority=True),
         Binding('I', 'toggle_hover', 'Hover', show=False, priority=True),
         Binding('0', 'show_tab("tab-page")', 'Overview', show=False, priority=True),
@@ -1699,7 +1688,6 @@ class AlforceWatchApp(App[None]):
         self.unit_limit = max(20, int(unit_limit))
         self.tool_limit = max(20, int(tool_limit))
         self.show_detail = True
-        self.show_progress = True
         self.snapshot: dict[str, Any] = {}
         self._tool_items: dict[str, dict[str, Any]] = {}
         self._tool_order: list[str] = []
@@ -1723,8 +1711,6 @@ class AlforceWatchApp(App[None]):
                         u_tree: Tree[dict[str, Any]] = Tree('', id='units-tree')
                         u_tree.show_root = False
                         yield u_tree
-                        with VerticalScroll(id='units-progress-pane'):
-                            yield Static(id='units-progress')
                     with TabPane('2:工具历史' if self.lang == 'zh' else '2:Tool Calls', id='tab-tools'):
                         table: DataTable[Any] = DataTable(id='tools-table', cursor_type='row')
                         yield table
@@ -1790,9 +1776,9 @@ class AlforceWatchApp(App[None]):
                 parts.append(f'[dim]  {lbl}  [/dim]')
         tab_bar = ' '.join(parts)
         if zh:
-            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  p:实时进度  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
+            keys = '[dim]j/k/↑↓:移动选中  Ctrl-u/d:半页  g/G:首尾  i:详情栏  Tab/0/1/2:切页签  r:刷新  l:English  q/Esc:退出[/dim]'
         else:
-            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  p:Progress  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
+            keys = '[dim]j/k/Arrows:Move/Select  Ctrl-u/d:HalfPage  g/G:Top/End  i:Inspector  Tab/0/1/2:Tab  r:Refresh  l:中文  q/Esc:Quit[/dim]'
         self.query_one('#footer-bar', Static).update(Text.from_markup(f'{tab_bar}\n{keys}'))
 
     def _populate_tools_table(self) -> None:
@@ -1902,7 +1888,6 @@ class AlforceWatchApp(App[None]):
             lang=self.lang,
         )
         self.query_one('#overview-corpus', Static).update(_build_corpus_text(self.snapshot, self.lang))
-        self.query_one('#units-progress', Static).update(_build_progress_text(self.snapshot, self.lang))
         self._populate_tools_table()
         self._render_tab_labels_and_footer()
         self._sync_hover_from_active()
@@ -1956,10 +1941,6 @@ class AlforceWatchApp(App[None]):
     def action_toggle_hover(self) -> None:
         self.show_detail = not self.show_detail
         self.query_one('#hover-pane', VerticalScroll).set_class(not self.show_detail, 'hidden')
-
-    def action_toggle_progress(self) -> None:
-        self.show_progress = not self.show_progress
-        self.query_one('#units-progress-pane', VerticalScroll).set_class(not self.show_progress, 'hidden')
 
     def action_show_tab(self, tab_id: str) -> None:
         tabs = self.query_one('#tabs', TabbedContent)

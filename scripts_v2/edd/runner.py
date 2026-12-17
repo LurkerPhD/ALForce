@@ -638,7 +638,7 @@ def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
 def run_all(tests: list[str] | None = None, fc: str | None = None,
             int8: int | None = None, jobs: int | None = None,
             mode: str = 'release', cc: str = 'g++',
-            on_result=None) -> list[RunResult]:
+            on_result=None, stop_after_config=None) -> list[RunResult]:
     """Run the requested tests across the requested configs.
 
     ``tests=None`` → all discovered tests. ``fc`` / ``int8`` filter configs
@@ -651,6 +651,10 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
 
     ``on_result`` — optional per-result callback (live progress display),
     forwarded to the flow and used for the unit tests.
+
+    ``stop_after_config`` — optional ``(results) -> bool`` asked after the unit
+    tests and after each finished configuration; a true answer ends the run
+    with the results so far (see ``flow.run.run_all``).
 
     This is the ONE entry every consumer calls (``test.py run``, the edd/tdd
     verification gates).  It stays here — rather than moving into flow —
@@ -688,6 +692,9 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                 if on_result:
                     on_result(r)
 
+    if stop_after_config is not None and unit_tests and stop_after_config(results):
+        return results
+
     if build_tests:
         # Everything else — e2e single/multi, codegen-check, runtime and
         # custom — is built per (fc, int8) by the CMake-native flow, whose
@@ -699,8 +706,11 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         # Pass ``None`` through when the caller wanted EVERYTHING: the flow
         # then registers by glob instead of a giant ``-DONLY`` name list.
         flow_tests = None if want_all else build_tests
+        flow_kw = {} if stop_after_config is None else {
+            'stop_after_config': stop_after_config}
         results += flow_run.run_all(flow_tests, fc=fc, int8=int8, jobs=jobs,
-                                    mode=mode, cc=cc, on_result=on_result)
+                                    mode=mode, cc=cc, on_result=on_result,
+                                    **flow_kw)
 
     return results
 

@@ -708,7 +708,9 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
             mode: str = 'release', cc: str = 'g++',
             on_result=None,
             tests_root: Path | None = None,
-            on_progress: Callable[[int, int, str], None] | None = None) -> list[runner.RunResult]:
+            on_progress: Callable[[int, int, str], None] | None = None,
+            stop_after_config: Callable[[list[runner.RunResult]], bool] | None = None,
+            ) -> list[runner.RunResult]:
     """Drive the CMake-native flow for the BUILD tests, per (fc, int8).
 
     Unit tests are NOT here: ``edd.runner.run_all`` judges them by running
@@ -719,6 +721,12 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     ``tests_root`` — the tree to build, defaulting to the process's test tree
     (what ``runner.set_test_dir`` set, i.e. ``<repo>/tests`` for every run
     that does not pass ``test.py run --dir``).
+
+    ``stop_after_config`` — called with each finished configuration's
+    results; a true answer ends the run there and returns what has run so
+    far.  A gate that only needs to know whether the answer can still be
+    "no regression" uses it to stop paying for configurations after the one
+    that already decided it.  ``None`` (the default) runs every configuration.
     """
     want_all = tests is None
     if tests is None:
@@ -758,6 +766,8 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                 if on_result:
                     on_result(r)
             results += res
+            if stop_after_config is not None and stop_after_config(res):
+                return results
     return results
 
 

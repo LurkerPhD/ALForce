@@ -69,3 +69,29 @@ def test_git_status_all_categories(tmp_project):
     (tmp_project / 'src' / 'a.py').write_text('x')
     gs = gitguard.git_status_all(tmp_project)
     assert gs['by_type']['untracked']['src']['all'] == ['src/a.py']
+
+
+def test_remove_untracked_only_drops_untracked_under_prefix(tmp_project):
+    import subprocess
+    root = tmp_project
+    (root / 'src').mkdir()
+    (root / 'src' / 'tracked.py').write_text('keep\n')
+    (root / 'tests').mkdir()
+    (root / 'tests' / 'new_case.f').write_text('untracked test\n')
+    subprocess.run(['git', '-C', str(root), 'add', 'src/tracked.py'], check=True)
+    subprocess.run(['git', '-C', str(root), 'commit', '-q', '-m', 'seed'], check=True)
+
+    (root / 'src' / 'stray.h').write_text('debris\n')
+    (root / 'src' / 'pkg').mkdir()
+    (root / 'src' / 'pkg' / 'x.h').write_text('debris\n')
+    (root / 'src' / 'link').symlink_to(root / 'tests')   # must not follow it
+
+    removed = gitguard.remove_untracked(
+        root, ['src/stray.h', 'src/pkg/x.h', 'src/link', 'tests/new_case.f'], 'src')
+
+    assert sorted(removed) == ['src/link', 'src/pkg/x.h', 'src/stray.h']
+    assert (root / 'src' / 'tracked.py').read_text() == 'keep\n'
+    assert not (root / 'src' / 'stray.h').exists()
+    assert not (root / 'src' / 'link').is_symlink()
+    # the symlink's TARGET and a path outside src/ survive
+    assert (root / 'tests' / 'new_case.f').exists()

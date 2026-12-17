@@ -103,10 +103,15 @@ def test_et_verify_a_agent_commit_plus_src_mod_is_still_rejected(
     ctx.head_before = head_before
     assert et.et_verify_a(ctx) == 'retry'
 
-    # HEAD restored; src/ change is now visible (dirty) for the rollback path
+    # HEAD restored.  The mixed reset surfaced the src/ change (that is how the
+    # guard saw it and rejected), and the rejection then ROLLS IT BACK: the file
+    # the agent added under src/ is untracked, which ``git checkout -- src/``
+    # never touches, so the rollback removes it explicitly.  Left in place it
+    # would fail the next attempt instead of that attempt's own work.
     assert _head(tmp_project) == head_before
-    assert 'src/lowering/unit_hir.py' in _git(
-        tmp_project, 'status', '--porcelain', '--untracked-files=all').stdout
+    status = _git(tmp_project, 'status', '--porcelain', '--untracked-files=all').stdout
+    assert 'src/lowering/unit_hir.py' not in status
+    assert not (tmp_project / 'src/lowering/unit_hir.py').exists()
 
 
 def test_et_verify_a_script_author_commit_not_reset(tmp_project, monkeypatch):

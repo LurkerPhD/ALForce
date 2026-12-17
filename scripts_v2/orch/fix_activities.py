@@ -67,7 +67,7 @@ from edd import store as store_mod
 from edd.store import resolve_corpus as _resolve_corpus
 from edd import todo_v2
 from edd import verify as verify_mod
-from edd.gitguard import corpus_guard_paths, git_status_all, verify as gverify
+from edd.gitguard import corpus_guard_paths, git_status_all, remove_untracked, verify as gverify
 from edd.modules import error_to_test_mods as et_mods
 
 from .ctx_shim import CtxShim, WorkflowConfig
@@ -640,6 +640,9 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
 
         if not ok:
             _cleanup_untracked_tests(root, set(git_status_all(root)['by_type']['untracked']['tests']['all']))
+            # ``gverify(..., 'src')`` restored the tracked files only; what the
+            # agent ADDED under src/ would fail the next attempt, so drop it.
+            remove_untracked(root, t['untracked']['src']['all'], 'src')
             out = asdict(EtVerifyStructureResult(ok=False, reason='; '.join(reasons)))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out

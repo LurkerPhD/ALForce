@@ -709,6 +709,8 @@ def u_f2c_check_fatal(inp: F2cCheckFatalInput) -> F2cCheckFatalResult:
 def _is_fix_round_settled(s: store_mod.Store, corpus: str, key: str, r: int) -> bool:
     if s.units.get_completed(f'fix:finalize:{corpus}:{key}:{r}') is not None:
         return True
+    if s.units.get_completed(f'fix:et_exhausted:{corpus}:{key}:{r}') is not None:
+        return True
     commit_row = s.units.get_completed(f'fix:et_commit:{corpus}:{key}:{r}')
     if commit_row is None:
         return False
@@ -726,7 +728,7 @@ def _is_fix_round_settled(s: store_mod.Store, corpus: str, key: str, r: int) -> 
 
 
 def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:
-    """Return the lowest fix_round not yet finalized or completely settled in todo."""
+    """Return the lowest fix_round not finalized, exhausted (``fix:et_exhausted``), or settled in todo."""
     with store_mod.Store(db_path) as s:
         r = 1
         while _is_fix_round_settled(s, corpus, key, r):

@@ -1461,6 +1461,44 @@ def test_cleanup_et_tests_never_deletes_tracked_files(tmp_path, monkeypatch):
     assert not bad_single.exists()
 
 
+def test_cleanup_et_tests_prunes_deleted_todo_entries(tmp_path, monkeypatch):
+    """_cleanup_et_tests deletes dangling todo entries for deleted candidates, keeps tracked ones."""
+    from edd import store as store_mod, todo_v2
+
+    for k in list(os.environ):
+        if k.startswith('GIT_'):
+            monkeypatch.delenv(k, raising=False)
+    repo, _cfg = _init_fix_repo(tmp_path / 'repo_prune')
+    db = repo / '.alforce' / 'state.db'
+
+    tracked_test = repo / 'tests' / 'unit' / 'test_gap_kept_tracked.py'
+    tracked_test.parent.mkdir(parents=True, exist_ok=True)
+    tracked_test.write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+    rc, out = git_commit(repo, ['tests/unit/test_gap_kept_tracked.py'], 'gap: keep tracked')
+    assert rc == 0, out
+
+    rejected_test = repo / 'tests' / 'unit' / 'test_gap_rejected_candidate.py'
+    rejected_test.write_text('def test_bad():\n    assert False\n', encoding='utf-8')
+
+    with store_mod.Store(db) as s:
+        s.todo.upsert(todo_v2.Entry(id='test_gap_kept_tracked', status='open', kind='unit', corpus='demo'))
+        s.todo.upsert(todo_v2.Entry(id='test_gap_rejected_candidate', status='open', kind='unit', corpus='demo'))
+        _cleanup_et_tests(
+            repo,
+            {
+                'unit': {
+                    'test_gap_kept_tracked': 'tests/unit/test_gap_kept_tracked.py',
+                    'test_gap_rejected_candidate': 'tests/unit/test_gap_rejected_candidate.py',
+                },
+            },
+            store=s,
+        )
+        assert tracked_test.exists()
+        assert not rejected_test.exists()
+        assert s.todo.get('test_gap_kept_tracked') is not None
+        assert s.todo.get('test_gap_rejected_candidate') is None
+
+
 def test_et_verify_structure_preserves_scripts_v2_and_script_authored_commits(
     tmp_path, monkeypatch
 ):

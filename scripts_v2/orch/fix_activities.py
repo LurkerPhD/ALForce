@@ -176,8 +176,13 @@ def _landing_status_for(fail_status: str) -> str | None:
     return None if fail_status == st.STATE_F2C_FAIL else st.STATE_WIP
 
 
-def _cleanup_untracked_tests(root: Path, paths: set[str] | list[str]) -> None:
-    """Remove invalid untracked test files/dirs under *root*/tests."""
+def _cleanup_untracked_tests(
+    root: Path,
+    paths: set[str] | list[str],
+    *,
+    store: store_mod.Store | None = None,
+) -> None:
+    """Remove invalid untracked test files/dirs under *root*/tests and prune dangling todo rows."""
     tests_dir = root / 'tests'
     for rel in sorted(set(paths), reverse=True):
         sub = rel[len('tests/'):] if rel.startswith('tests/') else rel
@@ -191,9 +196,19 @@ def _cleanup_untracked_tests(root: Path, paths: set[str] | list[str]) -> None:
                 log.raw(f'    cleaned: {sub}')
         except OSError as exc:
             log.action(f'Could not remove {sub}: {exc}', action=Action.WARN)
+        if store is not None and not p.exists():
+            tests_rel = f"tests/{sub.lstrip('/')}"
+            _fmt, tname, _cpath = gap_mod.classify_gap_test_path(tests_rel, 'gap_')
+            if tname:
+                store.todo.delete(tname)
 
 
-def _cleanup_et_tests(root: Path, et_tests: dict[str, dict[str, str]]) -> None:
+def _cleanup_et_tests(
+    root: Path,
+    et_tests: dict[str, dict[str, str]],
+    *,
+    store: store_mod.Store | None = None,
+) -> None:
     """Remove candidate untracked test files/dirs under *root*/tests without touching tracked files."""
     paths: set[str] = set()
     for mapping in et_tests.values():
@@ -214,7 +229,12 @@ def _cleanup_et_tests(root: Path, et_tests: dict[str, dict[str, str]]) -> None:
         rel for rel in paths
         if not any(t == rel or t.startswith(f'{rel}/') for t in tracked)
     }
-    _cleanup_untracked_tests(root, safe_paths)
+    _cleanup_untracked_tests(root, safe_paths, store=store)
+    if store is not None:
+        for mapping in et_tests.values():
+            for tn, cpath in mapping.items():
+                if tn and not (root / cpath.rstrip('/')).exists():
+                    store.todo.delete(tn)
 
 
 def _gap_test_fortran_files_in(root: Path, fmt: str, cpath: str) -> list[Path]:
@@ -681,7 +701,11 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
             reasons.append(f'changed src/ (deleted/staged): {src_bad}')
 
         if not ok:
-            _cleanup_untracked_tests(root, set(git_status_all(root)['by_type']['untracked']['tests']['all']))
+            _cleanup_untracked_tests(
+                root,
+                set(git_status_all(root)['by_type']['untracked']['tests']['all']),
+                store=s,
+            )
             # ``gverify(..., 'src')`` restored the tracked files only; what the
             # agent ADDED under src/ would fail the next attempt, so drop it.
             remove_untracked(root, t['untracked']['src']['all'], 'src')
@@ -700,7 +724,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
 
         if not et_tests:
             log.action('No gap test files found under tests/', action=Action.WARN)
-            _cleanup_untracked_tests(root, changed)
+            _cleanup_untracked_tests(root, changed, store=s)
             stale_reason = _stale_failure_reason(
                 s, corpus, inp.key, inp.fail_status, inp.baseline, inp.config_path,
             )
@@ -718,7 +742,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                 f'name companion headers gap_<name>.inc/.h or use tests/e2e_multi/gap_<name>/'
             )
             log.action(msg, action=Action.FAIL)
-            _cleanup_untracked_tests(root, changed)
+            _cleanup_untracked_tests(root, changed, store=s)
             out = asdict(EtVerifyStructureResult(ok=False, reason=msg))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
@@ -754,7 +778,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                         struct_reasons.append(msg)
 
         if not struct_ok:
-            _cleanup_et_tests(root, et_tests)
+            _cleanup_et_tests(root, et_tests, store=s)
             out = asdict(EtVerifyStructureResult(ok=False, reason='; '.join(struct_reasons)))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
@@ -823,7 +847,7 @@ def u_et_verify_fortran_safe(inp: EtVerifyFortranSafeInput) -> EtVerifyResult:
                             reasons.append(msg)
 
         if not ok:
-            _cleanup_et_tests(root, inp.et_tests)
+            _cleanup_et_tests(root, inp.et_tests, store=s)
 
         out = asdict(EtVerifyResult(ok=ok, reason='; '.join(reasons)))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -900,7 +924,7 @@ def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
                 break
 
         if not ok:
-            _cleanup_et_tests(root, inp.et_tests)
+            _cleanup_et_tests(root, inp.et_tests, store=s)
 
         out = asdict(EtVerifyResult(ok=ok, reason=reason))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -1062,8 +1086,12 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 rc, out_msg = git_commit(root, commit_paths, msg, author=author)
                 if rc != 0:
                     log.action(f'git commit gap failed: {out_msg[-200:]}', action=Action.WARN)
-                    _cleanup_et_tests(root, inp.et_tests)
-                    _cleanup_untracked_tests(root, [p for p in commit_paths if p.startswith('tests/')])
+                    _cleanup_et_tests(root, inp.et_tests, store=s)
+                    _cleanup_untracked_tests(
+                        root,
+                        [p for p in commit_paths if p.startswith('tests/')],
+                        store=s,
+                    )
                     res = EtCommitGapResult(
                         ok=False,
                         et_done=False,
@@ -1175,7 +1203,7 @@ def u_et_check_extracted(inp: EtCheckExtractedInput) -> EtCheckExtractedResult:
                 f for f in gs['by_type']['untracked']['tests']['all']
                 if gap_mod.is_gap_test_path(f, 'gap_')
             }
-            _cleanup_untracked_tests(root, files)
+            _cleanup_untracked_tests(root, files, store=s)
 
         status = _landing_status_for(inp.fail_status)
         if status is None:

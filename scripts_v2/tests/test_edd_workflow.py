@@ -1477,3 +1477,13 @@ def test_next_unfinalized_fix_round_advances_when_et_entries_settled(tmp_path: P
     with Store(probe_db) as ps:
         ps.todo.mark_done('g2')
     assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 3
+
+
+def test_next_unfinalized_fix_round_advances_when_et_exhausted(tmp_path: Path):
+    import orch.edd_activities as edd_acts
+
+    probe_db = tmp_path / 'exhausted.db'
+    with Store(probe_db) as ps:
+        ps.units.start('fix:et_exhausted:demo:baseline/baseline:1', corpus='demo', kind='et_check_extracted')
+        ps.units.finish('fix:et_exhausted:demo:baseline/baseline:1', status='completed', outcome='ok')
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 2

@@ -1162,6 +1162,14 @@ class _AlertsRepo:
             out['is_new'] = True
             return out
 
+    def has_resolved(self, dedupe_key: str) -> bool:
+        """Return True when a resolved alert with *dedupe_key* already exists."""
+        row = self._s.conn.execute(
+            "SELECT 1 FROM alerts WHERE dedupe_key = ? AND status = 'resolved' LIMIT 1",
+            (dedupe_key,),
+        ).fetchone()
+        return row is not None
+
     def resolve_absent_kinds(
         self,
         active_keys: set[str],

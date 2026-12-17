@@ -11,7 +11,7 @@ from typing import Any
 from alforce.abi.calling import param_void_ptr_name
 from alforce.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from alforce.cpp_ir.emitter import emit_fwd_decl
-from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppReferenceType, CppStringType, CppTemplateType
+from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
 from alforce.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from alforce.cpp_ir.nodes import (
     CppCommonBlock,
@@ -32,7 +32,7 @@ from alforce.cpp_ir.validation import validate_translation_unit
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
 from alforce.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from alforce.hir.semantic_values import ConfigDomainStatus, DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
+from alforce.hir.semantic_values import ConfigDomainStatus, DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr, TypeID
 from alforce.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ProcedurePlan, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from alforce.hir.source_model import (
     SourceChild,
@@ -1485,6 +1485,28 @@ def _lower_bound_program_impl(
             _visit_layout(ly)
 
         struct_defs: list[CppStructDef] = []
+        # C++ structs emitted so far that have NO data member at all.  Such a
+        # struct is an EMPTY C++ class (one byte when complete, zero-width as
+        # a ``[[no_unique_address]]`` member), which is exactly the subobject
+        # whose Fortran record part occupies no bytes — so a child wrapping it
+        # (as its EXTENDS parent or as a value component) must carry the
+        # zero-width attribute or C++ shifts every following component by the
+        # class's one pinning byte (measured: gap_empty_abstract_parent_layout,
+        # where both gfortran and ifort give the empty parent 0 bytes).
+        #
+        # The predicate is about the EMITTED struct being truly empty, not
+        # about a zero HIR byte count: a component with Fortran size 0 that is
+        # NOT an empty C++ class (e.g. a ``character(len=0)`` member, whose
+        # C++ type is 1 byte) keeps its member and is left untouched — the
+        # attribute cannot shrink it, and marking it would be false.  Built in
+        # emission order (parents and value components are ordered first), so
+        # a nested lookup only sees already-decided structs.
+        cpp_empty_structs: set[str] = set()
+
+        def _layout_zero_sized(tid: TypeID) -> bool:
+            """True when *tid*'s emitted C++ struct is an empty class."""
+            return program.single_name_for(tid.defining_entity).emitted_name in cpp_empty_structs
+
         for ly in ordered_layouts:
             def_eid = ly.type_id.defining_entity
             s_name = program.single_name_for(def_eid).emitted_name
@@ -1511,6 +1533,14 @@ def _lower_bound_program_impl(
                 is_comp_alloc = bool(comp_role and comp_role.allocatable)
                 is_comp_ptr = bool(comp_role and comp_role.pointer)
                 is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
+                is_comp_zero_sized = bool(
+                    isinstance(comp_t, DerivedTypeExpr)
+                    and isinstance(comp_shape, NoShape)
+                    and not is_comp_alloc
+                    and not is_comp_ptr
+                    and isinstance(m_cpp_type, CppNamedType)
+                    and _layout_zero_sized(comp_t.type_id)
+                )
                 if is_comp_proc_ptr:
                     if comp_decls and comp_decls[0].initializer.cases:
                         init_val = guarded_case_value_or_none(comp_decls[0].initializer, case_guard, arena)
@@ -1657,6 +1687,7 @@ def _lower_bound_program_impl(
                     init=init_str,
                     init_expr=init_expr,
                     is_allocatable=is_comp_alloc,
+                    is_zero_sized=is_comp_zero_sized,
                 )
 
             for m_gv in ly.members:
@@ -1680,9 +1711,13 @@ def _lower_bound_program_impl(
                     if m_cases:
                         cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
             extends_name = ""
+            extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:
                 p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
                 extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
+                extends_zero_sized = _layout_zero_sized(p_tid)
+            if not cpp_members and (not extends_name or extends_zero_sized):
+                cpp_empty_structs.add(s_name)
             from alforce.hir.semantic_builder import source_field, source_scalar_bool
             from alforce.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
@@ -1840,6 +1875,7 @@ def _lower_bound_program_impl(
                     array_finals=array_finals,
                     array_finals_module=array_finals_mod,
                     extends=extends_name,
+                    extends_zero_sized=extends_zero_sized,
                     module=mod_name_str,
                     fortran_name=dt_fortran_name,
                 )

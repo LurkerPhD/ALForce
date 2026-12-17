@@ -373,7 +373,11 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             # type's name — without it the declaration "changes the meaning"
             # of the injected class name and is rejected.
             _p = safe_ident(sd.extends)
-            lines.append(f"    struct {_p} {_p};")
+            # An EMPTY parent class must stay zero-width: C++ would otherwise
+            # give the member one byte and shift every following member
+            # (measured: gap_empty_abstract_parent_layout).
+            _z = "F2C_NO_UNIQUE_ADDRESS " if sd.extends_zero_sized else ""
+            lines.append(f"    {_z}struct {_p} {_p};")
             # Intrinsic assignment to a NONPOLYMORPHIC variable copies the
             # DECLARED type's part of the value (F2018 10.2.1.3): assigning a
             # ``class(t)`` that holds a ``v`` to a ``type(t)`` copies the
@@ -426,11 +430,12 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             mtype = _qualify_self_named_type(mtype, mname,
                                              tuple(_declared_members))
             init = _member_init_text(m, emit_type)
+            _z = "F2C_NO_UNIQUE_ADDRESS " if m.is_zero_sized else ""
             if m.array_extents:
                 lines.append(
                     f"    {mtype} {mname}[{']['.join(m.array_extents)}]{init};")
             else:
-                lines.append(f"    {mtype} {mname}{init};")
+                lines.append(f"    {_z}{mtype} {mname}{init};")
             _declared_members.append(mname)
 
         for m in sd.members:

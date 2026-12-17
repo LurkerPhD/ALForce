@@ -66,6 +66,12 @@ class CppStructDef:
     # component, so the emitted struct holds it under ``parent`` — the name a
     # part reference to an inherited component resolves through.
     extends: str = ""
+    #: True when the EXTENDS parent is an EMPTY class — zero-width as a
+    #: subobject.  C++ gives any data member at least one byte, which would
+    #: shift every member after the parent; the emitter puts
+    #: ``F2C_NO_UNIQUE_ADDRESS`` on the member so it occupies no storage
+    #: (measured: gap_empty_abstract_parent_layout).
+    extends_zero_sized: bool = False
     #: The module whose scoping unit declares the type, lowercased; empty for
     #: a type declared outside a module.  A type-bound binding's target is a
     #: module procedure of THAT module (F2018 C774), so the spelling a
@@ -183,6 +189,11 @@ class CppStructMember:
     # through it injects the object unless the declaration says NOPASS.
     is_proc_component: bool = False
     is_allocatable: bool = False
+    # True for a scalar value member whose type is an EMPTY class.  The
+    # emitter marks it ``F2C_NO_UNIQUE_ADDRESS`` so it stays zero-width
+    # instead of adding the one byte C++ gives any member (see
+    # ``CppStructDef.extends_zero_sized``).
+    is_zero_sized: bool = False
     # The component's own ``NOPASS`` spec (F2018 R742).  Absent it, the
     # interface's first dummy is the passed-object dummy, so a call through
     # the component passes the object as its first actual argument.

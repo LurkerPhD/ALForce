@@ -40,6 +40,25 @@
   #define F2C_API __attribute__((visibility("default")))
 #endif
 
+// ── Zero-width member attribute ──
+// Marks a data member that must occupy no storage bytes — an empty class
+// subobject that would otherwise claim one byte and shift every later member.
+// [[no_unique_address]] is the standard spelling; GCC and Clang accept it in
+// C++17 mode (alforce's standard), with the GNU attribute as the fallback
+// where the feature macro is unavailable.
+#if defined(__has_cpp_attribute)
+  #if __has_cpp_attribute(no_unique_address)
+    #define F2C_NO_UNIQUE_ADDRESS [[no_unique_address]]
+  #endif
+#endif
+#ifndef F2C_NO_UNIQUE_ADDRESS
+  #if defined(__GNUC__) || defined(__clang__)
+    #define F2C_NO_UNIQUE_ADDRESS __attribute__((__no_unique_address__))
+  #else
+    #define F2C_NO_UNIQUE_ADDRESS
+  #endif
+#endif
+
 // ── Character buffer helper (for CHARACTER*(*) function result) ──
 // Copies a string to a char buffer with Fortran space-padding semantics
 inline void f2c_strcpy(char* dst, size_t dst_len, const char* src, size_t src_len) {

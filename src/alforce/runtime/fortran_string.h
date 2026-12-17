@@ -1766,6 +1766,25 @@ public:
             }
             return *this;
         }
+        // An ARRAY of CHARACTER VALUES assigned to the section: Fortran's
+        // intrinsic array assignment (F2018 10.2.1.3), one element per
+        // element in order, each space-padded/truncated to the ELEMENT's own
+        // length.  The scalar template above answers only fstring-like
+        // values, so a section destination reached through ``to_arr()``
+        // (e.g. ``lhs(1:n) = transfer(...)``) had no candidate at all —
+        // the mirror of ``fstrs_view::operator=`` for its array operand.
+        template<typename X,
+                 std::enable_if_t<_has_to_arr<std::decay_t<X>>::value, int> = 0>
+        section& operator=(const X& x) {
+            auto v = x.to_arr();
+            const int n = static_cast<int>(size());
+            const int m = static_cast<int>(v.capacity());
+            const int k = n < m ? n : m;
+            for (int i = 0; i < k; ++i) {
+                flat_elem(i) = v.data()[i];
+            }
+            return *this;
+        }
     };
 
     section operator()(std::initializer_list<int> il) const {

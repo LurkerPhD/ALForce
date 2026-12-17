@@ -1051,3 +1051,39 @@ def test_bisect_false_clean_preserves_batch_and_resume_heals_orphaned_suspect(
             k for _, ks in healed['layer_queue'] for k in ks
         }
         assert queued == {'src/a.f90', 'src/b.f90'}
+
+
+def test_bisect_prepare_initial_fix_round_avoids_crashed_round_collision(
+    tmp_path, monkeypatch
+):
+    """Resuming bisect after a crashed FixWorkflow reports prior max fix_round."""
+    stems = ['src/a.f90', 'src/b.f90']
+    repo, cfg_path, db_path = _init_bisect_repo(tmp_path / 'repo', stems)
+    _patch_synthetic_corpus(
+        monkeypatch, stems=stems, builder=_FakeBuilder(), bad_bench_stems=set(),
+    )
+    with Store(db_path) as s:
+        s.units.start(
+            'fix:begin:demo:src/a.f90:2',
+            workflow_id='EDD↳提取-demo-二分定位-a-第2轮-120000',
+            corpus='demo',
+            stage='runtime',
+            kind='fix_begin',
+        )
+        s.units.finish('fix:begin:demo:src/a.f90:2', status='completed')
+
+    from orch.bisect_activities import u_bisect_prepare
+    from orch.bisect_types import BisectPrepareInput
+
+    prep = u_bisect_prepare(
+        BisectPrepareInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            resume=False,
+            batch_size=3,
+        )
+    )
+    assert prep.ok is True
+    assert prep.initial_fix_round == 2

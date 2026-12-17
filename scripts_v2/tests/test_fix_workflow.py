@@ -57,7 +57,7 @@ from edd import report as report_mod  # noqa: E402
 from edd import state as st  # noqa: E402
 from edd import verify as verify_mod  # noqa: E402
 from edd.store import Store  # noqa: E402
-from git_utils import git_commit  # noqa: E402
+from git_utils import git_commit, git_head  # noqa: E402
 from orch.cli import _build_fix_input, _resolve_workflow_name, build_parser  # noqa: E402
 from orch.client import (  # noqa: E402
     connect_client,
@@ -69,14 +69,17 @@ from orch.client import (  # noqa: E402
 )
 from orch.fix_activities import (  # noqa: E402
     FIX_ACTIVITIES,
+    _cleanup_et_tests,
     _gap_test_fortran_files_in,
     u_et_check_extracted,
     u_et_verify_fortran_safe,
+    u_et_verify_structure,
     u_fix_finalize_stem,
 )
 from orch.fix_types import (  # noqa: E402
     EtCheckExtractedInput,
     EtVerifyFortranSafeInput,
+    EtVerifyStructureInput,
     FixFinalizeStemInput,
     FixWorkflowInput,
     FixWorkflowResult,
@@ -1421,3 +1424,88 @@ def test_et_verify_fortran_safe_handles_e2e_multi(tmp_path):
     res_bad = u_et_verify_fortran_safe(inp_bad)
     assert res_bad.ok is False
     assert '/*' in res_bad.reason
+
+
+def test_cleanup_et_tests_never_deletes_tracked_files(tmp_path, monkeypatch):
+    """_cleanup_et_tests removes only untracked candidates and preserves committed tests."""
+    for k in list(os.environ):
+        if k.startswith('GIT_'):
+            monkeypatch.delenv(k, raising=False)
+    repo, _cfg = _init_fix_repo(tmp_path / 'repo')
+    tracked_dir = repo / 'tests' / 'e2e_multi' / 'gap_tracked'
+    tracked_dir.mkdir(parents=True)
+    tracked_file = tracked_dir / 'main.f90'
+    tracked_file.write_text('program tracked\nend program tracked\n', encoding='utf-8')
+    rc, out = git_commit(repo, ['tests/e2e_multi/gap_tracked/main.f90'], 'gap: tracked test')
+    assert rc == 0, out
+
+    extra_untracked = tracked_dir / 'extra.f90'
+    extra_untracked.write_text('program extra\nend program extra\n', encoding='utf-8')
+    bad_single = repo / 'tests' / 'e2e_single' / 'gap_bad.f90'
+    bad_single.parent.mkdir(parents=True, exist_ok=True)
+    bad_single.write_text('program bad\nend program bad\n', encoding='utf-8')
+
+    _cleanup_et_tests(
+        repo,
+        {
+            'e2e_multi': {'gap_tracked': 'tests/e2e_multi/gap_tracked/'},
+            'e2e_single': {'gap_bad': 'tests/e2e_single/gap_bad.f90'},
+        },
+    )
+
+    assert tracked_file.exists(), 'git-tracked file must never be deleted'
+    assert not extra_untracked.exists()
+    assert not bad_single.exists()
+
+
+def test_et_verify_structure_preserves_scripts_v2_and_script_authored_commits(
+    tmp_path, monkeypatch
+):
+    """Concurrent scripts_v2 and Lurker/claude src/ commits after head_before must not be reset."""
+    for k in list(os.environ):
+        if k.startswith('GIT_'):
+            monkeypatch.delenv(k, raising=False)
+    repo, cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    head_before = git_head(repo)
+
+    # 1) Bare-author commit touching only scripts_v2/
+    sfile = repo / 'scripts_v2' / 'watch_note.py'
+    sfile.parent.mkdir(parents=True, exist_ok=True)
+    sfile.write_text('# note\n', encoding='utf-8')
+    rc1, out1 = git_commit(repo, ['scripts_v2/watch_note.py'], 'feat(watch): note')
+    assert rc1 == 0, out1
+
+    # 2) Script-authored (Lurker/claude) commit touching src/
+    src_f = repo / 'src' / 'runtime.h'
+    src_f.parent.mkdir(parents=True, exist_ok=True)
+    src_f.write_text('// fixed runtime\n', encoding='utf-8')
+    rc2, out2 = git_commit(repo, ['src/runtime.h'], 'fix: gap_demo_prev', author='TestUser/claude')
+    assert rc2 == 0, out2
+    expected_head = git_head(repo)
+
+    # 3) New untracked valid gap test created by current et_agent
+    new_gap = repo / 'tests' / 'e2e_single' / 'gap_next_bug.f90'
+    new_gap.parent.mkdir(parents=True, exist_ok=True)
+    new_gap.write_text('program gap_next_bug\nend program gap_next_bug\n', encoding='utf-8')
+
+    res = u_et_verify_structure(
+        EtVerifyStructureInput(
+            fail_status='DIFF',
+            baseline=False,
+            config_path=str(cfg),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            key='mis/bar.f',
+            stem='bar.f',
+            head_before=head_before,
+            verify_attempt=1,
+            fix_round=2,
+        )
+    )
+
+    assert res.ok is True
+    assert git_head(repo) == expected_head
+    assert src_f.read_text(encoding='utf-8') == '// fixed runtime\n'
+    assert res.test_names == ['gap_next_bug']

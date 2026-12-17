@@ -46,6 +46,7 @@ from temporalio import activity
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 from git_utils import (
+    git,
     git_commit,
     git_config_user_name,
     git_head,
@@ -192,17 +193,27 @@ def _cleanup_untracked_tests(root: Path, paths: set[str] | list[str]) -> None:
 
 
 def _cleanup_et_tests(root: Path, et_tests: dict[str, dict[str, str]]) -> None:
-    """Remove candidate test files/dirs listed in *et_tests* under *root*."""
+    """Remove candidate untracked test files/dirs under *root*/tests without touching tracked files."""
     paths: set[str] = set()
     for mapping in et_tests.values():
         for cpath in mapping.values():
             paths.add(cpath.rstrip('/'))
+    tracked: set[str] = set()
     if (root / '.git').exists():
         gs = git_status_all(root)
         for rel in gs['by_type']['untracked']['tests']['all']:
             if gap_mod.is_gap_test_path(rel, 'gap_'):
                 paths.add(rel)
-    _cleanup_untracked_tests(root, paths)
+        tracked = {
+            p.strip()
+            for p in git(root, 'ls-files', 'tests/').stdout.splitlines()
+            if p.strip()
+        }
+    safe_paths = {
+        rel for rel in paths
+        if not any(t == rel or t.startswith(f'{rel}/') for t in tracked)
+    }
+    _cleanup_untracked_tests(root, safe_paths)
 
 
 def _gap_test_fortran_files_in(root: Path, fmt: str, cpath: str) -> list[Path]:
@@ -458,7 +469,7 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='et_agent', attempt=inp.verify_attempt)
 
-        head_before = inp.head_before or _safe_git_head(root)
+        head_before = _safe_git_head(root) or inp.head_before
         subdir = inp.key.split('/', 1)[0] if '/' in inp.key else inp.key
         stem = inp.stem or inp.key
         prompt = _build_et_prompt(
@@ -564,7 +575,10 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='et_verify_structure', attempt=inp.verify_attempt)
 
-        # 1. HEAD guard (exact logic of error_to_test_mods.et_verify_a)
+        # 1. HEAD guard (exact logic of error_to_test_mods.et_verify_a,
+        #    while never resetting across script-authored or harness commits)
+        cfg = _load_cfg_safe(inp.config_path)
+        corpus_src, corpus_build = corpus_guard_paths(cfg, root)
         head_now = _safe_git_head(root)
         if inp.head_before and head_now and head_now != inp.head_before:
             if not git_is_ancestor(root, inp.head_before, head_now):
@@ -581,17 +595,41 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                         f'({", ".join(authors)}) — leaving HEAD untouched',
                         action=Action.WARN,
                     )
-                else:
+                elif any('/' in a for a in authors):
                     log.action(
-                        f'agent moved git HEAD during extraction '
-                        f'({head_now[:8]} -> reset to {inp.head_before[:8]})',
-                        action=Action.FAIL,
+                        f'HEAD includes script-authored commit(s) '
+                        f'({", ".join(authors)}) — leaving HEAD untouched',
+                        action=Action.WARN,
                     )
-                    git_reset_mixed(root, inp.head_before)
+                else:
+                    changed_files = [
+                        p.strip()
+                        for p in git(root, 'diff', '--name-only', inp.head_before, head_now).stdout.splitlines()
+                        if p.strip()
+                    ]
+                    protected = ('tests/', 'src/') + tuple(
+                        f"{p.rstrip('/')}/" for p in (corpus_src, corpus_build) if p
+                    )
+                    touches_protected = any(
+                        p == pref.rstrip('/') or p.startswith(pref)
+                        for p in changed_files
+                        for pref in protected
+                    )
+                    if touches_protected:
+                        log.action(
+                            f'agent moved git HEAD during extraction '
+                            f'({head_now[:8]} -> reset to {inp.head_before[:8]})',
+                            action=Action.FAIL,
+                        )
+                        git_reset_mixed(root, inp.head_before)
+                    else:
+                        log.action(
+                            f'HEAD moved on non-protected paths ({", ".join(changed_files[:4])}) '
+                            f'— leaving HEAD untouched',
+                            action=Action.WARN,
+                        )
 
         # 2. Protected-path guard
-        cfg = _load_cfg_safe(inp.config_path)
-        corpus_src, corpus_build = corpus_guard_paths(cfg, root)
         gs = git_status_all(root, source_prefix=corpus_src, build_prefix=corpus_build)
         t = gs['by_type']
         ok = True

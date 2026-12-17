@@ -478,6 +478,14 @@ def _slot_parts(
                 arena=arena, active_guard=active_guard,
             )
     expr = expression
+    actual_is_non_ptr_shadow = (
+        bool(non_ptr_shadows)
+        and not binding.parenthesized
+        and len(act_syntax_src.node_id.structural_path) > 1
+        and str(act_syntax_src.node_id.structural_path[1]) == "Identifier"
+        and source_scalar_str(act_syntax_src, "name").strip().lower() in non_ptr_shadows
+    )
+    eff_actual_is_descriptor = arg.actual_is_descriptor and not actual_is_non_ptr_shadow
     flag: CppExpression | None = CppLiteral(value="true") if arg.hidden_presence_needed else None
     length: CppExpression | None = (
         _length(expr, arg, program=program, actual_node=binding.actual, int_width=int_width, real_width=real_width)
@@ -526,12 +534,12 @@ def _slot_parts(
                      if ptr_name else _cast_by_value_expr(dummy_type, expr, arg.actual_type))
             empty = _absent_by_value_expr(dummy_type)
             actual_value: CppExpression = CppConditional(condition=condition, when_true=value, when_false=empty)
-        elif ptr_name and arg.actual_is_descriptor != (arg.representation is PassingKind.DESCRIPTOR):
+        elif ptr_name and eff_actual_is_descriptor != (arg.representation is PassingKind.DESCRIPTOR):
             from alforce.cpp_ir.nodes import CppIf
             fwd_name = slot + "_fwd"
             before.append(CppVarDecl(name=fwd_name, type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
                                      init_expr=CppLiteral(value="nullptr")))
-            if arg.actual_is_descriptor and arg.representation is PassingKind.BY_REFERENCE:
+            if eff_actual_is_descriptor and arg.representation is PassingKind.BY_REFERENCE:
                 copy_name = slot + "_copy"
                 if arg.actual_is_char_array:
                     extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
@@ -651,7 +659,12 @@ def _slot_parts(
             or (isinstance(expr, CppVariableRef) and expr.safe_name == "nullptr")
         ):
             return before, CppLiteral(value="nullptr"), flag, length, after, None
-        if arg.hidden_presence_needed and not formal_is_alloc_or_ptr and _actual_is_alloc_or_ptr(program, binding, arg):
+        if (
+            arg.hidden_presence_needed
+            and not formal_is_alloc_or_ptr
+            and not actual_is_non_ptr_shadow
+            and _actual_is_alloc_or_ptr(program, binding, arg)
+        ):
             pres_cond = CppBinaryOp(
                 left=CppFunctionCall(name=target_object_fn_name(), args=[expr], is_intrinsic=True),
                 op=" != ",
@@ -684,7 +697,7 @@ def _slot_parts(
         )
     )
     repacked_char_array = False
-    actual_body_is_descriptor = arg.actual_is_descriptor and (
+    actual_body_is_descriptor = eff_actual_is_descriptor and (
         not arg.actual_is_char_array or formal_is_alloc_or_ptr
     )
     if (
@@ -940,7 +953,7 @@ def _slot_parts(
                     copy_expr = (CppMethodCall(target=expr, method="copy_to", args=[section_ref])
                                  if arg.actual_is_char_array else
                                  CppMethodCall(target=section_ref, method="assign_conforming", args=[expr])
-                                 if arg.actual_is_descriptor and not arg.actual_is_section else
+                                 if eff_actual_is_descriptor and not arg.actual_is_section else
                                  CppBinaryOp(left=section_ref, op=" = ", right=expr))
                 after.append(CppExprStmt(expr_obj=copy_expr))
     from alforce.hir.semantic_values import ReferenceID as _RID_pa, TypeID as _TID_pa
@@ -954,7 +967,8 @@ def _slot_parts(
         else ""
     )
     if (
-        not arg.actual_is_section
+        not actual_is_non_ptr_shadow
+        and not arg.actual_is_section
         and isinstance(_act_recs_pa, tuple)
     ):
         if _act_tag_pa == "Identifier":
@@ -1084,6 +1098,7 @@ def _slot_parts(
         and not arg.actual_is_section
     ) and not (
         arg.actual_rank == 0
+        and not actual_is_non_ptr_shadow
         and (
             is_poly_dummy
             or not formal_is_alloc_or_ptr
@@ -1302,7 +1317,7 @@ def _slot_parts(
                 or act_is_ptr_var
                 or (arg.dummy_is_assumed_rank and arg.actual_rank > 0 and not formal_is_alloc_or_ptr)
                 or (arg.dummy_is_assumed_rank and arg.actual_rank == 0 and actual_body_is_descriptor)
-                or (isinstance(arg.actual_type, _DTE_c) and arg.actual_type.polymorphic)
+                or (isinstance(arg.actual_type, _DTE_c) and arg.actual_type.polymorphic and not actual_is_non_ptr_shadow)
             )):
         value_name = slot + "_array"
         desc_name = slot + "_descriptor"
@@ -1364,6 +1379,7 @@ def _slot_parts(
             is_poly_actual_arr = (
                 isinstance(arg.actual_type, _DTE_arr)
                 and arg.actual_type.polymorphic
+                and not actual_is_non_ptr_shadow
                 and not (
                     isinstance(arg.dummy_type, _UPTE_arr)
                     or (isinstance(arg.dummy_type, _DTE_arr) and arg.dummy_type.polymorphic)
@@ -1400,7 +1416,7 @@ def _slot_parts(
         elif arg.representation is PassingKind.DESCRIPTOR:
             out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
         elif arg.actual_rank > 0:
-            if arg.actual_is_descriptor:
+            if eff_actual_is_descriptor:
                 out_arg = CppFunctionCall(
                     name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
                     args=[expr],
@@ -1449,8 +1465,11 @@ def _slot_parts(
                 poly_elem_cpp = _upct_c()
             else:
                 poly_elem_cpp = _cpp_type(arg.actual_type, int_width, real_width, program=program)
-                if isinstance(arg.actual_type, _DTE_c) and arg.actual_type.polymorphic and (
-                    arg.actual_is_descriptor or arg.actual_rank > 0
+                if (
+                    isinstance(arg.actual_type, _DTE_c)
+                    and arg.actual_type.polymorphic
+                    and not actual_is_non_ptr_shadow
+                    and (eff_actual_is_descriptor or arg.actual_rank > 0)
                 ):
                     poly_elem_cpp = _CTT_c(
                         kind=_KCD_c, name=_cdtn_c(_tts_c(poly_elem_cpp)), element_type=poly_elem_cpp
@@ -1461,7 +1480,7 @@ def _slot_parts(
                 else poly_elem_cpp
             )
             skip_poly_desc_copy = False
-            if arg.dummy_is_assumed_rank and arg.actual_rank == 0 and arg.actual_is_descriptor:
+            if arg.dummy_is_assumed_rank and arg.actual_rank == 0 and eff_actual_is_descriptor:
                 from alforce.abi.names import (
                     poly_class_assoc_fn_name as _pca_c,
                     poly_class_sync_fn_name as _pcs_c,
@@ -1582,7 +1601,9 @@ def _slot_parts(
                 ):
                     cb_rhs: CppExpression
                     if isinstance(arg.dummy_type, _UPTE_c) or not (
-                        isinstance(arg.actual_type, _DTE_c) and arg.actual_type.polymorphic
+                        isinstance(arg.actual_type, _DTE_c)
+                        and arg.actual_type.polymorphic
+                        and not actual_is_non_ptr_shadow
                     ):
                         cb_view_t = emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program))
                         cb_rank = arg.dummy_rank or arg.actual_rank
@@ -1606,6 +1627,7 @@ def _slot_parts(
         elif (
             isinstance(arg.actual_type, _DTE_c)
             and arg.actual_type.polymorphic
+            and not actual_is_non_ptr_shadow
             and arg.dummy_rank == 0
             and not is_poly_dummy
             and not formal_is_proc_dummy
@@ -1614,7 +1636,7 @@ def _slot_parts(
             unwrapped = CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="ptr", args=[]))
             out_arg = CppF2CArg(inner=unwrapped, int_width=int_width, real_width=real_width)
         elif (
-            arg.actual_is_descriptor
+            eff_actual_is_descriptor
             and not arg.actual_is_noncontiguous
             and not binding.parenthesized
             and (arg.actual_is_definable or not arg.actual_is_section)
@@ -1663,7 +1685,7 @@ def _slot_parts(
                     inner=CppStaticCast(target_type="const void*", inner=raw_ptr),
                 )
         elif (
-            arg.actual_is_descriptor
+            eff_actual_is_descriptor
             and arg.actual_rank == 0
             and not is_poly_dummy
             and not formal_is_alloc_or_ptr
@@ -1678,7 +1700,7 @@ def _slot_parts(
                 is_intrinsic=True,
             )
         elif (
-            arg.actual_is_descriptor
+            eff_actual_is_descriptor
             and arg.actual_rank == 0
             and (formal_is_alloc_or_ptr or arg.representation is PassingKind.DESCRIPTOR)
             and not is_poly_dummy

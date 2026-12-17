@@ -956,6 +956,7 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                         status=UnitStatus.COMPLETED.value,
                         result=asdict(res),
                         git_commit=prev_commit,
+                        finished=str(existing.get('finished') or existing.get('started') or '') or None,
                         corpus=corpus,
                         stage=inp.stage,
                         parent_workflow_id=inp.parent_workflow_id,

@@ -737,8 +737,20 @@ def test_fix_workflow_crash_window_backfill_skips_gap_commit(
     rec = reconcile_crash(repo, db_path)
     assert commit_unit_key in rec['backfilled_units']
     with Store(db_path) as s:
-        assert s.units.get(commit_unit_key)['status'] == UnitStatus.COMPLETED.value
+        backfilled_row = s.units.get(commit_unit_key)
+        assert backfilled_row is not None
+        assert backfilled_row['status'] == UnitStatus.COMPLETED.value
         assert s.todo.get('gap_crashed_commit') is None  # not registered yet
+        # Simulate that the crashed git commit & backfill happened earlier than
+        # the resumed FixWorkflow run: enriching the row must preserve its
+        # original completion timestamp rather than stamping a later wall clock
+        # time ahead of subsequent workflow units.
+        earlier_ts = '2026-01-01 00:00:00'
+        with s.tx():
+            s.conn.execute(
+                'UPDATE units SET started = ?, finished = ? WHERE unit_key = ?',
+                (earlier_ts, earlier_ts, commit_unit_key),
+            )
 
     et_calls = {'n': 0}
     tdd_calls = {'n': 0}
@@ -791,6 +803,8 @@ def test_fix_workflow_crash_window_backfill_skips_gap_commit(
     # Exactly 1 new commit (from TDD), NOT a duplicate gap commit
     commits_after = _git(repo, 'rev-list', '--count', 'HEAD').stdout.strip()
     assert int(commits_after) == int(commits_before) + 1
+    with Store(db_path) as s:
+        assert s.units.get(commit_unit_key)['finished'] == earlier_ts
 
 
 # ── 7. src_tree_hash unchanged -> u_reconvert_candidates skips ───────────

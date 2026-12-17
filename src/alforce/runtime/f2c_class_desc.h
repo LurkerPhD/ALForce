@@ -2529,6 +2529,23 @@ struct poly_array {
     size_t extent(int d) const { return static_cast<size_t>(_ext[d]); }
     ptrdiff_t lbound(int d) const { return _lb[d]; }
     ptrdiff_t ubound(int d) const { return _lb[d] + _ext[d] - 1; }
+    // F2018 10.2.2.3 (bounds-remapping-list): replace the shape the binding
+    // took from the target with the POINTER's own bounds.  One lower:upper
+    // pair per dimension; target elements beyond the remapped size are not
+    // associated (their storage stays the target's, which still owns it).
+    void remap_bounds(std::initializer_list<int> lbs,
+                      std::initializer_list<int> ubs) {
+        const int r = _nd();
+        auto li = lbs.begin();
+        auto ui = ubs.begin();
+        for (int k = 0; k < r; ++k) {
+            const ptrdiff_t lo = li != lbs.end() ? *li++ : 1;
+            const ptrdiff_t hi = ui != ubs.end() ? *ui++ : lo - 1;
+            _lb[k] = lo;
+            _ext[k] = hi >= lo ? (hi - lo + 1) : 0;
+        }
+        has_lower = true;
+    }
 
     // The STRIDE of one element in the buffer: a CHARACTER element is
     // ``len`` characters, everything else is one storage element.

@@ -14,6 +14,7 @@ from alforce.cpp_ir.cpp_types import (
     CppType,
 )
 from alforce.cpp_ir.expressions import (
+    CppAggregateInit,
     CppBinaryOp,
     CppConstCast,
     CppExpression,
@@ -25,6 +26,7 @@ from alforce.cpp_ir.expressions import (
     CppMemberAccess,
     CppMethodCall,
     CppParenExpr,
+    CppStaticCast,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -781,6 +783,12 @@ def _lower_pointer_assignment(
         return []
 
     lhs_lb_remaps: list[tuple[int, CppExpression]] = []
+    # F2018 10.2.2.3 bounds-remapping-list ``p(lo:hi, ...) => target``: one
+    # lower:upper pair per dimension of the POINTER, not of the target.  The
+    # association takes its shape from THIS list and associates its elements
+    # with the target's in array element order, so the list is recorded here
+    # and applied to the pointer after the binding establishes the storage.
+    lhs_bound_list: list[tuple[CppExpression, CppExpression]] = []
     tgt_bnode = program.node(tgt_f.node_id)
     tgt_syn = tgt_bnode.syntax.source
     tgt_st = tgt_syn.node_id.structural_path
@@ -789,16 +797,38 @@ def _lower_pointer_assignment(
     if tgt_tag == "ArrayRef":
         t_parts = source_array_subscripts(tgt_syn)
         if t_parts is not None and any(s.is_range for s in t_parts[1]):
-            for dim_i, sub in enumerate(t_parts[1]):
-                if sub.is_range and sub.lower_node is not None:
-                    lhs_lb_remaps.append((
-                        dim_i,
+            all_bounds = all(
+                s.is_range and s.lower_node is not None and s.upper_node is not None
+                for s in t_parts[1]
+            )
+            if all_bounds:
+                lhs_bound_list = []
+                for s in t_parts[1]:
+                    if s.lower_node is None or s.upper_node is None:
+                        continue
+                    lhs_bound_list.append((
                         lower_bound_expr(
-                            program, sub.lower_node, int_width, real_width,
+                            program, s.lower_node, int_width, real_width,
+                            local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
+                            non_ptr_shadows=state.non_ptr_shadows,
+                        ),
+                        lower_bound_expr(
+                            program, s.upper_node, int_width, real_width,
                             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
                             non_ptr_shadows=state.non_ptr_shadows,
                         ),
                     ))
+            else:
+                for dim_i, sub in enumerate(t_parts[1]):
+                    if sub.is_range and sub.lower_node is not None:
+                        lhs_lb_remaps.append((
+                            dim_i,
+                            lower_bound_expr(
+                                program, sub.lower_node, int_width, real_width,
+                                local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
+                                non_ptr_shadows=state.non_ptr_shadows,
+                            ),
+                        ))
             raw_tname = source_scalar_str(tgt_syn, "name").strip().lower()
             if raw_tname and raw_tname in state.local_vars:
                 lhs = CppVariableRef(name=state.local_vars[raw_tname])
@@ -820,6 +850,29 @@ def _lower_pointer_assignment(
         for dim_i, lb_e in lhs_lb_remaps:
             stmts_out.append(CppExprStmt(expr_obj=CppMethodCall(
                 target=lhs, method="set_lbound", args=[CppLiteral(value=str(dim_i)), lb_e],
+            )))
+        if lhs_bound_list:
+            # The bounds-remapping-list replaces the shape the binding took
+            # from the target: same storage base and element stride, but the
+            # POINTER's own extents and lower bounds (F2018 10.2.2.3).  The
+            # runtime takes the two lists as ``std::initializer_list<int>``;
+            # every bound is cast so the i8 configuration (f2c_i8) still
+            # narrows without ambiguity.
+            def _as_int(e: CppExpression) -> CppExpression:
+                return CppStaticCast(target_type="int", inner=e)
+            stmts_out.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=lhs,
+                method="remap_bounds",
+                args=[
+                    CppAggregateInit(
+                        type_name="std::initializer_list<int>",
+                        elements=[_as_int(lo) for lo, _ in lhs_bound_list],
+                    ),
+                    CppAggregateInit(
+                        type_name="std::initializer_list<int>",
+                        elements=[_as_int(hi) for _, hi in lhs_bound_list],
+                    ),
+                ],
             )))
         return stmts_out
 

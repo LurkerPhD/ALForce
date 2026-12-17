@@ -1862,9 +1862,23 @@ inline size_t c_sizeof(const T&) {
 inline int _f2c_argc = 0;
 inline char** _f2c_argv = nullptr;
 
+// libgfortran initialization entry (gfortran.texi §6.3.1): a non-Fortran
+// `main` must hand it argc/argv or the gfortran command-line intrinsics
+// (GET_COMMAND_ARGUMENT/GETARG/IARGC) report no arguments were set.
+// Weak: a pure-C++ executable links no libgfortran (NULL), and ifort
+// resolves it to NULL — both are no-ops.
+extern "C" void _gfortran_set_args(int argc, char** argv) __attribute__((weak));
+
 inline void init_command_args(int argc, char** argv) {
     _f2c_argc = argc;
     _f2c_argv = argv;
+    // A converted PROGRAM's weak `main` replaces the main gfortran's runtime
+    // would provide. Native Fortran units in the same link call libgfortran's
+    // own GET_COMMAND_ARGUMENT, which reads only the state staged here; our
+    // _f2c_argv globals are invisible to them.
+    if (_gfortran_set_args != nullptr) {
+        _gfortran_set_args(argc, argv);
+    }
 }
 
 // Lazy fallback: in a mixed build the executable's `main` is provided by

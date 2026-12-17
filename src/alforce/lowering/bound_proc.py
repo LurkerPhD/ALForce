@@ -1545,11 +1545,14 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         elif entry_index >= 0:
             execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
         from alforce.lowering.bound_omp import (
+            omp_abi_companions,
             omp_constant_names_for_scope,
             reattach_pending_omp_directives,
         )
         execution = reattach_pending_omp_directives(
-            execution, constant_names=omp_constant_names_for_scope(program, active_plan.owner),
+            execution,
+            constant_names=omp_constant_names_for_scope(program, active_plan.owner),
+            abi_companions=omp_abi_companions(program, state.optional_bindings),
         )
     else:
         raise ValueError('procedure has no source-order body')

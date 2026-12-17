@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import re
 from typing import TYPE_CHECKING
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from alforce.hir.guards import GuardArena
     from alforce.hir.semantic_values import EntityID, GuardID, NodeID, ScopeID
     from alforce.hir.semantic_plans import NamePlan
+    from alforce.lowering.bound_context import OptionalBindings
     from alforce.lowering.bound_stmt import BoundLoweringState
 
 _OPENMP_GUARD_RE = re.compile(
@@ -742,6 +743,7 @@ _OMP_DATA_SHARING_CLAUSES = (
 _DEFAULT_NONE_RE = re.compile(r"\bdefault\s*\(\s*none\s*\)", re.IGNORECASE)
 
 _OMP_CONSTANT_NAMES_CACHE: dict[tuple[object, object], frozenset[str]] = {}
+_COLLAPSE_RE = re.compile(r"\bcollapse\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
 
 
 def _scope_unit_node(scope_id: "ScopeID | None") -> "NodeID | None":
@@ -864,20 +866,13 @@ def _add_omp_private(payload: str, names: Sequence[str]) -> str:
 
 
 def _add_omp_clause(payload: str, clause: str, names: Sequence[str]) -> str:
-    """Append *names* to the pragma's ``clause`` list (creating the clause)."""
+    """Append *names* as an explicit ``clause(...)`` on the pragma."""
     if not names:
         return payload
     already = _explicit_omp_data_sharing_names(payload)
     extra = sorted(n for n in names if n.lower() not in already)
     if not extra:
         return payload
-    spans = list(_iter_clause_spans(payload, (clause,)))
-    if spans:
-        _kw, op, cl = spans[0]
-        inner = payload[op + 1:cl]
-        if inner.strip():
-            return payload[:cl].rstrip() + ", " + ", ".join(extra) + payload[cl:]
-        return payload[:op + 1] + ", ".join(extra) + payload[cl:]
     return payload + f" {clause}(" + ", ".join(extra) + ")"
 
 
@@ -923,20 +918,170 @@ def _region_ref_bases(target: CppStatement) -> set[str]:
     return collect_cpp_reference_bases(list(body))
 
 
-def _inject_region_constants(
+def omp_abi_companions(
+    program: "BoundProgram",
+    optional_bindings: "OptionalBindings | None",
+) -> dict[str, tuple[str, ...]]:
+    """Map lowercased emitted dummy names to ABI companion parameter names."""
+    if optional_bindings is None:
+        return {}
+    from alforce.abi.target import DEFAULT_TARGET
+    from alforce.hir.bound_program import MissingBoundRecord
+
+    companions: dict[str, list[str]] = {}
+    for mapping in (
+        optional_bindings.optional_ptr_names,
+        optional_bindings.optional_value_flags,
+    ):
+        for eid, cname in mapping.items():
+            if not cname:
+                continue
+            try:
+                base = DEFAULT_TARGET.safe_ident(
+                    program.single_name_for(eid).emitted_name
+                ).lower()
+            except MissingBoundRecord:
+                continue
+            bucket = companions.setdefault(base, [])
+            if cname not in bucket:
+                bucket.append(cname)
+    return {k: tuple(v) for k, v in companions.items()}
+
+
+def _max_collapse_depth(stmts: Sequence[CppStatement]) -> int:
+    """Return the maximum ``collapse(N)`` depth across loop directives in *stmts*."""
+    depth = 1
+    for st in stmts:
+        if isinstance(st, CppOmpDirective):
+            for match in _COLLAPSE_RE.finditer(st.payload):
+                depth = max(depth, int(match.group(1)))
+        elif isinstance(st, CppPreprocessorChoice):
+            for arm in st.arms:
+                depth = max(depth, _max_collapse_depth(arm.body))
+    return depth
+
+
+def _is_do_bound_prelude_stmt(stmt: CppStatement) -> bool:
+    """Return True for compiler-generated DoLoop ``_do_*`` decls and init assigns."""
+    if isinstance(stmt, CppVarDecl):
+        return stmt.name.startswith("_do_")
+    if isinstance(stmt, CppExprStmt) and isinstance(stmt.expr_obj, CppBinaryOp) and stmt.expr_obj.op == " = ":
+        lhs = stmt.expr_obj.left
+        if isinstance(lhs, CppVariableRef) and lhs.name.startswith("_do_"):
+            return True
+    return False
+
+
+def _do_prelude_decl_names(stmts: Sequence[CppStatement]) -> set[str]:
+    return {
+        st.name
+        for st in stmts
+        if isinstance(st, CppVarDecl) and st.name.startswith("_do_")
+    }
+
+
+def _hoist_collapsed_loop_preludes(
+    pending: list[CppStatement],
+    target: CppStatement,
+) -> list[CppStatement]:
+    """Lift intervening ``_do_*`` bound preludes out of ``collapse(N)`` loop nests."""
+    depth = _max_collapse_depth(pending)
+    if depth < 2:
+        return []
+    attached = _find_attached_loop(target)
+    if not isinstance(attached, CppFor):
+        return []
+    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+    hoisted: list[CppStatement] = []
+    hoisted_decl_names: set[str] = set()
+    outer_vars: set[str] = {attached.iter_var} if attached.iter_var else set()
+    cur: CppFor = attached
+    rem = depth - 1
+    while rem > 0 and cur.body:
+        inner = cur.body[-1]
+        if not isinstance(inner, CppFor):
+            break
+        prelude = cur.body[:-1]
+        if prelude:
+            if not all(_is_do_bound_prelude_stmt(s) for s in prelude):
+                break
+            decl_names = _do_prelude_decl_names(prelude)
+            if decl_names & hoisted_decl_names:
+                break
+            if collect_cpp_reference_bases(list(prelude)) & outer_vars:
+                break
+            hoisted.extend(prelude)
+            hoisted_decl_names |= decl_names
+            cur.body = [inner]
+        if inner.iter_var:
+            outer_vars.add(inner.iter_var)
+        cur = inner
+        rem -= 1
+    return hoisted
+
+
+def _inject_region_shared(
     pending: list[CppStatement],
     target: CppStatement,
     constant_names: frozenset[str],
+    abi_companions: Mapping[str, tuple[str, ...]],
 ) -> list[CppStatement]:
-    """Add referenced named constants to pending ``default(none)`` pragmas."""
-    if not constant_names:
+    """Add referenced named constants and ABI companions to ``default(none)`` pragmas."""
+    if not constant_names and not abi_companions:
         return pending
     if not any(_stmt_has_default_none(p) for p in pending):
         return pending
-    needed = sorted(_region_ref_bases(target) & constant_names)
+    refs = _region_ref_bases(target)
+    out = pending
+    if constant_names:
+        needed = sorted(refs & constant_names)
+        if needed:
+            out = [_with_constant_shared(p, needed) for p in out]
+    if abi_companions:
+        out = [_with_abi_companions(p, refs, abi_companions) for p in out]
+    return out
+
+
+def _directive_with_abi_companions(
+    stmt: CppOmpDirective,
+    refs_lower: Mapping[str, str],
+    abi_companions: Mapping[str, tuple[str, ...]],
+) -> CppOmpDirective:
+    if not _DEFAULT_NONE_RE.search(stmt.payload):
+        return stmt
+    declared = _explicit_omp_data_sharing_names(stmt.payload)
+    needed: list[str] = []
+    for var in declared:
+        for comp in abi_companions.get(var, ()):
+            actual_ref = refs_lower.get(comp.lower())
+            if actual_ref and actual_ref not in needed:
+                needed.append(actual_ref)
     if not needed:
-        return pending
-    return [_with_constant_shared(p, needed) for p in pending]
+        return stmt
+    return _directive_with_constant_shared(stmt, needed)
+
+
+def _with_abi_companions(
+    stmt: CppStatement,
+    refs: set[str],
+    abi_companions: Mapping[str, tuple[str, ...]],
+) -> CppStatement:
+    refs_lower = {r.lower(): r for r in refs}
+    if isinstance(stmt, CppOmpDirective):
+        return _directive_with_abi_companions(stmt, refs_lower, abi_companions)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[_with_abi_companions(s, refs, abi_companions) for s in arm.body],
+                )
+                for arm in stmt.arms
+            ],
+            end_directive=stmt.end_directive,
+        )
+    return stmt
 
 
 # Constructs whose region establishes the data-sharing environment that makes
@@ -1122,6 +1267,7 @@ def _inject_region_loop_private(
 def _wrap_omp_blocks(
     stmts: list[CppStatement],
     constant_names: frozenset[str] = frozenset(),
+    abi_companions: Mapping[str, tuple[str, ...]] | None = None,
 ) -> list[CppStatement]:
     """Wrap paired Fortran ``!$omp <block> ... !$omp end <block>`` bodies in ``CppCompound``."""
     expanded: list[CppStatement] = []
@@ -1157,12 +1303,19 @@ def _wrap_omp_blocks(
                     frames[-1][2].append(inner_d)
                     frames[-1][2].extend(inner_body)
                 _, d, body = frames.pop()
-                body = reattach_pending_omp_directives(body, constant_names=constant_names)
-                if constant_names:
+                body = reattach_pending_omp_directives(
+                    body, constant_names=constant_names, abi_companions=abi_companions,
+                )
+                if (constant_names or abi_companions) and _stmt_has_default_none(d):
                     from alforce.cpp_ir.analysis import collect_cpp_reference_bases
 
-                    needed = sorted(collect_cpp_reference_bases(list(body)) & constant_names)
-                    d = _directive_with_constant_shared(d, needed)
+                    refs = collect_cpp_reference_bases(list(body))
+                    if constant_names:
+                        needed = sorted(refs & constant_names)
+                        d = _directive_with_constant_shared(d, needed)
+                    if abi_companions:
+                        refs_lower = {r.lower(): r for r in refs}
+                        d = _directive_with_abi_companions(d, refs_lower, abi_companions)
                 updated = _with_loop_private(d, CppCompound(stmts=body))
                 if isinstance(updated, CppOmpDirective):
                     d = updated
@@ -1198,9 +1351,11 @@ def reattach_pending_omp_directives(
     stmts: list[CppStatement],
     *,
     constant_names: frozenset[str] = frozenset(),
+    abi_companions: Mapping[str, tuple[str, ...]] | None = None,
 ) -> list[CppStatement]:
     """Pass pending OpenMP pragmas through preprocessor markers and loop bound declarations."""
-    stmts = _wrap_omp_blocks(stmts, constant_names=constant_names)
+    companions: Mapping[str, tuple[str, ...]] = abi_companions or {}
+    stmts = _wrap_omp_blocks(stmts, constant_names=constant_names, abi_companions=companions)
     out: list[CppStatement] = []
     pending: list[CppStatement] = []
     i = 0
@@ -1251,7 +1406,7 @@ def reattach_pending_omp_directives(
                     CppPreprocessorArm(
                         directive=arm.directive,
                         body=reattach_pending_omp_directives(
-                            arm.body, constant_names=constant_names,
+                            arm.body, constant_names=constant_names, abi_companions=companions,
                         ),
                     )
                     for arm in st.arms
@@ -1266,11 +1421,21 @@ def reattach_pending_omp_directives(
                 while j < n and _is_loop_prelude_stmt(stmts[j]):
                     j += 1
                 if j < n and isinstance(stmts[j], (CppFor, CppWhile, CppForallStmt, CppCompound)):
-                    pending = _inject_region_loop_private(pending, stmts[j])
-                    pending = _inject_region_constants(
-                        pending, stmts[j], constant_names,
+                    hoisted_collapse = _hoist_collapsed_loop_preludes(pending, stmts[j])
+                    prelude_do_names = (
+                        _do_prelude_decl_names(stmts[i:j])
+                        | _do_prelude_decl_names(hoisted_collapse)
                     )
-                    placed = _insert_before_last_loop(pending, stmts[j])
+                    eff_constants = (
+                        constant_names | frozenset(prelude_do_names)
+                        if prelude_do_names
+                        else constant_names
+                    )
+                    pending = _inject_region_loop_private(pending, stmts[j])
+                    pending = _inject_region_shared(
+                        pending, stmts[j], eff_constants, companions,
+                    )
+                    placed = _insert_before_last_loop([*hoisted_collapse, *pending], stmts[j])
                     if placed is not None:
                         out.extend(stmts[i:j])
                         out.extend(placed)
@@ -1278,7 +1443,7 @@ def reattach_pending_omp_directives(
                         i = j + 1
                         continue
             pending = _inject_region_loop_private(pending, st)
-            pending = _inject_region_constants(pending, st, constant_names)
+            pending = _inject_region_shared(pending, st, constant_names, companions)
             out.extend(pending)
             pending = []
         out.append(st)

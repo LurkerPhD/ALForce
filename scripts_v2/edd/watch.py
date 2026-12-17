@@ -1030,7 +1030,13 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
 
 
 def _collect_collapsed_keys(node: Any, out: set[str]) -> None:
-    if isinstance(node.data, dict) and '_node_key' in node.data and not node.is_expanded:
+    if (
+        isinstance(node.data, dict)
+        and '_node_key' in node.data
+        and getattr(node, 'allow_expand', True)
+        and bool(node.children)
+        and not node.is_expanded
+    ):
         out.add(str(node.data['_node_key']))
     for child in node.children:
         _collect_collapsed_keys(child, out)

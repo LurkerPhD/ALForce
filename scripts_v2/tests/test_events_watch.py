@@ -2711,3 +2711,54 @@ def test_rendered_tree_monotonic_hard_gate_rejects_inversion():
     )
     with pytest.raises(ValueError, match='timestamp inversion'):
         check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)
+
+
+def test_leaf_becoming_branch_stays_expanded_while_user_collapsed_branch_stays_collapsed(tmp_path):
+    """Leaves never get recorded as user-collapsed when they later gain children."""
+    db_path = tmp_path / 'leaf_to_branch.db'
+    with store.Store(db_path) as s:
+        s.units.start(
+            'edd:sweep_build:demo:h:1',
+            workflow_id='EDD主流程-demo-续跑-1217_092754',
+            corpus='demo',
+            stage='build',
+            kind='u_sweep_build_all_cpp',
+            started='2026-12-17 09:28:00',
+        )
+        s.units.finish('edd:sweep_build:demo:h:1', status='failed', finished='2026-12-17 09:28:10')
+
+    tree_widget: Tree = Tree('')
+    snap1 = projection.collect_snapshot(db_path, recent_units=20)
+    watch._populate_workflow_tree(tree_widget, snap1, lang='zh')
+
+    collapsed_before: set[str] = set()
+    watch._collect_collapsed_keys(tree_widget.root, collapsed_before)
+    assert collapsed_before == set()
+
+    # Now add a child extract workflow attached to that unit (like a 2nd tick refresh).
+    with store.Store(db_path) as s:
+        s.units.start(
+            'fix:et_agent:demo:a.f90:1:1',
+            workflow_id='EDD↳提取-demo-编译失败-基线失败-第1轮-092754',
+            parent_workflow_id='EDD主流程-demo-续跑-1217_092754',
+            parent_unit_key='edd:sweep_build:demo:h:1',
+            corpus='demo',
+            stage='build',
+            kind='et_agent',
+            started='2026-12-17 09:28:11',
+        )
+
+    snap2 = projection.collect_snapshot(db_path, recent_units=20)
+    watch._populate_workflow_tree(tree_widget, snap2, lang='zh')
+    sweep_node = watch._find_node_by_key(tree_widget.root, 'unit:1')
+    assert sweep_node is not None
+    assert sweep_node.children
+    assert sweep_node.is_expanded is True
+
+    # Explicitly collapsing a branch must still be preserved across refresh.
+    sweep_node.collapse()
+    snap3 = projection.collect_snapshot(db_path, recent_units=20)
+    watch._populate_workflow_tree(tree_widget, snap3, lang='zh')
+    sweep_node_after = watch._find_node_by_key(tree_widget.root, 'unit:1')
+    assert sweep_node_after is not None
+    assert sweep_node_after.is_expanded is False

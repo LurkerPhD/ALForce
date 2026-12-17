@@ -1,0 +1,8 @@
+# gap_mixed_alloc_char_out_dummy_abi — convert list
+# Mirrors the dftd4 mixed bisect build: the caller (multicharge test driver)
+# is converted to C++, while mctc-lib's get_argument (same allocatable
+# deferred-length CHARACTER intent(out) dummy shape) stays native Fortran.
+# native_mod.f90 is listed so the pipeline resolves the module interface, as
+# the corpus pipeline does for the whole tree.
+consumer.f90
+native_mod.f90

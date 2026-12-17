@@ -113,7 +113,7 @@ from .unit import (
     worktree_hash,
 )
 
-_FORTRAN_EXTS = ('.f', '.f90')
+_FORTRAN_EXTS = frozenset({'.f', '.f90'})
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────

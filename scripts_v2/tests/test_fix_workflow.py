@@ -69,11 +69,14 @@ from orch.client import (  # noqa: E402
 )
 from orch.fix_activities import (  # noqa: E402
     FIX_ACTIVITIES,
+    _gap_test_fortran_files_in,
     u_et_check_extracted,
+    u_et_verify_fortran_safe,
     u_fix_finalize_stem,
 )
 from orch.fix_types import (  # noqa: E402
     EtCheckExtractedInput,
+    EtVerifyFortranSafeInput,
     FixFinalizeStemInput,
     FixWorkflowInput,
     FixWorkflowResult,
@@ -1376,3 +1379,45 @@ def test_fix_workflow_multi_gap_tests_all_registered_and_fixed(temporal_server, 
             entry = s.todo.get(name)
             assert entry is not None and entry.status == 'done'
             assert entry.corpus == corpus
+
+
+def test_et_verify_fortran_safe_handles_e2e_multi(tmp_path):
+    """_gap_test_fortran_files_in + u_et_verify_fortran_safe must handle e2e_multi without tuple|set TypeError."""
+    repo, _cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+    multi_dir = repo / 'tests' / 'e2e_multi' / 'gap_multi_safe'
+    multi_dir.mkdir(parents=True)
+    (multi_dir / 'main.f90').write_text('program p\nend program p\n', encoding='utf-8')
+    (multi_dir / 'helper.f').write_text('      subroutine s()\n      end\n', encoding='utf-8')
+    (multi_dir / 'defs.inc').write_text('      integer :: x\n', encoding='utf-8')
+
+    found = _gap_test_fortran_files_in(repo, 'e2e_multi', 'tests/e2e_multi/gap_multi_safe/')
+    assert [p.name for p in found] == ['defs.inc', 'helper.f', 'main.f90']
+
+    inp = EtVerifyFortranSafeInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        key='app/main.f90',
+        verify_attempt=1,
+        fix_round=1,
+        tests_worktree_hash='h1',
+        et_tests={'e2e_multi': {'gap_multi_safe': 'tests/e2e_multi/gap_multi_safe/'}},
+    )
+    res_ok = u_et_verify_fortran_safe(inp)
+    assert res_ok.ok is True
+
+    (multi_dir / 'defs.inc').write_text('! bad comment /* breaks gfortran -cpp\n', encoding='utf-8')
+    inp_bad = EtVerifyFortranSafeInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        key='app/main.f90',
+        verify_attempt=2,
+        fix_round=1,
+        tests_worktree_hash='h2',
+        et_tests={'e2e_multi': {'gap_multi_safe': 'tests/e2e_multi/gap_multi_safe/'}},
+    )
+    res_bad = u_et_verify_fortran_safe(inp_bad)
+    assert res_bad.ok is False
+    assert '/*' in res_bad.reason

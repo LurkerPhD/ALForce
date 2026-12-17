@@ -3335,7 +3335,8 @@ struct read_builder {
         : std::integral_constant<bool,
               f2c_has_data_ptr<std::decay_t<X>>::value
               && !is_fstring<std::decay_t<X>>::value
-              && !is_fstring_dyn<std::decay_t<X>>::value> {};
+              && !is_fstring_dyn<std::decay_t<X>>::value
+              && !is_scalar_ptr<std::decay_t<X>>::value> {};
 
     // Does the format text carry a DT edit descriptor?  A cheap pre-test so
     // the parse below runs only for the formats that can answer _dt_item();
@@ -3559,6 +3560,17 @@ struct read_builder {
         if constexpr (is_common_ref<std::decay_t<T>>::value) {
             using _VT = typename std::decay_t<T>::value_type;
             return (*this), static_cast<_VT&>(val);
+        }
+        // Scalar POINTER / ALLOCATABLE descriptors wrap a pointee and expose
+        // ``data()`` only for ABI unwrapping; unwrap to ``*val`` so READ transfers
+        // into the pointee instead of misdispatching to the array path.
+        if constexpr (is_scalar_ptr<std::decay_t<T>>::value) {
+            if (!val.ptr_) {
+                read_error = true;
+                iostat_ptr.assign(5001);
+                return *this;
+            }
+            return (*this), *val.ptr_;
         }
         // A COMPLEX item under a FORMAT is transferred by TWO successive real
         // edit descriptors — real part, then imaginary part (F2018 13.7.5.2.3

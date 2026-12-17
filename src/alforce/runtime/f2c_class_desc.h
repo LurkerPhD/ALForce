@@ -1293,13 +1293,18 @@ struct is_abi_descriptor<class_desc<T>> : std::true_type {};
 // ── The unlimited-polymorphic scalar descriptor ────────────────
 //
 // Layout-compatible with the target compiler's ``class(*)`` descriptor:
-//   * gfortran: ``{data, type, len, owns}`` (32 bytes, matching
-//     ``class_desc<T>``'s 16-byte ``{data, type_info}`` prefix).
+//   * gfortran: 24 bytes ``{data, type, len}``, the three-word descriptor
+//     gfortran defines for ``class(*)`` (matching ``class_desc<T>``'s
+//     16-byte ``{data, type_info}`` prefix).  No extra state lives in the
+//     struct: a ``class(*)`` component of a derived type sits at the offset
+//     gfortran's record layout assigns every component after it (measured:
+//     ``type :: c; class(*), allocatable :: raw; real(8), allocatable ::
+//     qvec(:); end type`` puts ``qvec`` at offset 24).
 //   * ifort: 128 bytes matching ``class_desc<T>`` and native ifort
 //     ``class(*)`` (``data`` at ``0x00``, ``len``/``_ifort_elem_len`` at
 //     ``0x08``, ``_ifort_flags`` at ``0x18``, ``_ifort_dyntype`` at ``0x30``,
 //     ``_ifort_tbplist`` at ``0x38``, ``_ifort_info_list`` at ``0x68``,
-//     ``owns`` at ``0x70``, and f2c ``type`` at ``0x78``).
+//     reserved bytes at ``0x70``, and f2c ``type`` at ``0x78``).
 //
 // It owns nothing implicitly: the same object is also the storage of an
 // ALLOCATABLE or the association of a POINTER, and ``deallocate`` is the
@@ -1317,13 +1322,11 @@ struct poly {
     const void* _ifort_tbplist = nullptr;   // 0x38: _TBPLIST_PACK*
     ptrdiff_t _ifort_reserved40[5] = {};    // 0x40..0x60
     const void* _ifort_info_list = nullptr; // 0x68: _INFO_LIST_PACK*
-    bool owns = true;                       // 0x70: false for an association (``p => q``)
-    unsigned char _ifort_pad71[7] = {};     // 0x71..0x77
+    unsigned char _ifort_reserved70[8] = {}; // 0x70..0x77
     const poly_type* type = nullptr;        // 0x78: f2c poly_type* (matches class_desc::type_info)
 #else
     const poly_type* type = nullptr;        // 0x08: native _vptr or f2c poly_type*
     size_t len = 0;                         // 0x10: CHARACTER length of the dynamic value
-    bool owns = true;                       // 0x18: false for an association (``p => q``)
 #endif
 
     poly() = default;
@@ -1411,7 +1414,7 @@ struct poly {
 
     void deallocate() {
         const poly_type* tag = resolved_tag();
-        if (data != nullptr && tag != nullptr && owns) {
+        if (data != nullptr && tag != nullptr) {
             tag->destroy(data, stretch());
         }
         data = nullptr;
@@ -1424,7 +1427,6 @@ struct poly {
     void bind_ptr(void* target, const poly_type* tag, size_t n = 0) {
         data = target;
         set_tag(tag, n);
-        owns = false;
     }
 
     // ``p => q`` between two polymorphic objects: SHARE q's value (and its
@@ -1446,7 +1448,6 @@ struct poly {
 #endif
             type = src.type;
         }
-        owns = false;
     }
 
     // A non-owning view of one element of a polymorphic array.
@@ -1515,12 +1516,11 @@ struct poly {
             return;
         }
         const poly_type* old_tag = resolved_tag();
-        if (data != nullptr && old_tag != nullptr && owns) {
+        if (data != nullptr && old_tag != nullptr) {
             old_tag->destroy(data, stretch());
         }
         data = fresh;
         set_tag(tag, tag->category == poly_character ? n : 0);
-        owns = true;
     }
 
     // Intrinsic assignment from a CONCRETE value at the authority that knows
@@ -1552,12 +1552,11 @@ struct poly {
                 fresh = new E(v);
             }
             const poly_type* old_tag = resolved_tag();
-            if (data != nullptr && old_tag != nullptr && owns) {
+            if (data != nullptr && old_tag != nullptr) {
                 old_tag->destroy(data, stretch());
             }
             data = fresh;
             set_tag(rtag ? rtag : tag, el);
-            owns = true;
         }
     }
 
@@ -1592,6 +1591,8 @@ static_assert(offsetof(poly, _ifort_info_list) == offsetof(class_desc<int>, _ifo
 static_assert(offsetof(poly, type) == offsetof(class_desc<int>, type_info),
               "ifort poly::type offset must match class_desc::type_info");
 #else
+static_assert(sizeof(poly) == 24,
+              "gfortran CLASS(*) descriptor must be 24 bytes ({data, _vptr, _len})");
 static_assert(offsetof(poly, data) == offsetof(class_desc<int>, data),
               "gfortran poly::data offset must match class_desc::data");
 static_assert(offsetof(poly, type) == offsetof(class_desc<int>, type_info),
@@ -1743,9 +1744,8 @@ inline void poly_move_alloc(poly& from, poly& to) {
     }
     to.deallocate();
     to.bind_from(from);
-    to.owns = true;
-    from.owns = false;          // the storage now belongs to TO
-    from.deallocate();
+    from.data = nullptr;
+    from.clear_tag();
 }
 
 // ── The array surface every polymorphic path reads ────
@@ -2655,7 +2655,6 @@ struct poly_array {
                  + static_cast<size_t>(off) * stride()
                    * static_cast<size_t>(_stride);
         r.set_tag(type, len);
-        r.owns = false;
         return r;
     }
 
@@ -2683,7 +2682,6 @@ struct poly_array {
             poly r;
             r.data = _data;
             r.set_tag(type, len);
-            r.owns = false;
             return r;
         } else if (rank() == 0) {
             // A RANK-0 association IS the element: ``_data`` already points
@@ -2973,7 +2971,6 @@ struct poly_array {
                    * static_cast<size_t>(_stride);
         r.type = type;
         r.len = len;
-        r.owns = false;
         return r;
     }
 
@@ -3594,7 +3591,6 @@ inline poly_array<0> poly_scalar_assoc(poly& p) {
 inline void poly_scalar_sync(const poly_array<0>& d, poly& p) {
     p.data = d._data;
     p.set_tag(d.type, d.len);
-    p.owns = true;
 }
 
 // ── The FINITE polymorphic (``class(t)``) half of the same association ──
@@ -3672,13 +3668,12 @@ inline poly_array<0, Decl> make_poly_scalar(const T& v, const poly_type* tag,
     p.set_type(ttag,
                (ttag && ttag->category == poly_character) ? tmp.len : 0);
     p._rank = 0;
-    p.owns = tmp.owns;
+    p.owns = true;
     // TAKEOVER, not a copy: the boxed value's storage becomes the
-    // descriptor's, and the temporary gives up ownership so its destructor
-    // leaves the block alone.
+    // descriptor's, and the temporary gives up its reference to it.
     p._data = tmp.data;
     tmp.data = nullptr;
-    tmp.owns = false;
+    tmp.clear_tag();
     return p;
 }
 

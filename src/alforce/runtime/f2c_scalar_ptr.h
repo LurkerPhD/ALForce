@@ -60,19 +60,24 @@ template<typename T> struct is_scalar_ptr<scalar_ptr<T>> : std::true_type {};
 
 template<typename T>
 struct scalar_ptr {
+    // The ONLY data member.  ``sizeof(scalar_ptr<T>) == sizeof(T*)`` is an ABI
+    // invariant, not a tidy-up: a scalar ALLOCATABLE / POINTER component of a
+    // derived type is ONE data pointer in the native compilers' record layout
+    // (gfortran and ifort both: 8 bytes), and every component after it sits
+    // at the offset that layout gives.  A second private word here shifts
+    // them, so native Fortran code reading or writing the record lands inside
+    // this descriptor (measured: gap_scalar_alloc_component_layout, where a
+    // native write of ``trailing`` reached offset 8 while the converted read
+    // saw offset 16).  tests/runtime/abi_layout_*.cpp pins the size.
+    //
+    // There is consequently no "owns the pointee" bit.  Who may release the
+    // storage is decided by the STATEMENT, which the Fortran standard
+    // restricts: DEALLOCATE and the allocation-releasing paths of an
+    // intrinsic assignment act on ALLOCATED storage only (a pointer must be
+    // associated with a target allocated by ALLOCATE for DEALLOCATE to be
+    // conforming, F2018 9.7.3.2), and a pointer ASSOCIATION goes through
+    // ``bind_ptr`` / ``operator=(T*)``, which never release anything.
     T* ptr_ = nullptr;
-    //: This descriptor ALLOCATED the pointee (ALLOCATE / an assignment that
-    //: had to create storage) and may therefore release it.  A descriptor
-    //: bound by pointer association (``p => target``) points at storage
-    //: somebody else owns — a stack object, a component, a module variable —
-    //: and releasing it is undefined.  Which of the two a descriptor is
-    //: cannot be recovered from the pointer's value, and the Fortran
-    //: statements that reach the releasing paths (DEALLOCATE, intrinsic
-    //: assignment) are exactly the ones a mis-guess corrupts: measured,
-    //: ``wee%ap => a`` followed by ``wee = basep_type(...)`` freed a stack
-    //: object ("attempting free on address which was not malloc()-ed",
-    //: gap_dg_alloc_comp_initializer_1).
-    bool owned_ = false;
 
     scalar_ptr() = default;
     scalar_ptr(T* p) : ptr_(p) {}
@@ -93,10 +98,10 @@ struct scalar_ptr {
     // initializer had no way to reach the component's storage and the
     // whole constructor failed to compile (measured:
     // gap_dg_finalize_38's ``notfinalizable{simple{42}}``).
-    scalar_ptr(const T& v) : ptr_(new T(v)), owned_(true) {}
+    scalar_ptr(const T& v) : ptr_(new T(v)) {}
 
     // Fortran pointer assignment: p => target  →  p = &target
-    scalar_ptr& operator=(T* p) { ptr_ = p; owned_ = false; return *this; }
+    scalar_ptr& operator=(T* p) { ptr_ = p; return *this; }
     // The same statement when the target's DECLARED type extends the
     // pointer's (F2018 10.2.2): the pointer designates the target's PARENT
     // part, reached through the struct's EXTENDS conversion operator.  The
@@ -117,7 +122,7 @@ struct scalar_ptr {
              std::enable_if_t<std::is_convertible_v<U*, T*>, int> = 0>
     scalar_ptr& operator=(U* p) {
         ptr_ = p ? &static_cast<T&>(*p) : nullptr;
-        owned_ = false; return *this;
+        return *this;
     }
     // The same association where the target is reached through a
     // const-qualified expression: ``ptr => model%par_real(i)`` with ``model``
@@ -128,13 +133,13 @@ struct scalar_ptr {
     // association is well formed and the constness ends here (measured:
     // gap_dg_pr99602b).
     scalar_ptr& operator=(const T* p) {
-        ptr_ = const_cast<T*>(p); owned_ = false; return *this;
+        ptr_ = const_cast<T*>(p); return *this;
     }
     scalar_ptr& operator=(std::nullptr_t) {
-        ptr_ = nullptr; owned_ = false; return *this;
+        ptr_ = nullptr; return *this;
     }
     scalar_ptr& operator=(null_ptr_t) {
-        ptr_ = nullptr; owned_ = false; return *this;
+        ptr_ = nullptr; return *this;
     }
 
     // Fortran pointer assignment whose target is ANOTHER descriptor:
@@ -146,7 +151,7 @@ struct scalar_ptr {
     // ``scalar_ptr`` would be indistinguishable from the copy assignment,
     // so the two Fortran statements could not both be emitted.
     void bind_ptr(const scalar_ptr& other) {
-        ptr_ = other.ptr_; owned_ = false;
+        ptr_ = other.ptr_;
     }
 
     // The same association where the TARGET's declared type EXTENDS the
@@ -164,7 +169,6 @@ struct scalar_ptr {
     template<typename U>
     void bind_ptr(const scalar_ptr<U>& other) {
         ptr_ = other.ptr_ ? &static_cast<T&>(*other.ptr_) : nullptr;
-        owned_ = false;
     }
 
     // Fixed-length CHARACTER scalar pointers keep their declared length
@@ -172,12 +176,10 @@ struct scalar_ptr {
     template<typename U>
     void bind_address(const scalar_ptr<U>& other) {
         ptr_ = other.ptr_ ? reinterpret_cast<T*>(const_cast<char*>(other.ptr_->data())) : nullptr;
-        owned_ = false;
     }
     template<typename A, std::enable_if_t<!is_scalar_ptr<std::decay_t<A>>::value, int> = 0>
     void bind_address(const A& t) {
         ptr_ = t.data() ? reinterpret_cast<T*>(const_cast<char*>(t.data())) : nullptr;
-        owned_ = false;
     }
 
     // Intrinsic assignment to the target: e = value.  An unallocated
@@ -189,7 +191,7 @@ struct scalar_ptr {
     // program fails visibly instead of corrupting memory.
     scalar_ptr& operator=(const T& v) {
         if (ptr_) *ptr_ = v;
-        else { ptr_ = new T(v); owned_ = true; }
+        else ptr_ = new T(v);
         return *this;
     }
 
@@ -236,7 +238,6 @@ struct scalar_ptr {
             // forwarding a character literal to ``new T(...)`` selected it).
             ptr_ = new T;
             *ptr_ = std::forward<U>(v);
-            owned_ = true;
         }
         return *this;
     }
@@ -256,14 +257,16 @@ struct scalar_ptr {
     scalar_ptr& operator=(const scalar_ptr& rhs) {
         if (this == &rhs) return *this;
         if (!rhs.ptr_) {
-            // Only the storage THIS descriptor allocated is released; a
-            // descriptor bound by association points at somebody else's.
-            if (owned_) delete ptr_;
-            ptr_ = nullptr; owned_ = false;
+            // Intrinsic assignment of an unallocated source deallocates the
+            // destination (F2018 10.2.1.3).  An association is never the
+            // destination of this statement: a POINTER component is copied
+            // by ``bind_ptr`` in the owning type's generated assignment.
+            delete ptr_;
+            ptr_ = nullptr;
             return *this;
         }
         if (ptr_) *ptr_ = *rhs.ptr_;
-        else { ptr_ = new T(*rhs.ptr_); owned_ = true; }
+        else ptr_ = new T(*rhs.ptr_);
         return *this;
     }
 
@@ -282,7 +285,7 @@ struct scalar_ptr {
         static_assert(std::is_convertible_v<U&, T&>,
                       "MOVE_ALLOC needs the source's type to be an extension "
                       "of the destination's");
-        if (owned_) delete ptr_;
+        delete ptr_;
         if constexpr (std::is_convertible_v<U*, T*>) {
             ptr_ = from.ptr_;
         } else {
@@ -292,9 +295,7 @@ struct scalar_ptr {
             // generated type states, not by reinterpreting the pointer.
             ptr_ = from.ptr_ ? &static_cast<T&>(*from.ptr_) : nullptr;
         }
-        owned_ = from.owned_;
         from.ptr_ = nullptr;
-        from.owned_ = false;
     }
 
     // Auto-dereference in value context: write(*,*) p  →  reads *p
@@ -395,8 +396,8 @@ struct scalar_ptr {
         // the program's own sign test failed (measured:
         // gap_allocate_pointer_stat's "again ok = 0").
         T* fresh = new T();
-        if (owned_) delete ptr_;
-        ptr_ = fresh; owned_ = true;
+        delete ptr_;
+        ptr_ = fresh;
         return 0;
     }
 
@@ -425,7 +426,6 @@ struct scalar_ptr {
     // entry point allocates WITHOUT touching the old target.
     int resize_ptr() {
         ptr_ = new T();
-        owned_ = true;
         return 0;
     }
 
@@ -450,8 +450,8 @@ struct scalar_ptr {
         // Same rule as ``resize()`` above: a POINTER's re-ALLOCATE is not
         // an error condition (F2018 7.5.6.3).
         T* fresh = new T(static_cast<std::size_t>(n));
-        if (owned_) delete ptr_;
-        ptr_ = fresh; owned_ = true;
+        delete ptr_;
+        ptr_ = fresh;
         return 0;
     }
 
@@ -466,20 +466,24 @@ struct scalar_ptr {
     // the unallocated case too — measured: gap_dg_allocatable_scalar_6).
     int deallocate() {
         const bool was = (ptr_ != nullptr);
-        if (owned_) delete ptr_;
-        ptr_ = nullptr; owned_ = false;
+        delete ptr_;
+        ptr_ = nullptr;
         return was ? 0 : 1;
     }
 
     // NULLIFY(p) — disassociate without releasing anything, so a pointer
     // that was bound to someone else's storage (``p => t``) never frees
     // it.
-    void nullify() { ptr_ = nullptr; owned_ = false; }
+    void nullify() { ptr_ = nullptr; }
 
     // Comparison with nullptr (for NULLIFY checks)
     bool operator==(std::nullptr_t) const { return ptr_ == nullptr; }
     bool operator!=(std::nullptr_t) const { return ptr_ != nullptr; }
 };
+
+static_assert(sizeof(scalar_ptr<double>) == sizeof(double*),
+              "scalar_ptr must be one pointer wide: a scalar ALLOCATABLE/POINTER "
+              "component is a single data pointer in the native record layout");
 
 // ── scalar_ptr<T> comparisons against a VALUE ───────────────────
 //

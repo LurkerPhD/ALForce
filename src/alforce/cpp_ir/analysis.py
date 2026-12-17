@@ -13,7 +13,7 @@ from dataclasses import fields, is_dataclass
 from typing import Any, List, Set
 
 from alforce.cpp_ir.expressions import (
-    CppExpression, CppVariableRef, CppFortranArrayRef, CppArrayRef,
+    CppExpression, CppNamedBase, CppVariableRef, CppFortranArrayRef, CppArrayRef,
     CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef,
     CppColRef, CppVoidPtrRef,
 )
@@ -153,3 +153,35 @@ _IO_STMTS = (CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt,
              CppEndfileStmt)
 
 _IDENT_RE = re.compile(r'^[A-Za-z_]\w*')
+
+
+def collect_cpp_reference_bases(stmts: List[CppStatement]) -> Set[str]:
+    """Collect every named object base a CppIR statement list references.
+
+    The value is the identifier the reference actually renders under (via
+    ``CppNamedBase.reference_base()``), so callers that reason about the
+    generated C++ names OpenMP sees — e.g. the data-sharing environment of a
+    ``default(none)`` region — do not have to inspect rendered text.
+    """
+    bases: Set[str] = set()
+
+    def _walk(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, CppNamedBase):
+            base = val.reference_base()
+            if base:
+                bases.add(base)
+        elif isinstance(val, CppVoidPtrRef):
+            if val.name:
+                bases.add(val.name)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                _walk(item)
+        elif is_dataclass(val) and not isinstance(val, type):
+            for f in fields(val):
+                _walk(getattr(val, f.name))
+
+    for s in stmts:
+        _walk(s)
+    return bases

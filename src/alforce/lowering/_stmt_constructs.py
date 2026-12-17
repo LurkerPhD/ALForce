@@ -148,8 +148,13 @@ def _lower_body_fields(
             out,
             state=state,
         )
-    from alforce.lowering.bound_omp import reattach_pending_omp_directives
-    return reattach_pending_omp_directives(out)
+    from alforce.lowering.bound_omp import (
+        omp_constant_names_for_scope,
+        reattach_pending_omp_directives,
+    )
+    return reattach_pending_omp_directives(
+        out, constant_names=omp_constant_names_for_scope(program, state.scope_id),
+    )
 
 
 

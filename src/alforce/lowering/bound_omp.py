@@ -733,7 +733,204 @@ def _extract_omp_choice(choice: CppPreprocessorChoice) -> tuple[str, list[CppSta
     return "other", []
 
 
-def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
+_OMP_DATA_SHARING_CLAUSES = (
+    "shared", "private", "firstprivate", "lastprivate", "copyin",
+    "copyprivate", "linear", "reduction", "defaultmap", "in_reduction",
+    "task_reduction",
+)
+
+_DEFAULT_NONE_RE = re.compile(r"\bdefault\s*\(\s*none\s*\)", re.IGNORECASE)
+
+_OMP_CONSTANT_NAMES_CACHE: dict[tuple[object, object], frozenset[str]] = {}
+
+
+def _scope_unit_node(scope_id: "ScopeID | None") -> "NodeID | None":
+    """Return the owner node of the program unit enclosing *scope_id*."""
+    from alforce.hir.semantic_values import ScopeKind
+
+    cur: "ScopeID | None" = scope_id
+    unit_kinds = (
+        ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.MODULE,
+        ScopeKind.SUBMODULE, ScopeKind.BLOCK_DATA,
+    )
+    while cur is not None:
+        if cur.kind in unit_kinds:
+            return cur.owner_node
+        cur = cur.parent
+    return None
+
+
+def omp_constant_names_for_scope(
+    program: "BoundProgram",
+    scope_id: "ScopeID | None",
+) -> frozenset[str]:
+    """C++ identifiers of named constants referenced in the unit of *scope_id*.
+
+    A Fortran named constant is not a variable (F2018 8.5.13) and needs no
+    data-sharing attribute.  The generated C++ may nevertheless materialize it
+    as a ``static`` variable (``_make_cpp_var_decl``), which g++ requires to be
+    named in a ``default(none)`` region.  This set is the authority those
+    names derive from: only entities whose role is PARAMETER throughout and
+    whose NamePlan emits a plain identifier (not a module-mangled symbol and
+    not folded at use sites) qualify; a name also emitted for a non-constant
+    entity in the same unit is excluded to keep shadowing safe.
+    """
+    if scope_id is None:
+        return frozenset()
+    unit_node = _scope_unit_node(scope_id)
+    if unit_node is None:
+        return frozenset()
+    key = (program.compilation_id, unit_node)
+    cached = _OMP_CONSTANT_NAMES_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_values import EntityKind
+    from alforce.lowering._expr_helpers import local_mod_param_array_eids
+
+    local_mpa = local_mod_param_array_eids(program)
+    owner_path = unit_node.structural_path[2:]
+    unit_file = unit_node.origin.file_id
+    param_names: set[str] = set()
+    other_names: set[str] = set()
+    for rid, ref in program.references:
+        nid = rid.node_id
+        if nid.origin.file_id != unit_file:
+            continue
+        r_sp = nid.structural_path
+        if len(r_sp) < 2 + len(owner_path):
+            continue
+        if r_sp[2:2 + len(owner_path)] != owner_path:
+            continue
+        if "contains" in r_sp[2 + len(owner_path):]:
+            continue
+        for tcase in ref.targets.cases:
+            eid = tcase.value
+            if eid.kind is not EntityKind.DATA or not program.has_entity(eid):
+                continue
+            ent = program.entity(eid)
+            if not ent.declarations:
+                continue
+            roles = [
+                rc.value
+                for decl in ent.declarations
+                for rc in decl.role.cases
+            ]
+            if not roles:
+                continue
+            is_param = all(role.parameter for role in roles)
+            try:
+                plans = program.names_for(eid)
+            except MissingBoundRecord:
+                continue
+            for plan in plans:
+                if plan.module_name and eid not in local_mpa:
+                    continue
+                name = plan.emitted_name.lower()
+                if not name:
+                    continue
+                if is_param:
+                    param_names.add(name)
+                else:
+                    other_names.add(name)
+
+    result = frozenset(param_names - other_names)
+    if len(_OMP_CONSTANT_NAMES_CACHE) > 64:
+        _OMP_CONSTANT_NAMES_CACHE.clear()
+    _OMP_CONSTANT_NAMES_CACHE[key] = result
+    return result
+
+
+def _explicit_omp_data_sharing_names(payload: str) -> set[str]:
+    """Identifiers already given an explicit data-sharing attribute in *payload*."""
+    names: set[str] = set()
+    for _kw, op, cl in _iter_clause_spans(payload, _OMP_DATA_SHARING_CLAUSES):
+        for tok in re.findall(r"[A-Za-z_]\w*", payload[op + 1:cl]):
+            names.add(tok.lower())
+    return names
+
+
+def _add_default_none_shared(payload: str, names: Sequence[str]) -> str:
+    """Name *names* in the ``shared`` clause of a ``default(none)`` pragma."""
+    if not names or not _DEFAULT_NONE_RE.search(payload):
+        return payload
+    already = _explicit_omp_data_sharing_names(payload)
+    extra = sorted(n for n in names if n.lower() not in already)
+    if not extra:
+        return payload
+    spans = list(_iter_clause_spans(payload, ("shared",)))
+    if spans:
+        _kw, op, cl = spans[0]
+        inner = payload[op + 1:cl]
+        if inner.strip():
+            return payload[:cl].rstrip() + ", " + ", ".join(extra) + payload[cl:]
+        return payload[:op + 1] + ", ".join(extra) + payload[cl:]
+    return payload + " shared(" + ", ".join(extra) + ")"
+
+
+def _directive_with_constant_shared(
+    stmt: CppOmpDirective,
+    names: Sequence[str],
+) -> CppOmpDirective:
+    new_payload = _add_default_none_shared(stmt.payload, names)
+    if new_payload == stmt.payload:
+        return stmt
+    return replace(stmt, payload=new_payload)
+
+
+def _with_constant_shared(stmt: CppStatement, names: Sequence[str]) -> CppStatement:
+    if isinstance(stmt, CppOmpDirective):
+        return _directive_with_constant_shared(stmt, names)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[_with_constant_shared(s, names) for s in arm.body],
+                )
+                for arm in stmt.arms
+            ],
+            end_directive=stmt.end_directive,
+        )
+    return stmt
+
+
+def _stmt_has_default_none(stmt: CppStatement) -> bool:
+    if isinstance(stmt, CppOmpDirective):
+        return bool(_DEFAULT_NONE_RE.search(stmt.payload))
+    if isinstance(stmt, CppPreprocessorChoice):
+        return any(_stmt_has_default_none(s) for arm in stmt.arms for s in arm.body)
+    return False
+
+
+def _region_ref_bases(target: CppStatement) -> set[str]:
+    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+    body = target.stmts if isinstance(target, CppCompound) else [target]
+    return collect_cpp_reference_bases(list(body))
+
+
+def _inject_region_constants(
+    pending: list[CppStatement],
+    target: CppStatement,
+    constant_names: frozenset[str],
+) -> list[CppStatement]:
+    """Add referenced named constants to pending ``default(none)`` pragmas."""
+    if not constant_names:
+        return pending
+    if not any(_stmt_has_default_none(p) for p in pending):
+        return pending
+    needed = sorted(_region_ref_bases(target) & constant_names)
+    if not needed:
+        return pending
+    return [_with_constant_shared(p, needed) for p in pending]
+
+
+def _wrap_omp_blocks(
+    stmts: list[CppStatement],
+    constant_names: frozenset[str] = frozenset(),
+) -> list[CppStatement]:
     """Wrap paired Fortran ``!$omp <block> ... !$omp end <block>`` bodies in ``CppCompound``."""
     expanded: list[CppStatement] = []
     for st in stmts:
@@ -768,7 +965,12 @@ def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
                     frames[-1][2].append(inner_d)
                     frames[-1][2].extend(inner_body)
                 _, d, body = frames.pop()
-                body = reattach_pending_omp_directives(body)
+                body = reattach_pending_omp_directives(body, constant_names=constant_names)
+                if constant_names:
+                    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+                    needed = sorted(collect_cpp_reference_bases(list(body)) & constant_names)
+                    d = _directive_with_constant_shared(d, needed)
                 dst = frames[-1][2] if frames else result
                 loop_insert_at = _find_single_loop_insert_idx(body)
                 if len(body) == 1 and isinstance(body[0], CppCompound) and _find_single_loop_insert_idx(body[0].stmts) is not None:
@@ -797,9 +999,13 @@ def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
     return result
 
 
-def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatement]:
+def reattach_pending_omp_directives(
+    stmts: list[CppStatement],
+    *,
+    constant_names: frozenset[str] = frozenset(),
+) -> list[CppStatement]:
     """Pass pending OpenMP pragmas through preprocessor markers and loop bound declarations."""
-    stmts = _wrap_omp_blocks(stmts)
+    stmts = _wrap_omp_blocks(stmts, constant_names=constant_names)
     out: list[CppStatement] = []
     pending: list[CppStatement] = []
     i = 0
@@ -849,7 +1055,9 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
                 arms=[
                     CppPreprocessorArm(
                         directive=arm.directive,
-                        body=reattach_pending_omp_directives(arm.body),
+                        body=reattach_pending_omp_directives(
+                            arm.body, constant_names=constant_names,
+                        ),
                     )
                     for arm in st.arms
                 ],
@@ -863,6 +1071,9 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
                 while j < n and _is_loop_prelude_stmt(stmts[j]):
                     j += 1
                 if j < n and isinstance(stmts[j], (CppFor, CppWhile, CppForallStmt, CppCompound)):
+                    pending = _inject_region_constants(
+                        pending, stmts[j], constant_names,
+                    )
                     placed = _insert_before_last_loop(pending, stmts[j])
                     if placed is not None:
                         out.extend(stmts[i:j])
@@ -870,6 +1081,7 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
                         pending = []
                         i = j + 1
                         continue
+            pending = _inject_region_constants(pending, st, constant_names)
             out.extend(pending)
             pending = []
         out.append(st)

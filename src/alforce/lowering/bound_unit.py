@@ -1380,8 +1380,13 @@ def _lower_bound_program_impl(
                         state=state,
                     )
 
-            from alforce.lowering.bound_omp import reattach_pending_omp_directives
-            exec_stmts = reattach_pending_omp_directives(exec_stmts)
+            from alforce.lowering.bound_omp import (
+                omp_constant_names_for_scope,
+                reattach_pending_omp_directives,
+            )
+            exec_stmts = reattach_pending_omp_directives(
+                exec_stmts, constant_names=omp_constant_names_for_scope(program, state.scope_id),
+            )
 
             implicit_stmts = lower_bound_implicit_decls(
                 program, root_id, int_width, real_width, emitted_entities, state=state

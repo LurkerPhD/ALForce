@@ -23,6 +23,7 @@ from alforce.cpp_ir.nodes import (
 )
 from alforce.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppTemplateInstantiation)
 from alforce.abi.names import (
+    alloc_char_dummy_params_macro_name,
     alloc_char_res_params_macro_name,
     default_int_type_name,
 )
@@ -803,6 +804,11 @@ def _lambda_params_text(stmt: CppLambda) -> str:
             used.add(pname)
             used.add(p.alloc_char_len_name)
             return f"{alloc_char_res_params_macro_name()}({pname}, {p.alloc_char_len_name})"
+        if p.alloc_char_dummy_len_name:
+            pname = param_void_ptr_name(p, used)
+            used.add(pname)
+            used.add(p.alloc_char_dummy_len_name)
+            return f"{alloc_char_dummy_params_macro_name()}({pname}, {p.alloc_char_dummy_len_name})"
         if p.is_void_ptr:
             return f"void* {param_void_ptr_name(p)}"
         return f"{emit_type(p.type)} {p.name}"
@@ -1104,6 +1110,11 @@ def _emit_function_params(func: CppFunction) -> str:
             used.add(pname)
             used.add(p.alloc_char_len_name)
             return f"{alloc_char_res_params_macro_name()}({pname}, {p.alloc_char_len_name})"
+        if p.alloc_char_dummy_len_name:
+            pname = param_void_ptr_name(p, used)
+            used.add(pname)
+            used.add(p.alloc_char_dummy_len_name)
+            return f"{alloc_char_dummy_params_macro_name()}({pname}, {p.alloc_char_dummy_len_name})"
         if p.is_void_ptr:
             pname = param_void_ptr_name(p, used)
             used.add(pname)

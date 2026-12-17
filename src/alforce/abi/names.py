@@ -1066,3 +1066,33 @@ def alloc_char_result_scope_type_name() -> str:
 def call_alloc_char_ret_fn_name() -> str:
     """Return the C++ helper invoking deferred-length ALLOCATABLE CHARACTER ABI functions."""
     return "f2c::call_alloc_char_ret"
+
+
+def alloc_char_dummy_params_macro_name() -> str:
+    """Return the ABI macro declaring deferred-length ALLOCATABLE CHARACTER dummy params."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS"
+
+
+def alloc_char_dummy_types_macro_name() -> str:
+    """Return the ABI macro spelling deferred-length ALLOCATABLE CHARACTER dummy types."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_TYPES"
+
+
+def alloc_char_dummy_args_macro_name() -> str:
+    """Return the ABI macro forwarding deferred-length ALLOCATABLE CHARACTER dummy args."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_ARGS"
+
+
+def alloc_char_dummy_arg_macro_name() -> str:
+    """Return the ABI macro spreading a caller-side deferred-length dummy adapter into args."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_ARG"
+
+
+def alloc_char_dummy_arg_type_name() -> str:
+    """Return the C++ RAII adapter type passing a deferred-length ALLOCATABLE CHARACTER actual."""
+    return "f2c::alloc_char_dummy_arg"
+
+
+def alloc_char_dummy_scope_type_name() -> str:
+    """Return the C++ RAII scope binding a deferred-length ALLOCATABLE CHARACTER dummy."""
+    return "f2c::alloc_char_dummy_scope"

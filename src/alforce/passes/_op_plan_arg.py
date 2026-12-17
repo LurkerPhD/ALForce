@@ -30,6 +30,7 @@ from alforce.hir.semantic_plans import (
     ShapeSpec,
     ShapeState,
     TemporaryLifetime,
+    is_deferred_alloc_char_dummy,
 )
 from alforce.hir.semantic_values import (
     BoundReference,
@@ -328,6 +329,7 @@ def _compute_char_flags(
     formal: FormalSlot | None,
     has_iface_dummy_type: bool,
     callee_is_bind_c: bool,
+    deferred_alloc_char_dummy: bool = False,
 ) -> _CharFlags:
     """Compute character-specific ArgumentPlan flags (array, hidden length, padding)."""
     is_hollerith_actual = (
@@ -358,7 +360,7 @@ def _compute_char_flags(
     )
     hidden_char_len_needed = (
         False
-        if callee_is_bind_c
+        if callee_is_bind_c or deferred_alloc_char_dummy
         else (
             char_dummy
             if (formal is not None or has_iface_dummy_type)
@@ -506,6 +508,15 @@ def build_argument_plan(
         if needs_pack or binding.parenthesized
         else ()
     )
+    deferred_alloc_char_dummy = is_deferred_alloc_char_dummy(
+        dummy_type,
+        allocatable=formal_is_allocatable,
+        pointer=formal_is_ptr,
+        optional=bool((formal is not None and formal.optional) or "OPTIONAL" in iface_attrs),
+        by_value=form is PassingKind.BY_VALUE,
+        bind_c=callee_is_bind_c,
+        rank=dummy_rank,
+    )
     char_flags = _compute_char_flags(
         actual_syntax=actual_syntax,
         actual_tag=actual_tag,
@@ -516,6 +527,7 @@ def build_argument_plan(
         formal=formal,
         has_iface_dummy_type=has_iface_dummy_type,
         callee_is_bind_c=callee_is_bind_c,
+        deferred_alloc_char_dummy=deferred_alloc_char_dummy,
     )
     copyback: tuple[AdaptationKind, ...] = (
         (AdaptationKind.COPY_OUT,)
@@ -550,6 +562,7 @@ def build_argument_plan(
         actual_is_assumed_size=actual_is_assumed_size_val,
         dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
         dummy_is_allocatable=formal_is_allocatable,
+        dummy_is_deferred_alloc_char=deferred_alloc_char_dummy,
         dummy_requires_contiguous_descriptor=(
             form is PassingKind.DESCRIPTOR
             and actual_rank > 0

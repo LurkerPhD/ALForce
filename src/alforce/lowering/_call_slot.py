@@ -1410,9 +1410,67 @@ def _slot_parts(
         expr = CppVariableRef(name=name)
         if arg.hidden_char_len_needed:
             length = _length(expr, arg)
-    if target_is_bind_c:
+    out_arg: CppExpression
+    alloc_char_abi = arg.dummy_is_deferred_alloc_char and not target_is_bind_c
+    if alloc_char_abi:
+        from alforce.abi.names import (alloc_char_dummy_arg_macro_name,
+                                       alloc_char_dummy_arg_type_name)
+        if is_char_component_access_expr(expr):
+            # A deferred-length component access is the ``char_component_ref``
+            # ADAPTER — a prvalue whose destructor commits mutations back to
+            # the record.  Bind it to an rvalue reference so its lifetime covers
+            # the adapter below and the write-back still runs.
+            _comp_ref_name = slot + "_char_comp_ref"
+            before.append(
+                CppVarDecl(
+                    name=_comp_ref_name,
+                    type=CppReferenceType(
+                        pointee_type=CppFundamentalType("auto", 0),
+                        is_rvalue=True,
+                    ),
+                    init_expr=expr,
+                )
+            )
+            expr = CppVariableRef(name=_comp_ref_name)
+        if needs_intent_out_dealloc:
+            if isinstance(eff_dealloc_type, NoTypeExpr):
+                before.append(CppExprStmt(expr_obj=CppMethodCall(target=expr, method="deallocate", args=[])))
+            else:
+                from alforce.lowering.bound_final import emit_allocatable_intent_out_dealloc
+
+                before.extend(
+                    emit_allocatable_intent_out_dealloc(
+                        program,
+                        expr,
+                        eff_dealloc_type,
+                        eff_dealloc_rank,
+                        is_poly=False,
+                        optional_guard_ptr=None,
+                        guard=active_guard,
+                        int_width=int_width,
+                        real_width=real_width,
+                    )
+                )
+        obj_name = slot + "_alloc_char"
+        before.append(
+            CppVarDecl(
+                name=obj_name,
+                type=CppNamedType(name=alloc_char_dummy_arg_type_name()),
+                init_expr=CppFunctionCall(
+                    name=alloc_char_dummy_arg_type_name(),
+                    args=[expr],
+                ),
+            )
+        )
+        out_arg = CppFunctionCall(
+            name=alloc_char_dummy_arg_macro_name(),
+            args=[CppVariableRef(name=obj_name)],
+            is_intrinsic=True,
+        )
+        length = None
+    elif target_is_bind_c:
         if arg.representation is PassingKind.BY_VALUE:
-            out_arg: CppExpression = expr
+            out_arg = expr
         elif arg.representation is PassingKind.DESCRIPTOR:
             out_arg = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
         elif arg.actual_rank > 0:
@@ -2002,7 +2060,7 @@ def _slot_parts(
         if arg.hidden_presence_needed:
             flag = _opt_pres_ref
     dealloc_info: _IntentOutDealloc | None = None
-    if needs_intent_out_dealloc:
+    if needs_intent_out_dealloc and not alloc_char_abi:
         if poly_ar_target is not None:
             dealloc_info = _IntentOutDealloc(
                 target=CppVariableRef(name=poly_ar_target),

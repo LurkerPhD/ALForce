@@ -146,6 +146,165 @@ private:
 #endif
 };
 
+// Caller-side RAII adapter passing a local deferred-length ALLOCATABLE
+// CHARACTER actual to a Fortran ABI dummy argument.
+class alloc_char_dummy_arg {
+public:
+#ifdef F2C_ABI_IFORT
+    explicit alloc_char_dummy_arg(fortran_char& actual) noexcept : actual_(actual) {
+        desc_ = detail::ifort_alloc_char_desc{};
+        if (actual_.data_ != nullptr) {
+            const std::size_t n = actual_.len();
+            void* mem = detail::ifort_alloc_block(n > 0 ? n : 1);
+            if (mem != nullptr) {
+                if (n > 0) std::memcpy(mem, actual_.data(), n);
+                desc_.base_addr = mem;
+                desc_.elem_len = n;
+                desc_.flags = 0x85;
+            }
+        }
+    }
+
+    ~alloc_char_dummy_arg() noexcept {
+        if ((desc_.flags & 1) != 0 && desc_.base_addr != nullptr) {
+            const std::size_t n = static_cast<std::size_t>(desc_.elem_len);
+            actual_.assign(n > 0 ? static_cast<const char*>(desc_.base_addr) : "",
+                           n > 0 ? n : 0);
+            detail::ifort_free_block(desc_.base_addr);
+        } else {
+            actual_.deallocate();
+            actual_.len_ = 0;
+        }
+    }
+
+    void* abi_desc() noexcept { return static_cast<void*>(&desc_); }
+
+private:
+    fortran_char& actual_;
+    detail::ifort_alloc_char_desc desc_;
+#else
+    explicit alloc_char_dummy_arg(fortran_char& actual) noexcept : actual_(actual) {
+        pstr_ = static_cast<char*>(actual.data_);
+        slen_ = static_cast<f2c_len_t>(actual.len_);
+        actual.data_ = nullptr;
+        actual.len_ = 0;
+    }
+
+    ~alloc_char_dummy_arg() noexcept {
+        actual_.data_ = pstr_;
+        actual_.len_ = pstr_ != nullptr ? static_cast<std::size_t>(slen_) : 0;
+    }
+
+    void* abi_pstr() noexcept { return static_cast<void*>(&pstr_); }
+    f2c_len_t* abi_plen() noexcept { return &slen_; }
+
+private:
+    fortran_char& actual_;
+    char* pstr_ = nullptr;
+    f2c_len_t slen_ = 0;
+#endif
+
+    alloc_char_dummy_arg(const alloc_char_dummy_arg&) = delete;
+    alloc_char_dummy_arg& operator=(const alloc_char_dummy_arg&) = delete;
+    alloc_char_dummy_arg(alloc_char_dummy_arg&&) = delete;
+    alloc_char_dummy_arg& operator=(alloc_char_dummy_arg&&) = delete;
+};
+
+// Callee-side RAII scope binding a deferred-length ALLOCATABLE CHARACTER
+// dummy argument's Fortran ABI slot to a local fortran_char object.
+class alloc_char_dummy_scope {
+public:
+#ifdef F2C_ABI_IFORT
+    alloc_char_dummy_scope(void* desc_slot, bool intent_out) noexcept
+        : desc_(static_cast<detail::ifort_alloc_char_desc*>(desc_slot)) {
+        if (desc_ != nullptr && (desc_->flags & 1) != 0 && desc_->base_addr != nullptr) {
+            if (intent_out) {
+                detail::ifort_free_block(desc_->base_addr);
+                desc_->base_addr = nullptr;
+                desc_->elem_len = 0;
+                desc_->flags = 0x80;
+            } else {
+                const std::size_t n = static_cast<std::size_t>(desc_->elem_len);
+                if (n > 0) {
+                    res_.resize(n);
+                    if (res_.data() != nullptr)
+                        std::memcpy(res_.data(), desc_->base_addr, n);
+                }
+            }
+        }
+    }
+
+    ~alloc_char_dummy_scope() noexcept {
+        if (desc_ == nullptr) {
+            res_.deallocate();
+            return;
+        }
+        if (res_.data_ != nullptr) {
+            if (desc_->base_addr != nullptr) detail::ifort_free_block(desc_->base_addr);
+            const std::size_t n = res_.len();
+            void* mem = detail::ifort_alloc_block(n > 0 ? n : 1);
+            if (mem != nullptr) {
+                if (n > 0) std::memcpy(mem, res_.data(), n);
+                desc_->base_addr = mem;
+                desc_->elem_len = n;
+                desc_->flags = 0x85;
+            } else {
+                desc_->base_addr = nullptr;
+                desc_->elem_len = 0;
+                desc_->flags = 0x80;
+            }
+            res_.deallocate();
+        } else {
+            if (desc_->base_addr != nullptr) {
+                detail::ifort_free_block(desc_->base_addr);
+                desc_->base_addr = nullptr;
+            }
+            desc_->elem_len = 0;
+            desc_->flags = 0x80;
+        }
+    }
+
+    fortran_char& ref() noexcept { return res_; }
+
+private:
+    fortran_char res_;
+    detail::ifort_alloc_char_desc* desc_;
+#else
+    alloc_char_dummy_scope(void* pstr_slot, f2c_len_t* plen_slot, bool) noexcept
+        : pstr_slot_(static_cast<char**>(pstr_slot)), plen_slot_(plen_slot) {
+        if (pstr_slot_ != nullptr && plen_slot_ != nullptr) {
+            res_.data_ = *pstr_slot_;
+            res_.len_ = static_cast<std::size_t>(*plen_slot_);
+            *pstr_slot_ = nullptr;
+            *plen_slot_ = 0;
+        }
+    }
+
+    ~alloc_char_dummy_scope() noexcept {
+        if (pstr_slot_ != nullptr && plen_slot_ != nullptr) {
+            *pstr_slot_ = static_cast<char*>(res_.data_);
+            *plen_slot_ = res_.data_ != nullptr ? static_cast<f2c_len_t>(res_.len_) : 0;
+            res_.data_ = nullptr;
+            res_.len_ = 0;
+        } else {
+            res_.deallocate();
+        }
+    }
+
+    fortran_char& ref() noexcept { return res_; }
+
+private:
+    fortran_char res_;
+    char** pstr_slot_;
+    f2c_len_t* plen_slot_;
+#endif
+
+    alloc_char_dummy_scope(const alloc_char_dummy_scope&) = delete;
+    alloc_char_dummy_scope& operator=(const alloc_char_dummy_scope&) = delete;
+    alloc_char_dummy_scope(alloc_char_dummy_scope&&) = delete;
+    alloc_char_dummy_scope& operator=(alloc_char_dummy_scope&&) = delete;
+};
+
 // Invoke an explicit-shape ARRAY-returning Fortran ABI procedure without an IIFE.
 template <typename T, int R, typename Fn, typename... Args>
 inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args) {

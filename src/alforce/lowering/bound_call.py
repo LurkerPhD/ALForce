@@ -251,6 +251,10 @@ def _build_dynamic_binding_fn_ptr(
         c0 = _first_live_arg_plan(grp, domain, arena)
         if c0.representation is PassingKind.BY_VALUE:
             p_types.append(emit_type(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
+        elif c0.dummy_is_deferred_alloc_char:
+            from alforce.abi.names import alloc_char_dummy_types_macro_name
+
+            p_types.append(alloc_char_dummy_types_macro_name())
         else:
             p_types.append("void*")
     p_types.extend("bool" for _ in range(flag_count))
@@ -869,6 +873,10 @@ def _call_parts(
                     c0 = _first_live_arg_plan(grp, domain, arena)
                     if c0.representation is PassingKind.BY_VALUE:
                         p_types_pp.append(_et_pp(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
+                    elif c0.dummy_is_deferred_alloc_char:
+                        from alforce.abi.names import alloc_char_dummy_types_macro_name
+
+                        p_types_pp.append(alloc_char_dummy_types_macro_name())
                     else:
                         p_types_pp.append("void*")
                 p_types_pp.extend("bool" for _ in flags)

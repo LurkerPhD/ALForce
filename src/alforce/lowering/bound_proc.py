@@ -9,7 +9,8 @@ from typing import Any
 from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
-from alforce.abi.names import (alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
+from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dummy_scope_type_name,
+                           alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
                            array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
                            farrs_view_type_name, poly_array_shaped_fn_name, poly_array_type_name,
@@ -27,9 +28,10 @@ from alforce.hir.semantic_builder import (is_assignment_shaped_data_stmt, source
                                       source_scalar_int, source_scalar_str, source_single_field)
 from alforce.hir.semantic_plans import (AlternateReturnContinuation, BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
-                                    ShapeSpec)
-from alforce.hir.semantic_values import (AssumedCharacterLength, EntityID, EntityKind, ExplicitCharacterLength,
-                                     GuardID, IntegerLiteral, IntentMode, NodeID,
+                                    ShapeSpec, is_deferred_alloc_char_dummy)
+from alforce.hir.semantic_values import (AssumedCharacterLength, EntityID, EntityKind,
+                                     ExplicitCharacterLength, GuardID, IntegerLiteral, IntentMode,
+                                     NodeID,
                                      SpecificationCharacterLength)
 from alforce.hir.source_model import SourceChild, SourceSyntaxClass, SourceUnitBodyPhase, SourceUnitBodySyntax
 from alforce.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
@@ -48,6 +50,44 @@ from alforce.type_mapping import (ARR_TEMPLATE, array_result_data_name, arr_type
                               bind_c_const_pointee, bind_c_interop_element_type, f2c_len_type_name,
                               fortran_char_type_name, fortran_descriptor_type_name,
                               fstring_type_name, fstring_view_type_name, fstrs_view_type_name)
+
+
+def _slot_is_deferred_alloc_char_dummy(
+    program: BoundProgram,
+    arena: GuardArena,
+    slot: object,
+    guard: GuardID,
+) -> bool:
+    """Whether *slot* is a scalar deferred-length ALLOCATABLE CHARACTER dummy."""
+    eid = getattr(slot, "dummy_entity", None)
+    if not isinstance(eid, EntityID) or not program.has_entity(eid):
+        return False
+    decls = program.entity(eid).declarations
+    if not decls:
+        return False
+    decl = decls[0]
+    role = next(
+        (rc.value for rc in decl.role.cases
+         if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO),
+        None,
+    )
+    if role is None:
+        return False
+    if any(isinstance(sc.value, ShapeSpec) and sc.value.dimensions for sc in decl.shape.cases):
+        return False
+    for tc in decl.type.cases:
+        if arena.satisfiable(arena.and_(guard, tc.guard)) is Proof.NO:
+            continue
+        if is_deferred_alloc_char_dummy(
+            tc.value,
+            allocatable=role.allocatable,
+            pointer=role.pointer,
+            optional=bool(getattr(slot, "optional", False)),
+            by_value=getattr(slot, "representation", None) is PassingKind.BY_VALUE,
+            bind_c=False,
+        ):
+            return True
+    return False
 
 
 def _char_length(typ: object, name: str) -> CppExpression:
@@ -736,11 +776,22 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 for sc in declaration.shape.cases
             ) or (slot_role is not None and (slot_role.allocatable or slot_role.pointer))
             c_abi = None if slot_is_desc_shape else (bind_c_interop_element_type(first_type) if is_bind_c else None)
+            deferred_alloc_char_dummy = (
+                not is_bind_c
+                and not slot.optional
+                and not is_entry_null
+                and slot.representation is not PassingKind.BY_VALUE
+                and slot_role is not None
+                and slot_role.entity_kind is not EntityKind.PROCEDURE
+                and not slot_role.external
+                and _slot_is_deferred_alloc_char_dummy(program, arena, slot, formal_guard)
+            )
             param = CppParam(
                 name=name,
                 cpp_name=name,
                 type=CppFundamentalType('void', 0),
                 is_void_ptr=True,
+                alloc_char_dummy_len_name=hidden_len_param_name(name) if deferred_alloc_char_dummy else None,
                 is_bind_c_byaddr=is_bind_c,
                 bind_c_abi_type=c_abi,
                 is_const=bind_c_const_pointee(
@@ -751,6 +802,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             ptr = param_void_ptr_name(param)
             entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             absent_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
+            alloc_char_bind_cases: list[tuple[GuardID, list[CppStatement]]] = []
             init: CppExpression
             is_proc_dummy = bool(
                 slot.dummy_entity.kind is EntityKind.PROCEDURE
@@ -775,7 +827,77 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                         isinstance(case.value, _UPTE_p)
                         or (isinstance(case.value, _DTE_p) and case.value.polymorphic)
                     )
-                    if (is_dyn_dummy or is_poly_case) and slot_role is not None:
+                    is_deferred_alloc_char_case = (
+                        deferred_alloc_char_dummy
+                        and slot_role is not None
+                        and is_deferred_alloc_char_dummy(
+                            case.value,
+                            allocatable=slot_role.allocatable,
+                            pointer=slot_role.pointer,
+                            optional=slot.optional,
+                            by_value=slot.representation is PassingKind.BY_VALUE,
+                            bind_c=False,
+                        )
+                    )
+                    if is_deferred_alloc_char_case and slot_role is not None:
+                        length_name = hidden_len_param_name(name)
+                        bind_name = f"_f2c_bind_{name}"
+                        intent_out = slot.intent is IntentMode.OUT
+                        alloc_char_bind_cases.append(
+                            (
+                                guard,
+                                [
+                                    CppVarDecl(
+                                        name=bind_name,
+                                        type=CppNamedType(name=alloc_char_dummy_scope_type_name()),
+                                        init_expr=CppFunctionCall(
+                                            name=alloc_char_dummy_scope_type_name(),
+                                            args=[
+                                                CppFunctionCall(
+                                                    name=alloc_char_dummy_args_macro_name(),
+                                                    args=[
+                                                        CppVariableRef(name=ptr),
+                                                        CppVariableRef(name=length_name),
+                                                    ],
+                                                    is_intrinsic=True,
+                                                ),
+                                                CppLiteral(value="true" if intent_out else "false"),
+                                            ],
+                                        ),
+                                    ),
+                                    CppVarDecl(
+                                        name=name,
+                                        type=CppReferenceType(
+                                            pointee_type=CppNamedType(name=fortran_char_type_name())
+                                        ),
+                                        init_expr=CppMethodCall(
+                                            target=CppVariableRef(name=bind_name),
+                                            method="ref",
+                                            args=[],
+                                        ),
+                                    ),
+                                ],
+                            )
+                        )
+                        if intent_out:
+                            from alforce.lowering.bound_final import emit_intent_out_reset
+
+                            post_case.extend(
+                                emit_intent_out_reset(
+                                    program,
+                                    name,
+                                    case.value,
+                                    shape,
+                                    slot_role,
+                                    is_optional=slot.optional,
+                                    ptr_param=ptr,
+                                    guard=guard,
+                                    int_width=int_width,
+                                    real_width=real_width,
+                                    counter=proc_res_tmp_counter,
+                                )
+                            )
+                    elif (is_dyn_dummy or is_poly_case) and slot_role is not None:
                         dyn_cpp = decl_cpp_type(case.value, shape, slot_role, int_width, real_width, program=program)
                         is_ar_d = isinstance(shape, ShapeSpec) and any(
                             c.value is ShapeForm.ASSUMED_RANK for c in shape.form.cases
@@ -1193,6 +1315,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     ),
                                     is_const=is_const)])
                 for guard, typ, init, _ in entries]))
+            if alloc_char_bind_cases:
+                slot_bindings.extend(guarded_statements(program, arena, formal_guard, alloc_char_bind_cases))
             if any(statements for _, statements in post_cases):
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, post_cases))
         if slot.optional and slot.representation is not PassingKind.BY_VALUE and any(
@@ -1390,6 +1514,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             length_cases: list[tuple[GuardID, CppParam | None]] = []
             for formal_case in slot_group.cases:
                 slot = formal_case.value
+                if _slot_is_deferred_alloc_char_dummy(program, arena, slot, formal_case.guard):
+                    continue
                 name = program.name_for(slot.dummy_entity, formal_case.guard, arena).emitted_name
                 length_name = hidden_len_param_name(name)
                 for type_case in slot.type.cases:

@@ -70,6 +70,21 @@
   #define F2C_ABI_ALLOC_CHAR_RES_TYPES              void*, f2c::f2c_len_t*
 #endif
 
+// ── Deferred-length ALLOCATABLE CHARACTER scalar dummy argument ABI ──
+// gfortran passes two pointer params: (char** pstr_slot, size_t* plen_slot).
+// ifort passes one pointer to a 48-byte rank-0 Intel descriptor.
+#ifdef F2C_ABI_IFORT
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS(pstr, plen) void* pstr
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_TYPES              void*
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARGS(pstr, plen)   (pstr)
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARG(obj)           (obj.abi_desc())
+#else
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS(pstr, plen) void* pstr, f2c::f2c_len_t* plen
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_TYPES              void*, f2c::f2c_len_t*
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARGS(pstr, plen)   (pstr), (plen)
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARG(obj)           (obj.abi_pstr()), (obj.abi_plen())
+#endif
+
 // ── Canonical LOGICAL .TRUE. representation ────────────────────────
 // What a Fortran compiler stores for .TRUE. differs per target, and the
 // difference is observable rather than cosmetic: it is what a LOGICAL

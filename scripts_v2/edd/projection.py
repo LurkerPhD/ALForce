@@ -19,9 +19,8 @@ from . import pricing, store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
-_FAIL_STEM_STATUSES = frozenset({
-    'CONVERT_FAIL', 'BUILD_FAIL', 'DIFF', 'TIMEOUT', 'SLOW', 'CRASHED', 'FAIL',
-})
+_BUILT_RAW_STATUSES = frozenset({'DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'})
+_NOT_BUILT_RAW_STATUSES = frozenset({'F2C_FAIL', 'CONVERT_FAIL', 'BUILD_FAIL'})
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -419,64 +418,118 @@ def _corpus_dependency_layers(
             raw_layers = [ordered]
             mode = 'flat'
 
+    scanned, all_built = _corpus_gate_flags(conn, corpus, len(stem_raw))
+
     layers_out: list[dict[str, Any]] = []
-    tot_clean = 0
-    tot_bad = 0
-    tot_suspect = 0
-    tot_other = 0
+    tot_unprocessed = 0
+    tot_converted = 0
+    tot_built = 0
+    tot_tested = 0
     tot_stems = 0
 
     for idx, grp in enumerate(raw_layers):
-        l_clean = 0
-        l_bad = 0
-        l_suspect = 0
-        l_other = 0
+        l_unprocessed = 0
+        l_converted = 0
+        l_built = 0
+        l_tested = 0
         items: list[dict[str, Any]] = []
         for s in grp:
             raw_st = stem_raw.get(s, '')
-            if s in bad_set or raw_st in _FAIL_STEM_STATUSES:
-                st_cat = 'bad'
-                l_bad += 1
-            elif s in clean_set or raw_st == 'PASS':
-                st_cat = 'clean'
-                l_clean += 1
-            elif s in suspect_set or s in stem_raw:
-                st_cat = 'suspect'
-                l_suspect += 1
+            if raw_st == 'PASS' or s in clean_set:
+                st_cat = 'tested'
+                l_tested += 1
+            elif (
+                raw_st in _BUILT_RAW_STATUSES
+                or (raw_st in ('TODO', 'WIP') and all_built)
+                or (s in cur_converted_set and all_built and raw_st not in _NOT_BUILT_RAW_STATUSES)
+            ):
+                st_cat = 'built'
+                l_built += 1
+            elif raw_st == 'BUILD_FAIL' or (raw_st in ('TODO', 'WIP') and scanned and not all_built):
+                st_cat = 'converted'
+                l_converted += 1
             else:
-                st_cat = 'other'
-                l_other += 1
+                st_cat = 'unprocessed'
+                l_unprocessed += 1
             items.append({
                 'stem': s,
                 'state': st_cat,
                 'raw_status': raw_st,
                 'in_cpp': s in cur_converted_set,
             })
-        tot_clean += l_clean
-        tot_bad += l_bad
-        tot_suspect += l_suspect
-        tot_other += l_other
+        tot_unprocessed += l_unprocessed
+        tot_converted += l_converted
+        tot_built += l_built
+        tot_tested += l_tested
         tot_stems += len(items)
         layers_out.append({
             'index': idx,
             'total': len(items),
-            'resolved': l_clean + l_bad,
-            'clean': l_clean,
-            'bad': l_bad,
-            'suspect': l_suspect,
-            'other': l_other,
+            'unprocessed': l_unprocessed,
+            'converted': l_converted,
+            'built': l_built,
+            'tested': l_tested,
             'stems': items,
         })
 
     return {
         'mode': mode,
         'total': tot_stems,
-        'clean': tot_clean,
-        'bad': tot_bad,
-        'suspect': tot_suspect,
-        'other': tot_other,
+        'unprocessed': tot_unprocessed,
+        'converted': tot_converted,
+        'built': tot_built,
+        'tested': tot_tested,
         'layers': layers_out,
     }
+
+
+def _corpus_gate_flags(
+    conn: sqlite3.Connection,
+    corpus: str,
+    total: int,
+) -> tuple[bool, bool]:
+    """Return ``(scanned, all_built)`` flags for a corpus without letting
+    resumed-run ``stage_gate(convert)`` invalidate an existing C++ build gate.
+    """
+    conv_rows = _safe_rows(
+        conn,
+        """SELECT id, status FROM units WHERE corpus=? AND
+           kind='u_convert_candidates' ORDER BY id DESC LIMIT 1""",
+        (corpus,),
+    )
+    conv_row = conv_rows[0] if conv_rows else None
+    last_conv_id = int(conv_row['id']) if conv_row else 0
+    if conv_row and conv_row['status'] != 'completed':
+        return False, False
+
+    rows = _safe_rows(
+        conn,
+        """SELECT status, result_json FROM units WHERE corpus=? AND
+           (kind='u_convert_candidates' OR (kind='stage_gate' AND stage='convert'))
+           ORDER BY id DESC LIMIT 1""",
+        (corpus,),
+    )
+    scanned = False
+    if rows and rows[0]['status'] == 'completed':
+        result = _parse_json(rows[0]['result_json'])
+        scanned = result.get('ok') is True or (
+            result.get('passed') is True and result.get('n_total') == total
+        )
+
+    b_rows = _safe_rows(
+        conn,
+        """SELECT status, result_json FROM units WHERE corpus=? AND id>? AND
+           (kind='u_sweep_build_all_cpp' OR (kind='stage_gate' AND stage='build'))
+           ORDER BY id DESC LIMIT 1""",
+        (corpus, last_conv_id),
+    )
+    all_built = False
+    if b_rows and b_rows[0]['status'] == 'completed':
+        result = _parse_json(b_rows[0]['result_json'])
+        all_built = (result.get('passed') is True and result.get('n_total') == total) or (
+            result.get('build_ok') is True and result.get('n_stems') == total
+        )
+    return scanned, all_built
 
 
 def _corpus_progress(conn: sqlite3.Connection, corpus: str,
@@ -488,31 +541,7 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
     converted = built + counts.get('BUILD_FAIL', 0)
     # TODO and WIP alone say nothing about conversion. After a completed
     # scan they are candidates, and after the all-C++ gate they also built.
-    rows = _safe_rows(
-        conn,
-        """SELECT id, status, result_json FROM units WHERE corpus=? AND
-           (kind='u_convert_candidates' OR (kind='stage_gate' AND stage='convert'))
-           ORDER BY id DESC LIMIT 1""", (corpus,),
-    )
-    scan = rows[0] if rows else None
-    scanned = False
-    if scan and scan['status'] == 'completed':
-        result = _parse_json(scan['result_json'])
-        scanned = result.get('ok') is True or (
-            result.get('passed') is True and result.get('n_total') == total)
-    # A later scan invalidates the previous build gate. A running build
-    # preserves the conversion evidence but cannot prove a successful link.
-    rows = _safe_rows(
-        conn,
-        """SELECT status, result_json FROM units WHERE corpus=? AND id>? AND
-           (kind='u_sweep_build_all_cpp' OR (kind='stage_gate' AND stage='build'))
-           ORDER BY id DESC LIMIT 1""", (corpus, scan['id'] if scan else 0),
-    )
-    all_built = False
-    if rows and rows[0]['status'] == 'completed':
-        result = _parse_json(rows[0]['result_json'])
-        all_built = (result.get('passed') is True and result.get('n_total') == total) or (
-            result.get('build_ok') is True and result.get('n_stems') == total)
+    scanned, all_built = _corpus_gate_flags(conn, corpus, total)
     if scanned or all_built:
         converted += counts.get('TODO', 0) + counts.get('WIP', 0)
     if all_built:

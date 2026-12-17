@@ -763,23 +763,22 @@ def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 
             out.append(f'{name}\n', style='bold bright_white')
         dep_total = int(dep.get('total', total) or 0)
         if dep_total > 0:
-            clean_n = int(dep.get('clean', 0) or 0)
-            bad_n = int(dep.get('bad', 0) or 0)
-            suspect_n = int(dep.get('suspect', 0) or 0)
-            ov_filled = bar_width * clean_n // dep_total if dep_total else 0
+            unproc_n = int(dep.get('unprocessed', 0) or 0)
+            conv_n = int(dep.get('converted', 0) or 0)
+            built_n = int(dep.get('built', 0) or 0)
+            tested_n = int(dep.get('tested', 0) or 0)
             if zh:
-                out.append(f'  通过 {clean_n}', style='bold bright_green')
-                out.append(f'  失败 {bad_n}', style='bold bright_red')
-                out.append(f'  待排查 {suspect_n}', style='bold bright_yellow')
-                out.append(f'  共 {dep_total}  ', style='bold white')
+                out.append(f'  未处理 {unproc_n}', style='dim')
+                out.append(f'  通过F2C转换 {conv_n}', style='bold bright_cyan')
+                out.append(f'  通过cpp构建 {built_n}', style='bold bright_blue')
+                out.append(f'  通过运行测试 {tested_n}', style='bold bright_green')
+                out.append(f'  共 {dep_total}\n', style='bold white')
             else:
-                out.append(f'  clean {clean_n}', style='bold bright_green')
-                out.append(f'  bad {bad_n}', style='bold bright_red')
-                out.append(f'  suspect {suspect_n}', style='bold bright_yellow')
-                out.append(f'  total {dep_total}  ', style='bold white')
-            out.append('━' * ov_filled, style='bright_green')
-            out.append('┄' * max(0, bar_width - ov_filled), style='dim')
-            out.append('\n')
+                out.append(f'  unprocessed {unproc_n}', style='dim')
+                out.append(f'  f2c {conv_n}', style='bold bright_cyan')
+                out.append(f'  cpp built {built_n}', style='bold bright_blue')
+                out.append(f'  tested {tested_n}', style='bold bright_green')
+                out.append(f'  total {dep_total}\n', style='bold white')
         for key, label, color in labels:
             passed = int((info.get('progress') or {}).get(key, 0) or 0)
             filled = bar_width * passed // total if total else 0
@@ -792,37 +791,37 @@ def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 
 
     out.append('\n')
     out.append(
-        '依赖层 (consumer -> producer)   ' if zh else 'Dependency layers (consumer -> producer)   ',
+        '依赖层 (消费者 -> 生产者)   ' if zh else 'Dependency layers (consumer -> producer)   ',
         style='bold',
     )
-    out.append('■ ', style='bright_green')
-    out.append('通过  ' if zh else 'clean  ')
-    out.append('■ ', style='bright_red')
-    out.append('失败  ' if zh else 'failed  ')
-    out.append('■ ', style='bright_yellow')
-    out.append('待排查  ' if zh else 'pending  ')
     out.append('■ ', style='dim')
-    out.append('范围外' if zh else 'not in scope')
+    out.append('未处理  ' if zh else 'unprocessed  ')
+    out.append('■ ', style='bright_cyan')
+    out.append('通过F2C转换  ' if zh else 'f2c converted  ')
+    out.append('■ ', style='bright_blue')
+    out.append('通过cpp构建  ' if zh else 'cpp built  ')
+    out.append('■ ', style='bright_green')
+    out.append('通过运行测试' if zh else 'runtime passed')
     return out
 
 
 _STEM_STATE_STYLE = {
-    'clean': 'bright_green',
-    'bad': 'bright_red',
-    'suspect': 'bright_yellow',
-    'other': 'dim',
+    'unprocessed': 'dim',
+    'converted': 'bright_cyan',
+    'built': 'bright_blue',
+    'tested': 'bright_green',
 }
 _STEM_STATE_LABEL_ZH = {
-    'clean': '通过',
-    'bad': '失败',
-    'suspect': '待排查',
-    'other': '范围外',
+    'unprocessed': '未处理',
+    'converted': '通过F2C转换',
+    'built': '通过cpp构建',
+    'tested': '通过运行测试',
 }
 _STEM_STATE_LABEL_EN = {
-    'clean': 'clean',
-    'bad': 'failed',
-    'suspect': 'pending',
-    'other': 'not in scope',
+    'unprocessed': 'unprocessed',
+    'converted': 'f2c converted',
+    'built': 'cpp built',
+    'tested': 'runtime passed',
 }
 
 
@@ -1092,11 +1091,11 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             '状态统计',
             'Counts',
             (
-                f"通过={dep.get('clean', 0)} / 失败={dep.get('bad', 0)} / "
-                f"待排查={dep.get('suspect', 0)} / 共={dep.get('total', 0)}"
+                f"未处理={dep.get('unprocessed', 0)} / 通过F2C={dep.get('converted', 0)} / "
+                f"通过C++构建={dep.get('built', 0)} / 通过运行={dep.get('tested', 0)} / 共={dep.get('total', 0)}"
                 if zh
-                else f"clean={dep.get('clean', 0)} / bad={dep.get('bad', 0)} / "
-                f"suspect={dep.get('suspect', 0)} / total={dep.get('total', 0)}"
+                else f"unprocessed={dep.get('unprocessed', 0)} / f2c={dep.get('converted', 0)} / "
+                f"built={dep.get('built', 0)} / tested={dep.get('tested', 0)} / total={dep.get('total', 0)}"
             ),
             style='bright_white',
         )
@@ -1116,21 +1115,21 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
         cname = str(data.get('corpus') or '-')
         lidx = data.get('index', 0)
         tot = int(data.get('total', 0) or 0)
-        res = int(data.get('resolved', 0) or 0)
+        tested = int(data.get('tested', 0) or 0)
         stems = data.get('stems') or []
         _add_pair('类型', 'Type', '依赖层' if zh else 'Dependency Layer', style='bold bright_cyan')
         _add_pair('语料', 'Corpus', cname, style='bold white')
-        _add_pair('层级', 'Layer', f'L{lidx} (consumer -> producer)', style='bright_white')
-        _add_pair('确认进度', 'Resolved', f'{res}/{tot}', style='bright_green' if res == tot and tot else 'yellow')
+        _add_pair('层级', 'Layer', f'L{lidx} ({"消费者 -> 生产者" if zh else "consumer -> producer"})', style='bright_white')
+        _add_pair('运行通过', 'Runtime passed', f'{tested}/{tot}', style='bright_green' if tested == tot and tot else 'bright_blue')
         _add_pair(
-            '分布',
+            '阶段分布',
             'Breakdown',
             (
-                f"通过={data.get('clean', 0)} / 失败={data.get('bad', 0)} / "
-                f"待排查={data.get('suspect', 0)} / 范围外={data.get('other', 0)}"
+                f"未处理={data.get('unprocessed', 0)} / 通过F2C={data.get('converted', 0)} / "
+                f"通过C++构建={data.get('built', 0)} / 通过运行={data.get('tested', 0)}"
                 if zh
-                else f"clean={data.get('clean', 0)} / failed={data.get('bad', 0)} / "
-                f"pending={data.get('suspect', 0)} / other={data.get('other', 0)}"
+                else f"unprocessed={data.get('unprocessed', 0)} / f2c={data.get('converted', 0)} / "
+                f"built={data.get('built', 0)} / tested={data.get('tested', 0)}"
             ),
             style='white',
         )
@@ -1138,13 +1137,15 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             lines.append('\n')
             lines.append(('模块列表:\n' if zh else 'Stems:\n'), style='bold cyan')
             for item in stems[:40]:
-                st_cat = str(item.get('state') or 'other')
+                st_cat = str(item.get('state') or 'unprocessed')
                 st_style = _STEM_STATE_STYLE.get(st_cat, 'dim')
-                raw_st = str(item.get('raw_status') or st_cat)
+                st_lbl = (_STEM_STATE_LABEL_ZH if zh else _STEM_STATE_LABEL_EN).get(st_cat, st_cat)
+                raw_st = str(item.get('raw_status') or '')
+                raw_tag = f' ({raw_st})' if raw_st else ''
                 cpp_tag = ' [C++]' if item.get('in_cpp') else ''
                 lines.append('  ■ ', style=st_style)
                 lines.append(f"{item.get('stem', '-')}", style='white')
-                lines.append(f' [{raw_st}]', style='dim')
+                lines.append(f' [{st_lbl}]{raw_tag}', style='dim')
                 if cpp_tag:
                     lines.append(cpp_tag, style='cyan')
                 lines.append('\n')
@@ -1155,14 +1156,14 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
                 )
 
     elif kind == 'dep_stem':
-        st_cat = str(data.get('state') or 'other')
+        st_cat = str(data.get('state') or 'unprocessed')
         st_style = _STEM_STATE_STYLE.get(st_cat, 'dim')
         st_lbl = (_STEM_STATE_LABEL_ZH if zh else _STEM_STATE_LABEL_EN).get(st_cat, st_cat)
         _add_pair('类型', 'Type', '依赖图源文件' if zh else 'Dependency Stem', style='bold bright_yellow')
         _add_pair('语料', 'Corpus', data.get('corpus') or '-', style='bold white')
         _add_pair('层级', 'Layer', f"L{data.get('layer_index', 0)}", style='bright_cyan')
         _add_pair('文件', 'Stem', data.get('stem') or '-', style='white')
-        _add_pair('归类', 'State', st_lbl, style=st_style)
+        _add_pair('当前阶段', 'Stage', st_lbl, style=st_style)
         _add_pair('原始状态', 'Raw status', data.get('raw_status') or '-', style='white')
         _add_pair('当前C++侧', 'In C++ side', ('是' if zh else 'Yes') if data.get('in_cpp') else ('否' if zh else 'No'), style='cyan' if data.get('in_cpp') else 'dim')
 
@@ -1229,23 +1230,25 @@ def _populate_overview_layers_tree(
             continue
         rendered_any = True
         tot = int(dep.get('total', 0) or 0)
-        cln = int(dep.get('clean', 0) or 0)
-        bad = int(dep.get('bad', 0) or 0)
-        sus = int(dep.get('suspect', 0) or 0)
-        pct = f'{(cln / tot):.1%}' if tot else '0.0%'
+        unp = int(dep.get('unprocessed', 0) or 0)
+        cnv = int(dep.get('converted', 0) or 0)
+        blt = int(dep.get('built', 0) or 0)
+        tst = int(dep.get('tested', 0) or 0)
 
         c_lbl = Text()
         c_lbl.append(cname, style='bold bright_magenta')
         if zh:
-            c_lbl.append(f'  通过 {cln}', style='bright_green')
-            c_lbl.append(f'  失败 {bad}', style='bright_red')
-            c_lbl.append(f'  待排查 {sus}', style='bright_yellow')
-            c_lbl.append(f'  共 {tot}  ({pct})', style='dim')
+            c_lbl.append(f'  未处理 {unp}', style='dim')
+            c_lbl.append(f'  F2C {cnv}', style='bright_cyan')
+            c_lbl.append(f'  C++构建 {blt}', style='bright_blue')
+            c_lbl.append(f'  运行通过 {tst}', style='bright_green')
+            c_lbl.append(f'  共 {tot}', style='white')
         else:
-            c_lbl.append(f'  clean {cln}', style='bright_green')
-            c_lbl.append(f'  bad {bad}', style='bright_red')
-            c_lbl.append(f'  suspect {sus}', style='bright_yellow')
-            c_lbl.append(f'  total {tot}  ({pct})', style='dim')
+            c_lbl.append(f'  unprocessed {unp}', style='dim')
+            c_lbl.append(f'  f2c {cnv}', style='bright_cyan')
+            c_lbl.append(f'  built {blt}', style='bright_blue')
+            c_lbl.append(f'  tested {tst}', style='bright_green')
+            c_lbl.append(f'  total {tot}', style='white')
 
         c_key = f'ov:corpus:{cname}'
         c_node = tree.root.add(
@@ -1266,20 +1269,20 @@ def _populate_overview_layers_tree(
         for layer in layers:
             lidx = int(layer.get('index', 0))
             ltot = int(layer.get('total', 0))
-            lres = int(layer.get('resolved', 0))
+            ltst = int(layer.get('tested', 0))
             stems = layer.get('stems') or []
 
             l_lbl = Text()
             l_lbl.append(f'L{lidx}', style='bold bright_white')
             l_lbl.append(
-                f' ({ltot} 文件, {lres} 已确认)  ' if zh else f' ({ltot} stems, {lres} resolved)  ',
+                f' ({ltot} 文件, {ltst}/{ltot} 运行通过)  ' if zh else f' ({ltot} stems, {ltst}/{ltot} passed)  ',
                 style='dim',
             )
             sep = ' ' if len(stems) <= 30 else ''
             for s_idx, item in enumerate(stems):
                 if sep and s_idx > 0:
                     l_lbl.append(sep)
-                st_cat = str(item.get('state') or 'other')
+                st_cat = str(item.get('state') or 'unprocessed')
                 l_lbl.append('■', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
 
             l_key = f'ov:layer:{cname}:{lidx}'
@@ -1292,11 +1295,10 @@ def _populate_overview_layers_tree(
                         'corpus': cname,
                         'index': lidx,
                         'total': ltot,
-                        'resolved': lres,
-                        'clean': int(layer.get('clean', 0)),
-                        'bad': int(layer.get('bad', 0)),
-                        'suspect': int(layer.get('suspect', 0)),
-                        'other': int(layer.get('other', 0)),
+                        'unprocessed': int(layer.get('unprocessed', 0)),
+                        'converted': int(layer.get('converted', 0)),
+                        'built': int(layer.get('built', 0)),
+                        'tested': ltst,
                         'stems': stems,
                     },
                 },
@@ -1305,12 +1307,15 @@ def _populate_overview_layers_tree(
 
             for item in stems:
                 sname = str(item.get('stem') or '')
-                st_cat = str(item.get('state') or 'other')
-                raw_st = str(item.get('raw_status') or st_cat)
+                st_cat = str(item.get('state') or 'unprocessed')
+                st_lbl = (_STEM_STATE_LABEL_ZH if zh else _STEM_STATE_LABEL_EN).get(st_cat, st_cat)
+                raw_st = str(item.get('raw_status') or '')
                 s_lbl = Text()
                 s_lbl.append('■ ', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
                 s_lbl.append(sname, style='white')
-                s_lbl.append(f' [{raw_st}]', style='dim')
+                s_lbl.append(f' [{st_lbl}]', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
+                if raw_st:
+                    s_lbl.append(f' ({raw_st})', style='dim')
                 if item.get('in_cpp'):
                     s_lbl.append(' [C++]', style='cyan')
                 l_node.add_leaf(

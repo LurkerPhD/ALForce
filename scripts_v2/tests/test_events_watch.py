@@ -2776,11 +2776,11 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
     target_dir = tmp_path / 'build_demo'
     target_dir.mkdir()
     graph = {
-        'total': 4,
+        'total': 5,
         'mode': 'target',
         'layers': [
             ['app/main.f90', 'test/main.f90'],
-            ['src/core.f90', 'src/extra_unscoped.f90'],
+            ['src/mod_a.f90', 'src/mod_b.f90', 'src/extra_unscoped.f90'],
         ],
     }
     (target_dir / 'progress_graph.json').write_text(json.dumps(graph), encoding='utf-8')
@@ -2793,26 +2793,29 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
             {
                 'app/main.f90': 'PASS',
                 'test/main.f90': 'CRASHED',
-                'src/core.f90': 'TODO',
+                'src/mod_a.f90': 'BUILD_FAIL',
+                'src/mod_b.f90': 'F2C_FAIL',
                 store.BASELINE_KEY: 'PASS',
             },
         )
 
     async def _run() -> None:
         app = watch.AlforceWatchApp(db_path, interval=60.0)
-        async with app.run_test(size=(120, 36)) as pilot:
+        async with app.run_test(size=(140, 36)) as pilot:
             await pilot.pause()
             assert app._active_tab_id() == 'tab-page'
             corp_txt = _static_text(app, '#overview-corpus')
-            assert '通过 1' in corp_txt
-            assert '失败 1' in corp_txt
-            assert '待排查 1' in corp_txt
-            assert '依赖层 (consumer -> producer)' in corp_txt
+            assert '未处理 2' in corp_txt
+            assert '通过F2C转换 1' in corp_txt
+            assert '通过cpp构建 1' in corp_txt
+            assert '通过运行测试 1' in corp_txt
+            assert '共 5' in corp_txt
+            assert '依赖层 (消费者 -> 生产者)' in corp_txt
 
             ov = app.query_one('#overview-tree', Tree)
             tree_txt = _textual_tree_text(ov)
-            assert 'L0 (2 文件, 2 已确认)' in tree_txt
-            assert 'L1 (2 文件, 0 已确认)' in tree_txt
+            assert 'L0 (2 文件, 1/2 运行通过)' in tree_txt
+            assert 'L1 (3 文件, 0/3 运行通过)' in tree_txt
             assert '■' in tree_txt
 
             c_node = ov.root.children[0]
@@ -2821,9 +2824,9 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
             ov.move_cursor(l0_node, animate=False)
             await pilot.pause()
             hover_l0 = _static_text(app, '#hover-content')
-            assert 'L0 (consumer -> producer)' in hover_l0
-            assert 'app/main.f90' in hover_l0
-            assert 'test/main.f90' in hover_l0
+            assert 'L0 (消费者 -> 生产者)' in hover_l0
+            assert 'app/main.f90 [通过运行测试] (PASS)' in hover_l0
+            assert 'test/main.f90 [通过cpp构建] (CRASHED)' in hover_l0
 
             l0_node.expand()
             await pilot.pause()
@@ -2835,7 +2838,13 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
 
             await pilot.press('l')
             await pilot.pause()
-            assert 'Dependency layers (consumer -> producer)' in _static_text(app, '#overview-corpus')
+            corp_en = _static_text(app, '#overview-corpus')
+            assert 'Dependency layers (consumer -> producer)' in corp_en
+            assert 'unprocessed 2  f2c 1  cpp built 1  tested 1  total 5' in corp_en
+            import re
+            hover_en = _static_text(app, '#hover-content')
+            assert not re.search(r'[\u4e00-\u9fff]', corp_en)
+            assert not re.search(r'[\u4e00-\u9fff]', hover_en)
             await pilot.press('q')
 
     asyncio.run(_run())
@@ -2883,3 +2892,38 @@ def test_watch_tab1_live_progress_toggle_with_p_key(tmp_path: Path):
             await pilot.press('q')
 
     asyncio.run(_run())
+
+
+def test_resumed_convert_gate_preserves_existing_build_gate_and_dep_states(tmp_path: Path):
+    """Resumed runs re-emit stage_gate(convert) after stage_gate(build); build stays green."""
+    target_dir = tmp_path / 'build_resumed'
+    target_dir.mkdir()
+    (target_dir / 'progress_graph.json').write_text(
+        json.dumps({'total': 3, 'mode': 'target', 'layers': [['a.f90'], ['b.f90', 'c.f90']]}),
+        encoding='utf-8',
+    )
+    db_path = tmp_path / 'resumed.db'
+    with store.Store(db_path) as s:
+        s.corpus.ensure('resumed', target_dir=str(target_dir))
+        s.stems.replace_all(
+            'resumed',
+            {'a.f90': 'PASS', 'b.f90': 'TODO', 'c.f90': 'TODO', store.BASELINE_KEY: 'PASS'},
+        )
+        e1 = s.units.start('edd:convert:resumed', corpus='resumed', stage='convert', kind='u_convert_candidates')
+        s.units.finish('edd:convert:resumed', exec_id=e1, result={'ok': True})
+        e2 = s.units.start('edd:sweep_build:resumed', corpus='resumed', stage='build', kind='u_sweep_build_all_cpp')
+        s.units.finish('edd:sweep_build:resumed', exec_id=e2, result={'build_ok': True, 'n_stems': 3})
+        e3 = s.units.start('edd:stage_pass:build:resumed', corpus='resumed', stage='build', kind='stage_gate')
+        s.units.finish('edd:stage_pass:build:resumed', exec_id=e3, result={'passed': True, 'n_total': 3})
+        # Simulate resumed run emitting stage_gate(convert) without a new u_convert_candidates.
+        e4 = s.units.start('edd:stage_pass:convert:resumed', corpus='resumed', stage='convert', kind='stage_gate')
+        s.units.finish('edd:stage_pass:convert:resumed', exec_id=e4, result={'passed': True, 'n_total': 3})
+
+    snap = projection.collect_snapshot(db_path)
+    corp = snap['corpora']['resumed']
+    assert corp['progress'] == {'convert': 3, 'build': 3, 'runtime': 1}
+    dep = corp['dependency_layers']
+    assert dep['tested'] == 1
+    assert dep['built'] == 2
+    assert dep['converted'] == 0
+    assert dep['unprocessed'] == 0

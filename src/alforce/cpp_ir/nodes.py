@@ -586,6 +586,12 @@ class CppFor(CppStatement):
     cond_obj: Optional[CppExpression] = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
+    #: Name of the loop-control variable emitted under ``init`` as an ordinary
+    #: assignment (a Fortran DO variable, declared in the enclosing scope);
+    #: ``None`` for compiler-synthesized loops whose index is declared in
+    #: ``init`` itself.  Consumers that reason about OpenMP data sharing read
+    #: this instead of parsing the ``init`` fragment.
+    iter_var: Optional[str] = None
 
 
 @dataclass

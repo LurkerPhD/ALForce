@@ -853,20 +853,32 @@ def _explicit_omp_data_sharing_names(payload: str) -> set[str]:
 
 def _add_default_none_shared(payload: str, names: Sequence[str]) -> str:
     """Name *names* in the ``shared`` clause of a ``default(none)`` pragma."""
-    if not names or not _DEFAULT_NONE_RE.search(payload):
+    if not _DEFAULT_NONE_RE.search(payload):
+        return payload
+    return _add_omp_clause(payload, "shared", names)
+
+
+def _add_omp_private(payload: str, names: Sequence[str]) -> str:
+    """Name *names* in the ``private`` clause of an OpenMP pragma."""
+    return _add_omp_clause(payload, "private", names)
+
+
+def _add_omp_clause(payload: str, clause: str, names: Sequence[str]) -> str:
+    """Append *names* to the pragma's ``clause`` list (creating the clause)."""
+    if not names:
         return payload
     already = _explicit_omp_data_sharing_names(payload)
     extra = sorted(n for n in names if n.lower() not in already)
     if not extra:
         return payload
-    spans = list(_iter_clause_spans(payload, ("shared",)))
+    spans = list(_iter_clause_spans(payload, (clause,)))
     if spans:
         _kw, op, cl = spans[0]
         inner = payload[op + 1:cl]
         if inner.strip():
             return payload[:cl].rstrip() + ", " + ", ".join(extra) + payload[cl:]
         return payload[:op + 1] + ", ".join(extra) + payload[cl:]
-    return payload + " shared(" + ", ".join(extra) + ")"
+    return payload + f" {clause}(" + ", ".join(extra) + ")"
 
 
 def _directive_with_constant_shared(
@@ -927,6 +939,186 @@ def _inject_region_constants(
     return [_with_constant_shared(p, needed) for p in pending]
 
 
+# Constructs whose region establishes the data-sharing environment that makes
+# a sequential loop's iteration variable private (OpenMP 4.5 §2.15.1.1: "A
+# loop iteration variable for a sequential loop in a parallel or task
+# generating construct is private in the innermost such construct that
+# encloses the loop").  The C++ loop index is declared in the enclosing
+# function scope, so under ``default(none)`` the pragma must name it.
+_OMP_PRIVATIZING_CONSTRUCTS = frozenset(("parallel", "task", "taskloop", "teams"))
+
+
+def _omp_words_privatize(words: Sequence[str]) -> bool:
+    return bool(set(words) & _OMP_PRIVATIZING_CONSTRUCTS)
+
+
+def _omp_directive_stmts(stmt: object) -> list[CppOmpDirective] | None:
+    """The pragmas *stmt* carries, when it is a pragma or a pragma-only choice."""
+    if isinstance(stmt, CppOmpDirective):
+        return [stmt]
+    if isinstance(stmt, CppPreprocessorChoice):
+        found: list[CppOmpDirective] = []
+        for arm in stmt.arms:
+            for s in arm.body:
+                inner = _omp_directive_stmts(s)
+                if inner is None:
+                    return None
+                found.extend(inner)
+        return found
+    return None
+
+
+def _find_attached_loop(
+    stmt: CppStatement,
+) -> CppFor | CppWhile | CppForallStmt | None:
+    """The loop statement a loop pragma placed before *stmt* attaches to.
+
+    Mirrors ``_insert_before_last_loop``'s selection so the caller excludes
+    exactly the loop the pragma governs.
+    """
+    if isinstance(stmt, (CppFor, CppWhile, CppForallStmt)):
+        return stmt
+    if isinstance(stmt, CppCompound):
+        for idx in range(len(stmt.stmts) - 1, -1, -1):
+            inner = _find_attached_loop(stmt.stmts[idx])
+            if inner is not None:
+                return inner
+    return None
+
+
+def _collect_sequential_loop_vars(stmts: Sequence[CppStatement]) -> set[str]:
+    """Iteration variables of sequential loops in a construct's statement list.
+
+    A pragma at index *i* governs the statement at *i + 1*.  A privatizing
+    construct (``parallel``/``task``/``taskloop``/``teams``) opens its own
+    data-sharing environment, so its target's loops belong to that pragma, not
+    to the enclosing region.  A loop construct supplies the index of its
+    associated loop as a predetermined private variable (OpenMP 4.5
+    §2.15.1.1), so the construct skips that index but its inner sequential
+    loops are still collected for the enclosing region.  Other directives
+    (``single``, ``critical``, ...) do not create a data-sharing environment;
+    their target is walked normally.
+    """
+    names: set[str] = set()
+    i = 0
+    n = len(stmts)
+    while i < n:
+        st = stmts[i]
+        directives = _omp_directive_stmts(st)
+        if directives is None:
+            names |= _collect_stmt_loop_vars(st)
+            i += 1
+            continue
+        i += 1
+        while i < n:
+            more = _omp_directive_stmts(stmts[i])
+            if not more:
+                break
+            directives.extend(more)
+            i += 1
+        if i >= n:
+            break
+        target = stmts[i]
+        i += 1
+        words_seq = [_omp_construct_words(d.payload) for d in directives]
+        if any(_omp_words_privatize(w) for w in words_seq):
+            continue
+        if any(set(w) & _OMP_LOOP_NAMES for w in words_seq):
+            loop = _find_attached_loop(target)
+            if loop is not None:
+                names |= _collect_sequential_loop_vars(loop.body)
+            else:
+                names |= _collect_stmt_loop_vars(target)
+            continue
+        names |= _collect_stmt_loop_vars(target)
+    return names
+
+
+def _collect_stmt_loop_vars(stmt: CppStatement) -> set[str]:
+    """Iteration variables of sequential loops nested inside *stmt*."""
+    names: set[str] = set()
+    if isinstance(stmt, CppFor):
+        if stmt.iter_var:
+            names.add(stmt.iter_var)
+        names |= _collect_sequential_loop_vars(stmt.body)
+        return names
+    if isinstance(stmt, CppPreprocessorChoice):
+        for arm in stmt.arms:
+            names |= _collect_sequential_loop_vars(arm.body)
+        return names
+    for attr in cpp_stmt_body_attrs(stmt):
+        children = getattr(stmt, attr, None)
+        if not children:
+            continue
+        if attr == "cases":
+            for case in children:
+                body = getattr(case, "body", None)
+                if body:
+                    names |= _collect_sequential_loop_vars(body)
+        else:
+            names |= _collect_sequential_loop_vars(children)
+    return names
+
+
+def _directive_loop_vars(
+    stmt: CppOmpDirective,
+    target: CppStatement,
+) -> set[str]:
+    """Sequential loop indices a privatizing pragma must give private storage.
+
+    The Fortran DO variable is emitted as a function-scope C++ variable, so
+    C++ would otherwise treat it as shared; OpenMP makes it private only when
+    the pragma says so (or, for an associated loop, by the loop construct's
+    predetermined rule).
+    """
+    words = _omp_construct_words(stmt.payload)
+    if not _omp_words_privatize(words):
+        return set()
+    if set(words) & _OMP_LOOP_NAMES:
+        loop = _find_attached_loop(target)
+        if loop is None:
+            return set()
+        return _collect_sequential_loop_vars(loop.body)
+    if isinstance(target, CppFor):
+        own = {target.iter_var} if target.iter_var else set()
+        return own | _collect_sequential_loop_vars(target.body)
+    return _collect_stmt_loop_vars(target)
+
+
+def _with_loop_private(
+    stmt: CppStatement,
+    target: CppStatement,
+) -> CppStatement:
+    if isinstance(stmt, CppOmpDirective):
+        loop_vars = _directive_loop_vars(stmt, target)
+        if not loop_vars:
+            return stmt
+        new_payload = _add_omp_private(stmt.payload, sorted(loop_vars))
+        if new_payload == stmt.payload:
+            return stmt
+        return replace(stmt, payload=new_payload)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[_with_loop_private(s, target) for s in arm.body],
+                )
+                for arm in stmt.arms
+            ],
+            end_directive=stmt.end_directive,
+        )
+    return stmt
+
+
+def _inject_region_loop_private(
+    pending: list[CppStatement],
+    target: CppStatement,
+) -> list[CppStatement]:
+    """Privatize sequential loop indices of pending OpenMP pragmas."""
+    return [_with_loop_private(p, target) for p in pending]
+
+
 def _wrap_omp_blocks(
     stmts: list[CppStatement],
     constant_names: frozenset[str] = frozenset(),
@@ -971,6 +1163,9 @@ def _wrap_omp_blocks(
 
                     needed = sorted(collect_cpp_reference_bases(list(body)) & constant_names)
                     d = _directive_with_constant_shared(d, needed)
+                updated = _with_loop_private(d, CppCompound(stmts=body))
+                if isinstance(updated, CppOmpDirective):
+                    d = updated
                 dst = frames[-1][2] if frames else result
                 loop_insert_at = _find_single_loop_insert_idx(body)
                 if len(body) == 1 and isinstance(body[0], CppCompound) and _find_single_loop_insert_idx(body[0].stmts) is not None:
@@ -1071,6 +1266,7 @@ def reattach_pending_omp_directives(
                 while j < n and _is_loop_prelude_stmt(stmts[j]):
                     j += 1
                 if j < n and isinstance(stmts[j], (CppFor, CppWhile, CppForallStmt, CppCompound)):
+                    pending = _inject_region_loop_private(pending, stmts[j])
                     pending = _inject_region_constants(
                         pending, stmts[j], constant_names,
                     )
@@ -1081,6 +1277,7 @@ def reattach_pending_omp_directives(
                         pending = []
                         i = j + 1
                         continue
+            pending = _inject_region_loop_private(pending, st)
             pending = _inject_region_constants(pending, st, constant_names)
             out.extend(pending)
             pending = []

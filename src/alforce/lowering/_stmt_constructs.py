@@ -880,15 +880,15 @@ def _lower_do_loop(
             if st_cls == "pos":
                 incr_dc = f"++{ctrl_cpp}" if st_unit == 1 else f"{ctrl_cpp} += {st_expr}"
                 cond_dc: CppExpression = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=CppLiteral(value=e_expr))
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body)]
+                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
             elif st_cls == "neg":
                 incr_dc = f"--{ctrl_cpp}" if st_unit == -1 else f"{ctrl_cpp} += ({st_expr})"
                 cond_dc = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=CppLiteral(value=e_expr))
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body)]
+                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
             else:
                 st_val = st_expr or "1"
                 cond_dc = CppLiteral(value=f"(({st_val}) > 0 ? {ctrl_cpp} <= ({e_expr}) : {ctrl_cpp} >= ({e_expr}))")
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body)]
+                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body, iter_var=ctrl_cpp)]
         return _wrap_construct_name_for(body, cname)
 
     var_name = source_scalar_str(syntax, "var_name").strip()
@@ -1048,6 +1048,7 @@ def _lower_do_loop(
             ),
             incr=incr_s,
             body=body,
+            iter_var=var_cpp,
         )
         return _wrap_construct_name_for([*pre, loop], cname)
 
@@ -1080,6 +1081,7 @@ def _lower_do_loop(
         cond_obj=CppBinaryOp(left=CppVariableRef(name=var_cpp), op=comp_op, right=bound_ref),
         incr=incr,
         body=body,
+        iter_var=var_cpp,
     )
     return _wrap_construct_name_for([*pre_fast, fast_loop], cname)
 

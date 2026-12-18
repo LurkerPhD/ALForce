@@ -166,6 +166,7 @@ __all__ = [
     "_modules_with_preproc_decls",
     "_program_ref_index",
     "collect_unit_assign_labels",
+    "collect_unit_exit_labels",
     "collect_unit_format_labels",
     "common_abi_symbol",
     "emit_use_module_var_aliases",
@@ -222,6 +223,7 @@ class BoundLoweringState:
     scope_id: ScopeID | None = None
     do_exit_stack: list[_DoExitFrame] = field(default_factory=list)
     do_exit_counter: int = 0
+    reserved_exit_labels: set[str] = field(default_factory=set)
 
 
 def collect_unit_assign_labels(
@@ -352,6 +354,64 @@ def collect_unit_format_labels(
         _walk_val(bi.child)
 
     return formats_by_label
+
+
+def collect_unit_exit_labels(
+    program: BoundProgram,
+    unit: SourceNode,
+) -> set[str]:
+    """Collect pre-existing ``f2c_exit_<name>`` construct labels within *unit*."""
+    ub = source_single_field(unit, "unit_body")
+    if not isinstance(ub, SourceUnitBodySyntax):
+        return set()
+    reserved: set[str] = set()
+    visited: set[NodeID] = set()
+
+    def _walk_val(val: object) -> None:
+        if isinstance(val, SourceChild):
+            _walk_node(val.node_id)
+        elif isinstance(val, SourceSequenceValue):
+            for el in val.items:
+                _walk_val(el)
+        elif isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                for sub in alt.items:
+                    _walk_val(sub)
+        elif isinstance(val, SourceFieldValueChoice):
+            for fv_arm in val.alternatives:
+                _walk_val(fv_arm.value)
+
+    def _walk_node(nid: NodeID) -> None:
+        if nid in visited:
+            return
+        visited.add(nid)
+        sn = program.node(nid).syntax.source
+        if sn.syntax_class in (
+            SourceSyntaxClass.SUBROUTINE,
+            SourceSyntaxClass.FUNCTION,
+            SourceSyntaxClass.MODULE,
+            SourceSyntaxClass.SUBMODULE,
+            SourceSyntaxClass.BLOCKDATA,
+        ):
+            return
+        sp = sn.node_id.structural_path
+        stag = str(sp[1]) if len(sp) > 1 else ""
+        cname = source_scalar_str(sn, "construct_name").strip()
+        if not cname and stag == "Block":
+            cname = source_scalar_str(sn, "name").strip()
+        if cname:
+            reserved.add(f"f2c_exit_{cname}".lower())
+            reserved.add(f"f2c_continue_{cname}".lower())
+        for fld in sn.fields:
+            for it in fld.items:
+                _walk_val(it)
+
+    for bi in ub.source_order:
+        if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+            continue
+        _walk_val(bi.child)
+
+    return reserved
 
 
 def lower_bound_body_item(

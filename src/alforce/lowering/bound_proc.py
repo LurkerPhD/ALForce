@@ -40,6 +40,7 @@ from alforce.lowering.bound_expr import lower_bound_expr
 from alforce.lowering.bound_stmt import (
     BoundLoweringState,
     collect_unit_assign_labels,
+    collect_unit_exit_labels,
     collect_unit_format_labels,
     lower_bound_body_item,
     lower_bound_implicit_decls,
@@ -1556,6 +1557,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                hoisted_save_entities=hoisted_save_entities or {},
                                assign_labels=collect_unit_assign_labels(program, unit),
                                format_labels=collect_unit_format_labels(program, unit),
+                               reserved_exit_labels=collect_unit_exit_labels(program, unit),
                                finit_local_zero=finit_local_zero,
                                res_tmp_counter=proc_res_tmp_counter,
                                scope_id=active_plan.owner)

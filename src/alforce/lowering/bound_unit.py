@@ -56,6 +56,7 @@ from alforce.lowering.bound_proc import lower_bound_internal_lambdas, lower_boun
 from alforce.lowering.bound_stmt import (
     BoundLoweringState,
     collect_unit_assign_labels,
+    collect_unit_exit_labels,
     collect_unit_format_labels,
     common_abi_symbol,
     lower_bound_body_item,
@@ -1282,6 +1283,7 @@ def _lower_bound_program_impl(
                 is_function=False,
                 assign_labels=collect_unit_assign_labels(program, unit_syntax),
                 format_labels=collect_unit_format_labels(program, unit_syntax),
+                reserved_exit_labels=collect_unit_exit_labels(program, unit_syntax),
                 finit_local_zero=finit_local_zero,
                 scope_id=first_owner_by_node.get(root_id),
             )

@@ -828,9 +828,14 @@ def _lower_do_loop(
     cname = source_scalar_str(syntax, "construct_name").strip()
     if cname:
         exit_label = f"f2c_exit_{cname}"
+        state.reserved_exit_labels.add(exit_label.lower())
     else:
-        state.do_exit_counter += 1
-        exit_label = f"f2c_exit_do_{state.do_exit_counter}"
+        while True:
+            state.do_exit_counter += 1
+            exit_label = f"f2c_exit_do_{state.do_exit_counter}"
+            if exit_label.lower() not in state.reserved_exit_labels:
+                state.reserved_exit_labels.add(exit_label.lower())
+                break
     exit_frame = _DoExitFrame(label=exit_label)
     state.do_exit_stack.append(exit_frame)
     try:

@@ -694,6 +694,7 @@ def _collect_refs_recursive(
             ("formatted_var", True), ("form_var", True), ("pos_var", True), ("size_var", True),
             ("action_var", True), ("position_var", True), ("delim_var", True), ("pad_var", True),
             ("unformatted_var", True), ("stream_var", True),
+            ("newunit_var", True),
         ):
             spec_v = source_single_field(node, spec_key)
             if isinstance(spec_v, SourceScalarValue) and isinstance(spec_v.value, str):

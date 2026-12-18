@@ -94,7 +94,6 @@ from alforce.hir.semantic_values import (
 from alforce.hir.source_model import (
     SourceChild,
     SourceScalarValue,
-    SourceMappingValue,
     SourceNode,
 )
 from alforce.intrinsics import runtime_name
@@ -570,13 +569,10 @@ def _lower_io_statement(
     eor_lbl = source_scalar_int(syntax, "eor_label", 0) or None
 
     if io_type == "OPEN":
-        nu_var = ""
-        for fld in syntax.fields:
-            for sub in fld.items:
-                if isinstance(sub, SourceMappingValue):
-                    for me in sub.entries:
-                        if me.key in ("newunit", "newunit_var") and isinstance(me.value, SourceScalarValue) and isinstance(me.value.value, str):
-                            nu_var = _resolve_io_var_name(me.key, me.value.value)
+        nu_expr = _io_spec_expr("newunit_var")
+        nu_var: str | CppExpression = (
+            nu_expr if nu_expr is not None else _io_spec_var_name("newunit_var")
+        )
         file_s, file_e = _io_char_spec("file")
         status_s, status_e = _io_char_spec("status")
         access_s, access_e = _io_char_spec("access")

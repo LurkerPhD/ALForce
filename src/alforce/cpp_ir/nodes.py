@@ -1098,7 +1098,7 @@ class CppOpenStmt(CppStatement):
     blank: str = ""
     blank_expr: Optional['CppExpression'] = None
     iostat_var: Union[str, 'CppExpression'] = ""
-    newunit_var: str = ""
+    newunit_var: Union[str, 'CppExpression'] = ""
     err_label: Optional[int] = None
 
 

@@ -602,24 +602,12 @@ def _collect_designators_in_node(
             "access_var", "blank_var", "recl_var", "nextrec_var", "formatted_var",
             "form_var", "pos_var", "size_var", "action_var", "position_var",
             "delim_var", "pad_var", "unformatted_var", "stream_var",
+            "newunit_var",
         )
         for spec_k in _IO_VAR_SPEC_KEYS:
             sv_str = source_scalar_str(node, spec_k).strip()
             if sv_str and sv_str.isidentifier() and sv_str.lower() not in local_vars:
                 out.append((node_id, sv_str))
-        for fld in node.fields:
-            for sub in fld.items:
-                if isinstance(sub, SourceMappingValue):
-                    for me in sub.entries:
-                        if me.key == "newunit" and isinstance(me.value, SourceScalarValue) and isinstance(me.value.value, str):
-                            nu = me.value.value.strip()
-                            if nu and nu.isidentifier() and nu.lower() not in local_vars:
-                                out.append((node_id, nu))
-                        elif isinstance(me.value, SourceChild):
-                            _collect_designators_in_node(
-                                builder, me.value.node_id, dc, out, seen,
-                                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
-                            )
         _walk_source_fields(
             builder, node, dc, out, seen,
             known_names=known_names, local_vars=local_vars, in_array_ctor=False,

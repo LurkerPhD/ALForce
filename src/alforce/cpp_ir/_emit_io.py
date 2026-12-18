@@ -835,7 +835,7 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
     """Emit an OPEN statement as a method chain."""
     ind = "    " * indent
     if stmt.newunit_var:
-        parts = [f"{_RN('open')}().newunit({stmt.newunit_var})"]
+        parts = [f"{_RN('open')}().newunit({_render_iostat_arg(stmt.newunit_var)})"]
     elif stmt.unit:
         parts = [f"{_RN('open')}({stmt.unit})"]
     else:

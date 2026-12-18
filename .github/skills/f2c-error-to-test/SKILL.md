@@ -7,9 +7,15 @@ user-invocable: true
 
 # F2C Error → Test — Minimal Test Case Reducer
 
-> Extract failing Fortran → C++ conversion patterns into standalone minimal test cases,
-> then commit them immediately. Any case alforce cannot handle is high priority
-> and must be fixed — regardless of whether it fully captures the original problem.
+> Extract failing Fortran → C++ conversion patterns into standalone minimal test cases
+> under `tests/`. **Delivery depends on invocation mode**:
+> - **Inside automated `FixWorkflow` / `edd-error-to-test`**: leave the verified
+>   `tests/*gap_*` files **untracked** and STOP (do **not** run `git add` / `git commit` — orchestration `u_et_commit_gap` validates and commits them).
+> - **Standalone manual mode**: commit only after passing all format criteria
+>   and getting explicit authorization to commit.
+>
+> Any verified case alforce cannot handle is high priority regardless of whether
+> it fully captures the original corpus symptom.
 
 ## When to Use
 
@@ -51,7 +57,7 @@ markers** declared as header comments in the `.f` file. **Decide marker needs
 at extraction time** — a DIFF caused by a missing flag is NOT a alforce bug
 and cannot be fixed in `src/` later.
 
-### Supported markers (alforce_test.cmake:144-152, 215-239)
+### Supported markers (`scripts_v2/flow/flow_cmake.cmake:387`, `tests/cmake/alforce_test.cmake`)
 
 | Marker comment | Effect |
 |----------------|--------|
@@ -59,6 +65,9 @@ and cannot be fixed in `src/` later.
 | `C NEEDS_NO_PREPROCESS` | `Fortran_PREPROCESS OFF` (Hollerith constants spanning continuations) |
 | `C NEEDS_FIXED_FORMAT` | `-ffixed-form` / `-fixed` (.f90 files using fixed-format features) |
 | `C NEEDS_NO_IMPLICIT_SAVE` | `-fautomatic` override (PURE + `-fno-automatic` incompatible) |
+| `C NEEDS_NO_INIT_ZERO` | Omit zero-initialization flags (`-finit-local-zero` / `-zero`) when testing explicit uninitialized/NAN semantics |
+| `C NEEDS_FNO_INLINE` | Per-file `-fno-inline` on gfortran (for existing alias-violating reference cases) |
+| `C NEEDS_BOUNDS_CHECK` | Per-file `-fbounds-check` on gfortran |
 
 ### The `-fno-automatic` trap (most common cause of false DIFFs)
 
@@ -291,13 +300,13 @@ C Original: <specific construct that triggers the gap, e.g. "ENTRY FOO (A, B, C)
 - Multiple `.f` files
 - A `README.md` explaining the relationship
 
-### Step 5 — Verify
+### Step 5 — Verify & Deliver
 
-The only verification needed is the format's criteria above:
+The verification needed depends on format:
 
 ```bash
-# e2e formats — Fortran compilation & execution
-gfortran tests/<name>.f -o /tmp/t_<name> && /tmp/t_<name>
+# e2e formats — 4-config Fortran compilation & execution (use -J /tmp/f2c_mod_$$ if using modules)
+# (see 4-Config Fortran Baseline above)
 
 # any format — alforce pipeline must FAIL now (suite entry, not verify_gap.sh)
 python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
@@ -306,9 +315,12 @@ python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
 pytest tests/unit/test_<name>.py -q
 ```
 
-If the format's criteria pass (Fortran OK where required, alforce FAIL),
-**commit immediately** and proceed to `alforce-tdd`. Do not iterate to make the
-test case more precise.
+Delivery rule:
+- **Automated `FixWorkflow` / EDD extraction**: once verified, **leave the new
+  `gap_*` test files untracked under `tests/` and STOP** — do NOT run git write
+  commands (`u_et_commit_gap` verifies and commits them).
+- **Standalone manual extraction**: commit only the verified failing test paths
+  (`gap: <name> — <reason>`, English message) without touching `src/`.
 
 ### Common Gap Patterns (from NASTRAN)
 
@@ -326,8 +338,7 @@ test case more precise.
 |-------|---------|
 | [`alforce-tdd`](../alforce-tdd/SKILL.md) | Next step: fix alforce to make this test case pass |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop: consumes test cases produced here |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | The corpus's acceptance plan (how it is run and judged) |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
+| [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md) | 语料的私有协议与验收计划（构建协议 + `verification_plan.json`） |
 
 ## 禁止"只转生产者、不转消费者"的 gap
 

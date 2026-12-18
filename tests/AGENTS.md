@@ -62,7 +62,7 @@ python3 scripts_v2/test.py run <test_name>         # one case
 python3 scripts_v2/test.py run --filter <substr>   # by name
 python3 scripts_v2/test.py run -i 4                # 4-byte integers only
 python3 scripts_v2/test.py run -i 8                # 8-byte integers only
-python3 scripts_v2/test.py update                  # run + regenerate todo_v2.yml
+python3 scripts_v2/test.py report                  # summarize saved results (run syncs state.db)
 python3 scripts_v2/test.py report                  # summarize saved results
 
 python3 -m pytest tests/unit -q                    # unit tests (never cached)

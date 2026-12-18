@@ -73,7 +73,7 @@ EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C
 | **readelf** | 检查 ELF 段、`.init_array` 条目、符号可见性 |
 | **strace** | 追踪系统调用——比较 Fortran 与 C++ 的系统调用序列 |
 | **diff / xxd / hexdump** | 当文本差异不够时进行二进制级别的输出比较 |
-| **bisect_revert.py** | 临时将之前 PASS 的 stem 从 `.cpp` 回退到 `.f` 以隔离跨周期耦合 |
+| **isolate_stem_check.py** | `.github/skills/edd-error-to-test/scripts/isolate_stem_check.py`，按隔离状态重建并验证单个 stem（含 MODULE 消费者闭包） |
 
 ### 控制 Stem 的 cpp/h 切换 — 标准方法（禁止手动构建 / 临时脚本）
 
@@ -83,7 +83,7 @@ EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C
 标准方法：**`f2c_state.json` 是 `<repo>/.alforce/state.db` 的只读导出视图（绝不原地编辑，
 也不会被读回）；排查时复制一份导出副本到 `/tmp` 并修改该副本的 `stem_status`，
 然后用通用的 `scripts_v2/edd/generic_builder.py` 直接构建、按语料的验收计划直接测试
-(`python3 -m scripts_v2.edd.bench_cli`)。**（构建不再有 per-corpus 脚本：corpus 由协议描述，builder 是同一个。）
+(`PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli`)。**（构建不再有 per-corpus 脚本：corpus 由协议描述，builder 是同一个。）
 
 `stem_status` 语义：
 - `PASS` / `WIP` → 该 stem 用 `cpp_candidates/` 中的 `.cpp`/`.h` 编译
@@ -111,8 +111,8 @@ python3 scripts_v2/edd/generic_builder.py \
     -b build_nastran/debug_cpp
 
 # 4. 直接按验收计划跑单个 case
-python3 -m scripts_v2.edd.bench_cli build_nastran \
-    -x build_nastran/debug_cpp/bin/nastran \
+PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli build_nastran \
+    --exe build_nastran/debug_cpp/bin/nastran \
     --case <TEST>
 ```
 
@@ -130,7 +130,7 @@ python3 -m scripts_v2.edd.bench_cli build_nastran \
    rm -rf build_nastran/debug_cpp
    ```
 
-> ⚠️ 此方法只使用「副本 + `isolate_stem_check.py` + `scripts_v2.edd.bench_cli`」三件套，**不使用其它脚本，也不自建脚本**
+> ⚠️ 此方法只使用「副本 + `isolate_stem_check.py` + `generic_builder.py` / `alcorpora.verify.cli`」工具链，**不使用其它自建构建脚本**
 > （不要用 `edd_loop.py` 触发，不要写临时构建脚本）。`f2c_state.json` 永不被污染，
 > 无需「备份 → 修改 → 恢复」。
 >
@@ -148,8 +148,7 @@ python3 -m scripts_v2.edd.bench_cli build_nastran \
 - 建立副本，**只把目标 stem 标记为 PASS（转 cpp），其余全部标记 TODO（回退 .f）**。
 - 用该副本构建 + 跑失败的 benchmark deck。
 - **若 FAIL 复现** → 该 stem 的 `.cpp` 单独就能解释失败 → 它是真凶，围绕它提取最小案例。
-- **若 PASS** → 失败是背景回归 / 跨 stem 交互，该 stem 无辜 → 不要围绕它提取，改用
-  `bisect_revert.py` 或构建溯源定位真正回归的 stem（见「提取策略」第 6 步）。
+- **若 PASS** → 失败是背景回归 / 跨 stem 交互，该 stem 无辜 → 不要围绕它提取，改用二分或构建溯源 + 多 stem 副本对比定位真正耦合的 stem（见「提取策略」第 6 步）。
 
 **为什么这样有效：** 一个 stem 的 `.cpp` 如果单独替换就能复现失败，说明缺陷在该 stem 自身；
 如果单独替换后消失，说明它是被其它 stem 的 `.cpp`（背景）拖累。这避免了把背景失败误判到
@@ -169,7 +168,7 @@ python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
 ```
 
 脚本 `isolate_stem_check.py` 自动完成：建临时 f2c_state（把转换集设 PASS，其余 TODO）
-→ 经 `builder_seam` 用协议驱动的通用构建器构建 → 用 `scripts_v2.edd.bench_cli` 按该语料
+→ 经 `builder_seam` 用协议驱动的通用构建器构建 → 用 `alcorpora.verify.cli` 按该语料
 的验收计划（`verification_plan.json`）对比 `origin_release` golden 跑失败 deck
 （`--deck-dir` 直接映射为 `--case`，前置重启用例会自动带上）。
 `--deck-dir` 可选（省略则跑全量，从输出 grep 该 deck）。`--keep` 保留构建目录以便复查；
@@ -195,7 +194,7 @@ NASTRAN-95 用法：换 `--config f2c_nastran95.json` 与对应的 benchmark，g
 
 **判定后的行动：**
 - FAIL 复现 → 围绕该 stem 提取最小测试案例（提取策略逐级走）。
-- PASS → 该 stem 无辜，用 `bisect_revert.py`（见「步骤 3c」）定位真正的背景 stem；若确认是
+- PASS → 该 stem 无辜，改用二分/多 stem 副本排查背景交互（见「步骤 3c」）；若确认是
   reconvert 回归，围绕回归的 stem 建案例。
 
 **已实证**：MYSTRAN `vic/7/S30 mitc4 thermal stress free expansion` 的 9 diffs 由
@@ -343,23 +342,20 @@ for line in (result.stdout + result.stderr).split(chr(10)):
 
 `.cpp` 翻译编译通过，但产生了**与 Fortran 版本不同的输出**。这是一个**语义差距**——C++ 的行为不同。
 
-**先判定：diff 是否出现在不重要的物理量上（决定是否值得深挖 / 是否应在 diff 流程中排除）**
+**先判定：diff 是否疑似对 ULP 敏感的数值噪声 / 派生索引差异（交由人工与 `configs/config.json` `NOISE_SUSPECTED` 分支裁决，严禁提取端私自修改 diff 规则或放宽容差）**
 
-在花费大量精力构建最小案例之前，先检查这个 diff 是不是**对 ULP 敏感、但不影响仿真结果**的噪声。若是，正确的做法是**谨慎地在 benchmark diff 流程中排除**（需充足证据证明不影响仿真结果），而不是强行构造一个注定无法稳定复现的 gap 案例。
+提取 Agent **不得**私自修改 `compare.py`、验收计划容差或 `drop`/`mask` 规则。怀疑属于噪声时，按下面步骤取证后输出 `NOISE_SUSPECTED` 及证据并停止，交由人工 / Supervisor 裁决：
 
-**判定步骤：**
-1. **精确逐字段分析 diff 行**（不是笼统看整行）。用 `scripts_v2/edd/compare.py` 的 `numclose` 逻辑或独立脚本，把 diff 行按字段拆开，看每个字段的相对差和**绝对量级**。
+**取证步骤：**
+1. **精确逐字段分析 diff 行**（不是笼统看整行）。使用现有对比工具把 diff 行按字段拆开，记录每个字段的相对差和**绝对量级**。
 2. **分类字段**，区分：
-   - **真实物理量**（位移、应力主值、应变分量、von Mises 等）——相对差大（>5%）且绝对量级非近零 → 可能是真实转换缺陷，深挖。
-   - **近零物理量**（绝对值 ~1e-6 或更小）——相对差再大也物理可忽略（例如自由膨胀 deck 的应力本就是数值伪影，物理上应接近零）。
-   - **派生输出**（主应力角度 `atan2` 结果、载荷工况编号 LC、极值索引）——对 ULP 敏感、不反映物理超差。
-3. **验证是否影响仿真结果**（充足证据）：
-   - 纯 Fortran 两次构建（`fort_ref` vs golden）应 **0 diff**（证明求解器稳定）。
-   - diff 的物理量绝对差在工程可接受范围（如应力绝对差 ~1e-6，相对整体量级可忽略）。
-   - 主要位移/载荷响应在容差内。
-4. **若确认为不重要数据**：在 benchmark diff 流程中**谨慎排除**——对近零物理量用绝对容差（`max(|base|,|gen|) < 阈值` 时只比较绝对差），对 LC/角度等派生字段不参与物理容差。**必须有第 3 步的证据**，不能凭空放宽容差。
-
-> ⚠️ **反面教材（已实证）**：MYSTRAN `vic/7/S30 mitc4 thermal stress free expansion` 的 9 个 diff，根因是 MITC4 热载 1 ULP 差异被放大——但逐字段分析发现 7/9 行因**载荷工况编号**（LC，整数索引）、部分行因**主应力角度**（atan2 近零放大）FAIL，物理量本体在 5% 内。曾误判为"MITC4 转换缺陷"并做了 `fma_acc` 修复（让 C++ 匹配 gfortran 的 FMA 实现），但这是**追着底层实现跑**——换编译器/优化就失效。正确做法是修 **diff 流程**（排除不重要的派生输出 + 近零物理量用绝对容差），而不是改 alforce 去匹配某个编译器的 FMA 细节。
+   - **真实物理量**（位移、应力主值、应变分量、von Mises 等）——相对差大（>5%）且绝对量级非近零 → 可能是真实转换缺陷，继续提取复现案例。
+   - **近零物理量**（绝对值 ~1e-6 或更小）——可能属于近零数值伪影。
+   - **派生输出**（主应力角度 `atan2` 结果、载荷工况编号 LC、极值索引）——可能对 1 ULP 敏感。
+3. **验证参考端稳定性**（充分证据）：
+   - 纯 Fortran 参考构建（`origin_release`）与自身对比确认无非确定性飘移。
+   - 主位移/载荷等真实物理量差异是否在参考容差范围内。
+4. **交付证据并停止**：若确认满足以上证据且无法归结为转换语义错误，按 `configs/config.json` 的 `error_to_test` 模板要求**明确报告 `NOISE_SUSPECTED` 并附上逐字段证据后停止**（绝不编造不能稳定复现的虚假 gap 案例，也绝不擅自修改验收规则）。
 
 **流程：**
 1. 从基准测试日志中确定**哪些基准测试**失败
@@ -378,18 +374,18 @@ for line in (result.stdout + result.stderr).split(chr(10)):
    - 确定哪些之前的 PASS stem 与当前失败的 stem 交互
      - 检查调用图：失败的测试是否调用了某个之前 `.cpp` 中的函数，而该函数又调用了当前 stem？
      - 检查当前与之前 `.cpp` 文件之间共享的 COMMON 块
-     - 使用 `scripts/bisect_revert.py` 逐个将之前的 `.cpp` 文件临时回退到 `.f`，检查 FAIL 是否消失：
+     - 使用副本修改 `stem_status` 与 `scripts_v2/edd/generic_builder.py`（或针对性二分）逐步将之前的 `.cpp` 文件临时回退为 `TODO`（使用 `.f`）再构建运行：
        ```bash
-       # 将 akapm 回退到 .f，重新构建，对 D07-02-1A 运行基准测试
-       python3 scripts/bisect_revert.py --stem akapm --benchmark --test D07-02-1A -n 20
-
-       # 一次回退多个 stem
-       python3 scripts/bisect_revert.py --stem akapm --stem akp2 --benchmark
-
-       # 仅修改状态（不构建），保留临时文件供检查
-       python3 scripts/bisect_revert.py --stem akapm --no-build --keep-temp
+       # 1. 复制导出视图 build_nastran/f2c_state.json -> /tmp/f2c_state.revert.json（绝不修改原文件或 state.db）
+       # 2. 仅将怀疑的先验 PASS stem 改回 'TODO'，用 generic_builder.py + alcorpora.verify.cli 对比验证
+       python3 scripts_v2/edd/generic_builder.py \
+           --config configs/f2c_nastran95.json \
+           --f2c-state /tmp/f2c_state.revert.json \
+           -b build_nastran/revert_check
+       PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli \
+           build_nastran --exe build_nastran/revert_check/bin/nastran --case D07-02-1A
        ```
-     - 该脚本创建 `f2c_state.json` 的**临时副本**（绝不触碰真实文件），将目标 stem 修补为 `_REVERTED_`，构建，并可选地运行基准测试
+     - 创建临时副本时**绝不修改真实 `.alforce/state.db` 或 `f2c_state.json`**
    - 最小测试案例将是**多文件**的：包含当前 stem `.f` + 耦合的之前 stem `.f`，两者都在 `f2c_convert.txt` 中标记为要转换
    - ⚠️ **常见盲点：运行时的 CRASHED 并不总能被独立测试复现。** 一个 `.cpp` 文件可能编译、链接并通过所有独立和多文件测试，但在完整项目构建中运行时崩溃。根本原因：每个 `.cpp` 文件为每个 COMMON 块生成 `__attribute__((weak)) char blockname_[N]`。当 10+ 个 `.cpp` 文件为同一个变量声明了同一个 COMMON 块但具有不同的 Fortran 类型（由于 IMPLICIT 规则），链接器选择一个弱定义，但访问大小不同 → 内存损坏。示例：`/BLANK/ ZCOM` 在一个有 `IMPLICIT INTEGER (A-Z)` 的文件中是 INTEGER，但在另一个使用默认类型的文件中是 REAL。创建一个包含失败 stem 和所有共享不匹配 COMMON 块的 PASS stem 的多文件测试，但注意如果崩溃依赖于多个文件之间的静态初始化顺序，即使是这个测试也可能无法复现。
 7. 构建一个最小 Fortran 程序 + 失败 stem 的函数，该程序：
@@ -537,8 +533,7 @@ python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|
 
 如果两者都通过（Fortran 通过 ✓，alforce 失败 ✗），**立即停止，不要再细化**，
 把案例文件**保持为未跟踪（untracked）状态**留在 `tests/` 下，交给脚本验证并提交
-（edd --fix 的 `et_collect_tests` 收集 → `et_verify_*` 验证 → `et_commit` 提交 → 注册
-`todo_v2.yml`）。
+（`FixWorkflow` 的 `u_et_verify_*` 验证 → `u_et_commit_gap` 提交并写入 `.alforce/state.db`）。
 
 > ⚠️ **agent 严禁执行任何 git 写操作**（`git add` / `git commit` / `git rm` 一律禁止）。
 > `et_collect_tests` 只收集**未跟踪**的 `tests/` 新文件——如果 agent 自己 commit 了，
@@ -602,65 +597,21 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
 4. **如果以上均失败，直接将完整的原始 Fortran 源文件复制到 `tests/e2e_single/gap_<原因描述>.f`**，去掉call等和其他文件关联的语句（用continue代替），写一个简单的 `PROGRAM` 包裹起来，看是否能复现 bug
 5. **如果完整原文件测试也 PASS（与 edd loop 结果矛盾）**，说明 bug 是跨 stem 交互造成的
    → 创建多文件测试案例，包含这个 stem 和所有依赖的其他 stem 源文件
-6. **如果多文件测试仍然 PASS**，说明需要完整的项目上下文（COMMON 块跨 10+ 文件的累积交互）。
-   使用以下方法创建临时构建环境，只转换当前 stem，其他 stem 保持 Fortran，验证 crash 是否复现：
-   ```bash
-   # 1. 从原始 f2c_state.json 创建一个临时副本，只标记目标 stem 为 TODO
-   python3 -c "
-   import json, shutil, os, sys
-   stem = sys.argv[1]
-   src = 'build_nastran/f2c_state.json'
-   dst = '/tmp/f2c_state_isolated.json'
-   state = json.load(open(src))
-   # 将所有 stem 设置为 TODO，除了当前 stem 保持 TODO
-   for s in state.get('stem_status', {}):
-      state['stem_status'][s] = 'TODO'
-   json.dump(state, open(dst, 'w'))
-   print(f'已创建 {dst}，所有 stem 重置为 TODO')
-   " '$stem'
+6. **如果多文件测试仍然 PASS**，做对照隔离实验区分“单 stem 问题”还是“与先验 PASS stem 的跨文件耦合”。
+   - **实验 A（仅启用目标 stem 及其 MODULE 消费者闭包）**：优先直接使用 142 行的 `.github/skills/edd-error-to-test/scripts/isolate_stem_check.py`。若手动构建副本，必须确保除了目标 stem（及其 MODULE 传递消费者闭包）标记为 `PASS` 外，其余全部为 `TODO`：
+     ```bash
+     # 实验 A（推荐）：仅启用目标 stem（脚本自动补全 MODULE 消费者闭包）
+     python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
+         --stem <subdir/stem.f> \
+         --config configs/f2c_nastran95.json \
+         --deck-dir <TEST>
+     ```
+   - **实验 B（先验全部 PASS + 目标 stem 全量对照组）**：若需核对背景状态变化，可在 `/tmp` 复制 `f2c_state.json` 为 `/tmp/f2c_state_coupled.json`，令先验 PASS stem 与目标 stem 同为 `PASS`（而非误把实验 A 写成全部恢复 `PASS`），再调用 `scripts_v2/edd/generic_builder.py` 与 `alcorpora.verify.cli` 对比：
+     - **A FAIL**：仅目标 stem 闭包已复现失败 → 该 stem（或闭包成员）自身有缺陷。
+     - **A PASS 且 B FAIL**：单转无害但与先验 `PASS` 集合并存时失败 → 跨文件耦合/符号/布局冲突（仅凭这一次对照不能直接断言是某一个具体机制，需继续用 `nm` / COMMON 布局 / 二分进一步定位耦合对象后再下结论）。
+     - **A PASS 且 B PASS**：当前无法复现 → 不得强行构造无效测试；按 `configs/config.json` 交回实测证据与状态说明（或按步骤 3c 输出 `NOISE_SUSPECTED` 证据）并停止。
 
-   # 2. 构建纯 Fortran 基线，确认不转换任何文件时 benchmark 全 PASS
-   python3 scripts_v2/edd/generic_builder.py \
-       --config f2c_nastran95.json \
-       --f2c-state /tmp/f2c_state_isolated.json \
-       -b /tmp/isolated_build
-
-   # 3. 将 f2c_state 改回只对目标 stem 标记 PASS
-   python3 -c "
-   import json
-   stem = '$stem'
-   state = json.load(open('/tmp/f2c_state_isolated.json'))
-   for s in state.get('stem_status', {}):
-      state['stem_status'][s] = 'TODO'
-   # 将所有 PASS stem（除了目标 stem）标记为 PASS
-   # （从原始 f2c_state.json 中读取哪些是 PASS）
-   orig = json.load(open('build_nastran/f2c_state.json'))
-   for s in orig.get('stem_status', {}):
-      if orig['stem_status'][s] == 'PASS':
-          state['stem_status'][s] = 'PASS'
-   json.dump(state, open('/tmp/f2c_state_isolated.json', 'w'))
-   "
-
-   # 4. 用临时 config 运行 edd loop，只处理目标 stem
-   # 先创建临时 config
-   python3 -c "
-   import json
-   cfg = json.load(open('f2c_nastran95.json'))
-   cfg['target_dir'] = '/tmp/isolated_build'
-   cfg['f2c_state'] = '/tmp/f2c_state_isolated.json'
-   json.dump(cfg, open('/tmp/isolated_cfg.json', 'w'))
-   "
-
-   # 5. 运行：构建 + benchmark（只用临时导出副本，不触碰 state.db）
-   python3 scripts_v2/edd/generic_builder.py \
-       --config /tmp/isolated_cfg.json \
-       --f2c-state /tmp/f2c_state_isolated.json \
-       -b /tmp/isolated_build
-   ```
-   如果隔离构建中 crash 消失，说明是跨文件累积交互；如果 crash 仍然出现，说明问题出在目标 stem 自身的 COMMON 声明与其他 PASS stem 生成的 `.cpp` 文件之间的符号冲突。
-
-⚡ **核心原则：ANY test case is better than NO test case。**
-即使不是最「最小」的，完整原文件作为测试案例也有价值。绝不删除！
+⚡ **核心原则**：在所有能复现故障的场景中，**能稳定复现的完整原文件案例 > 无复现证据的猜测**；而若确认属于背景消退或参考噪音导致无法复现，**绝不能为了“交差”提交一个实际已 PASS 的无效案例**。
 
 ---
 
@@ -671,8 +622,7 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | 通用差距提取（不限于 edd loop） |
 | [`alforce-tdd`](../alforce-tdd/SKILL.md) | 下一步：修复 alforce 使此测试通过 |
 | [`edd-loop`](../edd-loop/SKILL.md) | 在 FAIL 时调用此技能的外层循环 |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的验收计划：跑法与判据的唯一描述 |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议：构建的唯一描述 |
+| [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md) | 语料的私有协议与验收计划（构建协议 + `verification_plan.json`） |
 
 ## Module .mod pollution guard
 

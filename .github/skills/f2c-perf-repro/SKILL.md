@@ -42,7 +42,7 @@ comments (English) document the origin and mechanism:
 C PERF_REPRO: <short name of the pattern>
 C Origin: <NASTRAN/MYSTRAN deck + function it came from, or synthetic>
 C Mechanism: <the C++ overhead this exposes, one or two lines>
-C PERF_RATIO 1.1   <- optional per-case gate override (default from --max-ratio)
+C Note: documentation-only comments (no per-case threshold override in test_perf.py)
       PROGRAM <NAME>
       IMPLICIT NONE
       ...
@@ -79,46 +79,38 @@ Rules:
    the loop/access/call shape that is slow in C++.
 3. **Write the repro .f** reproducing that pattern with a driver loop. Verify:
    - `bash scripts_v2/util/verify_gap.sh tests/perf/<name>.f` → DIFF=0 (correct)
-   - `python3 scripts_v2/test_perf.py <name>` → shows FAIL with ratio >> 1.1
+   - `python3 scripts_v2/test_perf.py --max-ratio 1.1 <name>` → explicit gate mode fails cleanly with ratio > 1.1 (note: omitting `--max-ratio` defaults to `inf` status-only observation mode and does not fail on ratio)
 4. **Commit the case immediately** (before any src/ change):
    ```
    perf: add repro <name> (C++/Fortran X.XXx, <mechanism>)
    ```
    Test-first, fix-after — same discipline as correctness gaps.
-5. **Fix src/** until `python3 scripts_v2/test_perf.py` passes the case.
-6. **Full regression** after every fix: `python3 regression_test.sh` (TEST 1 e2e
-   must stay 0 FAIL / 0 DIFF). A perf fix that breaks correctness is not a fix.
+5. **Fix src/** until `python3 scripts_v2/test_perf.py --max-ratio <authorized_target> <name>` passes the case.
+6. **Full regression** after every fix: `python3 scripts_v2/test.py run` (4 configs must stay 0 FAIL / 0 DIFF, plus `pytest tests/unit/ -q`). A perf fix that breaks correctness is not a fix.
 
 ## The runner — `scripts_v2/test_perf.py`
 
-```
-python3 scripts_v2/test_perf.py [--max-ratio 1.1] [--runs 5] [name_filter]
+```bash
+# Observation mode (default --max-ratio inf: prints wall|cyc ratios, never fails on ratio)
+python3 scripts_v2/test_perf.py [--runs 5] [name_filter]
+
+# Authorized acceptance gate mode (explicit finite threshold; FAILs iff min(wall_ratio, cyc_ratio) > threshold)
+python3 scripts_v2/test_perf.py --max-ratio 1.1 [--runs 5] [name_filter]
 ```
 
 - For each `tests/perf/*.f`: gfortran `-O2` (release fflags mirroring the
   corpus config's release `mode_flags`: `-fno-automatic` + opt-caps) → fort_exe; alforce
   `run_pipeline.py --fno-automatic` → g++ `-O2 -fno-strict-aliasing` → cpp_exe.
 - **ABAB timing** (`run_abab`): alternates fort/cpp `pairs` times to cancel
-  system drift; reports min of each. Noise floor measured ~<3.5% (spread 0.03
-  on a 2.03x case).
-- Verdict: ratio `<= limit` → PASS, else FAIL. `limit` = per-case `C PERF_RATIO`
-  header override, else `--max-ratio` (default **1.1**, adjustable anytime).
-- **XFAIL registration**: a case whose header carries `C PERF_XFAIL` is a
-  *registered known-slow repro* — it reports XFAIL (does not fail the suite)
-  until its ratio passes. **Remove the marker the moment the ratio passes**;
-  it then becomes a hard ratio gate. This lets a newly-extracted repro be
-  committed into `tests/perf/` and wired into `regression_test.sh` (TEST 4)
-  without blocking the correctness gates while it awaits its fix.
-- Exit non-zero if any non-XFAIL case FAILs or XPASSes (XPASS = marker should
-  have been removed) or errors → usable as a CI gate.
+  system drift; reports min of each (`wall|cyc`).
+- **Threshold authority** (`scripts_v2/test_perf.py:9-16,142,206-219`): there are **no per-case header overrides** (`C PERF_RATIO` / `C PERF_XFAIL` comments do not override `--max-ratio`). Without an explicit authorized `--max-ratio`, `test_perf.py` reports observations only and cannot be cited as passing/failing a ratio gate.
 
 ## Golden deck perf (final acceptance)
 
 `tests/perf/` repros are the fast iteration surface. The FINAL acceptance for
-the overall efficiency goal remains the real-deck benchmark (NASTRAN
-`python3 -m scripts_v2.edd.bench_cli build_nastran -x build_nastran/curr/bin/nastran`,
-MYSTRAN timebench) — but repros must come first, because a full-deck benchmark
-takes minutes and mixes many effects. Fix repros to 1.x, then confirm the deck.
+the overall efficiency goal remains full-corpus A/B benchmarking via the
+verification protocol (`PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli build_nastran --exe build_nastran/curr/bin/nastran`,
+MYSTRAN timebench) — after fixing isolated repros.
 
 ## Related Skills
 
@@ -127,7 +119,7 @@ takes minutes and mixes many effects. Fix repros to 1.x, then confirm the deck.
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Correctness gap extraction (the model this mirrors) |
 | [`alforce-tdd`](../alforce-tdd/SKILL.md) | Fix src/ via TDD after a repro is committed |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop over real projects |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | A corpus's acceptance plan (the final gate) |
+| [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md) | A corpus's acceptance plan (the final gate) |
 
 ## 禁止"无案例下结论"
 

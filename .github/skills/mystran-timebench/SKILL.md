@@ -13,15 +13,18 @@ user-invocable: true
 最终 goal:**不断修复直到混合版 benchmark 运行效率与纯 Fortran 相当
 (parity),然后提交**。
 
-## 最终 Goal — 修复循环
+## 诊断目标与正式交付边界
+
+- `timebench_mystran.py` 的 `--target-ratio 1.15` / `--max-deck-ratio 2.0` 仅用于本工具诊断是否达到 MYSTRAN 耗时比门槛，**不能替代仓库级验收门禁**。
+- 每次产出应明确报告：测量环境与构建参数、测量结果、下一项待验证项。
+- 任何 `src/` 修改必须通过最小性能复现测试（`tests/perf/`）、仓库级全量 4 配置回归（`python3 scripts_v2/test.py run`）与 `pytest tests/unit/ -q` 后，方可进入提交评审。
 
 ```
-loop:
+诊断循环:
   1. 跑 timebench → 得到 total_ratio 与热点证据
-  2. 若 total_ratio ≤ 1.15x (且单 deck ≤ 2x): STOP,提交
+  2. 若局部诊断已满足目标：先跑正确性验证 + tests/unit/ + scripts_v2/test.py run 全量回归
   3. 从报告诊断区读根因 (syscall delta / perf 计数器 / 热点函数)
-  4. 定位 src/ 根因 → 修复 (generic, 不硬编码特例)
-  5. 重建混合版 (--rebuild-mixed) → 回到 1
+  4. 按 TDD 规范（先失败测试、后 src/ 通用修复）修复后重建混合版 (--rebuild-mixed)
 ```
 
 效率问题是**所有 stem 累积出的系统性问题**(runtime/生成代码模式的通病),
@@ -144,7 +147,7 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
 
 **经验判读**:
 - `sys time` 远大于 `user time` ⇒ syscall 风暴 (readlink/getcwd/openat
-  delta 表直接给证据) → 查 `src/runtime/unit_manager.h` 的 reopen/
+  delta 表直接给证据) → 查 `src/alforce/runtime/unit_manager.h` 的 reopen/
   register 路径。
 - `instructions` 比值 ≈ wall 比值 ⇒ 纯计算量问题 → 看热点函数表/
   火焰图, 查数组抽象 (`array_v2.h`/`fortran_descriptor.h`)、重复拷贝。
@@ -153,19 +156,15 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
 - 火焰图符号是 `[unknown]` ⇒ 需要调试信息: 用 `--mode relwithdebinfo`
   重建 (`generic_builder.py --mode relwithdebinfo`, `-O2 -g`, perf 可符号化)。
 
-## 修复循环 (达成 parity 的路径)
+## 局部修复后复核清单
 
-1. 跑 `--rebuild-mixed` 的全量 timebench, 读总比值与诊断。
-2. 按经验判读定位**系统性根因** (runtime 层, 非"个别 stem"):
-   修 `src/` 对应位置 — 修复必须 generic (不分支于具体变量/文件名),
-   且遵循"有失败测试先行"的 TDD 约定 (性能修复也要有能复现的测试)。
-3. 每轮修复后: 重建 → 重跑 timebench → 比较总比值。
-   同时跑正确性验证 (`scripts_v2.edd.bench_cli build_mystran`) 确认输出仍一致。
-4. 达成 `total_ratio ≤ 1.15x` 后提交 (skill 改动与修复分开提交)。
+1. 用 `--rebuild-mixed` 重建混合版并重跑 timebench 对比总比值。
+2. 同时跑正确性验证（`PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli build_mystran`）确认输出仍一致。
+3. 进入仓库级提交前，必须补跑 `pytest tests/unit/ -q` 与 `python3 scripts_v2/test.py run`（skill 改动与 `src/` 修复分开提交）。
 
-## 已消除的系统性 I/O 瓶颈 (2026-08-31)
+## 历史瓶颈消除记录（2026-08-31 快照，仅供参考）
 
-strace 证据驱动, 三个修复已提交 (commit 5cca2c97), 每个小 deck 消除:
+strace 证据驱动, 三个修复已提交 (历史 commit 5cca2c97；下文路径如 `src/runtime/write.h` 对应当时目录，现位于 `src/alforce/runtime/`), 每个小 deck 消除:
 1217 readlink + 3365 ftruncate + 3365 open_memstream:
 
 1. **memstream 复用**: 每条格式化 WRITE 的 open_memstream/fclose → thread_local
@@ -191,7 +190,7 @@ ONE 歧义 / USE PASS 模块), 必须 C++, 而其 C++ 转换版有数值缺陷�
 ## 与其他 skill 的关系
 
 - `scripts_v2/edd/generic_builder.py` — 重建二进制 (任何 corpus, 任何状态)。
-- `scripts_v2.edd.bench_cli` — 正确性对比 (PASS/FAIL);本 skill 只关心**耗时**,
+- `PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli build_mystran` — 正确性对比 (PASS/FAIL);本 skill 只关心**耗时**,
   不比较输出数值。
 - `edd-loop` / `find_bad_apples` — EDD 混合构建与正确性二分;时间归因参考
   其二分机制。

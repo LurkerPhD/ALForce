@@ -34,17 +34,13 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
 | `--build-dir DIR` | 独立构建目录（默认 `<target>/curr`）；推荐独立目录避免污染正常构建 |
 | `--benchmark` | 构建成功后也跑 benchmark；非 PASS（DIFF/TIMEOUT/CRASHED）同样进入 fix 流程（默认只修编译错误） |
 | `--max-iterations N` | 构建→修复最大轮数（默认 50） |
-| `--agent P` | agent profile（默认 config.json 第一个） |
-| `-j N` / `-m debug|release` | 并行任务数 / 构建模式 |
+| `--agent P` | agent profile（默认 `configs/config.json` 首项，如 `claude`） |
+| `-m debug\|release` | 构建模式（默认 `debug`；并发全核由 `runner._resolve_jobs` 自动决定，无 `-j` 参数） |
 
-循环语义：
-1. 全 cpp 构建（PASS+WIP → .cpp，全 PASS 即全部走 .cpp）
-2. 构建成功 → 无 `--benchmark` 时退出 0；有 `--benchmark` 则继续跑
-   benchmark，clean（无 DIFF/TIMEOUT/CRASHED）才退出 0
-3. 构建失败（或 benchmark 非 PASS）→ 把日志交给 error-to-test
-   baseline agent：提取最小 gap 测试 → 脚本提交 → `tdd_loop.py`
-   全量清空 todo_v2.yml → src/ 修复后自动 reconvert → 重新构建
-4. 直到通过或轮数耗尽（giveup/预算耗尽退出 1）
+循环语义（两种运行方式）：
+- **独立命令行**：`--all-pass` 会把所有 stem 临时改 PASS 并备份原文件到 `f2c_state.sweep_backup.json`；失败时调用 `error-to-test` 提取并通过 `tdd_loop.py` 修复（读写 `.alforce/state.db` 中的 `todo` 表）→ reconvert → 重建。
+- **Temporal 编排模式**（`edd_activities.py:762-787`）：仅在内存中覆写 `PASS` 视图做全量探测，不覆盖磁盘状态文件。
+- 构建成功且未启用 `--benchmark` 直接退出 `0`；启用 `--benchmark` 时须全部 benchmark PASS 才退出 `0`。
 
 > ⚠️ `--all-pass` 会**永久覆盖** f2c_state.json 的真实状态（改前自动
 > 备份到 `f2c_state.sweep_backup.json`）。排查完应恢复备份，或删除
@@ -58,8 +54,7 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
   parser、passes、lowering、runtime headers）。
 - **f2c_state.json 用完恢复**：`cp <target>/f2c_state.sweep_backup.json
   <target>/f2c_state.json`，或删除让 edd_loop 用 `--reset` 重建。
-- **构建错误与 benchmark 错误分开**：本脚本只解决"编译不过"；
-  编译通过后的数值 DIFF / TIMEOUT 是另一类问题，走 EDD benchmark 流程。
+- **默认模式把构建错误与 benchmark 错误分开**：未启用 `--benchmark` 时本脚本只解决“编译不过”；启用 `--benchmark` 时也会对 `DIFF/TIMEOUT/CRASHED` 触发提取修复。
 - 一次构建可能暴露几十个错误（同类根因），优先按**根因分组**解决，
   避免逐个打补丁（见 AGENTS.md §5 根因原则）。
 

@@ -26,8 +26,11 @@ Rules enforced:
 from __future__ import annotations
 
 import ast
+import json
 import sys
 from pathlib import Path
+
+import yaml
 
 _WORKFLOW_FORBIDDEN_IMPORTS = frozenset({
     'sqlite3',
@@ -321,8 +324,82 @@ def check_source(source: str, rel_path: str) -> list[str]:
     return errors
 
 
+def check_resources(repo_root: Path) -> list[str]:
+    """Validate skill frontmatter uniqueness, repair-test-case contract, and configs/config.json."""
+    errors: list[str] = []
+    skills_dir = repo_root / '.github' / 'skills'
+    if skills_dir.is_dir():
+        seen_names: dict[str, Path] = {}
+        for skill_md in sorted(skills_dir.glob('*/SKILL.md')):
+            rel = skill_md.relative_to(repo_root).as_posix()
+            text = skill_md.read_text(encoding='utf-8')
+            lines = text.splitlines()
+            if not lines or lines[0].strip() != '---':
+                errors.append(f'{rel}:1: skill-frontmatter: missing YAML frontmatter start')
+                continue
+            end_idx = None
+            for idx in range(1, len(lines)):
+                if lines[idx].strip() == '---':
+                    end_idx = idx
+                    break
+            if end_idx is None:
+                errors.append(f'{rel}:1: skill-frontmatter: unterminated YAML frontmatter')
+                continue
+            try:
+                meta = yaml.safe_load('\n'.join(lines[1:end_idx]))
+            except yaml.YAMLError as exc:
+                errors.append(f'{rel}:1: skill-frontmatter: invalid YAML ({exc})')
+                continue
+            if not isinstance(meta, dict) or not isinstance(meta.get('name'), str) or not meta['name'].strip():
+                errors.append(f'{rel}:1: skill-frontmatter: missing non-empty name')
+                continue
+            sname = meta['name'].strip()
+            if sname in seen_names:
+                prev_rel = seen_names[sname].relative_to(repo_root).as_posix()
+                errors.append(f'{rel}:2: duplicate-skill-name: {sname!r} already claimed by {prev_rel}')
+            else:
+                seen_names[sname] = skill_md
+            if skill_md.parent.name == 'repair-test-case' and 'todo_v2.yml' in text:
+                errors.append(
+                    f'{rel}:1: repair-test-case-contract: automated SKILL.md must not reference todo_v2.yml'
+                )
+
+    cfg_path = repo_root / 'configs' / 'config.json'
+    if cfg_path.is_file():
+        rel_cfg = cfg_path.relative_to(repo_root).as_posix()
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        except (json.JSONDecodeError, OSError) as exc:
+            errors.append(f'{rel_cfg}:1: config-json: invalid JSON ({exc})')
+        else:
+            if not isinstance(cfg, dict):
+                errors.append(f'{rel_cfg}:1: config-json: root must be a JSON object')
+            else:
+                agents = cfg.get('agent')
+                if not isinstance(agents, list) or not agents:
+                    errors.append(f'{rel_cfg}:1: config-json: agent must be a non-empty list')
+                else:
+                    for i, item in enumerate(agents):
+                        if (
+                            not isinstance(item, dict)
+                            or not isinstance(item.get('name'), str)
+                            or not item['name'].strip()
+                            or not isinstance(item.get('args'), list)
+                            or not item['args']
+                        ):
+                            errors.append(f'{rel_cfg}:1: config-json: invalid agent profile at index {i}')
+                prompt = cfg.get('prompt')
+                if not isinstance(prompt, dict):
+                    errors.append(f'{rel_cfg}:1: config-json: prompt must be a JSON object')
+                else:
+                    for req in ('tdd', 'error_to_test', 'error_to_test_baseline'):
+                        if not prompt.get(req):
+                            errors.append(f'{rel_cfg}:1: config-json: missing prompt.{req}')
+    return errors
+
+
 def check_repo(scripts_v2_dir: Path | None = None) -> list[str]:
-    """Scan ``scripts_v2/orch`` and ``scripts_v2/edd`` and return all violations."""
+    """Scan ``scripts_v2/orch``, ``scripts_v2/edd`` and repo harness resources."""
     base = (
         scripts_v2_dir.resolve()
         if scripts_v2_dir is not None
@@ -338,6 +415,9 @@ def check_repo(scripts_v2_dir: Path | None = None) -> list[str]:
     for path in targets:
         rel = path.relative_to(base).as_posix()
         errors.extend(check_source(path.read_text(encoding='utf-8'), rel))
+    repo_root = base.parent
+    if (repo_root / '.github' / 'skills').is_dir() or (repo_root / 'configs' / 'config.json').is_file():
+        errors.extend(check_resources(repo_root))
     return errors
 
 

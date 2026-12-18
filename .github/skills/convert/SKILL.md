@@ -7,36 +7,38 @@ user-invocable: true
 
 # convert — Generic Fortran→C++ Preparation
 
-> Accepts a project JSON config file. Everything else is derived from it.
+> Accepts a project JSON config file (run from the repo root). Everything else is derived from it and its `protocol`.
 
-1. Reads `--project` JSON (e.g. `f2c_nastran95.json`)
-2. Scans all Fortran sources under `source_dirs`
-3. Generates `f2c_state.json` (in the same dir as the config)
+1. Reads `--project` JSON (e.g. `configs/f2c_nastran95.json`), resolving relative paths against the config JSON's directory
+2. Reads the corpus build `protocol` (captured via [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md))
+3. Generates `f2c_state.json` (in `target_dir` / the config's directory)
 4. Runs `run_pipeline.py` → `.cpp/.h` in `cpp_candidates/`
 
 ## Project Config Format
 
 ```json
 {
-    "source_dirs": ["path/to/source/mis", "path/to/source/mds"],
-    "include_dirs": ["path/to/source/mis", "path/to/source/mds"],
+    "name": "nastran95",
+    "protocol": "/path/to/build_nastran/protocol_fortran.json",
+    "target_dir": "build_nastran",
+    "include_dirs": [],
     "fc": "gfortran",
     "pipeline_args": []
 }
 ```
 
-Relative paths are resolved against the config JSON's directory.
+A missing `protocol` exits with error (`convert_project.py:130`). Relative `protocol` and `include_dirs` paths resolve against the config JSON's parent directory.
 
-## Usage
+## Usage (from repo root)
 
 ```bash
 # Fresh scan + convert
-python3 convert/scripts/convert_project.py \
-    --project build_nastran/nastran_cpp/f2c_nastran95.json --init
+python3 .github/skills/convert/scripts/convert_project.py \
+    --project configs/f2c_nastran95.json --init
 
 # Merge + re-convert
-python3 convert/scripts/convert_project.py \
-    --project build_nastran/nastran_cpp/f2c_nastran95.json --resume --force
+python3 .github/skills/convert/scripts/convert_project.py \
+    --project configs/f2c_nastran95.json --resume --force
 ```
 
 | Flag | Default | Description |
@@ -66,7 +68,7 @@ python3 convert/scripts/convert_project.py \
 | Skill | Purpose |
 |-------|---------|
 | [`edd-loop`](../edd-loop/SKILL.md) | 1-by-1 incremental replacement |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
+| [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
 
 ## 临时文件约束 (Temp-file constraint)
 

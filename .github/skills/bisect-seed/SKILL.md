@@ -1,7 +1,7 @@
 ---
 name: bisect-seed
-description: 'Seed a bisect checkpoint from f2c_state.json stems. Target states (default PASS) become the suspect set, so find_bad_apples.py --resume starts bisecting that population. Trigger words: bisect seed, seed bisect, seed checkpoint, 播种 bisect, 从状态生成 checkpoint, f2c_state 转 bisect_ckpt.'
-argument-hint: '[--state PATH] [--ckpt PATH] [--target STATE...] — seed bisect_ckpt.json from f2c_state.json'
+description: 'Seed a bisect checkpoint JSON from f2c_state.json stems. PASS becomes clean, TODO/WIP/unknown states become suspect, and known failures become bad so find_bad_apples.py --resume starts bisecting suspect. Trigger words: bisect seed, seed bisect, seed checkpoint, 播种 bisect, 从状态生成 checkpoint, f2c_state 转 bisect_ckpt.'
+argument-hint: '[--state PATH] [--ckpt PATH] — seed bisect_ckpt.json from f2c_state.json'
 user-invocable: true
 ---
 
@@ -50,11 +50,10 @@ Full, lossless mapping of every state-file stem:
 | f2c_state | bisect set | Meaning |
 |-----------|-----------|---------|
 | `PASS` | `clean` | verified — exempt from bisect |
-| `TODO` / `WIP` | `suspect` | unfinished — the population to bisect |
+| `TODO` / `WIP` / any unknown state | `suspect` | unfinished or unrecognized — the population to bisect |
 | `BUILD_FAIL` / `DIFF` / `TIMEOUT` / `SLOW` / `CRASHED` / `F2C_FAIL` | `bad` | known failing — keep off `.cpp` |
 
-`pending` is empty and `log_seq` is `0` — the checkpoint is a snapshot of
-the state's verdicts, not a resume of prior bisect progress.
+`pending` is empty and `log_seq` is `0` — this writes `bisect_ckpt.json` only (file layer). Note that orchestrated `BisectWorkflow` prefers existing `bisect_state` rows in `.alforce/state.db` and only reads legacy `bisect_ckpt.json` when no DB row exists (`scripts_v2/orch/bisect_activities.py:531`).
 
 ## Safety
 

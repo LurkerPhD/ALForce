@@ -1,8 +1,8 @@
-# AGENTS.md — the C++ runtime (`src/runtime/`)
+# AGENTS.md — the C++ runtime (`src/alforce/runtime/`)
 
 Rules for the header-only runtime. Repo-wide guidelines are in
-[`../../AGENTS.md`](../../AGENTS.md); transpiler rules in
-[`../AGENTS.md`](../AGENTS.md). Everything here is additional.
+[`../../../AGENTS.md`](../../../AGENTS.md); transpiler rules in
+[`../../AGENTS.md`](../../AGENTS.md). Everything here is additional.
 
 These headers are `#include`d by **every generated translation unit**, so a
 mistake here is not local — it changes the code of the whole corpus.
@@ -10,7 +10,7 @@ mistake here is not local — it changes the code of the whole corpus.
 ## The four constraints
 
 Each was learned from a measurement or a silent failure. The measurements are in
-[`../../docs/reference/`](../../docs/reference/) and in the commits that
+[`../../../docs/reference/`](../../../docs/reference/) and in the commits that
 established them.
 
 ### 1. `-fno-strict-aliasing` is mandatory — and it changes how you write loops
@@ -69,7 +69,7 @@ headers right now, so changing a header always re-runs it.
 - **Do not add a Fortran concept here.** The runtime knows C++; Fortran semantics
   belong in `src/lowering/`. A header that starts speaking about Fortran
   declarations is the layering violation in
-  [`../../docs/architecture/ir-layers.md`](../../docs/architecture/ir-layers.md).
+  [`../../../docs/architecture/ir-layers.md`](../../../docs/architecture/ir-layers.md).
 - **Do not write `T* p = a.data()` and then assume `p` survives a `resize`.**
   See constraint 3. Views are only valid while the container's storage is.
 - **Do not re-derive a shape.** Bounds and extents are the container's own
@@ -80,14 +80,14 @@ headers right now, so changing a header always re-runs it.
 
 | You need | Read |
 |---|---|
-| Every header's API, class by class | [`../../docs/kernel/runtime.md`](../../docs/kernel/runtime.md) |
-| `common.h` type aliases, ABI macros | [`../../docs/reference/runtime-and-abi.md`](../../docs/reference/runtime-and-abi.md) |
-| Why MATMUL has two kernels, and the corpora's link line | [`../../docs/reference/`](../../docs/reference/) |
-| Layering rules this directory must respect | [`../../docs/architecture/ir-layers.md`](../../docs/architecture/ir-layers.md) |
+| Every header's API, class by class | [`../../../docs/kernel/runtime.md`](../../../docs/kernel/runtime.md) |
+| `common.h` type aliases, ABI macros | [`../../../docs/reference/runtime-and-abi.md`](../../../docs/reference/runtime-and-abi.md) |
+| Why MATMUL has two kernels, and the corpora's link line | [`../../../docs/reference/`](../../../docs/reference/) |
+| Layering rules this directory must respect | [`../../../docs/architecture/ir-layers.md`](../../../docs/architecture/ir-layers.md) |
 
 ## Report what is true, not what pleases
 
-The root [`AGENTS.md`](../../AGENTS.md) §3 states this in full. In these headers
+The root [`AGENTS.md`](../../../AGENTS.md) §3 states this in full. In these headers
 it has a specific form: a generic that silently accepts a type it cannot
 represent is not a fix, however convenient it is to claim one.
 

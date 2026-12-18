@@ -159,17 +159,11 @@ and the requirements the case itself must meet, are in
 
 ## Runtime codegen constraints
 
-`src/runtime/` is `#include`d by every generated translation unit, so its four
+`src/alforce/runtime/` is `#include`d by every generated translation unit, so its four
 constraints bind all output — they are stated, with their measurements, in
-[`runtime/AGENTS.md`](runtime/AGENTS.md): `-fno-strict-aliasing` and `__restrict`,
+[`alforce/runtime/AGENTS.md`](alforce/runtime/AGENTS.md): `-fno-strict-aliasing` and `__restrict`,
 the custom allocator's lost bulk-init path, storage that must not move on shrink,
 and the ban on a foreign BLAS.
-
-## O1 roadmap
-
-[`../ROADMAP.md`](../ROADMAP.md): 11 safe AST-level transformations, no CFG. O1c
-must operate on the pass pipeline — never bypass the existing lowering.
-Not yet implemented.
 
 ## Report what is true, not what pleases
 

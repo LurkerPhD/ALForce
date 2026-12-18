@@ -45,15 +45,16 @@ python3 .github/skills/bisect-promote/scripts/bisect_promote.py --bad-state BUIL
 
 | bisect set | f2c_state | Meaning |
 |-----------|-----------|---------|
-| `clean` | `PASS` | verified — build + benchmark clean |
+| `clean` | `PASS` (or `TODO` if demoted) | verified — build + benchmark clean; a MODULE producer with any non-PASS consumer is automatically demoted back to `TODO` (`bisect_promote.py:104-130`) |
 | `bad` | `F2C_FAIL` (default) | known failing stem — keep off `.cpp` |
 | `suspect` | `TODO` | not yet isolated |
 
-## Safety
+## Safety & Output Boundary
 
 - Aborts on overlapping sets (would silently lose stems).
 - Aborts if the checkpoint is missing or lacks `clean`/`suspect`/`bad`.
-- Reports a summary (`clean` / `bad` / `suspect` / `total`) after writing.
+- Writes ONLY the target `f2c_state.json` file (does not mutate `.alforce/state.db` directly; orchestration/Store sync is handled separately).
+- Reports summary counts before/after MODULE dependency demotion (`PASS` / `bad` / `suspect` / `demoted`).
 
 ## 临时文件约束 (Temp-file constraint)
 

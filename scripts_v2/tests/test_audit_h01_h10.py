@@ -216,3 +216,27 @@ def test_h06_corrupt_or_missing_config_never_falls_back(tmp_path: Path) -> None:
         agent_runner.load_agent_config(config_path=str(tmp_path / 'absent.json'))
     with pytest.raises(RuntimeError):
         agent_runner.list_agent_names(config_path=str(tmp_path / 'absent.json'))
+
+
+def test_h08_check_resources_catches_duplicate_skills_todo_yml_and_bad_config(tmp_path: Path) -> None:
+    from util import check_harness_invariants as gate
+
+    s1 = tmp_path / '.github' / 'skills' / 's1' / 'SKILL.md'
+    s2 = tmp_path / '.github' / 'skills' / 's2' / 'SKILL.md'
+    rep = tmp_path / '.github' / 'skills' / 'repair-test-case' / 'SKILL.md'
+    for p in (s1, s2, rep):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    s1.write_text('---\nname: dup-name\n---\n', encoding='utf-8')
+    s2.write_text('---\nname: dup-name\n---\n', encoding='utf-8')
+    rep.write_text('---\nname: repair-test-case\n---\nRead todo_v2.yml\n', encoding='utf-8')
+
+    cfg = tmp_path / 'configs' / 'config.json'
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({'agent': [], 'prompt': {}}), encoding='utf-8')
+
+    errs = gate.check_resources(tmp_path)
+    assert any('duplicate-skill-name' in e for e in errs)
+    assert any('repair-test-case-contract' in e for e in errs)
+    assert any('agent must be a non-empty list' in e for e in errs)
+    assert any('missing prompt.tdd' in e for e in errs)
+

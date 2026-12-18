@@ -186,7 +186,7 @@ def edd_resolve_plan(ctx) -> str:
         log.action(f"corpus plan unresolved after the reference build: {exc}",
                    action=Action.ERROR)
         log.action("a corpus is described by its private protocol; capture "
-                   "one with .github/skills/onboard-corpus and commit it "
+                   "one with ALCorpora/skills/onboard-project and commit it "
                    "beside the corpus", action=Action.ERROR)
         return ABORT
     log.action(f"plan resolved: {len(ctx.cfg['sources'])} source file(s)",

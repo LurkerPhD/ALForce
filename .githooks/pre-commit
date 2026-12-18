@@ -168,25 +168,30 @@ if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
     echo "[pre-commit] C++ runtime -Werror gate OK."
 fi
 
-# ── scripts_v2 test suite (only when scripts_v2/ changed) ──
-if echo "$staged" | grep -q '^scripts_v2/'; then
+# ── harness invariant gate (scripts_v2/, configs/config.json, .github/skills/) ──
+if echo "$staged" | grep -qE '^(scripts_v2/|configs/config\.json$|\.github/skills/)'; then
+    if [ -f scripts_v2/util/check_harness_invariants.py ]; then
+        echo "[pre-commit] harness resources/code changed — running check_harness_invariants.py..."
+        if ! python3 scripts_v2/util/check_harness_invariants.py; then
+            echo "[pre-commit] FAILED: violated harness invariant gate."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
+fi
+
+# ── scripts_v2 test suite (scripts_v2/ or runtime skill/config dependencies — H08) ──
+if echo "$staged" | grep -qE '^(scripts_v2/|configs/config\.json$|\.github/skills/convert/scripts/|\.github/skills/repair-test-case/)'; then
     # One collection, not two.  This used to run test_flow_e2e.py on its own
     # FIRST and then the whole directory — but the directory collects that
     # file too (verified: 10 cases), so the second run was the same work
     # again.  It is not cheap work: four of its cases build a 200-file dummy
     # project through the real CMake/ninja path, so running twice doubled a
     # cost that is tens of seconds even idle and minutes under load.
-    echo "[pre-commit] scripts_v2/ changed — running watch presentation gate + scripts_v2 test suite..."
+    echo "[pre-commit] scripts_v2/ or execution skill/config changed — running watch presentation gate + scripts_v2 test suite..."
     if [ -f scripts_v2/util/check_watch_presentation_only.py ]; then
         if ! python3 scripts_v2/util/check_watch_presentation_only.py; then
             echo "[pre-commit] FAILED: scripts_v2/edd/watch.py violated presentation-only gate."
-            echo "[pre-commit] (override with: git commit --no-verify)"
-            exit 1
-        fi
-    fi
-    if [ -f scripts_v2/util/check_harness_invariants.py ]; then
-        if ! python3 scripts_v2/util/check_harness_invariants.py; then
-            echo "[pre-commit] FAILED: scripts_v2/ violated harness invariant gate."
             echo "[pre-commit] (override with: git commit --no-verify)"
             exit 1
         fi

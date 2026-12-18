@@ -336,14 +336,12 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     """
     from . import todo_v2
     todo_path = todo_path or store.db_path_for_repo(PROJECT_ROOT)
-    entries = todo_v2.parse(todo_path)
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
-    # Only the common group marks a test unfixable on EVERY config — a
-    # test blacklisted on one compiler but genuinely failing on another is
-    # judged by its real results, never wholesale-skipped.
     bl_common = (runner.load_blacklist() or {}).get('common', set())
-    entries = todo_v2.sync_with_results(entries, results, known, bl_common)
-    todo_v2.write(todo_path, entries)
+    with store.get_store(todo_path).tx():
+        entries = todo_v2.parse(todo_path)
+        entries = todo_v2.sync_with_results(entries, results, known, bl_common)
+        todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.action(f"Todo table synced — {n_open} open entries",
                action=Action.INFO)
@@ -360,11 +358,12 @@ def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
     """
     from . import todo_v2
     todo_path = todo_path or store.db_path_for_repo(PROJECT_ROOT)
-    entries = todo_v2.parse(todo_path)
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
     bl_common = (runner.load_blacklist() or {}).get('common', set())
-    entries = todo_v2.apply_incremental_results(entries, results, known, bl_common)
-    todo_v2.write(todo_path, entries)
+    with store.get_store(todo_path).tx():
+        entries = todo_v2.parse(todo_path)
+        entries = todo_v2.apply_incremental_results(entries, results, known, bl_common)
+        todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.action(f"Incremental todo sync — {n_open} open entries",
                action=Action.INFO)

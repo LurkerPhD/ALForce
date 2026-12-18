@@ -169,13 +169,19 @@ async def run_worker(
         if eff_db.is_file():
             try:
                 live_wf_ids = await list_running_workflows(client, task_queue=task_queue)
-            except Exception:
-                live_wf_ids = []
-            reconcile_crash(
-                eff_root,
-                eff_db,
-                active_workflow_ids=live_wf_ids,
-            )
+            except Exception as exc:
+                import sys
+                print(
+                    f'[worker] skipping startup reconcile_crash: '
+                    f'failed to list running workflows: {exc}',
+                    file=sys.stderr,
+                )
+            else:
+                reconcile_crash(
+                    eff_root,
+                    eff_db,
+                    active_workflow_ids=live_wf_ids,
+                )
 
     act_list = list(default_activities())
     if activities is not None:

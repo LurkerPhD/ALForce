@@ -156,8 +156,8 @@ def _record_stage_pass(
     wf_id, run_id, attempt_no = _activity_meta()
     unit_key = f'edd:stage_pass:{corpus}:{stage}'
     payload = {'passed': True, 'stage': stage, 'n_pass': int(n_pass), 'n_total': int(n_total)}
-    with store_mod.Store(db_path) as s:
-        s.units.start(
+    with store_mod.Store(db_path) as s, s.tx():
+        exec_id = s.units.start(
             unit_key,
             workflow_id=wf_id,
             run_id=run_id,
@@ -168,6 +168,7 @@ def _record_stage_pass(
         )
         s.units.finish(
             unit_key,
+            exec_id=exec_id,
             status='completed',
             result=payload,
             corpus=corpus,
@@ -416,11 +417,11 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
         resolve_plan=False,
     )
     fp = _compute_origin_fingerprint(ctx, inp.config_path, inp.mode)
-    unit_key = f'edd:origin:{corpus}:{fp}'
+    unit_key = f'edd:origin:{corpus}:{fp}:dry_run' if inp.dry_run else f'edd:origin:{corpus}:{fp}'
 
     # Fast-path idempotency: if Store already recorded origin_ok for this
     # fingerprint AND origin_dir still exists on disk, skip without rebuilding.
-    if db_path.exists() and ctx.origin_dir.exists():
+    if not inp.dry_run and db_path.exists() and ctx.origin_dir.exists():
         with store_mod.Store(db_path) as s:
             row = s.corpus.get(corpus)
             if (
@@ -458,10 +459,12 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
                 unit_key=unit_key,
             )
         with store_mod.Store(db_path) as s:
-            s.corpus.ensure(corpus, target_dir=str(ctx.target_dir))
-            s.corpus.set_origin(corpus, fp, ok)
+            if not inp.dry_run:
+                s.corpus.ensure(corpus, target_dir=str(ctx.target_dir))
+                s.corpus.set_origin(corpus, fp, ok)
             _make_sink(s, unit_key).emit(
-                'edd.ensure_origin', {'corpus': corpus, 'fingerprint': fp, 'ok': ok}
+                'edd.ensure_origin',
+                {'corpus': corpus, 'fingerprint': fp, 'ok': ok, 'dry_run': bool(inp.dry_run)},
             )
         return asdict(
             EddEnsureOriginResult(
@@ -471,16 +474,13 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
             )
         )
 
-    if not ctx.origin_dir.exists() and db_path.exists():
-        with store_mod.Store(db_path) as s, s.tx():
-            s.conn.execute('DELETE FROM units WHERE unit_key = ?', (unit_key,))
-
     res = run_unit(
         unit_key,
         _body,
         kind=ACT_EDD_ENSURE_ORIGIN,
         db_path=db_path,
         repo_root=root,
+        skip_if_completed=(False if inp.dry_run else ctx.origin_dir.exists()),
         corpus=corpus,
         stage='setup',
     )
@@ -535,7 +535,11 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
         resolve_plan=True,
     )
     src_hash = src_tree_hash(root, 'src') or 'nosrc'
-    unit_key = f'edd:convert:{corpus}:{src_hash}'
+    unit_key = (
+        f'edd:convert:{corpus}:{src_hash}:dry_run'
+        if inp.dry_run
+        else f'edd:convert:{corpus}:{src_hash}'
+    )
     sentinel = ctx.cpp_candidates / '_pipeline_done'
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
@@ -564,7 +568,7 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
         with store_mod.Store(db_path) as s:
             _make_sink(s, unit_key).emit(
                 'edd.convert_candidates',
-                {'corpus': corpus, 'src_tree_hash': src_hash, 'ok': ok, 'converted': converted},
+                {'corpus': corpus, 'src_tree_hash': src_hash, 'ok': ok, 'converted': converted, 'dry_run': bool(inp.dry_run)},
             )
         return asdict(
             ConvertCandidatesResult(
@@ -576,17 +580,13 @@ def u_convert_candidates(inp: ConvertCandidatesInput) -> ConvertCandidatesResult
             )
         )
 
-    # Never skip if _pipeline_done sentinel is missing on disk!
-    if not sentinel.exists() and db_path.exists():
-        with store_mod.Store(db_path) as s, s.tx():
-            s.conn.execute('DELETE FROM units WHERE unit_key = ?', (unit_key,))
-
     res = run_unit(
         unit_key,
         _body,
         kind=ACT_CONVERT_CANDIDATES,
         db_path=db_path,
         repo_root=root,
+        skip_if_completed=(False if inp.dry_run else sentinel.exists()),
         corpus=corpus,
         stage='convert',
     )
@@ -766,7 +766,11 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
     # Strictly IN-MEMORY all-PASS overlay — state.db stems table is NEVER touched!
     all_pass_overlay = {k: st.STATE_PASS for k in real_stems}
     src_hash = src_tree_hash(root, 'src') or 'nosrc'
-    unit_key = f'edd:sweep_build:{corpus}:{src_hash}:{inp.round_no}'
+    unit_key = (
+        f'edd:sweep_build:{corpus}:{src_hash}:{inp.round_no}:dry_run'
+        if inp.dry_run
+        else f'edd:sweep_build:{corpus}:{src_hash}:{inp.round_no}'
+    )
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'sweep_build', 'round': inp.round_no})
@@ -800,9 +804,10 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
                     'round': inp.round_no,
                     'build_ok': ok,
                     'n_stems': len(all_pass_overlay),
+                    'dry_run': bool(inp.dry_run),
                 },
             )
-        if ok and all_pass_overlay:
+        if not inp.dry_run and ok and all_pass_overlay:
             _record_stage_pass(
                 db_path,
                 corpus,
@@ -865,7 +870,11 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
         resolve_plan=True,
     )
     src_hash = src_tree_hash(root, 'src') or 'nosrc'
-    unit_key = f'edd:sweep_bench:{corpus}:{src_hash}:{inp.round_no}'
+    unit_key = (
+        f'edd:sweep_bench:{corpus}:{src_hash}:{inp.round_no}:dry_run'
+        if inp.dry_run
+        else f'edd:sweep_bench:{corpus}:{src_hash}:{inp.round_no}'
+    )
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'sweep_bench', 'round': inp.round_no})

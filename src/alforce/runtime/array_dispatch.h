@@ -235,4 +235,78 @@ inline fortran_array<T, Rank> omp_array_reduction_view(const fortran_array<T, Ra
     return fortran_array<T, Rank>::from_contiguous(p, extents, lbs);
 }
 
+// ── OpenMP private allocatable arrays ────────────────────────────
+//
+// Fortran's OpenMP private clause creates a new list item per implicit
+// task.  For an ALLOCATABLE list item that is allocated on entry to the
+// region, the new list item is allocated with the SAME bounds (OpenMP
+// 5.2 §2.21.3.5 data-sharing attribute rules; the value is undefined);
+// when the list item is unallocated on entry, the private copy is
+// unallocated as well.
+//
+// C++ OpenMP implements ``private(x)`` on a class type by
+// DEFAULT-constructing it per thread.  A ``fortran_array`` descriptor's
+// default construction is the UNALLOCATED state (null data pointer, zero
+// bounds), so the per-thread copy lost both the bounds and the storage
+// a Fortran body's whole-array assignments write through.
+//
+// Lowering therefore keeps the private list item and adds a
+// ``firstprivate`` helper of this type to the same construct
+// (``lowering/bound_omp.py``).  C++ OpenMP COPY-CONSTRUCTS a firstprivate
+// class item once per thread and destroys it when the implicit task
+// ends: the prototype records only the bounds and allocation state, the
+// per-thread copy allocates fresh storage with those bounds, and the
+// destructor releases it.  Inside the construct the Fortran name is
+// bound to ``get()``.
+template<typename T, int Rank>
+class omp_private_array {
+public:
+    omp_private_array() = default;
+    // Prototype: snapshots the bounds and allocation state; owns nothing.
+    omp_private_array(const fortran_array<T, Rank>& proto) {
+        allocated_ = static_cast<bool>(f2c::allocated(proto));
+        elem_len_ = static_cast<size_t>(proto.elem_len_bytes());
+        if (allocated_ && elem_len_ == 0) elem_len_ = sizeof(T);
+        for (int k = 0; k < Rank; ++k) {
+            extents_[k] = proto.extent(k);
+            lbs_[k] = proto.lbound(k);
+        }
+    }
+    // Per-thread copy: the new private list item.  Allocated with the
+    // prototype's bounds (lower bounds included), values undefined; an
+    // unallocated prototype leaves the copy unallocated.
+    omp_private_array(const omp_private_array& o) {
+        allocated_ = o.allocated_;
+        elem_len_ = o.elem_len_;
+        for (int k = 0; k < Rank; ++k) {
+            extents_[k] = o.extents_[k];
+            lbs_[k] = o.lbs_[k];
+        }
+        if (!allocated_) return;
+        if (desc_.resize_with_elem(extents_, Rank, elem_len_) != 0) {
+            allocated_ = false;
+            return;
+        }
+        for (int k = 0; k < Rank; ++k)
+            desc_.set_lbound(k, static_cast<int>(lbs_[k]));
+    }
+    omp_private_array& operator=(const omp_private_array&) = delete;
+    omp_private_array& operator=(omp_private_array&&) = delete;
+    ~omp_private_array() {
+        // A private copy may also be ALLOCATEd inside the region (an
+        // allocatable named private and allocated by the body), so release
+        // whatever the descriptor holds at task end; deallocate() is a
+        // no-op on an unallocated descriptor.
+        desc_.deallocate();
+    }
+    fortran_array<T, Rank>& get() { return desc_; }
+    const fortran_array<T, Rank>& get() const { return desc_; }
+private:
+    fortran_array<T, Rank> desc_{};
+    bool allocated_ = false;
+    size_t elem_len_ = 0;
+    ptrdiff_t extents_[Rank] = {};
+    ptrdiff_t lbs_[Rank] = {};
+};
+
 }  // namespace f2c

@@ -1605,12 +1605,17 @@ def _lower_bound_stmt_body(
         from alforce.lowering.bound_omp import (
             lower_omp_directive,
             resolve_omp_array_reductions,
+            resolve_omp_private_arrays,
         )
         payload_omp = source_scalar_str(syntax, "payload")
         arr_reds = resolve_omp_array_reductions(
             program, arena, node_id, active_state, payload_omp,
         )
-        stmts = lower_omp_directive(payload_omp, arr_reds)
+        priv_arrs = resolve_omp_private_arrays(
+            program, arena, node_id, active_state, payload_omp,
+            int_width, real_width,
+        )
+        stmts = lower_omp_directive(payload_omp, arr_reds, priv_arrs)
 
     elif tag == "Goto":
         if source_scalar_bool(syntax, "is_assigned", False):

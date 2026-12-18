@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import re
 from typing import TYPE_CHECKING
@@ -13,7 +13,12 @@ from alforce.abi.names import (
     omp_array_reduction_unpack_fn_name,
     omp_array_reduction_view_fn_name,
 )
-from alforce.cpp_ir.cpp_types import CppFundamentalType, CppPointerType, CppReferenceType
+from alforce.cpp_ir.cpp_types import (
+    CppFundamentalType,
+    CppNamedType,
+    CppPointerType,
+    CppReferenceType,
+)
 from alforce.cpp_ir.expressions import (
     CppBinaryOp,
     CppFunctionCall,
@@ -30,6 +35,7 @@ from alforce.cpp_ir.nodes import (
     CppForallStmt,
     CppOmpArrayReduction,
     CppOmpDirective,
+    CppOmpPrivateArray,
     CppPreprocDirective,
     CppPreprocessorArm,
     CppPreprocessorChoice,
@@ -40,6 +46,7 @@ from alforce.cpp_ir.nodes import (
 )
 
 if TYPE_CHECKING:
+    from alforce.cpp_ir.cpp_types import CppArrayType
     from alforce.hir.bound_program import BoundProgram
     from alforce.hir.guards import GuardArena
     from alforce.hir.semantic_values import EntityID, GuardID, NodeID, ScopeID
@@ -438,6 +445,154 @@ def resolve_omp_array_reductions(
     return tuple(result)
 
 
+def _private_allocatable_array_type(
+    program: "BoundProgram",
+    entity_id: "EntityID",
+    arena: "GuardArena",
+    guard: "GuardID",
+    int_width: int,
+    real_width: int,
+) -> "CppArrayType | None":
+    """The owning-descriptor type of *entity_id* when it is a local allocatable array."""
+    from alforce.cpp_ir.cpp_types import CppArrayType
+    from alforce.hir.guards import Proof
+    from alforce.hir.semantic_plans import ShapeForm, ShapeSpec
+    from alforce.hir.semantic_values import EntityKind
+    from alforce.lowering.bound_array import decl_cpp_type
+    from alforce.lowering.bound_guards import guarded_case_value_or_none
+
+    if entity_id.kind is not EntityKind.DATA:
+        return None
+    if not program.has_entity(entity_id):
+        return None
+    decls = program.entity(entity_id).declarations
+    if not decls:
+        return None
+    decl = decls[0]
+    role = None
+    for rc in decl.role.cases:
+        if arena.satisfiable(arena.and_(guard, rc.guard)) is Proof.NO:
+            continue
+        rc_role = rc.value
+        if (
+            not rc_role.allocatable
+            or rc_role.pointer
+            or rc_role.parameter
+            or rc_role.component
+            or rc_role.dummy
+            or rc_role.external
+            or rc_role.statement_function
+            or rc_role.polymorphic
+            or rc_role.intrinsic
+        ):
+            return None
+        if role is None:
+            role = rc_role
+    if role is None:
+        return None
+    shape = guarded_case_value_or_none(decl.shape, guard, arena)
+    if not isinstance(shape, ShapeSpec) or not shape.dimensions:
+        return None
+    if not any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in shape.form.cases):
+        return None
+    if any(fc.value is ShapeForm.ASSUMED_RANK for fc in shape.form.cases):
+        return None
+    type_expr = guarded_case_value_or_none(decl.type, guard, arena) if decl.type.cases else None
+    if type_expr is None:
+        return None
+    cpp_t = decl_cpp_type(type_expr, shape, role, int_width, real_width, program=program)
+    if isinstance(cpp_t, CppArrayType) and cpp_t.owning_descriptor:
+        return cpp_t
+    return None
+
+
+def resolve_omp_private_arrays(
+    program: "BoundProgram",
+    arena: "GuardArena",
+    node_id: "NodeID",
+    state: "BoundLoweringState",
+    payload: str,
+    int_width: int,
+    real_width: int,
+) -> tuple[CppOmpPrivateArray, ...]:
+    """Resolve allocatable array items in *payload*'s ``private(...)`` clauses.
+
+    OpenMP Fortran semantics for a private list item: the construct creates
+    a new list item per implicit task; an ALLOCATABLE item that is allocated
+    on entry is allocated in the new item with the same bounds (the value is
+    undefined), and an unallocated one stays unallocated (OpenMP 5.2
+    §2.21.3.5).  A generated ``fortran_array`` descriptor cannot express
+    that from its default constructor alone, so the lowering wraps each such
+    item in a ``firstprivate`` helper whose per-thread copy allocates the
+    storage with the prototype's bounds.
+    """
+    words = _omp_construct_words(payload)
+    if "end" in words:
+        return ()
+    items: list[str] = []
+    for _kw, op, cl in _iter_clause_spans(payload, ("private",)):
+        for part in payload[op + 1:cl].split(","):
+            tok = part.strip().lower()
+            if _IDENTIFIER_RE.match(tok) and tok not in items:
+                items.append(tok)
+    if not items:
+        return ()
+    scope = state.scope_id
+    if scope is None:
+        return ()
+    guard = program.node(node_id).source_guard
+    local_vars = state.local_vars or {}
+    wanted = set(items)
+    found: dict[str, tuple[str, str]] = {}
+    cur: ScopeID | None = scope
+    while cur is not None and len(found) < len(wanted):
+        for ent in program.entities_in_scope(cur):
+            if len(found) >= len(wanted):
+                break
+            eid = ent.entity_id
+            name = _entity_declared_name(program, eid)
+            if name not in wanted or name in found or name in local_vars:
+                continue
+            cpp_t = _private_allocatable_array_type(
+                program, eid, arena, guard, int_width, real_width,
+            )
+            if cpp_t is None:
+                continue
+            np = _resolve_entity_name_plan(program, eid, guard, arena)
+            if np is None or np.module_name:
+                continue
+            var_name = np.emitted_name
+            if not var_name or not _IDENTIFIER_RE.match(var_name):
+                continue
+            from alforce.abi.names import omp_private_array_type_name
+            from alforce.abi.types import descriptor_element_name
+
+            found[name] = (
+                var_name,
+                omp_private_array_type_name(
+                    descriptor_element_name(cpp_t), len(cpp_t.extents),
+                ),
+            )
+        cur = cur.parent
+    if not found:
+        return ()
+    result: list[CppOmpPrivateArray] = []
+    for token in items:
+        resolved = found.get(token)
+        if resolved is None:
+            continue
+        var_name, type_name = resolved
+        state.omp_tmp_counter += 1
+        prefix = f"_f2c_omp_priv_{var_name}_{state.omp_tmp_counter}"
+        result.append(CppOmpPrivateArray(
+            source_name=token,
+            var_name=var_name,
+            prefix=prefix,
+            type_name=type_name,
+        ))
+    return tuple(result)
+
+
 def _rewrite_omp_array_reduction_payload(
     payload: str,
     specs: Sequence[CppOmpArrayReduction],
@@ -564,9 +719,13 @@ def _omp_array_reduction_epilogue(
     ]
 
 
-def _expand_omp_stmt_children(stmt: object) -> None:
+def _expand_omp_stmt_children(
+    stmt: object,
+    expand: Callable[[list[CppStatement]], list[CppStatement]] | None = None,
+) -> None:
+    fn = expand if expand is not None else _expand_omp_array_reductions
     if isinstance(stmt, (CppPreprocessorArm, CppCase, CppElsewhere)):
-        stmt.body = _expand_omp_array_reductions(stmt.body)
+        stmt.body = fn(stmt.body)
         return
     for attr in cpp_stmt_body_attrs(stmt):
         children = getattr(stmt, attr, None)
@@ -574,13 +733,13 @@ def _expand_omp_stmt_children(stmt: object) -> None:
             continue
         if attr == "arms":
             for arm in children:
-                arm.body = _expand_omp_array_reductions(arm.body)
+                arm.body = fn(arm.body)
         elif attr == "cases":
             for case in children:
                 if hasattr(case, "body"):
-                    case.body = _expand_omp_array_reductions(case.body)
+                    case.body = fn(case.body)
         else:
-            setattr(stmt, attr, _expand_omp_array_reductions(children))
+            setattr(stmt, attr, fn(children))
 
 
 def _expand_omp_array_reductions(stmts: list[CppStatement]) -> list[CppStatement]:
@@ -626,9 +785,93 @@ def _expand_omp_array_reductions(stmts: list[CppStatement]) -> list[CppStatement
     return result
 
 
+def _omp_private_array_prologue(
+    specs: Sequence[CppOmpPrivateArray],
+) -> list[CppStatement]:
+    return [
+        CppVarDecl(
+            name=spec.prefix,
+            type=CppNamedType(name=spec.type_name),
+            init_expr=CppVariableRef(name=spec.var_name),
+        )
+        for spec in specs
+    ]
+
+
+def _omp_private_array_shadows(
+    specs: Sequence[CppOmpPrivateArray],
+) -> list[CppStatement]:
+    return [
+        CppVarDecl(
+            name=spec.var_name,
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+            is_shadow=True,
+            init_expr=CppMethodCall(
+                target=CppVariableRef(name=spec.prefix),
+                method="get",
+                args=[],
+            ),
+        )
+        for spec in specs
+    ]
+
+
+def _expand_omp_private_arrays(stmts: list[CppStatement]) -> list[CppStatement]:
+    """Expand private allocatable arrays into per-thread ``firstprivate`` helpers.
+
+    The pragma keeps the Fortran ``private`` item; a prototype helper is
+    constructed before the construct, named ``firstprivate`` so OpenMP
+    copy-constructs it once per implicit task, and the name is shadowed in
+    the construct's body by a reference to the helper's allocated descriptor.
+    """
+    result: list[CppStatement] = []
+    i = 0
+    n = len(stmts)
+    while i < n:
+        st = stmts[i]
+        if isinstance(st, CppOmpDirective) and st.private_arrays:
+            j = i + 1
+            while j < n and isinstance(stmts[j], CppOmpDirective):
+                j += 1
+            if j < n and not any(
+                isinstance(m, CppOmpDirective)
+                and (m.private_arrays or m.array_reductions)
+                for m in stmts[i + 1:j]
+            ):
+                target = stmts[j]
+                middle = stmts[i + 1:j]
+                specs = st.private_arrays
+                new_payload = st.payload
+                for spec in specs:
+                    new_payload = _add_omp_clause(
+                        new_payload, "firstprivate", [spec.prefix],
+                    )
+                new_dir = replace(st, payload=new_payload, private_arrays=())
+                prologue = _omp_private_array_prologue(specs)
+                shadows = _omp_private_array_shadows(specs)
+                result.extend(prologue)
+                result.append(new_dir)
+                result.extend(middle)
+                if isinstance(target, CppFor):
+                    target.body = _expand_omp_private_arrays([*shadows, *target.body])
+                    result.append(target)
+                elif isinstance(target, CppCompound):
+                    target.stmts = _expand_omp_private_arrays([*shadows, *target.stmts])
+                    result.append(target)
+                else:
+                    result.append(CppCompound(stmts=[*shadows, target]))
+                i = j + 1
+                continue
+        _expand_omp_stmt_children(st, _expand_omp_private_arrays)
+        result.append(st)
+        i += 1
+    return result
+
+
 def lower_omp_directive(
     payload: str,
     array_reductions: Sequence[CppOmpArrayReduction] = (),
+    private_arrays: Sequence[CppOmpPrivateArray] = (),
 ) -> list[CppStatement]:
     """Lower an OpenMP sentinel directive payload into ``CppOmpDirective`` nodes."""
     words = _omp_construct_words(payload)
@@ -644,6 +887,7 @@ def lower_omp_directive(
         payload=c_payload,
         mapped=mapped,
         array_reductions=tuple(array_reductions),
+        private_arrays=tuple(private_arrays),
     )]
 
 
@@ -1585,4 +1829,4 @@ def reattach_pending_omp_directives(
         out.append(st)
         i += 1
     out.extend(pending)
-    return _expand_omp_array_reductions(out)
+    return _expand_omp_private_arrays(_expand_omp_array_reductions(out))

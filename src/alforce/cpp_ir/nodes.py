@@ -527,6 +527,25 @@ class CppOmpArrayReduction:
     prefix: str = ""
 
 
+@dataclass(frozen=True)
+class CppOmpPrivateArray:
+    """One allocatable array named in an OpenMP ``private(...)`` clause.
+
+    Fortran's private clause creates a new list item per implicit task; for
+    an ALLOCATABLE list item allocated on entry the new item gets the same
+    bounds, unallocated on entry it stays unallocated.  Lowering turns the
+    item into a ``firstprivate`` helper whose per-thread copy allocates that
+    storage and destroys it with the implicit task, and binds the Fortran
+    name to the copy inside the construct.  ``var_name`` is the emitted C++
+    variable; ``prefix`` names the helper; ``type_name`` is the helper's
+    rendered C++ type.
+    """
+    source_name: str = ""
+    var_name: str = ""
+    prefix: str = ""
+    type_name: str = ""
+
+
 @dataclass
 class CppOmpDirective(CppStatement):
     """An OpenMP pragma, at its statement position.
@@ -552,6 +571,7 @@ class CppOmpDirective(CppStatement):
     payload: str = ""
     mapped: bool = True
     array_reductions: Tuple[CppOmpArrayReduction, ...] = ()
+    private_arrays: Tuple[CppOmpPrivateArray, ...] = ()
 
 
 @dataclass

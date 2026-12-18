@@ -397,7 +397,8 @@ def solve_scope_data_statements(
                         if op == "*":
                             return lv * rv
                         if op == "/" and rv != 0:
-                            return int(lv / rv)
+                            q = abs(lv) // abs(rv)
+                            return -q if (lv < 0) != (rv < 0) else q
                         if op == "**":
                             return int(lv**rv)
             cases = evaluator.eval_const_under_guard(nid, scope_id, cur_guard)
@@ -449,7 +450,7 @@ def solve_scope_data_statements(
                         return []
                     eid, _bd, t_expr, s_spec, is_ptr = info
                     if s_spec is not None and not is_ptr:
-                        dim_bounds = _shape_bounds(s_spec)
+                        dim_bounds = _shape_bounds(s_spec, cur_guard)
                         if dim_bounds is None:
                             return []
                         bases = [
@@ -500,7 +501,7 @@ def solve_scope_data_statements(
                                 out_mem.append((DataTargetDesignator(desig.base_entity, (*base_steps, DataSubscriptStep(tup))), comp_t, comp_ptr))
                             continue
                     if comp_shape is not None and not comp_ptr:
-                        dim_bounds = _shape_bounds(comp_shape)
+                        dim_bounds = _shape_bounds(comp_shape, cur_guard)
                         if dim_bounds is None:
                             return []
                         for tup in _col_major_tuples(dim_bounds):
@@ -577,7 +578,7 @@ def solve_scope_data_statements(
                     return []
                 eid, _bd, t_expr, s_spec, is_ptr = info
                 if s_spec is not None and not is_ptr:
-                    dim_bounds = _shape_bounds(s_spec)
+                    dim_bounds = _shape_bounds(s_spec, cur_guard)
                     if dim_bounds is None:
                         return []
                     return [
@@ -587,14 +588,29 @@ def solve_scope_data_statements(
                 return [(DataTargetDesignator(eid, ()), t_expr, is_ptr)]
             return []
 
-        def _shape_bounds(s_spec: ShapeSpec) -> list[tuple[int, int, int]] | None:
+        def _shape_bounds(
+            s_spec: ShapeSpec,
+            cur_guard: GuardID | None = None,
+        ) -> list[tuple[int, int, int]] | None:
             out_b: list[tuple[int, int, int]] = []
             for dim in s_spec.dimensions:
                 if not dim.lower_value.cases or not dim.upper_value.cases:
                     return None
-                lo_v = int(next(iter(dim.lower_value.cases)).value)
-                hi_v = int(next(iter(dim.upper_value.cases)).value)
-                out_b.append((lo_v, hi_v, 1))
+                lo_case = next(
+                    (
+                        c for c in dim.lower_value.cases
+                        if cur_guard is None or arena.satisfiable(arena.and_(cur_guard, c.guard)) is not Proof.NO
+                    ),
+                    next(iter(dim.lower_value.cases)),
+                )
+                hi_case = next(
+                    (
+                        c for c in dim.upper_value.cases
+                        if cur_guard is None or arena.satisfiable(arena.and_(cur_guard, c.guard)) is not Proof.NO
+                    ),
+                    next(iter(dim.upper_value.cases)),
+                )
+                out_b.append((int(lo_case.value), int(hi_case.value), 1))
             return out_b
 
         def _expand_subscripts(
@@ -651,169 +667,212 @@ def solve_scope_data_statements(
 
         writes_by_entity: dict[EntityID, list[tuple[GuardID, DataWrite]]] = {}
         write_ord = 0
-        for g_targets, g_values in groups:
-            # Collect candidate guards from DataRepeatCount nodes and value/target PARAMETERs.
-            expanded_tgts: list[tuple[DataTargetDesignator, TypeExpr, bool]] = []
-            for tid in g_targets:
-                expanded_tgts.extend(_expand_target(tid, {}, guard))
-
-            expanded_vals: list[tuple[GuardID, NodeID]] = []
+        def _branch_domains_for_group(
+            g_values: tuple[NodeID, ...],
+        ) -> list[GuardID]:
+            """Partition *guard* across repeat-count parameter domains in *g_values*."""
+            split_guards: list[GuardID] = []
             for vid in g_values:
                 if not builder.has_source_node(vid):
                     continue
                 vn = builder.source_node(vid)
                 vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
-                if vtag == "DataRepeatCount":
-                    cname = source_scalar_str(vn, "count_name").strip()
-                    inner_f = source_single_field(vn, "value")
-                    if not isinstance(inner_f, SourceChild):
-                        continue
-                    if cname.isdigit():
-                        cnt = int(cname)
-                        for _ in range(max(0, cnt)):
-                            expanded_vals.append((guard, inner_f.node_id))
-                    else:
-                        ceid = _resolve_entity_at_guard(builder, arena, scope_id, cname, guard)
-                        if ceid is None:
-                            dc.error("E_UNBOUND", f"DATA repeat count '{cname}' is unbound")
-                            continue
-                        cgv = builder.param_value(ceid)
-                        if cgv is None or not cgv.cases:
-                            dc.error("E_UNBOUND", f"DATA repeat count '{cname}' is non-constant")
-                            continue
-                        for cc in cgv.cases:
-                            inter = arena.and_(guard, cc.guard)
-                            if arena.satisfiable(inter) is Proof.NO:
-                                continue
-                            iv = _const_to_int(cc.value) if not isinstance(cc.value, (tuple,)) else None
-                            if iv is None:
-                                continue
-                            for _ in range(max(0, iv)):
-                                expanded_vals.append((inter, inner_f.node_id))
-                else:
-                    expanded_vals.append((guard, vid))
-
-            if len(expanded_tgts) != len(expanded_vals):
-                # Pair as many as available if valid, or diagnose mismatch if targets exist.
-                if not expanded_tgts or not expanded_vals:
+                if vtag != "DataRepeatCount":
                     continue
-            for (desig, leaf_t, is_ptr), (vg_case, vid) in zip(expanded_tgts, expanded_vals):
-                if is_ptr:
+                cname = source_scalar_str(vn, "count_name").strip()
+                if cname.isdigit():
+                    continue
+                ceid = _resolve_entity_at_guard(builder, arena, scope_id, cname, guard)
+                if ceid is None:
+                    continue
+                cgv = builder.param_value(ceid)
+                if cgv is None or len(cgv.cases) <= 1:
+                    continue
+                for cc in cgv.cases:
+                    split_guards.append(cc.guard)
+
+            domains: list[GuardID] = [guard]
+            for cg in split_guards:
+                next_domains: list[GuardID] = []
+                for bg in domains:
+                    t_g = arena.and_(bg, cg)
+                    f_g = arena.and_(bg, arena.not_(cg))
+                    has_t = arena.satisfiable(t_g) is not Proof.NO
+                    has_f = arena.satisfiable(f_g) is not Proof.NO
+                    if has_t and has_f:
+                        next_domains.extend((t_g, f_g))
+                    elif has_t:
+                        next_domains.append(t_g)
+                    elif has_f:
+                        next_domains.append(f_g)
+                if next_domains:
+                    domains = list(dict.fromkeys(next_domains))
+            return domains
+
+        for g_targets, g_values in groups:
+            branch_guards = _branch_domains_for_group(tuple(g_values))
+            for branch_g in branch_guards:
+                expanded_tgts: list[tuple[DataTargetDesignator, TypeExpr, bool]] = []
+                for tid in g_targets:
+                    expanded_tgts.extend(_expand_target(tid, {}, branch_g))
+
+                expanded_vals: list[tuple[GuardID, NodeID]] = []
+                for vid in g_values:
+                    if not builder.has_source_node(vid):
+                        continue
                     vn = builder.source_node(vid)
                     vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
-                    if vtag == "FunctionCall" and (source_scalar_str(vn, "name") or source_scalar_str(vn, "base_name")).strip().lower() == "null":
-                        dw = DataWrite(
-                            ordinal=write_ord,
-                            target=desig,
-                            target_type=leaf_t,
-                            kind=DataWriteKind.POINTER_NULL,
-                        )
-                        writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
-                        write_ord += 1
-                        continue
-                    ptgt = _resolve_pointer_target(vid, vg_case)
-                    if ptgt is not None:
-                        dw = DataWrite(
-                            ordinal=write_ord,
-                            target=desig,
-                            target_type=leaf_t,
-                            kind=DataWriteKind.POINTER_TARGET,
-                            pointer_target=ptgt,
-                        )
-                        writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
-                        write_ord += 1
-                    else:
-                        dc.error("E_UNBOUND", "DATA pointer target could not be resolved")
-                    continue
-
-                # Value DATA write: evaluate constant value under vg_case.
-                vn = builder.source_node(vid)
-                vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
-                lit_t = source_scalar_str(vn, "lit_type").strip().upper() if vtag == "Literal" else ""
-                if lit_t == "HOLLERITH":
-                    raw_h = source_scalar_str(vn, "literal")
-                    if isinstance(leaf_t, IntrinsicTypeExpr) and leaf_t.category is IntrinsicCategory.CHARACTER:
-                        dec_h = hollerith_chars(raw_h)
-                        h_val = dec_h if dec_h is not None else raw_h
-                    else:
-                        h_val = raw_h
-                    builder.set_solved_expr(SolvedExprFact(vid, vg_case, leaf_t, h_val, rank=0))
-                    dw = DataWrite(
-                        ordinal=write_ord,
-                        target=desig,
-                        target_type=leaf_t,
-                        kind=DataWriteKind.VALUE,
-                        const_value=h_val,
-                    )
-                    writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
-                    write_ord += 1
-                    continue
-
-                if isinstance(leaf_t, DerivedTypeExpr) and vtag == "FunctionCall":
-                    from alforce.hir.source_model import SourceSequenceValue as _SSV_sd
-                    comps = _derived_ordered_components(builder, leaf_t.type_id)
-                    comp_by_name = {cname: (ceid, ct) for ceid, cname, ct in comps}
-                    raw_actuals = source_field(vn, "actuals")
-                    actual_items = (
-                        list(raw_actuals[0].items)
-                        if len(raw_actuals) == 1 and isinstance(raw_actuals[0], _SSV_sd)
-                        else list(raw_actuals)
-                    )
-                    for a_idx, a_item in enumerate(actual_items):
-                        kw_obj = getattr(a_item, "keyword", None)
-                        kw_name = getattr(kw_obj, "spelling", "").strip().lower() if kw_obj is not None else ""
-                        expr_id = getattr(getattr(a_item, "value", None), "expression_node", None)
-                        if not isinstance(expr_id, NodeID):
+                    if vtag == "DataRepeatCount":
+                        cname = source_scalar_str(vn, "count_name").strip()
+                        inner_f = source_single_field(vn, "value")
+                        if not isinstance(inner_f, SourceChild):
                             continue
-                        if kw_name and kw_name in comp_by_name:
-                            ceid, ct = comp_by_name[kw_name]
-                        elif a_idx < len(comps):
-                            ceid, _cname, ct = comps[a_idx]
+                        if cname.isdigit():
+                            cnt = int(cname)
+                            for _ in range(max(0, cnt)):
+                                expanded_vals.append((branch_g, inner_f.node_id))
                         else:
-                            continue
-                        c_cases = evaluator.eval_const_under_guard(expr_id, scope_id, vg_case)
-                        for cg, cv, _cp in c_cases:
-                            inter = arena.and_(vg_case, cg)
-                            if arena.satisfiable(inter) is Proof.NO:
+                            ceid = _resolve_entity_at_guard(builder, arena, scope_id, cname, branch_g)
+                            if ceid is None:
+                                dc.error("E_UNBOUND", f"DATA repeat count '{cname}' is unbound")
                                 continue
-                            coerced_c = _coerce_const(cv, ct)
+                            cgv = builder.param_value(ceid)
+                            if cgv is None or not cgv.cases:
+                                dc.error("E_UNBOUND", f"DATA repeat count '{cname}' is non-constant")
+                                continue
+                            for cc in cgv.cases:
+                                inter = arena.and_(branch_g, cc.guard)
+                                if arena.satisfiable(inter) is Proof.NO:
+                                    continue
+                                iv = _const_to_int(cc.value) if not isinstance(cc.value, (tuple,)) else None
+                                if iv is None:
+                                    continue
+                                for _ in range(max(0, iv)):
+                                    expanded_vals.append((inter, inner_f.node_id))
+                    else:
+                        expanded_vals.append((branch_g, vid))
+
+                if len(expanded_tgts) != len(expanded_vals):
+                    # Pair as many as available if valid, or diagnose mismatch if targets exist.
+                    if not expanded_tgts or not expanded_vals:
+                        continue
+                for (desig, leaf_t, is_ptr), (vg_case, vid) in zip(expanded_tgts, expanded_vals):
+                    if is_ptr:
+                        vn = builder.source_node(vid)
+                        vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
+                        if vtag == "FunctionCall" and (source_scalar_str(vn, "name") or source_scalar_str(vn, "base_name")).strip().lower() == "null":
                             dw = DataWrite(
                                 ordinal=write_ord,
-                                target=DataTargetDesignator(
-                                    desig.base_entity, (*desig.steps, DataComponentStep(ceid))
-                                ),
-                                target_type=ct,
-                                kind=DataWriteKind.VALUE,
-                                const_value=coerced_c,
+                                target=desig,
+                                target_type=leaf_t,
+                                kind=DataWriteKind.POINTER_NULL,
                             )
-                            writes_by_entity.setdefault(desig.base_entity, []).append((inter, dw))
-                        write_ord += 1
-                    continue
-
-                const_cases = evaluator.eval_const_under_guard(vid, scope_id, vg_case)
-                if not const_cases:
-                    err = builder.mark_unsupported(
-                        CellKey(vid, "R6", "data_value"),
-                        "R6",
-                        "DATA value expression could not be constant-evaluated",
-                        vid,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
-                    continue
-                for cg, cv, _cp in const_cases:
-                    inter = arena.and_(vg_case, cg)
-                    if arena.satisfiable(inter) is Proof.NO:
+                            writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
+                            write_ord += 1
+                            continue
+                        ptgt = _resolve_pointer_target(vid, vg_case)
+                        if ptgt is not None:
+                            dw = DataWrite(
+                                ordinal=write_ord,
+                                target=desig,
+                                target_type=leaf_t,
+                                kind=DataWriteKind.POINTER_TARGET,
+                                pointer_target=ptgt,
+                            )
+                            writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
+                            write_ord += 1
+                        else:
+                            dc.error("E_UNBOUND", "DATA pointer target could not be resolved")
                         continue
-                    coerced = _coerce_const(cv, leaf_t)
-                    dw = DataWrite(
-                        ordinal=write_ord,
-                        target=desig,
-                        target_type=leaf_t,
-                        kind=DataWriteKind.VALUE,
-                        const_value=coerced,
-                    )
-                    writes_by_entity.setdefault(desig.base_entity, []).append((inter, dw))
-                write_ord += 1
+
+                    # Value DATA write: evaluate constant value under vg_case.
+                    vn = builder.source_node(vid)
+                    vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
+                    lit_t = source_scalar_str(vn, "lit_type").strip().upper() if vtag == "Literal" else ""
+                    if lit_t == "HOLLERITH":
+                        raw_h = source_scalar_str(vn, "literal")
+                        if isinstance(leaf_t, IntrinsicTypeExpr) and leaf_t.category is IntrinsicCategory.CHARACTER:
+                            dec_h = hollerith_chars(raw_h)
+                            h_val = dec_h if dec_h is not None else raw_h
+                        else:
+                            h_val = raw_h
+                        builder.set_solved_expr(SolvedExprFact(vid, vg_case, leaf_t, h_val, rank=0))
+                        dw = DataWrite(
+                            ordinal=write_ord,
+                            target=desig,
+                            target_type=leaf_t,
+                            kind=DataWriteKind.VALUE,
+                            const_value=h_val,
+                        )
+                        writes_by_entity.setdefault(desig.base_entity, []).append((vg_case, dw))
+                        write_ord += 1
+                        continue
+
+                    if isinstance(leaf_t, DerivedTypeExpr) and vtag == "FunctionCall":
+                        from alforce.hir.source_model import SourceSequenceValue as _SSV_sd
+                        comps = _derived_ordered_components(builder, leaf_t.type_id)
+                        comp_by_name = {cname: (ceid, ct) for ceid, cname, ct in comps}
+                        raw_actuals = source_field(vn, "actuals")
+                        actual_items = (
+                            list(raw_actuals[0].items)
+                            if len(raw_actuals) == 1 and isinstance(raw_actuals[0], _SSV_sd)
+                            else list(raw_actuals)
+                        )
+                        for a_idx, a_item in enumerate(actual_items):
+                            kw_obj = getattr(a_item, "keyword", None)
+                            kw_name = getattr(kw_obj, "spelling", "").strip().lower() if kw_obj is not None else ""
+                            expr_id = getattr(getattr(a_item, "value", None), "expression_node", None)
+                            if not isinstance(expr_id, NodeID):
+                                continue
+                            if kw_name and kw_name in comp_by_name:
+                                ceid, ct = comp_by_name[kw_name]
+                            elif a_idx < len(comps):
+                                ceid, _cname, ct = comps[a_idx]
+                            else:
+                                continue
+                            c_cases = evaluator.eval_const_under_guard(expr_id, scope_id, vg_case)
+                            for cg, cv, _cp in c_cases:
+                                inter = arena.and_(vg_case, cg)
+                                if arena.satisfiable(inter) is Proof.NO:
+                                    continue
+                                coerced_c = _coerce_const(cv, ct)
+                                dw = DataWrite(
+                                    ordinal=write_ord,
+                                    target=DataTargetDesignator(
+                                        desig.base_entity, (*desig.steps, DataComponentStep(ceid))
+                                    ),
+                                    target_type=ct,
+                                    kind=DataWriteKind.VALUE,
+                                    const_value=coerced_c,
+                                )
+                                writes_by_entity.setdefault(desig.base_entity, []).append((inter, dw))
+                            write_ord += 1
+                        continue
+
+                    const_cases = evaluator.eval_const_under_guard(vid, scope_id, vg_case)
+                    if not const_cases:
+                        err = builder.mark_unsupported(
+                            CellKey(vid, "R6", "data_value"),
+                            "R6",
+                            "DATA value expression could not be constant-evaluated",
+                            vid,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+                    for cg, cv, _cp in const_cases:
+                        inter = arena.and_(vg_case, cg)
+                        if arena.satisfiable(inter) is Proof.NO:
+                            continue
+                        coerced = _coerce_const(cv, leaf_t)
+                        dw = DataWrite(
+                            ordinal=write_ord,
+                            target=desig,
+                            target_type=leaf_t,
+                            kind=DataWriteKind.VALUE,
+                            const_value=coerced,
+                        )
+                        writes_by_entity.setdefault(desig.base_entity, []).append((inter, dw))
+                    write_ord += 1
 
         for eid, g_writes in writes_by_entity.items():
             distinct_guards: list[GuardID] = []

@@ -1488,8 +1488,9 @@ constexpr T ishftc(T i, T shift, T size) {
     const int n = static_cast<int>(size);
     if (n <= 0) return 0;
     const UT u = static_cast<UT>(i);
-    const UT field = n >= bits ? static_cast<UT>(~UT(0))
-                               : static_cast<UT>(~UT(0) >> (bits - n));
+    const UT all_ones = static_cast<UT>(~UT(0));
+    const UT field = n >= bits ? all_ones
+                               : static_cast<UT>(all_ones >> (bits - n));
     long long s = static_cast<long long>(shift) % n;
     if (s < 0) s += n;
     const UT low = static_cast<UT>(u & field);

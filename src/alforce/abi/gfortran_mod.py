@@ -171,6 +171,51 @@ def _parse_symbol_table(raw_symbols: list[Any]) -> dict[int, _ModSymbol]:
     return symbols
 
 
+# Mapping from gfortran ``gfc_intrinsic_op`` slot indices in ``top[0]`` of a
+# ``.mod`` file to Fortran generic interface specifiers.
+_GFORTRAN_INTRINSIC_OPS: dict[int, str] = {
+    0: "operator(+)",
+    1: "operator(-)",
+    2: "operator(+)",
+    3: "operator(-)",
+    4: "operator(*)",
+    5: "operator(/)",
+    6: "operator(**)",
+    7: "operator(//)",
+    8: "operator(.and.)",
+    9: "operator(.or.)",
+    10: "operator(.eqv.)",
+    11: "operator(.neqv.)",
+    12: "operator(==)",
+    13: "operator(/=)",
+    14: "operator(>)",
+    15: "operator(>=)",
+    16: "operator(<)",
+    17: "operator(<=)",
+    18: "operator(.eq.)",
+    19: "operator(.ne.)",
+    20: "operator(.gt.)",
+    21: "operator(.ge.)",
+    22: "operator(.lt.)",
+    23: "operator(.le.)",
+    24: "operator(.not.)",
+    25: "assignment(=)",
+}
+
+
+def _parse_operator_interfaces(raw_ops: list[Any]) -> list[tuple[str, tuple[int, ...]]]:
+    """Parse intrinsic operator interface slots from ``top[0]`` of a ``.mod``."""
+    out: list[tuple[str, tuple[int, ...]]] = []
+    for idx, entry in enumerate(raw_ops):
+        op_name = _GFORTRAN_INTRINSIC_OPS.get(idx)
+        if op_name is None or not isinstance(entry, list):
+            continue
+        member_ids = tuple(x for x in entry if isinstance(x, int))
+        if member_ids:
+            out.append((op_name, member_ids))
+    return out
+
+
 def _parse_generics(raw_generics: list[Any]) -> list[tuple[str, tuple[int, ...]]]:
     """Parse generic interface entries ``(('name' 'mod' id1 id2 ...) ...)``."""
     out: list[tuple[str, tuple[int, ...]]] = []
@@ -507,6 +552,7 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
     if len(top) < 8:
         return None
 
+    op_interfaces = _parse_operator_interfaces(_as_list(top[0]))
     generics = _parse_generics(_as_list(top[2]))
     symbols = _parse_symbol_table(_as_list(top[6]))
     if not symbols:
@@ -526,8 +572,8 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
             if isinstance(sid, int) and not _is_internal_name(sname):
                 public_ids.add(sid)
 
-    # Collect referenced derived types defined in this module so component
-    # types stay declared even if only referenced indirectly via another type.
+    # Collect referenced derived types (including re-exported ones listed in
+    # symtree) so component types stay declared even if referenced indirectly.
     derived_syms: list[_ModSymbol] = []
     var_syms: list[_ModSymbol] = []
     proc_syms: list[_ModSymbol] = []
@@ -535,8 +581,6 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
 
     def _collect_derived(sym: _ModSymbol) -> None:
         if sym.sym_id in seen_derived:
-            return
-        if sym.module.lower() != mod_name:
             return
         if sym.flavor != "DERIVED" or _is_internal_name(sym.name):
             return
@@ -567,8 +611,6 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
         sym = symbols.get(sid)
         if sym is None or _is_internal_name(sym.name):
             continue
-        if sym.module.lower() != mod_name:
-            continue
         attrs = sym.attr_tokens
         if "ARTIFICIAL" in attrs or "VTAB" in attrs or "VTYPE" in attrs:
             continue
@@ -580,16 +622,16 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
             if "GENERIC" not in attrs and "MODULE" not in attrs:
                 proc_syms.append(sym)
 
-    # Also include generic member procedures referenced by top-level generics.
+    # Also include generic and operator member procedures referenced by top-level tables.
     emitted_proc_ids = {s.sym_id for s in proc_syms}
     generic_emits: list[tuple[str, list[str]]] = []
-    for gname, member_ids in generics:
+    for gname, member_ids in (*generics, *op_interfaces):
         mnames: list[str] = []
         for mid in member_ids:
             msym = symbols.get(mid)
             if msym is None or _is_internal_name(msym.name):
                 continue
-            if msym.flavor == "PROCEDURE" and msym.module.lower() == mod_name:
+            if msym.flavor == "PROCEDURE":
                 if "GENERIC" not in msym.attr_tokens and msym.sym_id not in emitted_proc_ids:
                     proc_syms.append(msym)
                     emitted_proc_ids.add(msym.sym_id)

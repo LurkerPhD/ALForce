@@ -369,6 +369,25 @@ def _entity_used_as_whole_array(
     return False
 
 
+def _entity_is_omp_private(
+    program: BoundProgram,
+    eid: EntityID,
+    state: "BoundLoweringState | None",
+) -> bool:
+    """True when *eid* is named in an OpenMP ``private(...)`` clause in this unit.
+
+    A private list item is privatized by default-constructing a fresh object
+    per thread (OpenMP 5.2 §2.21.3.5).  For a fixed-shape Fortran array the
+    bounds are part of the declaration, so they only survive that
+    construction when the C++ type carries the shape.
+    """
+    if state is None:
+        return False
+    from alforce.lowering.bound_omp import omp_private_entity_ids
+
+    return eid in omp_private_entity_ids(program, state.scope_id)
+
+
 def _file_input_missing_info(
     program: BoundProgram,
     arena: GuardArena,
@@ -994,7 +1013,10 @@ def _lower_declaration(
                             if (
                                 isinstance(cpp_t.element_type, CppFundamentalType)
                                 and _array_shape_is_compile_time(cpp_t)
-                                and not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
+                                and (
+                                    not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
+                                    or _entity_is_omp_private(program, eid, state)
+                                )
                             ):
                                 cpp_t.local_inline_storage = True
                             elif (is_st_entry or state.finit_local_zero) and is_zero_fillable_local_element_type(
@@ -1253,7 +1275,10 @@ def lower_bound_implicit_decls(
                         is_local_imp
                         and isinstance(cpp_t.element_type, CppFundamentalType)
                         and _array_shape_is_compile_time(cpp_t)
-                        and not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
+                        and (
+                            not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
+                            or _entity_is_omp_private(program, eid, state)
+                        )
                     ):
                         cpp_t.local_inline_storage = True
                     elif (init_z or is_st_entry) and is_zero_fillable_local_element_type(cpp_t.element_type):

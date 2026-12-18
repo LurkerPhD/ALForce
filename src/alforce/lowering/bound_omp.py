@@ -844,6 +844,142 @@ def omp_constant_names_for_scope(
     return result
 
 
+_OMP_PRIVATE_ENTITY_CACHE: dict[tuple[object, object], frozenset["EntityID"]] = {}
+
+
+def _omp_unit_scopes(program: "BoundProgram") -> "dict[NodeID, ScopeID]":
+    """Map each program-unit owner node to its ScopeID."""
+    from alforce.hir.semantic_values import ScopeKind
+
+    unit_kinds = (
+        ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.MODULE,
+        ScopeKind.SUBMODULE, ScopeKind.BLOCK_DATA,
+    )
+    out: dict[NodeID, ScopeID] = {}
+    for ent in program.entities:
+        sc = ent.entity_id.scope
+        if sc.kind in unit_kinds and sc.owner_node not in out:
+            out[sc.owner_node] = sc
+    return out
+
+
+def _omp_unit_private_tokens(
+    program: "BoundProgram",
+    unit_scope: "ScopeID",
+) -> frozenset[str]:
+    """Lowercased identifiers named in ``private(...)`` clauses of a unit's directives."""
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_builder import source_scalar_str, source_single_field
+    from alforce.hir.source_model import (
+        SourceNode,
+        SourceSyntaxClass,
+        SourceUnitBodySyntax,
+        iter_source_nested_stmt_ids,
+    )
+
+    unit_node = program.node(unit_scope.owner_node)
+    body = source_single_field(unit_node.syntax.source, "body")
+    if not isinstance(body, SourceUnitBodySyntax):
+        return frozenset()
+
+    def _get_node(nid: "NodeID") -> SourceNode | None:
+        try:
+            return program.node(nid).syntax.source
+        except MissingBoundRecord:
+            return None
+
+    tokens: set[str] = set()
+    for item in body.source_order:
+        for nid in iter_source_nested_stmt_ids(item.child, _get_node):
+            try:
+                syn = program.node(nid).syntax.source
+            except MissingBoundRecord:
+                continue
+            if syn.syntax_class is not SourceSyntaxClass.OMPDIRECTIVE:
+                continue
+            payload = source_scalar_str(syn, "payload")
+            words = _omp_construct_words(payload)
+            if "end" in words:
+                continue
+            for _kw, op, cl in _iter_clause_spans(payload, ("private",)):
+                for part in payload[op + 1:cl].split(","):
+                    tok = part.strip().lower()
+                    if _IDENTIFIER_RE.match(tok):
+                        tokens.add(tok)
+    return frozenset(tokens)
+
+
+def _scope_is_descendant_scope(scope: "ScopeID", ancestor: "ScopeID") -> bool:
+    cur: "ScopeID | None" = scope
+    while cur is not None:
+        if cur == ancestor:
+            return True
+        cur = cur.parent
+    return False
+
+
+def omp_private_entity_ids(
+    program: "BoundProgram",
+    scope_id: "ScopeID | None",
+) -> frozenset["EntityID"]:
+    """Entities an OpenMP ``private(...)`` clause privatizes for *scope_id*.
+
+    A private list item is privatized by DEFAULT-constructing a fresh C++
+    object in each thread (OpenMP 5.2 §2.21.3.5; the C++ implementation calls
+    the default constructor).  For a fixed-shape Fortran array the bounds are
+    part of the declaration, not a value, so they survive privatization only
+    when the shape is part of the C++ type.  Lowering reads this set to
+    declare such an array with the shape-carrying inline-storage type.
+
+    Directives in program units CONTAINED in *scope_id*'s unit can name
+    host-associated variables of *scope_id*, so their directives are scanned
+    too.
+    """
+    if scope_id is None:
+        return frozenset()
+    key = (program.compilation_id, scope_id)
+    cached = _OMP_PRIVATE_ENTITY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    unit_scopes = _omp_unit_scopes(program)
+    unit_node = _scope_unit_node(scope_id)
+    target_scope = unit_scopes.get(unit_node) if unit_node is not None else None
+    if target_scope is None:
+        return frozenset()
+
+    tokens: set[str] = set()
+    for scope in unit_scopes.values():
+        if _scope_is_descendant_scope(scope, target_scope):
+            tokens |= _omp_unit_private_tokens(program, scope)
+    frozen: frozenset[EntityID]
+    if not tokens:
+        frozen = frozenset()
+    else:
+        # Candidate entities: the unit's own locals, host-associated entities
+        # in enclosing scopes, and block-local entities nested inside the unit.
+        candidate_scopes: set[ScopeID] = set()
+        cur: ScopeID | None = target_scope
+        while cur is not None:
+            candidate_scopes.add(cur)
+            cur = cur.parent
+        for ent in program.entities:
+            if _scope_is_descendant_scope(ent.entity_id.scope, target_scope):
+                candidate_scopes.add(ent.entity_id.scope)
+        found: set[EntityID] = set()
+        for cscope in candidate_scopes:
+            for ent in program.entities_in_scope(cscope):
+                eid = ent.entity_id
+                if _entity_declared_name(program, eid) in tokens:
+                    found.add(eid)
+        frozen = frozenset(found)
+
+    if len(_OMP_PRIVATE_ENTITY_CACHE) > 64:
+        _OMP_PRIVATE_ENTITY_CACHE.clear()
+    _OMP_PRIVATE_ENTITY_CACHE[key] = frozen
+    return frozen
+
+
 def _explicit_omp_data_sharing_names(payload: str) -> set[str]:
     """Identifiers already given an explicit data-sharing attribute in *payload*."""
     names: set[str] = set()

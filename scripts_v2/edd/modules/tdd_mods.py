@@ -498,16 +498,21 @@ def check_git_guard(ctx) -> str:
     # verify_regression below judges whether the test really passes.
     if getattr(ctx, 'verify_only', False):
         return NEXT
-    errs = git_guard_check(ctx.root, ctx.entry, ctx.head_before)
+    pre_tests = set(getattr(ctx, 'preexisting_dirty_tests', ()) or ())
+    errs = git_guard_check(
+        ctx.root, ctx.entry, ctx.head_before, preexisting_dirty_tests=pre_tests,
+    )
     if errs:
         for e in errs:
             log.action(f"{e}", action=Action.FAIL)
         gs = git_status_all(ctx.root)
-        # Restore only MODIFIED/DELETED tests (weakening).  Untracked test
-        # files are handled by _new_test_file_guard above (they stop the
-        # round), never collected or committed.
-        tests_weakened = (gs['by_type']['modified']['tests']['all']
-                          + gs['by_type']['deleted']['tests']['all'])
+        # Restore only MODIFIED/DELETED tests (weakening) introduced by THIS attempt.
+        # Pre-existing edits and untracked test files are preserved.
+        tests_weakened = [
+            p for p in (gs['by_type']['modified']['tests']['all']
+                        + gs['by_type']['deleted']['tests']['all'])
+            if p not in pre_tests
+        ]
         if tests_weakened:
             log.action("restoring modified/deleted tests/ ...", action=Action.WARN)
             from git_utils import git_checkout

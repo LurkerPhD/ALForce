@@ -9,9 +9,9 @@ user-invocable: true
 
 > Accepts a project JSON config file (run from the repo root). Everything else is derived from it and its `protocol`.
 
-1. Reads `--project` JSON (e.g. `configs/f2c_nastran95.json`), resolving relative paths against the config JSON's directory
+1. Reads `--project` JSON (e.g. `configs/f2c_nastran95.json`), resolving relative paths against the repo root for `configs/*.json` (or the config JSON's directory otherwise)
 2. Reads the corpus build `protocol` (captured via [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md))
-3. Generates `f2c_state.json` (in `target_dir` / the config's directory)
+3. Generates `f2c_state.json` (in resolved `target_dir` / project directory)
 4. Runs `run_pipeline.py` → `.cpp/.h` in `cpp_candidates/`
 
 ## Project Config Format
@@ -27,7 +27,7 @@ user-invocable: true
 }
 ```
 
-A missing `protocol` exits with error (`convert_project.py:130`). Relative `protocol` and `include_dirs` paths resolve against the config JSON's parent directory.
+A missing `protocol` exits with error (`convert_project.py:130`). Relative `target_dir`, `protocol`, and `include_dirs` resolve against the repo root when the config resides under `configs/` (matching `scripts_v2/edd/config.py`), otherwise against the config JSON's directory.
 
 ## Usage (from repo root)
 

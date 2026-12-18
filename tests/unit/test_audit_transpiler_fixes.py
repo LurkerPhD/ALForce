@@ -259,3 +259,106 @@ def test_r8_v001_isolates_functions_named_labels_lambdas_and_preproc() -> None:
         CppTranslationUnit(source_path="t.f", header_name="t.h", extern_c_blocks=[CppExternBlock(functions=[fn_pp])])
     )
     assert [d.code for d in diags_pp] == ["V001"]
+
+
+def test_n1_unnamed_do_exit_avoids_named_do1_collision(tmp_path: Path) -> None:
+    src = """\
+program main
+  implicit none
+  integer :: i, x
+  x = 0
+  do i = 1, 3
+    select case (i)
+    case (2)
+      exit
+    end select
+  end do
+  do_1: do i = 1, 2
+    x = x + 1
+    if (i == 1) exit do_1
+  end do do_1
+  print *, x
+end program main
+"""
+    ctx, res = _transpile_files(tmp_path, {"n1.f90": src})
+    assert res.ok
+    cpp = next(iter(ctx._emitted.values()))["cpp"]
+    assert "f2c_exit_do_1:" in cpp
+    assert "goto f2c_exit_do_2;" in cpp
+    assert cpp.count("f2c_exit_do_1:") == 1
+    out = _compile_and_run(tmp_path / "run_n1", ctx._emitted)
+    assert out.strip() == "1"
+
+
+def test_n2_v001_preprocessor_guard_coverage_and_duplicates() -> None:
+    void_t = CppFundamentalType("void", 0)
+
+    # Unconditional goto 10 + exhaustive #ifdef/#else label 10 is valid
+    fn_exhaustive = CppFunction(
+        name="ex_",
+        return_type=void_t,
+        body=[
+            CppGoto(label=10),
+            CppPreprocessorChoice(arms=[
+                CppPreprocessorArm(directive="#ifdef FLAG", body=[CppLabel(label=10)]),
+                CppPreprocessorArm(directive="#else", body=[CppLabel(label=10)]),
+            ]),
+        ],
+    )
+    assert validate_translation_unit(
+        CppTranslationUnit(source_path="t.f", header_name="t.h", extern_c_blocks=[CppExternBlock(functions=[fn_exhaustive])])
+    ) == []
+
+    # Same macro condition repeated on two separate CppPreprocessorChoice blocks is covered
+    fn_repeated = CppFunction(
+        name="rep_",
+        return_type=void_t,
+        body=[
+            CppPreprocessorChoice(arms=[CppPreprocessorArm(directive="#ifdef FLAG", body=[CppGoto(label=10)])]),
+            CppPreprocessorChoice(arms=[CppPreprocessorArm(directive="#ifdef FLAG", body=[CppLabel(label=10)])]),
+        ],
+    )
+    assert validate_translation_unit(
+        CppTranslationUnit(source_path="t.f", header_name="t.h", extern_c_blocks=[CppExternBlock(functions=[fn_repeated])])
+    ) == []
+
+    # Overlapping label definitions in same active guard emit duplicate-label V001
+    fn_dup = CppFunction(
+        name="dup_",
+        return_type=void_t,
+        body=[
+            CppLabel(label=10),
+            CppPreprocessorChoice(arms=[CppPreprocessorArm(directive="#ifdef FLAG", body=[CppLabel(label=10)])]),
+        ],
+    )
+    diags_dup = validate_translation_unit(
+        CppTranslationUnit(source_path="t.f", header_name="t.h", extern_c_blocks=[CppExternBlock(functions=[fn_dup])])
+    )
+    assert [d.code for d in diags_dup] == ["V001"]
+    assert "duplicate label" in diags_dup[0].message
+
+
+def test_n3_data_target_subscript_follows_guarded_parameter(tmp_path: Path) -> None:
+    src = """\
+program p
+  implicit none
+  integer :: a(2)
+#ifdef FLAG
+  integer, parameter :: k = 1
+#else
+  integer, parameter :: k = 2
+#endif
+  data a / 2*0 /
+  data a(k) / 7 /
+  print '(2I3)', a(1), a(2)
+end program p
+"""
+    ctx, res = _transpile_files(tmp_path, {"n3.F90": src})
+    assert res.ok
+    cpp = next(iter(ctx._emitted.values()))["cpp"]
+    assert "a(1) = 7" in cpp
+    assert "a(2) = 7" in cpp
+    out_off = _compile_and_run(tmp_path / "run_off", ctx._emitted)
+    assert out_off.strip().split() == ["0", "7"]
+    out_on = _compile_and_run(tmp_path / "run_on", ctx._emitted, extra_prefix="#define FLAG 1\n")
+    assert out_on.strip().split() == ["7", "0"]

@@ -640,7 +640,7 @@ def test_need_help_dispatches_u_tdd_repair_test_both_modes(
     assert res.status == WorkflowStatus.COMPLETED.value
     assert agent_calls == ['tdd fix gap_demo', 'repair test case gap_demo']
     trailers = find_commits_with_unit_trailer(repo)
-    assert any(ukey == 'tdd:repair:gap_demo:1' for _, ukey in trailers)
+    assert any(ukey == 'tdd:commit:gap_demo:1' for _, ukey in trailers)
     with Store(db_path) as s:
         assert s.todo.get('gap_demo').status == 'done'
 

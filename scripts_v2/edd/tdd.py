@@ -43,7 +43,8 @@ def build_task(entry: todo_v2.Entry, root: Path) -> str:
 
 # ── Post-checks ───────────────────────────────────────────────
 def git_guard_check(root: Path, entry: todo_v2.Entry,
-                    head_before: str) -> list[str]:
+                    head_before: str,
+                    preexisting_dirty_tests: set[str] | frozenset[str] = frozenset()) -> list[str]:
     """Script-side git guard: no commit, tests/ not weakened, src/ changed.
 
     Returns error list (empty = ok).
@@ -60,7 +61,11 @@ def git_guard_check(root: Path, entry: todo_v2.Entry,
         errs.append('agent made a git commit — forbidden')
     gs = git_status_all(root)
     t = gs['by_type']
-    tests_weakened = (t['modified']['tests']['all'] + t['deleted']['tests']['all'])
+    pre_tests = set(preexisting_dirty_tests or ())
+    tests_weakened = [
+        p for p in (t['modified']['tests']['all'] + t['deleted']['tests']['all'])
+        if p not in pre_tests
+    ]
     if tests_weakened:
         errs.append(f'tests/ was modified/deleted: {tests_weakened[:10]}')
     src_dirty = t['modified']['src']['all'] + t['untracked']['src']['all']
@@ -149,13 +154,15 @@ def commit_src_with_output(root: Path, entry: todo_v2.Entry, author: str,
         files_changed = [f for f in files_changed if f in src_dirty]
         undeclared = [f for f in src_dirty if f not in files_changed]
         if undeclared:
-            log.action(f"src/ changes not declared "
-                       f"in report (left uncommitted): {undeclared[:10]}",
-                       action=Action.WARN)
+            return (
+                False,
+                'undeclared dirty src/ files present (verified tree differs from '
+                f'declared commit set): {undeclared[:10]}',
+            )
         if not files_changed:
             return (
                 False,
-                f'no declared src/ files dirty to commit (undeclared: {undeclared[:10]})',
+                'no declared src/ files dirty to commit',
             )
         src_dirty = files_changed
     msg = f"fix: {entry.id} — {entry.fail_type}"

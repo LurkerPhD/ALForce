@@ -491,6 +491,7 @@ class EddWorkflow:
                 corpus=corpus,
                 mode=inp.mode,
                 strategy=inp.strategy,
+                dry_run=inp.dry_run,
             ),
             EddSummaryResult,
             start_to_close_s=120.0,
@@ -762,7 +763,10 @@ class EddWorkflow:
                             ctrl = self._check_control()
                             if ctrl is not None:
                                 return ctrl
-                            rnd = fix_round_by_key.get(item.key, 0) + 1
+                            rnd = max(
+                                fix_round_by_key.get(item.key, 0) + 1,
+                                int(getattr(item, 'next_fix_round', 0) or 0),
+                            )
                             fix_round_by_key[item.key] = rnd
                             fix_res = await self._run_fix_child(
                                 inp,
@@ -803,6 +807,7 @@ class EddWorkflow:
                         corpus=corpus,
                         mode=inp.mode,
                         strategy=inp.strategy,
+                        dry_run=inp.dry_run,
                     ),
                     F2cCheckFatalResult,
                     start_to_close_s=120.0,
@@ -1163,6 +1168,13 @@ class EddWorkflow:
                 return ctrl
 
             if bench_res.stem_result == 'PASS':
+                if inp.dry_run:
+                    await self._run_summary(inp, corpus, det_attempts)
+                    return self._finish(
+                        WorkflowStatus.COMPLETED,
+                        exit_code=0,
+                        reason='dry_run: stem plan complete',
+                    )
                 # Unit 15: u_stem_apply_pass
                 await self._run_act(
                     ACT_STEM_APPLY_PASS,
@@ -1175,6 +1187,7 @@ class EddWorkflow:
                         stem=sel_res.stem,
                         mode=inp.mode,
                         strategy=inp.strategy,
+                        dry_run=inp.dry_run,
                     ),
                     StemApplyPassResult,
                     start_to_close_s=300.0,

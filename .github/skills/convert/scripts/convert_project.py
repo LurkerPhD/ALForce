@@ -125,7 +125,9 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
               file=sys.stderr)
         sys.exit(1)
     cfg = json.loads(config_path.read_text())
-    project_dir = config_path.resolve().parent
+    resolved_cfg = config_path.resolve()
+    cfg_parent = resolved_cfg.parent
+    project_dir = cfg_parent.parent if cfg_parent.name == 'configs' else cfg_parent
 
     if not cfg.get('protocol'):
         print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} {config_path.name}: missing "
@@ -134,11 +136,10 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
               file=sys.stderr)
         sys.exit(1)
 
-    # Resolve relative paths against project_dir.  The protocol especially:
-    # `build_plan.resolve` opens it by the path as written, which for a
-    # relative one is the CWD, not the config's directory.
+    # Resolve relative paths against *project_dir* (repo root when config lives
+    # under ``configs/``, matching scripts_v2/edd/config.py::_config_base_dir).
     proto = Path(cfg['protocol'])
-    cfg['protocol'] = str(proto if proto.is_absolute() else project_dir / proto)
+    cfg['protocol'] = str(proto if proto.is_absolute() else (project_dir / proto))
     cfg['include_dirs'] = [
         str(project_dir / d) if not Path(d).is_absolute() else d
         for d in cfg.get('include_dirs', [])
@@ -607,7 +608,12 @@ def main() -> None:
     args = parser.parse_args()
 
     config_path = Path(args.project).resolve()
-    cfg, project_dir = load_project_config(config_path)
+    cfg, base_dir = load_project_config(config_path)
+    if cfg.get('target_dir'):
+        td = Path(cfg['target_dir'])
+        project_dir = td.resolve() if td.is_absolute() else (base_dir / td).resolve()
+    else:
+        project_dir = base_dir
     cpp_candidates = project_dir / 'cpp_candidates'
 
     print(f"{_ts()} Project: {project_dir}")

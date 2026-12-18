@@ -8,7 +8,8 @@ failed.
 """
 
 from __future__ import annotations
-from typing import Any, List, Optional, Set
+import re
+from typing import Any, List, Mapping, Optional, Set, Tuple
 
 from alforce.cpp_ir.nodes import (
     CppTranslationUnit, CppCompound, CppParam, CppPreprocessorChoice, CppVarDecl,
@@ -95,8 +96,143 @@ def _stmt_child_bodies(s: Any) -> List[List[Any]]:
     return []
 
 
+_PP_ATOM_MAX = 10
+
+_BoolNode = Tuple[Any, ...]
+
+
+def _parse_pp_directive(directive: str) -> Optional[_BoolNode]:
+    """Parse one CppPreprocessorArm directive into a canonical boolean AST (None for #else)."""
+    text = (directive or "").strip()
+    if text.startswith("#"):
+        text = text[1:].strip()
+    if not text:
+        return None
+    parts = text.split(None, 1)
+    kw = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if kw == "else" or not arg:
+        return None
+    if kw == "ifdef":
+        ident = arg.split()[0]
+        return ("atom", f"defined({ident})")
+    if kw == "ifndef":
+        ident = arg.split()[0]
+        return ("not", ("atom", f"defined({ident})"))
+    return _parse_pp_expr(arg)
+
+
+def _tokenize_pp_expr(expr: str) -> List[str]:
+    tokens: List[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        if expr[i].isspace():
+            i += 1
+            continue
+        if expr[i] in "()!":
+            tokens.append(expr[i])
+            i += 1
+            continue
+        if expr.startswith("&&", i) or expr.startswith("||", i):
+            tokens.append(expr[i:i + 2])
+            i += 2
+            continue
+        m_def = re.match(r"defined\s*\(\s*([A-Za-z_]\w*)\s*\)|defined\s+([A-Za-z_]\w*)", expr[i:])
+        if m_def and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")):
+            ident = m_def.group(1) or m_def.group(2)
+            tokens.append(f"defined({ident})")
+            i += m_def.end()
+            continue
+        start = i
+        depth = 0
+        while i < n:
+            if expr[i] in "()" and depth == 0:
+                if expr[i] == "(":
+                    # Keep call/arithmetic parentheses balanced inside one atom unless top-level grouping
+                    break
+                break
+            if expr.startswith("&&", i) or expr.startswith("||", i):
+                break
+            i += 1
+        atom = " ".join(expr[start:i].split())
+        if atom:
+            tokens.append(f"expr:{atom}")
+    return tokens
+
+
+def _parse_pp_expr(expr: str) -> _BoolNode:
+    tokens = _tokenize_pp_expr(expr)
+    if not tokens:
+        return ("true",)
+    pos = [0]
+
+    def peek() -> Optional[str]:
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def parse_or() -> _BoolNode:
+        node = parse_and()
+        while peek() == "||":
+            pos[0] += 1
+            rhs = parse_and()
+            node = ("or", node, rhs)
+        return node
+
+    def parse_and() -> _BoolNode:
+        node = parse_not()
+        while peek() == "&&":
+            pos[0] += 1
+            rhs = parse_not()
+            node = ("and", node, rhs)
+        return node
+
+    def parse_not() -> _BoolNode:
+        if peek() == "!":
+            pos[0] += 1
+            return ("not", parse_not())
+        if peek() == "(":
+            pos[0] += 1
+            inner = parse_or()
+            if peek() == ")":
+                pos[0] += 1
+            return inner
+        tok = peek()
+        if tok is None or tok in (")", "&&", "||"):
+            return ("true",)
+        pos[0] += 1
+        return ("atom", tok)
+
+    return parse_or()
+
+
+def _collect_pp_atoms(node: _BoolNode, out: Set[str]) -> None:
+    kind = node[0]
+    if kind == "atom":
+        out.add(node[1])
+    elif kind == "not":
+        _collect_pp_atoms(node[1], out)
+    elif kind in ("and", "or"):
+        _collect_pp_atoms(node[1], out)
+        _collect_pp_atoms(node[2], out)
+
+
+def _eval_pp_mask(node: _BoolNode, atom_masks: Mapping[str, int], full_mask: int) -> int:
+    kind = node[0]
+    if kind == "true":
+        return full_mask
+    if kind == "atom":
+        return atom_masks[node[1]]
+    if kind == "not":
+        return full_mask ^ _eval_pp_mask(node[1], atom_masks, full_mask)
+    if kind == "and":
+        return _eval_pp_mask(node[1], atom_masks, full_mask) & _eval_pp_mask(node[2], atom_masks, full_mask)
+    if kind == "or":
+        return _eval_pp_mask(node[1], atom_masks, full_mask) | _eval_pp_mask(node[2], atom_masks, full_mask)
+    return full_mask
+
+
 def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
-    """Check that all goto targets have matching labels within each callable scope."""
+    """Check goto coverage and duplicate label definitions within each callable scope."""
     diags: List[Diagnostic] = []
     _fallback = _tu_loc(tu)
 
@@ -105,39 +241,101 @@ def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
         # _validate_stmt_types can never disagree about which constructs nest a
         # body (round-20 audit, group D finding 2). Every function leaf and every
         # nested CppLambda owns an independent C++ label namespace, and mutually
-        # exclusive CppPreprocessorChoice arms are tracked by arm path.
-        goto_sites: list[tuple[tuple[str, int | str], tuple[tuple[int, int], ...], CppGoto]] = []
-        label_paths: dict[tuple[str, int | str], list[tuple[tuple[int, int], ...]]] = {}
+        # exclusive CppPreprocessorChoice arms are checked over canonical guards.
+        goto_sites: list[tuple[tuple[str, int | str], _BoolNode, tuple[tuple[int, int], ...], CppGoto]] = []
+        label_sites: dict[tuple[str, int | str], list[tuple[_BoolNode, tuple[tuple[int, int], ...], CppLabel]]] = {}
         nested_lambdas: list[CppLambda] = []
 
-        def _collect(body_stmts: List[Any], path: tuple[tuple[int, int], ...]) -> None:
+        def _collect(
+            body_stmts: List[Any],
+            guard: _BoolNode,
+            path: tuple[tuple[int, int], ...],
+        ) -> None:
             for s in body_stmts:
                 if isinstance(s, CppLambda):
                     nested_lambdas.append(s)
                     continue
                 if isinstance(s, CppPreprocessorChoice):
                     cid = id(s)
+                    prior_neg: list[_BoolNode] = []
                     for idx, arm in enumerate(s.arms):
-                        _collect(arm.body, (*path, (cid, idx)))
+                        arm_cond = _parse_pp_directive(arm.directive)
+                        arm_guard: _BoolNode = guard
+                        for neg in prior_neg:
+                            arm_guard = ("and", arm_guard, neg)
+                        if arm_cond is not None:
+                            arm_guard = ("and", arm_guard, arm_cond)
+                            prior_neg.append(("not", arm_cond))
+                        _collect(arm.body, arm_guard, (*path, (cid, idx)))
                     continue
                 if isinstance(s, CppGoto):
                     key: tuple[str, int | str] = (
                         ("name", s.name) if s.name else ("num", s.label)
                     )
-                    goto_sites.append((key, path, s))
+                    goto_sites.append((key, guard, path, s))
                 elif isinstance(s, CppLabel):
                     lkey: tuple[str, int | str] = (
                         ("name", s.name) if s.name else ("num", s.label)
                     )
-                    label_paths.setdefault(lkey, []).append(path)
+                    label_sites.setdefault(lkey, []).append((guard, path, s))
                 for child in _stmt_child_bodies(s):
-                    _collect(child, path)
+                    _collect(child, guard, path)
 
-        _collect(stmts, ())
+        _collect(stmts, ("true",), ())
+        atoms: Set[str] = set()
+        for _, gnode, _, _ in goto_sites:
+            _collect_pp_atoms(gnode, atoms)
+        for entries in label_sites.values():
+            for lnode, _, _ in entries:
+                _collect_pp_atoms(lnode, atoms)
+
+        use_boolean = len(atoms) <= _PP_ATOM_MAX
+        label_cover_masks: dict[tuple[str, int | str], int] = {}
+        atom_masks: dict[str, int] = {}
+        full_mask = 0
+        if use_boolean:
+            atom_list = sorted(atoms)
+            n_atoms = len(atom_list)
+            full_mask = (1 << (1 << n_atoms)) - 1
+            for a_idx, atom in enumerate(atom_list):
+                m = 0
+                bit = 1 << a_idx
+                for assign in range(1 << n_atoms):
+                    if assign & bit:
+                        m |= 1 << assign
+                atom_masks[atom] = m
+            for key, entries in label_sites.items():
+                cover = 0
+                masks: list[tuple[int, CppLabel]] = []
+                for lnode, _, lsite in entries:
+                    lm = _eval_pp_mask(lnode, atom_masks, full_mask)
+                    cover |= lm
+                    masks.append((lm, lsite))
+                label_cover_masks[key] = cover
+                dup_site: Optional[CppLabel] = None
+                for i in range(len(masks)):
+                    for j in range(i + 1, len(masks)):
+                        if masks[i][0] & masks[j][0]:
+                            dup_site = masks[j][1]
+                            break
+                    if dup_site is not None:
+                        break
+                if dup_site is not None:
+                    kind, target = key
+                    label_desc = str(target) if kind == "name" else f"label_{target}"
+                    diags.append(_diag(
+                        "V001", f"duplicate label {label_desc}",
+                        _loc_of(dup_site, _fallback)))
+
         seen_errors: set[tuple[str, int | str]] = set()
-        for key, gpath, site in goto_sites:
-            lpaths = label_paths.get(key, ())
-            covered = any(gpath[:len(lp)] == lp for lp in lpaths)
+        for key, gnode, gpath, site in goto_sites:
+            entries = label_sites.get(key, [])
+            if use_boolean:
+                gmask = _eval_pp_mask(gnode, atom_masks, full_mask)
+                cmask = label_cover_masks.get(key, 0)
+                covered = (gmask & ~cmask) == 0
+            else:
+                covered = any(gpath[:len(lp)] == lp for _, lp, _ in entries)
             if not covered and key not in seen_errors:
                 seen_errors.add(key)
                 kind, target = key

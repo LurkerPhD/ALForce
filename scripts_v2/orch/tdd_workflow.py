@@ -364,6 +364,7 @@ class TddWorkflow:
                 src_wh = fix_res.src_worktree_hash
                 tests_wh = fix_res.tests_worktree_hash
                 need_help_src_fixed = fix_res.need_help_src_fixed
+                guard_head_before = fix_res.head_before or sel.head_before
 
                 # Unit 3 (conditional): u_tdd_repair_test (agent, maximum_attempts=1)
                 if fix_res.outcome == 'need_help' or fix_res.conclusion == 'need_help':
@@ -375,6 +376,7 @@ class TddWorkflow:
                             attempt=attempt,
                             need_help_src_fixed=need_help_src_fixed,
                             report=fix_res.report,
+                            preexisting_dirty_tests=list(fix_res.preexisting_dirty_tests),
                             db_path=inp.db_path,
                             agent=inp.agent,
                             dry_run=inp.dry_run,
@@ -411,6 +413,8 @@ class TddWorkflow:
                         continue
                     src_wh = rep_res.src_worktree_hash or src_wh
                     tests_wh = rep_res.tests_worktree_hash or tests_wh
+                    guard_head_before = rep_res.head_after or guard_head_before
+                    need_help_src_fixed = bool(rep_res.src_committed)
 
                 # Unit 4: u_tdd_git_guard
                 guard_res = await self._run_act(
@@ -419,11 +423,12 @@ class TddWorkflow:
                         repo_root=inp.repo_root,
                         entry_id=entry_id,
                         attempt=attempt,
-                        head_before=fix_res.head_before or sel.head_before,
+                        head_before=guard_head_before,
                         src_worktree_hash=src_wh,
                         verify_only=fix_res.verify_only,
                         need_help_src_fixed=need_help_src_fixed,
                         report=fix_res.report,
+                        preexisting_dirty_tests=list(fix_res.preexisting_dirty_tests),
                         db_path=inp.db_path,
                         parent_workflow_id=inp.parent_workflow_id,
                         corpus=inp.corpus,

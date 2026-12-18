@@ -7,6 +7,7 @@ is violated (missing report, wrong id, out-of-scope files, ...).
 
 
 import json
+import re
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -15,21 +16,15 @@ REPORT_DIR = 'tdd_log'  # relative to PROJECT_ROOT
 
 
 def report_candidates(root: Path, entry_id: str) -> list[Path]:
-    """All report file paths that could belong to *entry_id*.
-
-    The exact name plus timestamp-prefixed variants (``tdd_<ts>_<id>
-    _report.json``) plus the stripped ``test_`` variant.  De-duplicated,
-    preferred order first.
-    """
+    """All report file paths that belong strictly to *entry_id*."""
     rdir = root / REPORT_DIR
+    ts_pat = re.compile(rf'^tdd_\d+(?:_\d+)*_{re.escape(entry_id)}_report\.json$')
     cands = [rdir / f'{entry_id}_report.json']
-    cands += sorted(rdir.glob(f'tdd_*_{entry_id}_report.json'),
-                    key=lambda p: p.stat().st_mtime, reverse=True)
-    if entry_id.startswith('test_'):
-        stripped = entry_id[len('test_'):]
-        cands.append(rdir / f'{stripped}_report.json')
-        cands += sorted(rdir.glob(f'tdd_*_{stripped}_report.json'),
-                        key=lambda p: p.stat().st_mtime, reverse=True)
+    cands += sorted(
+        (p for p in rdir.glob(f'tdd_*_{entry_id}_report.json') if ts_pat.match(p.name)),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
     return list(dict.fromkeys(cands))
 
 
@@ -50,15 +45,11 @@ def report_path(root: Path, entry_id: str) -> Path:
     return exact
 
 
-def remove_report(root: Path, entry_id: str) -> list[Path]:
-    """Delete this entry's report file(s) — 用后即删.
-
-    The contract JSON is a transient handoff artifact consumed by the flow
-    (``check_report_contract`` / ``commit_src``); the durable record of the
-    work is the agent's full-output log.  Returns the removed paths.
-    """
+def remove_report(root: Path, entry_id: str, *, consumed_path: Path | None = None) -> list[Path]:
+    """Delete this entry's consumed report file(s) — 用后即删."""
+    targets = [consumed_path] if consumed_path is not None else report_candidates(root, entry_id)
     removed = []
-    for p in report_candidates(root, entry_id):
+    for p in targets:
         try:
             p.unlink()
             removed.append(p)
@@ -97,13 +88,9 @@ def validate_report(report: dict, entry_id: str,
                       f"got {report.get('schema_version')!r}")
     rid = report.get('id')
     id_ok = rid == entry_id or (
-        isinstance(rid, str) and rid.endswith('_' + entry_id))
-    if not id_ok and isinstance(entry_id, str) \
-            and entry_id.startswith('test_') \
-            and rid == entry_id[len('test_'):]:
-        # Unit tests carry a test_ prefix in their entry id; an agent may
-        # omit it when stamping the report id (test_gap_foo → gap_foo).
-        id_ok = True
+        isinstance(rid, str)
+        and bool(re.match(rf'^tdd_\d+(?:_\d+)*_{re.escape(entry_id)}$', rid))
+    )
     if not id_ok:
         errors.append(f"report id {rid!r} does not match entry '{entry_id}'")
 

@@ -55,7 +55,8 @@ def test_affected_mode_respects_explicit_fc_and_i(monkeypatch, tmp_path):
     monkeypatch.setattr(test_cli, '_report', lambda *_a, **_k: [])
     monkeypatch.setattr(test_cli.lock, 'acquire', lambda: None)
     monkeypatch.setattr(test_cli.lock, 'release', lambda: None)
-    monkeypatch.setattr(test_cli.verify, 'sync_todo_v2_incremental', lambda _r: None)
+    monkeypatch.setattr(test_cli.verify, 'sync_todo_v2_incremental',
+                        lambda _r, todo_path=None: None)
     monkeypatch.setattr(test_cli.runner, 'save_results', lambda _r: None)
     monkeypatch.setattr(test_cli.runner, 'classify_test', lambda _t: 'e2e_single')
 

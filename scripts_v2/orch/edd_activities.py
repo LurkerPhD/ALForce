@@ -655,6 +655,14 @@ def u_f2c_scan_pending(inp: F2cScanPendingInput) -> F2cScanPendingResult:
         log_path=log_path,
     )
 
+    next_rounds: dict[str, int] = {}
+    if ordered_keys and db_path.exists():
+        with store_mod.Store(db_path) as s:
+            next_rounds = {
+                key: _next_unfinalized_fix_round_with_store(s, corpus, key)
+                for key in ordered_keys
+            }
+
     pending: list[F2cPendingStem] = []
     for key in ordered_keys:
         stem = Path(key.split('/', 1)[1]).stem if '/' in key else Path(key).stem
@@ -665,6 +673,7 @@ def u_f2c_scan_pending(inp: F2cScanPendingInput) -> F2cScanPendingResult:
                 stem=stem,
                 fail_details=detail,
                 log_path=str(log_path),
+                next_fix_round=next_rounds.get(key, 1),
             )
         )
 
@@ -690,7 +699,7 @@ def u_f2c_check_fatal(inp: F2cCheckFatalInput) -> F2cCheckFatalResult:
     stems = _load_stems_from_store_or_file(ctx, db_path, corpus)
     failed = sorted(k for k, v in stems.items() if v == st.STATE_F2C_FAIL)
     if not failed:
-        if stems:
+        if stems and not inp.dry_run:
             _record_stage_pass(
                 db_path, corpus, 'convert', n_pass=len(stems), n_total=len(stems),
             )
@@ -727,13 +736,18 @@ def _is_fix_round_settled(s: store_mod.Store, corpus: str, key: str, r: int) -> 
     return True
 
 
+def _next_unfinalized_fix_round_with_store(s: store_mod.Store, corpus: str, key: str) -> int:
+    """Return the lowest fix_round not finalized, exhausted, or settled in todo."""
+    r = 1
+    while _is_fix_round_settled(s, corpus, key, r):
+        r += 1
+    return r
+
+
 def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:
     """Return the lowest fix_round not finalized, exhausted (``fix:et_exhausted``), or settled in todo."""
     with store_mod.Store(db_path) as s:
-        r = 1
-        while _is_fix_round_settled(s, corpus, key, r):
-            r += 1
-        return r
+        return _next_unfinalized_fix_round_with_store(s, corpus, key)
 
 
 @activity.defn(name=ACT_SWEEP_BUILD_ALL_CPP)
@@ -1443,6 +1457,8 @@ def u_stem_bench_classify(inp: StemBenchClassifyInput) -> StemBenchClassifyResul
 @activity.defn(name=ACT_STEM_APPLY_PASS)
 def u_stem_apply_pass(inp: StemApplyPassInput) -> StemApplyPassResult:
     """Unit 15: land ``PASS`` in ``Store`` + ``advance_next`` + ``curr -> latest``."""
+    if inp.dry_run:
+        return StemApplyPassResult(ok=True, stats_line='dry_run', reason='dry_run')
     ctx, _root, db_path, corpus = _build_ctx(
         config_path=inp.config_path,
         repo_root=inp.repo_root,
@@ -1604,6 +1620,8 @@ def u_edd_summary(inp: EddSummaryInput) -> EddSummaryResult:
     n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
     n_fail = sum(1 for v in ctx.stem_status.values() if v in st.ALL_FAILS)
     total = len(ctx.stem_status)
+    if inp.dry_run:
+        return EddSummaryResult(n_pass=n_pass, n_fail=n_fail, total=total)
     with store_mod.Store(db_path) as s:
         _make_sink(s, f'edd:summary:{corpus}').emit(
             'edd.summary', {'corpus': corpus, 'pass': n_pass, 'fail': n_fail, 'total': total}

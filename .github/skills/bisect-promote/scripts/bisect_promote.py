@@ -119,6 +119,9 @@ def main() -> None:
               file=sys.stderr)
         sys.exit(1)
 
+    from collections import Counter
+    before_counts = Counter(stem_status.values())
+
     demoted = {
         k for k in clean
         if deps.is_producer(k) and not deps.producer_ready(k, stem_status)
@@ -142,12 +145,19 @@ def main() -> None:
     }
     args.state.write_text(json.dumps(out, indent=2) + '\n')
 
-    from collections import Counter
-    counts = Counter(stem_status.values())
+    after_counts = Counter(stem_status.values())
     print(f"{_ts()} overwrote {args.state}")
-    print(f"{_ts()}   PASS={counts.get('PASS', 0)}, "
-          f"{args.bad_state}={counts.get(args.bad_state, 0)}, "
-          f"TODO={counts.get('TODO', 0)}")
+    print(
+        f"{_ts()}   before: PASS={before_counts.get('PASS', 0)}, "
+        f"{args.bad_state}={before_counts.get(args.bad_state, 0)}, "
+        f"TODO={before_counts.get('TODO', 0)} "
+        f"(demoted={len(demoted)})"
+    )
+    print(
+        f"{_ts()}   after:  PASS={after_counts.get('PASS', 0)}, "
+        f"{args.bad_state}={after_counts.get(args.bad_state, 0)}, "
+        f"TODO={after_counts.get('TODO', 0)}"
+    )
     print(f"{_ts()}   total={len(out['stem_status'])} stems")
 
 

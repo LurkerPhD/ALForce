@@ -42,6 +42,7 @@ def test_s06_test_py_nonzero_when_explicit_selection_has_zero_results(tmp_path: 
     import test as test_cli
 
     monkeypatch.setattr(test_cli, 'TODO_PATH', tmp_path / 'state.db')
+    monkeypatch.setattr(runner_mod, 'RESULTS_YAML', tmp_path / '0_fingerprints.yaml')
     monkeypatch.setattr(test_cli, '_apply_test_dir', lambda _a: 0)
     monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['t1'])
     monkeypatch.setattr(runner_mod, 'classify_test', lambda _t: 'e2e_single')

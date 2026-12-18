@@ -174,6 +174,7 @@ class F2cPendingStem:
     stem: str = ''
     fail_details: str = ''
     log_path: str = ''
+    next_fix_round: int = 0
 
 
 @dataclass
@@ -203,6 +204,7 @@ class F2cCheckFatalInput:
     corpus: str = ''
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    dry_run: bool = False
 
 
 @dataclass
@@ -427,6 +429,7 @@ class StemApplyPassInput:
     stem: str = ''
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    dry_run: bool = False
 
 
 @dataclass
@@ -492,6 +495,7 @@ class EddSummaryInput:
     corpus: str = ''
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    dry_run: bool = False
 
 
 @dataclass

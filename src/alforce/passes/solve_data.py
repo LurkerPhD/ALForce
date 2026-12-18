@@ -668,28 +668,57 @@ def solve_scope_data_statements(
         writes_by_entity: dict[EntityID, list[tuple[GuardID, DataWrite]]] = {}
         write_ord = 0
         def _branch_domains_for_group(
+            g_targets: tuple[NodeID, ...],
             g_values: tuple[NodeID, ...],
         ) -> list[GuardID]:
-            """Partition *guard* across repeat-count parameter domains in *g_values*."""
+            """Partition *guard* across conditionally-valued parameter domains in targets and values."""
             split_guards: list[GuardID] = []
-            for vid in g_values:
-                if not builder.has_source_node(vid):
-                    continue
-                vn = builder.source_node(vid)
-                vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
-                if vtag != "DataRepeatCount":
-                    continue
-                cname = source_scalar_str(vn, "count_name").strip()
-                if cname.isdigit():
-                    continue
+            visited_nodes: set[NodeID] = set()
+
+            def _add_param_guards(pname: str) -> None:
+                cname = pname.strip().lower()
+                if not cname or cname.isdigit():
+                    return
                 ceid = _resolve_entity_at_guard(builder, arena, scope_id, cname, guard)
                 if ceid is None:
-                    continue
+                    return
                 cgv = builder.param_value(ceid)
                 if cgv is None or len(cgv.cases) <= 1:
-                    continue
+                    return
                 for cc in cgv.cases:
                     split_guards.append(cc.guard)
+
+            def _walk_val(val: object) -> None:
+                if isinstance(val, SourceChild):
+                    _walk_node(val.node_id)
+                elif isinstance(val, SourceActual):
+                    expr_nid = getattr(val, "expression_node", None)
+                    if isinstance(expr_nid, NodeID):
+                        _walk_node(expr_nid)
+                    for sub_nid in source_actual_nodes(val):
+                        _walk_node(sub_nid)
+                elif isinstance(val, SourceSequenceValue):
+                    for el in val.items:
+                        _walk_val(el)
+
+            def _walk_node(nid: NodeID) -> None:
+                if nid in visited_nodes or not builder.has_source_node(nid):
+                    return
+                visited_nodes.add(nid)
+                sn = builder.source_node(nid)
+                vtag = str(sn.node_id.structural_path[1]) if len(sn.node_id.structural_path) > 1 else ""
+                if vtag == "DataRepeatCount":
+                    _add_param_guards(source_scalar_str(sn, "count_name"))
+                elif vtag == "Identifier":
+                    _add_param_guards(source_scalar_str(sn, "name") or source_scalar_str(sn, "base_name"))
+                for fld in sn.fields:
+                    for it in fld.items:
+                        _walk_val(it)
+
+            for tid in g_targets:
+                _walk_node(tid)
+            for vid in g_values:
+                _walk_node(vid)
 
             domains: list[GuardID] = [guard]
             for cg in split_guards:
@@ -710,7 +739,7 @@ def solve_scope_data_statements(
             return domains
 
         for g_targets, g_values in groups:
-            branch_guards = _branch_domains_for_group(tuple(g_values))
+            branch_guards = _branch_domains_for_group(tuple(g_targets), tuple(g_values))
             for branch_g in branch_guards:
                 expanded_tgts: list[tuple[DataTargetDesignator, TypeExpr, bool]] = []
                 for tid in g_targets:

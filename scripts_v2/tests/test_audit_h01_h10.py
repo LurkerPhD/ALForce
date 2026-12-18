@@ -153,10 +153,11 @@ def test_h02_empty_need_help_never_commits_unrelated_src_and_keeps_report_for_re
         need_help_src_fixed=True,
         report=declared_rep,
     ))
-    assert rep_res.src_committed is True
+    assert rep_res.outcome == 'next'
+    assert rep_res.src_committed is False
     assert report_seen_during_repair == [True]
     assert 'partial src fix plus broken test' in prompt_seen[0]
-    assert not report_mod.report_path(repo, 'gap_nh').exists()
+    assert report_mod.report_path(repo, 'gap_nh').exists()
 
 
 def test_h05_strict_verify_only_and_scoped_report_deletion(tmp_path: Path, monkeypatch) -> None:

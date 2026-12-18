@@ -135,21 +135,19 @@ def test_report_path_missing_returns_exact(tmp_path):
     assert report.report_path(root, 'gap_aaa') == root / 'tdd_log' / 'gap_aaa_report.json'
 
 
-def test_report_path_strips_test_prefix(tmp_path):
-    """Unit-test entries carry a ``test_`` prefix; an agent may omit it in
-    the report filename (test_gap_foo → gap_foo).  report_path must still
-    locate the report so a mis-stamped file doesn't force an agent retry."""
+def test_report_path_does_not_alias_stripped_test_prefix(tmp_path):
+    """Exact entry isolation: ``test_gap_aaa`` never aliases ``gap_aaa_report.json``."""
     rdir = tmp_path / 'tdd_log'
     rdir.mkdir()
     p = rdir / 'gap_aaa_report.json'
     p.write_text(json.dumps(_good()), encoding='utf-8')
-    assert report.report_path(tmp_path, 'test_gap_aaa') == p
+    assert report.report_path(tmp_path, 'test_gap_aaa') == rdir / 'test_gap_aaa_report.json'
 
 
-def test_validate_id_accepts_stripped_test_prefix():
-    """The report id ``gap_aaa`` must match entry ``test_gap_aaa``."""
+def test_validate_id_rejects_stripped_test_prefix():
+    """The report id ``gap_aaa`` must NOT match sibling entry ``test_gap_aaa``."""
     errs = report.validate_report({**_good(), 'id': 'gap_aaa'}, 'test_gap_aaa')
-    assert errs == []
+    assert any('does not match' in e for e in errs)
 
 
 def test_validate_id_still_rejects_unrelated_strip():

@@ -32,8 +32,8 @@ user-invocable: true
 
 ```bash
 # 1. e2e 案例：全部 4 个 Fortran 套件配置编译+运行 PASS、stderr 为空（含 module 时加 -J /tmp/f2c_mod_$$）
-# 2. alforce 测试套件入口必须 FAIL（unit 案例额外跑 ruff check）
-python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
+# 2. alforce 测试套件入口必须 FAIL（加 --no-sync 避免写实库队列；unit 案例额外跑 ruff check）
+python3 scripts_v2/test.py run --no-sync --filter gap_<原因描述>
 ```
 
 - 确认 4 配置 Fortran 基线全部 PASS 且 alforce 复现 FAIL 后，**立即停止并将新 `tests/*gap_*` 文件保持 untracked**，交给 `FixWorkflow` 验证提交。

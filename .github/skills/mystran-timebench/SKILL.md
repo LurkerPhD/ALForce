@@ -145,14 +145,10 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
 
 工具缺失时该工具输出 `missing` 标注, 不阻塞报告 (fallback 缺失即可)。
 
-**经验判读**:
-- `sys time` 远大于 `user time` ⇒ syscall 风暴 (readlink/getcwd/openat
-  delta 表直接给证据) → 查 `src/alforce/runtime/unit_manager.h` 的 reopen/
-  register 路径。
-- `instructions` 比值 ≈ wall 比值 ⇒ 纯计算量问题 → 看热点函数表/
-  火焰图, 查数组抽象 (`array_v2.h`/`fortran_descriptor.h`)、重复拷贝。
-- `cache-misses` 比值显著高于 instructions 比值 ⇒ 内存访问模式问题
-  (列主序遍历、伪共享)。
+**假设线索（未经独立微基准复现前不得直接作为定论）**:
+- 若 `sys time` 远大于 `user time`（syscall 计数异常偏高），假设可能存在 `src/alforce/runtime/unit_manager.h` 重复 `reopen`/`register` 开销，须补充最小隔离复现验证；
+- 若 `instructions` 比值 ≈ wall 比值，假设瓶颈主要在指令数（可能涉及数组抽象或临时拷贝，可进一步核对热点函数与火焰图）；
+- 若 `cache-misses` 比值显著高于 `instructions` 比值，假设存在内存访问局部性或伪共享问题，须以隔离基准实测确认。
 - 火焰图符号是 `[unknown]` ⇒ 需要调试信息: 用 `--mode relwithdebinfo`
   重建 (`generic_builder.py --mode relwithdebinfo`, `-O2 -g`, perf 可符号化)。
 

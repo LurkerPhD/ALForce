@@ -562,3 +562,41 @@ def test_parse_pipeline_crash_and_triage_interleaved(tmp_path):
     assert ord_t1 == ['a.F', 'b.F']
     assert '[parse]' in det_t1['a.F']
 
+
+def test_u_f2c_scan_pending_skips_settled_fix_rounds(tmp_path, monkeypatch):
+    """u_f2c_scan_pending sets next_fix_round past already-finalized rounds."""
+    from types import SimpleNamespace
+
+    from edd import config, store
+    from orch import edd_activities
+    from orch.edd_types import F2cScanPendingInput
+
+    db_path = tmp_path / 'state.db'
+    cand = tmp_path / 'cpp_candidates'
+    cand.mkdir()
+    key = 'app/argument.f90'
+    with store.Store(db_path) as s:
+        s.stems.set_status('tblite', key, 'F2C_FAIL')
+        for r in (1, 2):
+            uk = f'fix:finalize:tblite:{key}:{r}'
+            ex = s.units.start(uk, corpus='tblite', stage='convert', kind='fix_finalize')
+            s.units.finish(uk, exec_id=ex, status='completed', outcome='ok', result={})
+
+    ctx = SimpleNamespace(
+        cpp_candidates=cand,
+        tuning=config.Tuning(max_fix_attempts=3),
+    )
+    monkeypatch.setattr(edd_activities, '_build_ctx', lambda **kw: (ctx, tmp_path, db_path, 'tblite'))
+    monkeypatch.setattr(f2c_mod, 'converted', lambda *a, **kw: False)
+    monkeypatch.setattr(f2c_mod, 'parse_pipeline_errors', lambda _p: {})
+    monkeypatch.setattr(
+        f2c_mod,
+        'triage_f2c_failures',
+        lambda _c, eligible, log_path=None: (list(eligible), {k: 'err' for k in eligible}),
+    )
+
+    scan = edd_activities.u_f2c_scan_pending(F2cScanPendingInput())
+    assert len(scan.pending) == 1
+    assert scan.pending[0].key == key
+    assert scan.pending[0].next_fix_round == 3
+

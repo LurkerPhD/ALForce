@@ -312,7 +312,10 @@ def _cmd_run_locked(args) -> int:
     # names land in the todo table as entries for tests this repository does not
     # have.  A run without ``--dir`` is unaffected: the condition is true
     # whenever the tree is the default one, spelled out or not.
-    if runner.TEST_DIR == runner.DEFAULT_TEST_DIR:
+    if getattr(args, 'no_sync', False):
+        log.action('[no-sync] read-only diagnostic run — results cache and '
+                   'todo table untouched', action=Action.INFO)
+    elif runner.TEST_DIR == runner.DEFAULT_TEST_DIR:
         runner.save_results(results)
         _mark('save results')
         # Every run updates the todo table, unconditionally (full or partial):
@@ -322,7 +325,7 @@ def _cmd_run_locked(args) -> int:
         # post-run cleanup exists: entries are only ever created for tests
         # that actually exist (the sync appends from discover_tests()), so
         # stale open entries cannot be generated in the first place.
-        verify.sync_todo_v2_incremental(results)
+        verify.sync_todo_v2_incremental(results, todo_path=TODO_PATH)
         _mark('sync the todo table')
     else:
         log.action(f"[dir] {runner.TEST_DIR} is not this repository's test "
@@ -439,6 +442,8 @@ def main() -> int:
     p_run.add_argument('--cc', default='g++')
     p_run.add_argument('-v', '--verbose', action='store_true',
                        help='one progress line per test, config-tagged')
+    p_run.add_argument('--no-sync', action='store_true',
+                       help='run tests without updating results cache or todo table')
     p_run.set_defaults(func=cmd_run)
 
     p_rep = sub.add_parser('report', help='summarize saved fingerprints')
@@ -460,6 +465,7 @@ def main() -> int:
         args.mode = 'release'
         args.cc = 'g++'
         args.verbose = False
+        args.no_sync = False
     return args.func(args)
 
 

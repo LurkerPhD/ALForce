@@ -532,6 +532,7 @@ class TddWorkflow:
                         parent_workflow_id=inp.parent_workflow_id,
                         corpus=inp.corpus,
                         stage=inp.stage,
+                        src_worktree_hash=src_wh,
                     ),
                     TddCommitResult,
                     start_to_close_s=300.0,

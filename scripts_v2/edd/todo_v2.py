@@ -185,13 +185,18 @@ MANAGED_KINDS = set(runner.ALL_KINDS)
 
 def sync_with_results(entries: list[Entry], results: list,
                       known_tests: dict[str, str],
-                      blacklist_tests: set[str]) -> list[Entry]:
+                      blacklist_tests: set[str],
+                      expected_configs: set[str] | None = None,
+                      keep_open_ids: set[str] | None = None,
+                      blacklist_by_group: dict[str, set[str]] | None = None,
+                      passed_ids: set[str] | None = None) -> list[Entry]:
     """Reconcile the full test-status table with the latest run results.
 
     The todo table covers all tests. Every known test has an
     entry and ``run`` only moves entries between pending/open/done/skip.
 
-      - real failure in any config → open; all configs pass → done;
+      - real failure in any config → open; all configs pass → done (unless listed
+        in *keep_open_ids*, or missing a non-blacklisted config in *expected_configs*);
       - blacklisted tests (no real result) → skip;
       - newly discovered tests are appended with their result status;
       - entries whose test no longer exists are removed;
@@ -201,6 +206,28 @@ def sync_with_results(entries: list[Entry], results: list,
     *known_tests*: ``{test: kind}`` for every discovered test.
     *results*: RunResult-like objects (``status`` / ``config`` attrs).
     """
+    keep_open = set(keep_open_ids or ())
+    exp_cfgs = set(expected_configs or ())
+    bl_groups = blacklist_by_group or {}
+
+    def _missing_expected_configs(t: str, real_results: list) -> list[str]:
+        if not exp_cfgs or known_tests.get(t) == 'unit':
+            return []
+        present = {getattr(r, 'config', '') for r in real_results}
+        missing: list[str] = []
+        for cfg in sorted(exp_cfgs):
+            if cfg in present:
+                continue
+            width, _, fc = cfg.partition('_')
+            if (
+                t in blacklist_tests
+                or (fc and t in bl_groups.get(fc, ()))
+                or (width and t in bl_groups.get(width, ()))
+            ):
+                continue
+            missing.append(cfg)
+        return missing
+
     # Per-test outcome from real results.  SKIP/NOT_FOUND are not real
     # outcomes: a SKIP is a blacklisted config (carries no signal) and
     # NOT_FOUND is a deleted test.  A test whose EVERY config is SKIPped
@@ -210,13 +237,24 @@ def sync_with_results(entries: list[Entry], results: list,
     for r in results:
         by_test.setdefault(r.test, []).append(r)
     outcome: dict[str, str] = {}
+    missing_cfgs_by_test: dict[str, list[str]] = {}
     for t, rs in by_test.items():
         real = [r for r in rs
                 if getattr(r, 'status', '') not in ('SKIP', 'NOT_FOUND')]
         if not real:
             continue
-        outcome[t] = 'open' if any(r.status != 'PASS' for r in real) \
-            else 'done'
+        if any(r.status != 'PASS' for r in real):
+            outcome[t] = 'open'
+        else:
+            missing_cfgs = _missing_expected_configs(t, real)
+            if missing_cfgs:
+                outcome[t] = 'open'
+                missing_cfgs_by_test[t] = missing_cfgs
+            else:
+                outcome[t] = 'done'
+
+    if passed_ids is not None:
+        passed_ids.update(t for t, st_out in outcome.items() if st_out == 'done')
 
     managed = [e for e in entries if e.kind in MANAGED_KINDS]
     others = [e for e in entries if e.kind not in MANAGED_KINDS]
@@ -229,21 +267,35 @@ def sync_with_results(entries: list[Entry], results: list,
     for e in managed:
         t = e.test or e.id
         if t in outcome:
-            e.status = outcome[t]
-            if outcome[t] == 'done':
-                # done entries carry no failure state
-                e.fail_type = 'OTHER'
-                e.configs = []
+            if t in keep_open:
+                e.status = 'open'
+                if outcome[t] == 'done':
+                    e.fail_type = 'OTHER'
+                    e.configs = []
+                else:
+                    fails = [r for r in by_test[t]
+                             if r.status not in ('PASS', 'SKIP', 'NOT_FOUND')]
+                    e.fail_type = fails[0].status if fails else 'OTHER'
+                    e.configs = sorted({r.config for r in fails} | set(missing_cfgs_by_test.get(t, ())))
             else:
-                # Only REAL failures shape the remaining-failure set —
-                # SKIP (blacklisted) / NOT_FOUND are not failures and
-                # must not leak into configs/fail_type (same filter as
-                # the `real` outcome above).
-                fails = [r for r in by_test[t]
-                         if r.status not in ('PASS', 'SKIP', 'NOT_FOUND')]
-                if fails:
-                    e.fail_type = fails[0].status
-                    e.configs = sorted({r.config for r in fails})
+                e.status = outcome[t]
+                if outcome[t] == 'done':
+                    # done entries carry no failure state
+                    e.fail_type = 'OTHER'
+                    e.configs = []
+                else:
+                    # Only REAL failures shape the remaining-failure set —
+                    # SKIP (blacklisted) / NOT_FOUND are not failures and
+                    # must not leak into configs/fail_type (same filter as
+                    # the `real` outcome above).
+                    fails = [r for r in by_test[t]
+                             if r.status not in ('PASS', 'SKIP', 'NOT_FOUND')]
+                    if fails:
+                        e.fail_type = fails[0].status
+                        e.configs = sorted({r.config for r in fails} | set(missing_cfgs_by_test.get(t, ())))
+                    elif missing_cfgs_by_test.get(t):
+                        e.fail_type = 'OTHER'
+                        e.configs = list(missing_cfgs_by_test[t])
         elif t in blacklist_tests:
             # Reached only when t has NO real outcome above — i.e. every
             # config was SKIPped (common blacklist) or NOT_FOUND.  A test

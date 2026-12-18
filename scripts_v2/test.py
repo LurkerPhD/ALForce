@@ -331,6 +331,12 @@ def _cmd_run_locked(args) -> int:
 
     _print_phase_times(_marks, time.monotonic() - _t0, _t0)
     _print_kind_times(_by_kind)
+    explicit_selection = bool(
+        affected_mode or args.names or getattr(args, 'suite', None) or args.filter
+    )
+    if explicit_selection and not results:
+        log.action('Explicit test selection produced 0 results', action=Action.ERROR)
+        return 1
     return 1 if _report(results, prog) else 0
 
 

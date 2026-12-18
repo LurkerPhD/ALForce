@@ -763,10 +763,23 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
                     return True
             return False
 
+        sig_params = inspect.signature(verify.run_full_regression).parameters
         fullreg_kw: dict[str, Any] = {'jobs': inp.jobs, 'todo_path': dpath}
-        if 'stop_after_config' in inspect.signature(
-                verify.run_full_regression).parameters:
+        if 'stop_after_config' in sig_params:
             fullreg_kw['stop_after_config'] = _rejects_fix
+        passed_keep_open: set[str] = set()
+        uses_keep_open = (
+            'keep_open_ids' in sig_params
+            and (
+                not hasattr(verify, 'sync_todo_v2_from_results')
+                or 'passed_ids' in inspect.signature(verify.sync_todo_v2_from_results).parameters
+            )
+        )
+        if uses_keep_open:
+            fullreg_kw['keep_open_ids'] = {inp.entry_id}
+            fullreg_kw['passed_ids'] = passed_keep_open
+        if 'expected_configs' in sig_params and hasattr(verify, 'expected_build_configs'):
+            fullreg_kw['expected_configs'] = verify.expected_build_configs()
         with verify.capture_stats() as stats:
             ret = verify.run_full_regression(**fullreg_kw)
 
@@ -789,6 +802,11 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
                 newly_broken.append(e.id)
         newly_broken.sort()
         cur = s.todo.get(inp.entry_id)
+        entry_verified = (
+            inp.entry_id in passed_keep_open
+            if uses_keep_open
+            else (cur is not None and cur.status == 'done')
+        )
         if cur is not None and cur.status == 'done':
             # Only commit_src may close this entry durably.
             _reopen_entry(s, inp.entry_id)
@@ -797,7 +815,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
         elif newly_broken:
             reason = f'full regression broke other test(s): {", ".join(newly_broken[:5])}'
-        elif cur is None or cur.status != 'done':
+        elif not entry_verified:
             reason = 'entry not verified by full regression'
         elif ret is False:
             reason = 'full regression returned False'
@@ -879,6 +897,44 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
             committed = False
             commit_sha = ''
             commit_err = ''
+            drift_reason = ''
+            if needs_commit and inp.src_worktree_hash and (root / '.git').exists():
+                cur_src_wh = worktree_hash(root, 'src')
+                if cur_src_wh != inp.src_worktree_hash:
+                    drift_reason = (
+                        'src/ worktree changed after verification '
+                        f'(expected {inp.src_worktree_hash[:12]}, got {cur_src_wh[:12]}) '
+                        '— re-verification required'
+                    )
+            if drift_reason:
+                res = TddCommitResult(
+                    committed=False,
+                    marked_done=False,
+                    git_commit='',
+                    report_removed=False,
+                    reason=drift_reason,
+                    skipped=False,
+                )
+                with s.tx():
+                    _reopen_entry(s, inp.entry_id)
+                    s.units.finish(
+                        unit_key,
+                        exec_id=exec_id,
+                        status=UnitStatus.COMPLETED.value,
+                        result=asdict(res),
+                        git_commit='',
+                        corpus=eff_corpus,
+                        stage=eff_stage,
+                        parent_workflow_id=inp.parent_workflow_id,
+                    )
+                events.emit_unit_finish(
+                    sink,
+                    unit_key,
+                    status='completed',
+                    git_commit='',
+                    result=asdict(res),
+                )
+                return res
             if needs_commit:
                 me = git_config_user_name(root)
                 aname = _safe_agent_name(inp.agent)

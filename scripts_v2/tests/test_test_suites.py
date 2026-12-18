@@ -61,7 +61,10 @@ def test_affected_mode_respects_explicit_fc_and_i(monkeypatch, tmp_path):
 
     def fake_run_all(tests, *, fc=None, int8=None, **_kwargs):
         calls.append((tests, fc, int8))
-        return []
+        return [
+            test_cli.runner.RunResult(t, fc or 'gfortran', bool(int8 == 8), test_cli.runner.PASS)
+            for t in (tests or [])
+        ]
 
     monkeypatch.setattr(test_cli.runner, 'run_all', fake_run_all)
 

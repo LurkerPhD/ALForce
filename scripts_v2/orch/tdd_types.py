@@ -235,6 +235,7 @@ class TddCommitInput:
     parent_workflow_id: str = ''
     corpus: str = ''
     stage: str = ''
+    src_worktree_hash: str = ''
 
 
 @dataclass

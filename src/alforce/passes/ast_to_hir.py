@@ -174,6 +174,28 @@ class FortranASTToHIRPass(Pass):
             for k, v in (ctx.external_module_manifest or {}).items()
             if k and v
         }
+        prebuilt_mod_dirs: list[Path] = []
+        seen_mod_dir_keys: set[str] = set()
+        for mdir in mod_dirs:
+            key = os.path.abspath(str(mdir))
+            if key not in seen_mod_dir_keys:
+                seen_mod_dir_keys.add(key)
+                prebuilt_mod_dirs.append(mdir)
+        for ff in (getattr(ctx, "file_flags", None) or {}).values():
+            for raw_dir in (getattr(ff, "module_dir", ""), *(getattr(ff, "include_dirs", ()) or ())):
+                if not raw_dir:
+                    continue
+                key = os.path.abspath(str(raw_dir))
+                if key not in seen_mod_dir_keys:
+                    seen_mod_dir_keys.add(key)
+                    prebuilt_mod_dirs.append(Path(raw_dir))
+
+        def _find_prebuilt_mod_for_module(mname: str) -> Path | None:
+            for mdir in prebuilt_mod_dirs:
+                direct = mdir / f"{mname}.mod"
+                if direct.is_file():
+                    return direct
+            return None
 
         def _ensure_source_mod_index() -> dict[str, list[str]]:
             nonlocal mod_candidates
@@ -239,6 +261,18 @@ class FortranASTToHIRPass(Pass):
         parsed_files: set[str] = set()
         loader = ctx.external_module_loader or parse_file_to_source_program
 
+        def _register_external_program(ext_prog: Any, ext_path: str, abs_key: str) -> None:
+            ext_programs.append(ext_prog)
+            loaded_ext_abs.add(abs_key)
+            for sf in ext_prog.files:
+                ext_fids.add(sf.file_id)
+                ext_paths[sf.file_id] = ext_path
+            before_used = set(used_mods)
+            _collect_from_program(ext_prog)
+            for new_u in sorted(used_mods - before_used):
+                if new_u not in defined_mods and new_u not in _INTRINSIC_MODS:
+                    queue.append(new_u)
+
         while queue:
             mname = queue.popleft()
             if mname in defined_mods or mname in _INTRINSIC_MODS:
@@ -261,31 +295,46 @@ class FortranASTToHIRPass(Pass):
                         f"Multiple candidate files define module '{mname}': {', '.join(cands)}",
                     )
                 fpath = cands[0] if cands else ""
-            if not fpath or fpath in parsed_files or os.path.abspath(fpath) in loaded_ext_abs:
+            if fpath and fpath not in parsed_files and os.path.abspath(fpath) not in loaded_ext_abs:
+                parsed_files.add(fpath)
+                try:
+                    ext_prog = loader(
+                        fpath,
+                        [os.path.dirname(fpath)],
+                        ctx.fortran_compiler,
+                    )
+                except (OSError, ValueError, RuntimeError, ParseError) as exc:
+                    self._dc.note("N004", f"Skipped external module {fpath}: {exc}")
+                    continue
+                if ext_prog is not None:
+                    _register_external_program(ext_prog, fpath, os.path.abspath(fpath))
                 continue
-            parsed_files.add(fpath)
 
-            try:
-                ext_prog = loader(
-                    fpath,
-                    [os.path.dirname(fpath)],
-                    ctx.fortran_compiler,
-                )
-            except (OSError, ValueError, RuntimeError, ParseError) as exc:
-                self._dc.note("N004", f"Skipped external module {fpath}: {exc}")
+            mod_cand = _find_prebuilt_mod_for_module(mname)
+            if mod_cand is None:
                 continue
-            if ext_prog is None:
+            mod_abs = os.path.abspath(str(mod_cand))
+            if mod_abs in loaded_ext_abs:
                 continue
-            ext_programs.append(ext_prog)
-            loaded_ext_abs.add(os.path.abspath(fpath))
-            for sf in ext_prog.files:
-                ext_fids.add(sf.file_id)
-                ext_paths[sf.file_id] = fpath
-            before_used = set(used_mods)
-            _collect_from_program(ext_prog)
-            for new_u in sorted(used_mods - before_used):
-                if new_u not in defined_mods and new_u not in _INTRINSIC_MODS:
-                    queue.append(new_u)
+            from alforce.abi.gfortran_mod import gfortran_mod_to_fortran_stub
+
+            stub = gfortran_mod_to_fortran_stub(mod_cand, mname)
+            if stub is None:
+                continue
+            with tempfile.TemporaryDirectory(prefix="alforce-modstub-") as tmp_dir:
+                stub_path = Path(tmp_dir) / f"{mname}.f90"
+                stub_path.write_text(stub, encoding="utf-8")
+                try:
+                    ext_prog = loader(
+                        str(stub_path),
+                        [str(d) for d in prebuilt_mod_dirs],
+                        ctx.fortran_compiler,
+                    )
+                except (OSError, ValueError, RuntimeError, ParseError) as exc:
+                    self._dc.note("N004", f"Skipped prebuilt module {mod_cand}: {exc}")
+                    continue
+            if ext_prog is not None:
+                _register_external_program(ext_prog, str(mod_cand), mod_abs)
 
         return ext_programs, ext_paths, ext_fids
 

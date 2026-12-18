@@ -68,6 +68,7 @@ class TddSelectInput:
     focus_entry_id: str | None = None
     iteration: int = 1
     run_key: str = ''
+    prefer_entry_id: str = ''
 
 
 @dataclass

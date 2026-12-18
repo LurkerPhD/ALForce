@@ -13,6 +13,40 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+_LIVE_REPO_ROOT = Path(__file__).resolve().parents[2]
+_LIVE_DB = (_LIVE_REPO_ROOT / '.alforce' / 'state.db').resolve()
+_LIVE_RESULTS_YAML = (_LIVE_REPO_ROOT / 'tests' / 'cache' / '0_fingerprints.yaml').resolve()
+
+
+@pytest.fixture(autouse=True)
+def _forbid_live_repo_state_writes(monkeypatch):
+    """Fail immediately if a test writes to the live repo state DB or cache."""
+    from edd import runner as runner_mod
+    from edd import store as store_mod
+
+    orig_init = store_mod.Store.__init__
+    orig_save = runner_mod.save_results
+
+    def guarded_init(self, db_path=None):
+        target = (Path(db_path).expanduser().resolve()
+                  if db_path is not None else store_mod.default_db_path())
+        if target == _LIVE_DB:
+            raise AssertionError(
+                f'Test attempted to open live repo state DB {target}; '
+                'isolate via tmp_path / todo_path / ALFORCE_DB_PATH'
+            )
+        return orig_init(self, db_path)
+
+    def guarded_save(results, results_dir=None):
+        if Path(runner_mod.RESULTS_YAML).resolve() == _LIVE_RESULTS_YAML:
+            raise AssertionError(
+                f'Test attempted to write live {runner_mod.RESULTS_YAML}; '
+                'monkeypatch runner.RESULTS_YAML or save_results'
+            )
+        return orig_save(results, results_dir)
+
+    monkeypatch.setattr(store_mod.Store, '__init__', guarded_init)
+    monkeypatch.setattr(runner_mod, 'save_results', guarded_save)
 
 
 @pytest.fixture

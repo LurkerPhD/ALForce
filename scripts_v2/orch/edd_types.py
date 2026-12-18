@@ -174,6 +174,7 @@ class F2cPendingStem:
     stem: str = ''
     fail_details: str = ''
     log_path: str = ''
+    next_fix_round: int = 0
 
 
 @dataclass

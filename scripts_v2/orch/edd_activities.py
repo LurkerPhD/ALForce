@@ -655,6 +655,14 @@ def u_f2c_scan_pending(inp: F2cScanPendingInput) -> F2cScanPendingResult:
         log_path=log_path,
     )
 
+    next_rounds: dict[str, int] = {}
+    if ordered_keys and db_path.exists():
+        with store_mod.Store(db_path) as s:
+            next_rounds = {
+                key: _next_unfinalized_fix_round_with_store(s, corpus, key)
+                for key in ordered_keys
+            }
+
     pending: list[F2cPendingStem] = []
     for key in ordered_keys:
         stem = Path(key.split('/', 1)[1]).stem if '/' in key else Path(key).stem
@@ -665,6 +673,7 @@ def u_f2c_scan_pending(inp: F2cScanPendingInput) -> F2cScanPendingResult:
                 stem=stem,
                 fail_details=detail,
                 log_path=str(log_path),
+                next_fix_round=next_rounds.get(key, 1),
             )
         )
 
@@ -727,13 +736,18 @@ def _is_fix_round_settled(s: store_mod.Store, corpus: str, key: str, r: int) -> 
     return True
 
 
+def _next_unfinalized_fix_round_with_store(s: store_mod.Store, corpus: str, key: str) -> int:
+    """Return the lowest fix_round not finalized, exhausted, or settled in todo."""
+    r = 1
+    while _is_fix_round_settled(s, corpus, key, r):
+        r += 1
+    return r
+
+
 def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:
     """Return the lowest fix_round not finalized, exhausted (``fix:et_exhausted``), or settled in todo."""
     with store_mod.Store(db_path) as s:
-        r = 1
-        while _is_fix_round_settled(s, corpus, key, r):
-            r += 1
-        return r
+        return _next_unfinalized_fix_round_with_store(s, corpus, key)
 
 
 @activity.defn(name=ACT_SWEEP_BUILD_ALL_CPP)

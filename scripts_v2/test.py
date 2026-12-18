@@ -322,7 +322,7 @@ def _cmd_run_locked(args) -> int:
         # post-run cleanup exists: entries are only ever created for tests
         # that actually exist (the sync appends from discover_tests()), so
         # stale open entries cannot be generated in the first place.
-        verify.sync_todo_v2_incremental(results)
+        verify.sync_todo_v2_incremental(results, todo_path=TODO_PATH)
         _mark('sync the todo table')
     else:
         log.action(f"[dir] {runner.TEST_DIR} is not this repository's test "

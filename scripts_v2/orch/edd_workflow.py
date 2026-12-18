@@ -762,7 +762,10 @@ class EddWorkflow:
                             ctrl = self._check_control()
                             if ctrl is not None:
                                 return ctrl
-                            rnd = fix_round_by_key.get(item.key, 0) + 1
+                            rnd = max(
+                                fix_round_by_key.get(item.key, 0) + 1,
+                                int(getattr(item, 'next_fix_round', 0) or 0),
+                            )
                             fix_round_by_key[item.key] = rnd
                             fix_res = await self._run_fix_child(
                                 inp,

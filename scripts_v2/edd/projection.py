@@ -715,7 +715,7 @@ def collect_snapshot(
                 conn,
                 'SELECT e.data_json FROM events e '
                 'LEFT JOIN units u ON u.unit_key = e.unit_key AND u.workflow_id = e.workflow_id '
-                'WHERE e.kind = "unit.finish" AND e.id > ? '
+                'WHERE e.kind IN ("unit.finish", "workflow.exit") AND e.id > ? '
                 'AND (? = "" OR e.workflow_id = ? OR u.parent_workflow_id = ?)',
                 (stop_id, target_wf, target_wf, target_wf),
             )
@@ -728,7 +728,7 @@ def collect_snapshot(
                     conn,
                     'SELECT 1 FROM units '
                     'WHERE (workflow_id = ? OR parent_workflow_id = ?) '
-                    'AND status = "aborted" '
+                    'AND status IN ("paused", "aborted") '
                     '  AND COALESCE(NULLIF(finished, ""), started) >= ? '
                     'LIMIT 1',
                     (target_wf, target_wf, sr['ts']),

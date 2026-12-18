@@ -3016,3 +3016,34 @@ def test_overview_layer_squares_wrap_into_multiple_rows(tmp_path: Path):
 
     asyncio.run(_run())
 
+
+def test_stop_requested_clears_after_workflow_exit_paused(tmp_path):
+    """A clean pause (workflow.exit with status='paused') clears stop_requested."""
+    from edd.projection import collect_snapshot
+    from edd.store import Store
+
+    db_path = tmp_path / 'state.db'
+    wf_id = 'EDD主流程-demo-续跑-1218_202720'
+    with Store(db_path) as s:
+        s.events.emit(
+            'stop.requested',
+            {'reason': 'clean pause', 'target': wf_id, 'action': 'stop'},
+            workflow_id=wf_id,
+            unit_key=f'control:stop:{wf_id}:1',
+        )
+
+    snap_before = collect_snapshot(db_path)
+    assert snap_before['stop_requested'] is not None
+    assert snap_before['stop_requested']['workflow_id'] == wf_id
+
+    with Store(db_path) as s:
+        s.events.emit(
+            'workflow.exit',
+            {'workflow_type': 'edd', 'corpus': 'demo', 'status': 'paused', 'exit_code': 76},
+            workflow_id=wf_id,
+            unit_key=f'wf:exit:{wf_id}:run1',
+        )
+
+    snap_after = collect_snapshot(db_path)
+    assert snap_after['stop_requested'] is None
+

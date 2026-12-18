@@ -11,7 +11,7 @@ from typing import Any
 from alforce.abi.calling import param_void_ptr_name
 from alforce.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from alforce.cpp_ir.emitter import emit_fwd_decl
-from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppReferenceType, CppStringType, CppTemplateType
+from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
 from alforce.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from alforce.cpp_ir.nodes import (
     CppCommonBlock,
@@ -32,7 +32,7 @@ from alforce.cpp_ir.validation import validate_translation_unit
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
 from alforce.hir.semantic_builder import is_assignment_shaped_data_stmt, source_scalar_str, source_single_field
-from alforce.hir.semantic_values import ConfigDomainStatus, DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr
+from alforce.hir.semantic_values import ConfigDomainStatus, DerivedTypeExpr, EntityID, EntityKind, FileID, IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID, ReferenceID, ScalarConstValue, ScopeID, ScopeKind, StorageKind, TypeExpr, TypeID
 from alforce.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ProcedurePlan, ShapeSpec, StaticByteExtent, StorageLifetime, StoragePlan, TypeLayout
 from alforce.hir.source_model import (
     SourceChild,
@@ -299,6 +299,7 @@ def _try_lower_entry_impl_and_stubs(
             if (
                 p.guard_arms
                 or p.alloc_char_len_name
+                or p.alloc_char_dummy_len_name
                 or p.is_optional
                 or p.is_bind_c_byaddr
                 or p.is_proc_pointer
@@ -419,6 +420,7 @@ def lower_bound_program(
     output_dirs: Mapping[Path, str],
     f2cmod_headers: Mapping[FileID, str] | None = None,
     allow_local_mpa: bool = True,
+    gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     from alforce.lowering.bound_expr import _LOCAL_MPA_ENABLED
@@ -431,6 +433,7 @@ def lower_bound_program(
             real_width=real_width,
             output_dirs=output_dirs,
             f2cmod_headers=f2cmod_headers,
+            gfortran_vtab_orders=gfortran_vtab_orders,
         )
     finally:
         _LOCAL_MPA_ENABLED.reset(mpa_token)
@@ -443,6 +446,7 @@ def _lower_bound_program_impl(
     real_width: int,
     output_dirs: Mapping[Path, str],
     f2cmod_headers: Mapping[FileID, str] | None = None,
+    gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
 ) -> list[CppTranslationUnit]:
     default_int_width = int_width
     default_real_width = real_width
@@ -1274,6 +1278,7 @@ def _lower_bound_program_impl(
                 assign_labels=collect_unit_assign_labels(program, unit_syntax),
                 format_labels=collect_unit_format_labels(program, unit_syntax),
                 finit_local_zero=finit_local_zero,
+                scope_id=first_owner_by_node.get(root_id),
             )
             prog_scope = first_owner_by_node.get(root_id)
             if prog_scope is not None:
@@ -1379,8 +1384,13 @@ def _lower_bound_program_impl(
                         state=state,
                     )
 
-            from alforce.lowering.bound_omp import reattach_pending_omp_directives
-            exec_stmts = reattach_pending_omp_directives(exec_stmts)
+            from alforce.lowering.bound_omp import (
+                omp_constant_names_for_scope,
+                reattach_pending_omp_directives,
+            )
+            exec_stmts = reattach_pending_omp_directives(
+                exec_stmts, constant_names=omp_constant_names_for_scope(program, state.scope_id),
+            )
 
             implicit_stmts = lower_bound_implicit_decls(
                 program, root_id, int_width, real_width, emitted_entities, state=state
@@ -1478,6 +1488,15 @@ def _lower_bound_program_impl(
             _visit_layout(ly)
 
         struct_defs: list[CppStructDef] = []
+
+        def _layout_zero_sized(tid: TypeID) -> bool:
+            """True when *tid*'s emitted C++ struct is an empty class."""
+            # Program-wide HIR authority: the parent may be declared in another
+            # source file whose struct lands in a separate header, so this must
+            # not consult only the structs already emitted in THIS TU
+            # (measured: gap_empty_abstract_parent_cross_file_layout).
+            return program.derived_type_is_empty_layout(tid)
+
         for ly in ordered_layouts:
             def_eid = ly.type_id.defining_entity
             s_name = program.single_name_for(def_eid).emitted_name
@@ -1504,6 +1523,14 @@ def _lower_bound_program_impl(
                 is_comp_alloc = bool(comp_role and comp_role.allocatable)
                 is_comp_ptr = bool(comp_role and comp_role.pointer)
                 is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
+                is_comp_zero_sized = bool(
+                    isinstance(comp_t, DerivedTypeExpr)
+                    and isinstance(comp_shape, NoShape)
+                    and not is_comp_alloc
+                    and not is_comp_ptr
+                    and isinstance(m_cpp_type, CppNamedType)
+                    and _layout_zero_sized(comp_t.type_id)
+                )
                 if is_comp_proc_ptr:
                     if comp_decls and comp_decls[0].initializer.cases:
                         init_val = guarded_case_value_or_none(comp_decls[0].initializer, case_guard, arena)
@@ -1650,6 +1677,7 @@ def _lower_bound_program_impl(
                     init=init_str,
                     init_expr=init_expr,
                     is_allocatable=is_comp_alloc,
+                    is_zero_sized=is_comp_zero_sized,
                 )
 
             for m_gv in ly.members:
@@ -1673,9 +1701,11 @@ def _lower_bound_program_impl(
                     if m_cases:
                         cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
             extends_name = ""
+            extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:
                 p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
                 extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
+                extends_zero_sized = _layout_zero_sized(p_tid)
             from alforce.hir.semantic_builder import source_field, source_scalar_bool
             from alforce.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
@@ -1833,8 +1863,14 @@ def _lower_bound_program_impl(
                     array_finals=array_finals,
                     array_finals_module=array_finals_mod,
                     extends=extends_name,
+                    extends_zero_sized=extends_zero_sized,
                     module=mod_name_str,
                     fortran_name=dt_fortran_name,
+                    gfortran_vtab_order=list(
+                        (gfortran_vtab_orders or {}).get(
+                            (mod_name_str, dt_fortran_name), ()
+                        )
+                    ),
                 )
             )
 

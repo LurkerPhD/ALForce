@@ -32,6 +32,7 @@ class ModuleDependencies:
     module_uses: dict[str, set[str]] = field(default_factory=dict)
     module_to_stem: dict[str, str] = field(default_factory=dict)
     module_consumers: dict[str, set[str]] = field(default_factory=dict)
+    producer_consumers: dict[str, set[str]] = field(default_factory=dict)
     order: list[str] = field(default_factory=list)
 
     @property
@@ -42,6 +43,8 @@ class ModuleDependencies:
         return stem in self.module_defs
 
     def consumers(self, stem: str) -> set[str]:
+        if self.producer_consumers:
+            return set(self.producer_consumers.get(stem, ()))
         out: set[str] = set()
         for module_name in self.module_defs.get(stem, ()):
             out.update(self.module_consumers.get(module_name, ()))
@@ -59,12 +62,11 @@ class ModuleDependencies:
             return True
         from . import state as st
 
-        for module_name in self.module_defs[stem]:
-            for consumer in self.module_consumers.get(module_name, ()):
-                if consumer == stem:
-                    continue
-                if statuses.get(consumer) != st.STATE_PASS:
-                    return False
+        for consumer in self.consumers(stem):
+            if consumer == stem:
+                continue
+            if statuses.get(consumer) != st.STATE_PASS:
+                return False
         return True
 
     def conversion_layers(self) -> tuple[dict[str, int], list[list[str]]]:
@@ -84,12 +86,11 @@ class ModuleDependencies:
                 continue
 
             consumer_layers = []
-            for module_name in self.module_defs[stem]:
-                for consumer in self.module_consumers.get(module_name, ()):
-                    if consumer == stem:
-                        continue
-                    if consumer in layer_of:
-                        consumer_layers.append(layer_of[consumer])
+            for consumer in self.consumers(stem):
+                if consumer == stem:
+                    continue
+                if consumer in layer_of:
+                    consumer_layers.append(layer_of[consumer])
             layer_of[stem] = (max(consumer_layers) + 1) if consumer_layers else 0
 
         by_layer: dict[int, list[str]] = {}
@@ -259,10 +260,67 @@ def _collect_use_from_source(source_path: Path) -> set[str]:
     return uses
 
 
+def _extract_flag_dirs(flags: dict | None) -> tuple[str, set[str]]:
+    """Return normalized ``(module_dir, search_dirs)`` from parse.json flags."""
+    if not isinstance(flags, dict):
+        return '', set()
+    mod_raw = flags.get('module_dir')
+    mod_dir = os.path.normpath(str(mod_raw)) if mod_raw else ''
+    search: set[str] = set()
+    if mod_dir:
+        search.add(mod_dir)
+    for inc in flags.get('include_dirs') or ():
+        if inc:
+            search.add(os.path.normpath(str(inc)))
+    return mod_dir, search
+
+
+def _resolve_consumer_producer(
+    consumer: str,
+    module_name: str,
+    stems: list[str],
+    module_dirs: dict[str, str],
+    search_dirs: dict[str, set[str]],
+) -> str | None:
+    """Resolve the single visible producer stem for *consumer* USEing *module_name*.
+
+    When multiple targets define the same module name in disjoint compiler
+    ``module_dir``s (such as independent test executables), pick the unique
+    producer whose ``module_dir`` lies in *consumer*'s search paths (``-J`` /
+    ``-I``).  Raises :class:`ValueError` on genuine ambiguous clashes.
+    """
+    if not stems:
+        return None
+    if len(stems) == 1:
+        return stems[0] if stems[0] != consumer else None
+
+    c_dirs = search_dirs.get(consumer)
+    if c_dirs and all(module_dirs.get(p) for p in stems):
+        matches = [p for p in stems if module_dirs[p] in c_dirs]
+        if len(matches) == 1:
+            return matches[0] if matches[0] != consumer else None
+        if not matches:
+            return None
+        raise ValueError(
+            f"module {module_name!r} is defined by both "
+            f"{matches[0]!r} and {matches[1]!r} and used externally by "
+            f"{consumer!r}"
+        )
+
+    if consumer not in set(stems):
+        raise ValueError(
+            f"module {module_name!r} is defined by both "
+            f"{stems[0]!r} and {stems[1]!r} and used externally by "
+            f"{consumer!r}"
+        )
+    return None
+
+
 def _topological_order(
     stem_keys: list[str],
     module_defs: dict[str, set[str]],
     module_consumers: dict[str, set[str]],
+    producer_consumers: dict[str, set[str]] | None = None,
 ) -> list[str]:
     """Return a consumer-before-producer stem order.
 
@@ -275,16 +333,27 @@ def _topological_order(
     indegree = {key: 0 for key in stem_keys}
     adjacency: dict[str, set[str]] = {key: set() for key in stem_keys}
 
-    for producer, defined_modules in module_defs.items():
-        if producer not in adjacency:
-            continue
-        for module_name in defined_modules:
-            for consumer in module_consumers.get(module_name, ()):
+    if producer_consumers is not None:
+        for producer, consumers in producer_consumers.items():
+            if producer not in adjacency:
+                continue
+            for consumer in consumers:
                 if consumer == producer or consumer not in adjacency:
                     continue
                 if consumer not in adjacency[producer]:
                     adjacency[producer].add(consumer)
                     indegree[consumer] += 1
+    else:
+        for producer, defined_modules in module_defs.items():
+            if producer not in adjacency:
+                continue
+            for module_name in defined_modules:
+                for consumer in module_consumers.get(module_name, ()):
+                    if consumer == producer or consumer not in adjacency:
+                        continue
+                    if consumer not in adjacency[producer]:
+                        adjacency[producer].add(consumer)
+                        indegree[consumer] += 1
 
     ready = [key for key in stem_keys if indegree[key] == 0]
     while ready:
@@ -323,6 +392,8 @@ def build_index(
 
     module_defs: dict[str, set[str]] = {}
     module_uses: dict[str, set[str]] = {}
+    module_dirs: dict[str, str] = {}
+    search_dirs: dict[str, set[str]] = {}
     for file_info in parse_result.get("files", []):
         source_path = file_info.get("source_path", "")
         if not source_path:
@@ -331,6 +402,12 @@ def build_index(
                                   tree_roots)
         if key is None or key not in stem_status:
             continue
+
+        mod_dir, s_dirs = _extract_flag_dirs(file_info.get("flags"))
+        if mod_dir:
+            module_dirs[key] = mod_dir
+        if s_dirs:
+            search_dirs[key] = s_dirs
 
         defines: set[str] = set()
         uses: set[str] = set()
@@ -360,41 +437,36 @@ def build_index(
         for module_name in defined_modules:
             producers_by_module.setdefault(module_name, []).append(stem)
 
-    module_to_stem: dict[str, str] = {}
-    for module_name, stems in producers_by_module.items():
-        if len(stems) == 1:
-            module_to_stem[module_name] = stems[0]
-            continue
-        # Independent executables (e.g. corpus example programs) can each define
-        # a private helper module with the same name (like PRIMA's calfun_mod)
-        # in separate compiler module directories.  Allow that when no external
-        # stem USEs the ambiguous module name; reject genuine cross-file clashes.
-        producer_set = set(stems)
-        external_users = [
-            consumer for consumer, used in module_uses.items()
-            if module_name in used and consumer not in producer_set
-        ]
-        if external_users:
-            raise ValueError(
-                f"module {module_name!r} is defined by both "
-                f"{stems[0]!r} and {stems[1]!r} and used externally by "
-                f"{external_users[0]!r}"
-            )
+    module_to_stem: dict[str, str] = {
+        module_name: stems[0]
+        for module_name, stems in producers_by_module.items()
+        if len(stems) == 1
+    }
 
     module_consumers: dict[str, set[str]] = {}
+    producer_consumers: dict[str, set[str]] = {}
     for consumer, used_modules in module_uses.items():
         for module_name in used_modules:
-            producer = module_to_stem.get(module_name)
-            if producer is not None and producer != consumer:
-                module_consumers.setdefault(module_name, set()).add(consumer)
+            stems = producers_by_module.get(module_name, [])
+            producer = _resolve_consumer_producer(
+                consumer, module_name, stems, module_dirs, search_dirs,
+            )
+            if producer is not None:
+                producer_consumers.setdefault(producer, set()).add(consumer)
+                if len(stems) == 1:
+                    module_consumers.setdefault(module_name, set()).add(consumer)
 
     order = _topological_order(
-        list(stem_status.keys()), module_defs, module_consumers
+        list(stem_status.keys()),
+        module_defs,
+        module_consumers,
+        producer_consumers=producer_consumers,
     )
     return ModuleDependencies(
         module_defs=module_defs,
         module_uses=module_uses,
         module_to_stem=module_to_stem,
         module_consumers=module_consumers,
+        producer_consumers=producer_consumers,
         order=order,
     )

@@ -531,6 +531,36 @@ class AbiTarget:
         """
         return f"F2C_ABI_MODULE({module}, {name})"
 
+    def gfortran_unique_type_string(self, module: str, type_name: str) -> str:
+        """Return gfortran's ``get_unique_type_string`` for a module derived type.
+
+        ``<module>_<Type>`` with the type name's first letter capitalised
+        (``gfc_dt_upper_string``); gfortran derives both the vtable symbol
+        name and the vtable's ``_hash`` field from this one string.
+        """
+        mod_l = module.lower()
+        dt_l = type_name.lower()
+        dt_upper = (dt_l[0].upper() + dt_l[1:]) if dt_l else ""
+        return f"{mod_l}_{dt_upper}"
+
+    def gfortran_vtab_unique_name(self, module: str, type_name: str) -> str:
+        """gfortran's *hashed* unique type string for a module derived type.
+
+        ``get_unique_hashed_string`` in gfortran ``class.cc``: the raw
+        ``get_unique_type_string`` value when it fits ``GFC_MAX_SYMBOL_LEN``,
+        otherwise its SDBM hash in uppercase hexadecimal.  Both the
+        ``__vtab_`` and ``__vtype_`` symbol names are built from this one
+        string.
+        """
+        raw = self.gfortran_unique_type_string(module, type_name)
+        _gfc_vtab_max_raw_len = 48  # GFC_MAX_SYMBOL_LEN (63) - 15
+        if len(raw) > _gfc_vtab_max_raw_len:
+            h = 0
+            for ch in raw.encode("ascii"):
+                h = ((h << 6) + (h << 16) - h + ch) & 0xFFFFFFFF
+            return f"{h % 100000000:X}"
+        return raw
+
     def gfortran_vtab_symbol(self, module: str, type_name: str) -> str:
         """Return the gfortran vtable symbol expression for a module derived type.
 
@@ -538,17 +568,7 @@ class AbiTarget:
         gfortran ``class.cc`` (with ``GFC_MAX_SYMBOL_LEN = 63``).
         """
         mod_l = module.lower()
-        dt_l = type_name.lower()
-        dt_upper = (dt_l[0].upper() + dt_l[1:]) if dt_l else ""
-        raw = f"{mod_l}_{dt_upper}"
-        _gfc_vtab_max_raw_len = 48  # GFC_MAX_SYMBOL_LEN (63) - 15
-        if len(raw) > _gfc_vtab_max_raw_len:
-            h = 0
-            for ch in raw.encode("ascii"):
-                h = ((h << 6) + (h << 16) - h + ch) & 0xFFFFFFFF
-            hashed = f"{h % 100000000:X}"
-        else:
-            hashed = raw
+        hashed = self.gfortran_vtab_unique_name(module, type_name)
         return self.module_symbol(mod_l, f"__vtab_{hashed}")
 
     def ifort_dyntype_name(self, module: str, type_name: str) -> str:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from alforce.abi.names import (
     absent_char_out_fn_name,
@@ -82,6 +82,7 @@ from alforce.hir.semantic_values import (
     PlanID,
     PlanFamily,
     ReferenceID,
+    ScopeID,
     UnlimitedPolymorphicTypeExpr,
 )
 from alforce.hir.source_model import (
@@ -210,6 +211,8 @@ class BoundLoweringState:
     finit_local_zero: bool = False
     exit_cleanup_stmts: list[CppStatement] = field(default_factory=list)
     res_tmp_counter: list[int] = field(default_factory=lambda: [0])
+    omp_tmp_counter: int = 0
+    scope_id: ScopeID | None = None
 
 
 def collect_unit_assign_labels(
@@ -1599,8 +1602,20 @@ def _lower_bound_stmt_body(
         )
 
     elif tag == "OmpDirective":
-        from alforce.lowering.bound_omp import lower_omp_directive
-        stmts = lower_omp_directive(source_scalar_str(syntax, "payload"))
+        from alforce.lowering.bound_omp import (
+            lower_omp_directive,
+            resolve_omp_array_reductions,
+            resolve_omp_private_arrays,
+        )
+        payload_omp = source_scalar_str(syntax, "payload")
+        arr_reds = resolve_omp_array_reductions(
+            program, arena, node_id, active_state, payload_omp,
+        )
+        priv_arrs = resolve_omp_private_arrays(
+            program, arena, node_id, active_state, payload_omp,
+            int_width, real_width,
+        )
+        stmts = lower_omp_directive(payload_omp, arr_reds, priv_arrs)
 
     elif tag == "Goto":
         if source_scalar_bool(syntax, "is_assigned", False):
@@ -1869,6 +1884,18 @@ def _lower_bound_stmt_body(
         blk_name = source_scalar_str(syntax, "name", "").strip().lower()
         blk_emitted: set[EntityID] = set()
         blk_stmts: list[CppStatement] = []
+        blk_scope_here = next(
+            (
+                rec for rec in (bnode.records if isinstance(bnode.records, tuple) else ())
+                if isinstance(rec, ScopeID)
+            ),
+            active_state.scope_id,
+        )
+        blk_state = (
+            replace(active_state, scope_id=blk_scope_here)
+            if blk_scope_here is not None
+            else active_state
+        )
         for b_item in source_field(syntax, "unit_body"):
             lower_bound_body_item(
                 program,
@@ -1878,7 +1905,7 @@ def _lower_bound_stmt_body(
                 real_width,
                 blk_emitted,
                 blk_stmts,
-                state=active_state,
+                state=blk_state,
             )
         if blk_name:
             blk_stmts.append(CppLabel(name=f"f2c_exit_{blk_name}"))

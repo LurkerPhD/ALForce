@@ -1499,6 +1499,7 @@ class CollectedInterfaceProcedure:
     bind_c_result: str
     guard: GuardID
     is_bind_c: bool = False
+    bind_c_name_expr_node: NodeID | None = None
     result_dims: tuple[str, ...] = ()
     result_attrs: tuple[str, ...] = ()
     is_elemental: bool = False
@@ -1640,6 +1641,7 @@ class CollectedUnitRecord:
     is_separate_module_procedure: bool = False
     is_bind_c: bool = False
     bind_c_name: str = ""
+    bind_c_name_expr_node: NodeID | None = None
     is_elemental: bool = False
     entries: tuple[CollectedEntryRecord, ...] = ()
 
@@ -3278,6 +3280,45 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._units)
 
+    def replace_unit(self, updated: CollectedUnitRecord) -> None:
+        """Replace the collected unit with the same unit_scope and refresh its indexes."""
+        self._require_open_write("entities")
+        old = self._units_by_scope.get(updated.unit_scope)
+        if old is None:
+            raise KeyError(f"no collected unit for scope {updated.unit_scope!r}")
+        if old == updated:
+            return
+        for idx, item in enumerate(self._units):
+            if item is old:
+                self._units[idx] = updated
+                break
+        self._units_by_scope[updated.unit_scope] = updated
+        if updated.proc_entity_id is not None:
+            self._units_by_proc_eid[updated.proc_entity_id] = updated
+            key = (updated.parent_scope, updated.name)
+            bucket = self._proc_units_by_parent_name.get(key)
+            if bucket is not None:
+                for idx, item in enumerate(bucket):
+                    if item is old:
+                        bucket[idx] = updated
+            if updated.parent_scope is None:
+                ext = self._ext_proc_units_by_name.get(updated.name)
+                if ext is not None:
+                    for idx, item in enumerate(ext):
+                        if item is old:
+                            ext[idx] = updated
+            if updated.is_module_procedure and updated.enclosing_module_name:
+                self._mod_procs_by_mod_and_name[
+                    (updated.enclosing_module_name, updated.name)
+                ] = updated
+        for eid, pair in list(self._entries_by_eid.items()):
+            if pair[0] is old:
+                self._entries_by_eid[eid] = (updated, pair[1])
+        for name, pairs in self._ext_entries_by_name.items():
+            for idx, pair in enumerate(pairs):
+                if pair[0] is old:
+                    pairs[idx] = (updated, pair[1])
+
     def module_scopes_by_name(self, mod_name: str) -> tuple[ScopeID, ...]:
         self._require_open_read()
         low = mod_name.strip().lower()
@@ -3539,6 +3580,29 @@ class SemanticBuilder:
     def all_interfaces(self) -> tuple[CollectedInterfaceRecord, ...]:
         self._require_open_read()
         return tuple(rec for recs in self._interfaces.values() for rec in recs)
+
+    def replace_interface_record(self, updated: CollectedInterfaceRecord) -> None:
+        """Replace the interface record with the same scope, node, and guard."""
+        self._require_open_write("entities")
+        records = self._interfaces.get(updated.scope_id, ())
+        target: CollectedInterfaceRecord | None = None
+        for rec in records:
+            if rec.node_id == updated.node_id and rec.guard == updated.guard:
+                target = rec
+                break
+        if target is None:
+            raise KeyError(f"no interface record for node {updated.node_id!r}")
+        if target == updated:
+            return
+        bucket = self._interfaces[updated.scope_id]
+        for idx, item in enumerate(bucket):
+            if item is target:
+                bucket[idx] = updated
+        for scope_map in self._generic_use_map.values():
+            for gname, entries in scope_map.items():
+                for idx, (rec, g) in enumerate(entries):
+                    if rec is target:
+                        entries[idx] = (updated, g)
 
     def find_interface_proc(
         self, scope_id: ScopeID, proc_name: str

@@ -123,3 +123,61 @@ def test_stop_pid_file_stops_detached_process_and_cleans_pidfile(
     assert not daemon.pid_is_alive(pid)
     assert not pid_file.exists()
     assert daemon.stop_pid_file(pid_file, timeout=0.2) is False
+
+
+def test_ensure_db_initialized_stamps_history_base_only_for_fresh_db(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from edd.store import Store
+    from orch import cli as orch_cli
+    from orch.unit import reconcile_crash
+    from util.git_utils import git_head
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init'], cwd=repo, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.email', 't@example.com'], cwd=repo, check=True)
+
+    (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'a.txt'], cwd=repo, check=True)
+    subprocess.run(
+        ['git', 'commit', '-m', 'old work\n\nALForce-Unit: old:unit:1'],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    head1 = git_head(repo)
+    db_path = repo / '.alforce' / 'state.db'
+
+    orch_cli._ensure_db_initialized(repo, db_path)
+    assert db_path.is_file()
+    with Store(db_path) as db:
+        assert db.meta.get('history_base') == head1
+
+    res1 = reconcile_crash(repo, db_path)
+    assert res1['backfilled_units'] == []
+
+    (repo / 'b.txt').write_text('two\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'b.txt'], cwd=repo, check=True)
+    subprocess.run(
+        ['git', 'commit', '-m', 'new work\n\nALForce-Unit: new:unit:2'],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    orch_cli._ensure_db_initialized(repo, db_path)
+    with Store(db_path) as db:
+        assert db.meta.get('history_base') == head1
+
+    res2 = reconcile_crash(repo, db_path)
+    assert res2['backfilled_units'] == ['new:unit:2']
+
+    non_git = tmp_path / 'non_git'
+    non_git.mkdir()
+    non_git_db = non_git / '.alforce' / 'state.db'
+    orch_cli._ensure_db_initialized(non_git, non_git_db)
+    assert not non_git_db.exists()

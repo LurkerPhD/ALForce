@@ -1,0 +1,13 @@
+# gap_empty_abstract_parent_cross_file_layout
+#
+# The consumer (conv_use.f90) is converted, and the two module sources
+# (mod_base.f90, mod_param.f90) are ALSO part of the same conversion run so
+# each gets its own generated header — exactly as in the dftd4 corpus pipeline
+# where every file is converted to a candidate but only the current stem's
+# .cpp is compiled while the module sources remain native Fortran.
+#
+# The parent type's empty layout must therefore be recognised ACROSS the
+# file/TU boundary, not only when parent and child land in one mirrored TU.
+conv_use.f90
+mod_base.f90
+mod_param.f90

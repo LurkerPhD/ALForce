@@ -7,10 +7,13 @@ from enum import Enum
 
 from alforce.hir.source_model import FileID, MacroEpochID
 from alforce.hir.semantic_values import (
+    DeferredCharacterLength,
     EntityID,
     GuardID,
     GuardedValue,
     IntentMode,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
     NodeID,
     NoPlan,
     PlanID,
@@ -22,6 +25,45 @@ from alforce.hir.semantic_values import (
     TypeID,
     TypeExpr,
 )
+
+
+def is_deferred_alloc_char_type(type_expr: object) -> bool:
+    """True when *type_expr* is a CHARACTER type with a deferred length (LEN=:)."""
+    return (
+        isinstance(type_expr, IntrinsicTypeExpr)
+        and type_expr.category is IntrinsicCategory.CHARACTER
+        and isinstance(type_expr.character_length, DeferredCharacterLength)
+    )
+
+
+def is_deferred_alloc_char_dummy(
+    type_expr: object,
+    *,
+    allocatable: bool,
+    pointer: bool,
+    optional: bool,
+    by_value: bool,
+    bind_c: bool,
+    rank: int = 0,
+) -> bool:
+    """The single authority for the deferred-length ALLOCATABLE CHARACTER dummy ABI.
+
+    A scalar, non-OPTIONAL, non-POINTER, non-VALUE, non-BIND(C) deferred-length
+    ALLOCATABLE CHARACTER dummy travels as an explicit ``(pstr, plen)`` pair.
+    An OPTIONAL dummy keeps the regular ``void*`` + hidden-length slot because
+    its presence is carried by the pointer slot itself.  The caller's
+    ``ArgumentPlan`` and the callee's parameter list must agree exactly on this
+    predicate, and so must the hidden-character-length decision derived from it.
+    """
+    return (
+        not bind_c
+        and not optional
+        and not by_value
+        and rank == 0
+        and allocatable
+        and not pointer
+        and is_deferred_alloc_char_type(type_expr)
+    )
 
 class AccessKind(Enum):
     SCALAR = "scalar"
@@ -416,6 +458,7 @@ class ArgumentPlan:
     actual_is_assumed_size: bool = False
     dummy_is_alloc_or_ptr: bool = False
     dummy_is_allocatable: bool = False
+    dummy_is_deferred_alloc_char: bool = False
     dummy_requires_contiguous_descriptor: bool = False
     procedure_actual: ProcedureActualInfo | NoProcedureActual = NoProcedureActual()
 

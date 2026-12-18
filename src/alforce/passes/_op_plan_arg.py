@@ -30,6 +30,7 @@ from alforce.hir.semantic_plans import (
     ShapeSpec,
     ShapeState,
     TemporaryLifetime,
+    is_deferred_alloc_char_dummy,
 )
 from alforce.hir.semantic_values import (
     BoundReference,
@@ -122,6 +123,18 @@ def _resolve_substring_base_ref(
     return None
 
 
+def _solved_rank(builder: SemanticBuilder, node_id: NodeID) -> int:
+    """Rank of a solved expression, taking the widest guarded case."""
+    fact = builder.solved_expr(node_id)
+    if fact is None:
+        return 0
+    return (
+        max((c.value for c in fact.guarded_rank.cases), default=0)
+        if fact.guarded_rank is not None
+        else fact.rank
+    )
+
+
 def _actual_is_section(
     builder: SemanticBuilder,
     actual_syntax: SourceNode | None,
@@ -136,7 +149,7 @@ def _actual_is_section(
     if is_elem_slot or case_rank <= 0:
         return False
     tgt_rank_act = 0
-    has_range_member = False
+    has_section_subscript = False
     if actual_syntax is not None and actual_tag in ("MemberAccess", "MemberArrayRef"):
         tgt_f_act = source_single_field(actual_syntax, "target")
         tgt_fact_act = builder.solved_expr(tgt_f_act.node_id) if isinstance(tgt_f_act, SourceChild) else None
@@ -148,11 +161,22 @@ def _actual_is_section(
             )
         if actual_tag == "MemberArrayRef":
             sub_m = source_array_subscripts(actual_syntax)
-            has_range_member = bool(sub_m is not None and any(s.is_range for s in sub_m[1]))
+            # A member reference is a section when any subscript is a section
+            # subscript: a triplet (`x%num(1:2)`) or a vector subscript
+            # (`x%num(x%id)`) — F2018 9.4.2.  A vector-subscripted array
+            # section is a non-definable value, never an lvalue.
+            has_section_subscript = bool(
+                sub_m is not None
+                and any(
+                    s.is_range
+                    or (s.expr_node is not None and _solved_rank(builder, s.expr_node) > 0)
+                    for s in sub_m[1]
+                )
+            )
     return bool(
         (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
         or (actual_tag in ("MemberAccess", "MemberArrayRef") and tgt_rank_act > 0)
-        or has_range_member
+        or has_section_subscript
         or is_substring
     )
 
@@ -305,6 +329,7 @@ def _compute_char_flags(
     formal: FormalSlot | None,
     has_iface_dummy_type: bool,
     callee_is_bind_c: bool,
+    deferred_alloc_char_dummy: bool = False,
 ) -> _CharFlags:
     """Compute character-specific ArgumentPlan flags (array, hidden length, padding)."""
     is_hollerith_actual = (
@@ -335,7 +360,7 @@ def _compute_char_flags(
     )
     hidden_char_len_needed = (
         False
-        if callee_is_bind_c
+        if callee_is_bind_c or deferred_alloc_char_dummy
         else (
             char_dummy
             if (formal is not None or has_iface_dummy_type)
@@ -483,6 +508,15 @@ def build_argument_plan(
         if needs_pack or binding.parenthesized
         else ()
     )
+    deferred_alloc_char_dummy = is_deferred_alloc_char_dummy(
+        dummy_type,
+        allocatable=formal_is_allocatable,
+        pointer=formal_is_ptr,
+        optional=bool((formal is not None and formal.optional) or "OPTIONAL" in iface_attrs),
+        by_value=form is PassingKind.BY_VALUE,
+        bind_c=callee_is_bind_c,
+        rank=dummy_rank,
+    )
     char_flags = _compute_char_flags(
         actual_syntax=actual_syntax,
         actual_tag=actual_tag,
@@ -493,6 +527,7 @@ def build_argument_plan(
         formal=formal,
         has_iface_dummy_type=has_iface_dummy_type,
         callee_is_bind_c=callee_is_bind_c,
+        deferred_alloc_char_dummy=deferred_alloc_char_dummy,
     )
     copyback: tuple[AdaptationKind, ...] = (
         (AdaptationKind.COPY_OUT,)
@@ -527,6 +562,7 @@ def build_argument_plan(
         actual_is_assumed_size=actual_is_assumed_size_val,
         dummy_is_alloc_or_ptr=formal_alloc_or_ptr,
         dummy_is_allocatable=formal_is_allocatable,
+        dummy_is_deferred_alloc_char=deferred_alloc_char_dummy,
         dummy_requires_contiguous_descriptor=(
             form is PassingKind.DESCRIPTOR
             and actual_rank > 0

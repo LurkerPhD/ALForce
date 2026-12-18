@@ -384,6 +384,21 @@ def u_bisect_ensure_origin(
 
 # ── Unit 2: u_bisect_prepare ─────────────────────────────────────────────
 
+def _max_fix_round_for_corpus(store_obj: store_mod.Store, corpus: str) -> int:
+    """Return max numeric trailing ``:<round>`` from prior ``fix_begin`` units."""
+    rows = store_obj.conn.execute(
+        "SELECT unit_key FROM units WHERE corpus = ? AND kind = 'fix_begin'",
+        (corpus,),
+    ).fetchall()
+    best = 0
+    for r in rows:
+        uk = str(r['unit_key'] or '')
+        tail = uk.rsplit(':', 1)[-1]
+        if tail.isdigit():
+            best = max(best, int(tail))
+    return best
+
+
 @activity.defn(name=ACT_BISECT_PREPARE)
 def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
     """Initialize or resume ``bisect_state`` in ``Store.bisect``."""
@@ -425,7 +440,16 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
             # are never re-run.
             ctx.cur_converted = None
             _ensure_deps_and_line_counts(ctx)
-            if not ctx.batch_queue and not ctx.layer_queue and ctx.suspect:
+            queued = {k for b, _, _ in ctx.batch_queue for k in b} | {
+                k for _, keys in ctx.layer_queue for k in keys
+            }
+            unresolved_suspects = [
+                k for k in ctx.suspect if k not in ctx.clean and k not in ctx.bad
+            ]
+            if any(k not in queued for k in unresolved_suspects) or (
+                not ctx.batch_queue and not ctx.layer_queue and ctx.suspect
+            ):
+                ctx.batch_queue = []
                 ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
             _persist_bisect_state(s, corpus, ctx)
             return BisectPrepareResult(
@@ -433,6 +457,7 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
                 has_work=bisect_mods.bisect_has_batch(ctx),
                 resume_mode=True,
                 suspect_count=len(ctx.suspect),
+                initial_fix_round=_max_fix_round_for_corpus(s, corpus),
             )
 
         if inp.embedded_in_edd:
@@ -500,6 +525,7 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
                 has_work=bisect_mods.bisect_has_batch(ctx),
                 resume_mode=False,
                 suspect_count=len(ctx.suspect),
+                initial_fix_round=_max_fix_round_for_corpus(s, corpus),
             )
 
         # Fresh start (or legacy --resume from bisect_ckpt.json when DB has no row)
@@ -527,6 +553,7 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
             has_work=bisect_mods.bisect_has_batch(ctx),
             resume_mode=resumed_from_ckpt,
             suspect_count=len(ctx.suspect),
+            initial_fix_round=_max_fix_round_for_corpus(s, corpus),
         )
 
 
@@ -1050,6 +1077,7 @@ def u_bisect_batch_bench_classify(
                         f'{len(batch)} stem(s) — not bisectable: {global_error[:200]}',
                         action=Action.ERROR,
                     )
+                    ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
                     _persist_bisect_state(s, corpus, ctx)
                     return asdict(
                         BisectBatchBenchClassifyResult(
@@ -1078,6 +1106,7 @@ def u_bisect_batch_bench_classify(
                         f'.cpp build artifact: {", ".join(missing[:5])}'
                     )
                     log.action(msg, action=Action.ERROR)
+                    ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
                     _persist_bisect_state(s, corpus, ctx)
                     return asdict(
                         BisectBatchBenchClassifyResult(

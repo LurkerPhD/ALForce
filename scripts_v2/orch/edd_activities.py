@@ -706,6 +706,36 @@ def u_f2c_check_fatal(inp: F2cCheckFatalInput) -> F2cCheckFatalResult:
 
 # ── Phase ② activities (7–8): BUILD_FAIL sweep (in-memory overlay, C8) ──
 
+def _is_fix_round_settled(s: store_mod.Store, corpus: str, key: str, r: int) -> bool:
+    if s.units.get_completed(f'fix:finalize:{corpus}:{key}:{r}') is not None:
+        return True
+    if s.units.get_completed(f'fix:et_exhausted:{corpus}:{key}:{r}') is not None:
+        return True
+    commit_row = s.units.get_completed(f'fix:et_commit:{corpus}:{key}:{r}')
+    if commit_row is None:
+        return False
+    res = dict(commit_row.get('result') or {})
+    entry_ids = [str(x) for x in (res.get('et_entry_ids') or []) if x]
+    if not entry_ids and res.get('et_entry_id'):
+        entry_ids = [str(res['et_entry_id'])]
+    if not entry_ids:
+        return False
+    for eid in entry_ids:
+        entry = s.todo.get(eid)
+        if entry is None or entry.status != 'done':
+            return False
+    return True
+
+
+def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:
+    """Return the lowest fix_round not finalized, exhausted (``fix:et_exhausted``), or settled in todo."""
+    with store_mod.Store(db_path) as s:
+        r = 1
+        while _is_fix_round_settled(s, corpus, key, r):
+            r += 1
+        return r
+
+
 @activity.defn(name=ACT_SWEEP_BUILD_ALL_CPP)
 def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
     """Unit 7: build whole tree as C++ using an IN-MEMORY all-PASS overlay (C8).
@@ -804,6 +834,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         stage='build',
     )
     payload = dict(res.data or {})
+    next_fix_round = _next_unfinalized_fix_round(db_path, corpus, 'baseline/baseline')
     return SweepBuildResult(
         enabled=bool(payload.get('enabled', True)),
         empty=bool(payload.get('empty', False)),
@@ -816,6 +847,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),
         unit_key=str(payload.get('unit_key') or unit_key),
+        next_fix_round=next_fix_round,
     )
 
 

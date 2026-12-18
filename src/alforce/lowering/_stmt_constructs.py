@@ -95,6 +95,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     ScopeID,
     ScopeKind,
+    StorageKind,
     TypeID,
     UnlimitedPolymorphicTypeExpr,
 )
@@ -107,7 +108,7 @@ from alforce.hir.source_model import (
     SourceNode,
     SourceSequenceValue,
 )
-from alforce.intrinsics import runtime_name
+from alforce.intrinsics import METADATA_INQUIRY_INTRINSICS, runtime_name
 from alforce.lowering.bound_array import (
     type_expr_to_cpp,
     type_expr_to_cpp as _type_expr_to_cpp,
@@ -147,8 +148,16 @@ def _lower_body_fields(
             out,
             state=state,
         )
-    from alforce.lowering.bound_omp import reattach_pending_omp_directives
-    return reattach_pending_omp_directives(out)
+    from alforce.lowering.bound_omp import (
+        omp_abi_companions,
+        omp_constant_names_for_scope,
+        reattach_pending_omp_directives,
+    )
+    return reattach_pending_omp_directives(
+        out,
+        constant_names=omp_constant_names_for_scope(program, state.scope_id),
+        abi_companions=omp_abi_companions(program, state.optional_bindings),
+    )
 
 
 
@@ -611,29 +620,70 @@ def _cpp_expr_or_stmts_may_modify(stmts: Sequence[CppStatement], var_name: str) 
     return False
 
 
-def _is_loop_invariant_end(
+def _member_access_root_var(expr: CppExpression) -> CppVariableRef | None:
+    """Return the root variable of a pure scalar member-access chain, else None.
+
+    Only a bare variable or a chain of scalar ``CppMemberAccess`` steps on it
+    is pure: subscripts and through-pointer dereferences evaluate arbitrary
+    expressions or read mutable pointee data, so both are rejected.
+    """
+    cur: CppExpression | None = expr
+    while isinstance(cur, CppMemberAccess):
+        if cur.via_pointer or cur.indices or not cur.member:
+            return None
+        cur = cur.target
+    return cur if isinstance(cur, CppVariableRef) else None
+
+
+def _member_chain_components_readonly(
     program: BoundProgram,
     arena: GuardArena,
-    end_fld: object,
-    end_expr: CppExpression,
-    body: Sequence[CppStatement],
-    var_cpp: str,
+    node_id: NodeID,
 ) -> bool:
-    """Return True if *end_expr* is a scalar variable guaranteed invariant across *body*."""
-    if not isinstance(end_expr, CppVariableRef) or end_expr.name == var_cpp:
-        return False
-    if not isinstance(end_fld, SourceChild):
-        return False
-    bnode = program.node(end_fld.node_id)
-    if not isinstance(bnode.records, tuple):
-        return False
-    ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)
-    if ref_id is None:
-        return False
-    bref = program.reference(ref_id)
-    if len(bref.targets.cases) != 1:
-        return False
-    target_eid = guarded_case_value(bref.targets)
+    """Return True if every component in a MemberAccess chain is non-pointer data."""
+    from alforce.lowering._stmt_alloc_ptr import _member_component_entity
+
+    cur_id: NodeID | None = node_id
+    while cur_id is not None:
+        bn = program.node(cur_id)
+        syn = bn.syntax.source
+        sp = syn.node_id.structural_path
+        tag = str(sp[1]) if isinstance(sp, tuple) and len(sp) > 1 else ""
+        if tag == "Identifier":
+            return True
+        if tag != "MemberAccess":
+            return False
+        comp_eid = _member_component_entity(program, syn, bn.source_guard)
+        if comp_eid is None or not program.has_entity(comp_eid):
+            return False
+        decls = program.entity(comp_eid).declarations
+        if len(decls) != 1:
+            return False
+        role = guarded_case_value_or_none(decls[0].role, bn.source_guard, arena)
+        if role is None:
+            return False
+        # A pointer component's value is read through its association, so
+        # another alias may define the pointee without defining the parent.
+        # A TARGET component can be pointer-associated the same way, and an
+        # allocatable/volatile component has storage outside the parent's
+        # invariant data.
+        if role.pointer or role.target or role.allocatable or role.volatile:
+            return False
+        tgt_f = source_single_field(syn, "target")
+        if not isinstance(tgt_f, SourceChild):
+            return False
+        cur_id = tgt_f.node_id
+    return False
+
+
+def _entity_is_loop_invariant(
+    program: BoundProgram,
+    arena: GuardArena,
+    target_eid: EntityID,
+    body: Sequence[CppStatement],
+    root_cpp: str,
+) -> bool:
+    """Return True if the entity *target_eid* cannot be redefined across *body*."""
     if not program.has_entity(target_eid):
         return False
     decls = program.entity(target_eid).declarations
@@ -652,9 +702,115 @@ def _is_loop_invariant_end(
         return False
     if role.save:
         return False
-    if any(m.entity == target_eid for sp in program.storage_for_scope(target_eid.scope) for m in sp.members):
+    for sp in program.storage_for_scope(target_eid.scope):
+        if not any(m.entity == target_eid for m in sp.members):
+            continue
+        # A single-member LOCAL plan is unaliased storage owned by this entity;
+        # shared plans (COMMON/EQUIVALENCE/CRAY_POINTEE/ENTRY_SHARED) or
+        # multi-member plans allow modification through another name.
+        if sp.storage_id.kind is not StorageKind.LOCAL or len(sp.members) != 1:
+            return False
+    return not _cpp_expr_or_stmts_may_modify(body, root_cpp)
+
+
+def _identifier_root_designator(
+    program: BoundProgram,
+    node_id: NodeID,
+) -> tuple[EntityID, str] | None:
+    """Resolve a bare Identifier node to its target entity and emitted C++ name."""
+    bnode = program.node(node_id)
+    syn = bnode.syntax.source
+    sp = syn.node_id.structural_path
+    tag = str(sp[1]) if isinstance(sp, tuple) and len(sp) > 1 else ""
+    if tag != "Identifier":
+        return None
+    if not isinstance(bnode.records, tuple):
+        return None
+    ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)
+    if ref_id is None:
+        return None
+    bref = program.reference(ref_id)
+    if len(bref.targets.cases) != 1:
+        return None
+    eid = guarded_case_value(bref.targets)
+    if not program.has_entity(eid):
+        return None
+    return eid, program.single_name_for(eid).emitted_name
+
+
+def _is_metadata_inquiry_end(
+    program: BoundProgram,
+    arena: GuardArena,
+    end_fld: object,
+    end_expr: CppExpression,
+    body: Sequence[CppStatement],
+) -> bool:
+    """Return True if *end_expr* is a metadata inquiry over invariant designators.
+
+    An inquiry like ``SIZE(a)`` answers a property of ``a``'s descriptor
+    (F2018 15.5.2.3) rather than reading element values, so it is loop
+    invariant whenever every non-constant actual designator cannot be
+    redefined across *body*.  Keeping the call in the loop bound avoids
+    hoisting it into a synthetic ``_do_end_<n>`` prelude outside an enclosing
+    OpenMP region; the Fortran variables the inquiry names are the ones the
+    source's ``shared``/``private`` clauses already cover.
+    """
+    if not isinstance(end_expr, CppFunctionCall) or not isinstance(end_fld, SourceChild):
         return False
-    return not _cpp_expr_or_stmts_may_modify(body, end_expr.name)
+    plan = program.intrinsic_plan_for_node(end_fld.node_id)
+    if plan is None:
+        return False
+    g = program.node(end_fld.node_id).source_guard
+    variant = guarded_case_value_or_none(plan.variant, g, arena)
+    if variant is None or variant.intrinsic_name.upper() not in METADATA_INQUIRY_INTRINSICS:
+        return False
+    if not variant.actuals:
+        return False
+    for actual in variant.actuals:
+        if expr_const_in_domain(program, actual.node_id, g, arena) is not None:
+            continue
+        root = _identifier_root_designator(program, actual.node_id)
+        if root is None:
+            return False
+        if not _entity_is_loop_invariant(program, arena, root[0], body, root[1]):
+            return False
+    return True
+
+
+def _is_loop_invariant_end(
+    program: BoundProgram,
+    arena: GuardArena,
+    end_fld: object,
+    end_expr: CppExpression,
+    body: Sequence[CppStatement],
+    var_cpp: str,
+) -> bool:
+    """Return True if *end_expr* is a scalar lvalue guaranteed invariant across *body*."""
+    if _is_metadata_inquiry_end(program, arena, end_fld, end_expr, body):
+        return True
+    root_ref = _member_access_root_var(end_expr)
+    if root_ref is None or root_ref.name == var_cpp:
+        return False
+    if not isinstance(end_fld, SourceChild):
+        return False
+    if isinstance(end_expr, CppMemberAccess) and not _member_chain_components_readonly(
+        program, arena, end_fld.node_id
+    ):
+        return False
+    bnode = program.node(end_fld.node_id)
+    if not isinstance(bnode.records, tuple):
+        return False
+    ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)
+    if ref_id is None:
+        return False
+    bref = program.reference(ref_id)
+    if len(bref.targets.cases) != 1:
+        return False
+    target_eid = guarded_case_value(bref.targets)
+    if not _entity_is_loop_invariant(program, arena, target_eid, body, root_ref.name):
+        return False
+    # A bound naming the loop's own control variable changes every iteration.
+    return root_ref.name != var_cpp
 
 
 def _lower_do_loop(
@@ -727,15 +883,15 @@ def _lower_do_loop(
             if st_cls == "pos":
                 incr_dc = f"++{ctrl_cpp}" if st_unit == 1 else f"{ctrl_cpp} += {st_expr}"
                 cond_dc: CppExpression = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=CppLiteral(value=e_expr))
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body)]
+                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
             elif st_cls == "neg":
                 incr_dc = f"--{ctrl_cpp}" if st_unit == -1 else f"{ctrl_cpp} += ({st_expr})"
                 cond_dc = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=CppLiteral(value=e_expr))
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body)]
+                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
             else:
                 st_val = st_expr or "1"
                 cond_dc = CppLiteral(value=f"(({st_val}) > 0 ? {ctrl_cpp} <= ({e_expr}) : {ctrl_cpp} >= ({e_expr}))")
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body)]
+                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body, iter_var=ctrl_cpp)]
         return _wrap_construct_name_for(body, cname)
 
     var_name = source_scalar_str(syntax, "var_name").strip()
@@ -895,6 +1051,7 @@ def _lower_do_loop(
             ),
             incr=incr_s,
             body=body,
+            iter_var=var_cpp,
         )
         return _wrap_construct_name_for([*pre, loop], cname)
 
@@ -927,6 +1084,7 @@ def _lower_do_loop(
         cond_obj=CppBinaryOp(left=CppVariableRef(name=var_cpp), op=comp_op, right=bound_ref),
         incr=incr,
         body=body,
+        iter_var=var_cpp,
     )
     return _wrap_construct_name_for([*pre_fast, fast_loop], cname)
 

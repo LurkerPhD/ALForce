@@ -348,11 +348,13 @@ class FixWorkflow:
 
             et_done = False
             et_entry_id = ''
+            et_entry_ids: list[str] = []
 
             if begin_res.et_already_committed:
                 if begin_res.et_entry_id:
                     et_done = True
                     et_entry_id = begin_res.et_entry_id
+                    et_entry_ids = list(begin_res.et_entry_ids or [et_entry_id])
                     self._et_entry_id = et_entry_id
                 else:
                     # Crash-window recovery: git commit exists with ALForce-Unit trailer
@@ -382,6 +384,7 @@ class FixWorkflow:
                     if commit_res.ok and commit_res.et_done:
                         et_done = True
                         et_entry_id = commit_res.et_entry_id
+                        et_entry_ids = list(commit_res.et_entry_ids or ([et_entry_id] if et_entry_id else []))
                         self._et_entry_id = et_entry_id
                 # Clean-stop boundary before launching TddWorkflow
                 ctrl = self._check_control()
@@ -557,6 +560,7 @@ class FixWorkflow:
                     if commit_res.ok and commit_res.et_done:
                         et_done = True
                         et_entry_id = commit_res.et_entry_id
+                        et_entry_ids = list(commit_res.et_entry_ids or ([et_entry_id] if et_entry_id else []))
                         self._et_entry_id = et_entry_id
                         # Clean-stop boundary #4: immediately after u_et_commit_gap,
                         # BEFORE launching TddWorkflow (resume skips extraction!)
@@ -598,123 +602,133 @@ class FixWorkflow:
                     reason=chk_res.reason or 'extraction exhausted',
                 )
 
-            # Child Workflow: TddWorkflow (focus_entry_id=et_entry_id)
-            child_wf_id = child_tdd_workflow_id(
-                info.workflow_id,
-                corpus=eff_corpus,
-                entry_id=et_entry_id,
-                fix_round=inp.fix_round,
-            )
-            self._child_workflow_id = child_wf_id
-            self._current_unit = 'TddWorkflow'
-            tdd_input = TddWorkflowInput(
-                repo_root=inp.repo_root,
-                db_path=inp.db_path,
-                agent=inp.agent,
-                max_iterations=inp.max_tdd_iterations,
-                focus_entry_id=et_entry_id,
-                dry_run=inp.dry_run,
-                jobs=inp.jobs,
-                verify_timeout=verify_timeout,
-                agent_timeout=agent_timeout,
-                heartbeat_interval=inp.heartbeat_interval,
-                heartbeat_timeout=hb_timeout,
-                deterministic_max_attempts=det_attempts,
-                parent_workflow_id=info.workflow_id,
-                corpus=eff_corpus,
-                stage=eff_stage,
-            )
-            child_handle = await workflow.start_child_workflow(
-                'TddWorkflow',
-                tdd_input,
-                id=child_wf_id,
-                result_type=TddWorkflowResult,
-                cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
-            )
-            self._active_child = child_handle
-            if self._abort_requested and not child_handle.done():
-                asyncio.create_task(
-                    self._forward_child_signal(
-                        child_handle,
-                        SIGNAL_ABORT,
-                        AbortPayload(reason=self._abort_reason),
-                    )
+            target_entries = et_entry_ids or ([et_entry_id] if et_entry_id else [])
+            primary_entry = target_entries[0] if target_entries else et_entry_id
+            if target_entries:
+                self._et_entry_id = primary_entry
+                # Child Workflow: TddWorkflow in drain-all mode (focus_entry_id='')
+                # so extracted entries and any remaining/regression open todo entries
+                # are all resolved before FixWorkflow exits.
+                child_wf_id = child_tdd_workflow_id(
+                    info.workflow_id,
+                    corpus=eff_corpus,
+                    entry_id=primary_entry,
+                    fix_round=inp.fix_round,
                 )
-                child_handle.cancel()
-            elif self._stop_requested and not child_handle.done():
-                asyncio.create_task(
-                    self._forward_child_signal(
-                        child_handle,
-                        SIGNAL_REQUEST_STOP,
-                        StopPayload(reason=self._stop_reason),
-                    )
-                )
-
-            try:
-                tdd_res = await child_handle
-            finally:
-                self._active_child = None
-                self._current_unit = ''
-
-            if tdd_res.status == WorkflowStatus.ABORTED.value or self._abort_requested:
-                return self._finish(
-                    WorkflowStatus.ABORTED,
-                    fix_outcome='aborted',
-                    exit_code=1,
-                    reason=tdd_res.reason or self._abort_reason or 'child TddWorkflow aborted',
-                )
-            # Clean-stop boundary #5: after TddWorkflow completes/pauses
-            if tdd_res.status == WorkflowStatus.PAUSED.value or self._stop_requested:
-                return self._finish(
-                    WorkflowStatus.PAUSED,
-                    fix_outcome='paused',
-                    exit_code=PAUSE_EXIT_CODE,
-                    reason=tdd_res.reason or self._stop_reason or 'paused after TddWorkflow',
-                )
-            if tdd_res.exit_code == AGENT_EXIT_CODE:
-                return self._finish(
-                    WorkflowStatus.FAILED,
-                    fix_outcome='agent_failed',
-                    exit_code=AGENT_EXIT_CODE,
-                    reason=tdd_res.reason or 'child TddWorkflow agent failed',
-                )
-            if tdd_res.status == WorkflowStatus.FAILED.value or tdd_res.exit_code != 0:
-                return self._finish(
-                    WorkflowStatus.COMPLETED,
-                    fix_outcome='retry',
-                    exit_code=0,
-                    reason=tdd_res.reason or f'child TddWorkflow exited {tdd_res.exit_code}',
-                )
-
-            # Unit 8: u_et_verify_tdd
-            vtdd_res = await self._run_act(
-                ACT_ET_VERIFY_TDD,
-                EtVerifyTddInput(
+                self._child_workflow_id = child_wf_id
+                self._current_unit = 'TddWorkflow'
+                tdd_input = TddWorkflowInput(
                     repo_root=inp.repo_root,
                     db_path=inp.db_path,
+                    agent=inp.agent,
+                    max_iterations=inp.max_tdd_iterations,
+                    focus_entry_id='',
+                    dry_run=inp.dry_run,
+                    jobs=inp.jobs,
+                    verify_timeout=verify_timeout,
+                    agent_timeout=agent_timeout,
+                    heartbeat_interval=inp.heartbeat_interval,
+                    heartbeat_timeout=hb_timeout,
+                    deterministic_max_attempts=det_attempts,
+                    parent_workflow_id=info.workflow_id,
                     corpus=eff_corpus,
-                    key=inp.key,
-                    et_entry_id=et_entry_id,
-                    fix_round=inp.fix_round,
-                    parent_workflow_id=inp.parent_workflow_id,
-                    parent_unit_key=inp.parent_unit_key,
                     stage=eff_stage,
-                ),
-                EtVerifyTddResult,
-                start_to_close_s=120.0,
-                max_attempts=det_attempts,
-            )
-            # Clean-stop boundary #6: after u_et_verify_tdd
-            ctrl = self._check_control()
-            if ctrl is not None:
-                return ctrl
-            if not vtdd_res.ok:
-                return self._finish(
-                    WorkflowStatus.COMPLETED,
-                    fix_outcome=vtdd_res.fix_outcome or 'retry',
-                    exit_code=0,
-                    reason=vtdd_res.reason or 'et_verify_tdd failed',
+                    ignored_open_ids=list(target_entries),
                 )
+                child_handle = await workflow.start_child_workflow(
+                    'TddWorkflow',
+                    tdd_input,
+                    id=child_wf_id,
+                    result_type=TddWorkflowResult,
+                    cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
+                )
+                self._active_child = child_handle
+                if self._abort_requested and not child_handle.done():
+                    asyncio.create_task(
+                        self._forward_child_signal(
+                            child_handle,
+                            SIGNAL_ABORT,
+                            AbortPayload(reason=self._abort_reason),
+                        )
+                    )
+                    child_handle.cancel()
+                elif self._stop_requested and not child_handle.done():
+                    asyncio.create_task(
+                        self._forward_child_signal(
+                            child_handle,
+                            SIGNAL_REQUEST_STOP,
+                            StopPayload(reason=self._stop_reason),
+                        )
+                    )
+
+                try:
+                    tdd_res = await child_handle
+                finally:
+                    self._active_child = None
+                    self._current_unit = ''
+
+                if tdd_res.status == WorkflowStatus.ABORTED.value or self._abort_requested:
+                    return self._finish(
+                        WorkflowStatus.ABORTED,
+                        fix_outcome='aborted',
+                        exit_code=1,
+                        reason=tdd_res.reason or self._abort_reason or 'child TddWorkflow aborted',
+                    )
+                # Clean-stop boundary #5: after TddWorkflow completes/pauses
+                if tdd_res.status == WorkflowStatus.PAUSED.value or self._stop_requested:
+                    return self._finish(
+                        WorkflowStatus.PAUSED,
+                        fix_outcome='paused',
+                        exit_code=PAUSE_EXIT_CODE,
+                        reason=tdd_res.reason or self._stop_reason or 'paused after TddWorkflow',
+                    )
+                if tdd_res.exit_code == AGENT_EXIT_CODE:
+                    return self._finish(
+                        WorkflowStatus.FAILED,
+                        fix_outcome='agent_failed',
+                        exit_code=AGENT_EXIT_CODE,
+                        reason=tdd_res.reason or 'child TddWorkflow agent failed',
+                    )
+                if tdd_res.status == WorkflowStatus.FAILED.value or tdd_res.exit_code != 0:
+                    return self._finish(
+                        WorkflowStatus.COMPLETED,
+                        fix_outcome='retry',
+                        exit_code=0,
+                        reason=tdd_res.reason or f'child TddWorkflow exited {tdd_res.exit_code}',
+                    )
+
+                # Unit 8: u_et_verify_tdd
+                vtdd_res = await self._run_act(
+                    ACT_ET_VERIFY_TDD,
+                    EtVerifyTddInput(
+                        repo_root=inp.repo_root,
+                        db_path=inp.db_path,
+                        corpus=eff_corpus,
+                        key=inp.key,
+                        et_entry_id=primary_entry,
+                        et_entry_ids=list(target_entries),
+                        fix_round=inp.fix_round,
+                        parent_workflow_id=inp.parent_workflow_id,
+                        parent_unit_key=inp.parent_unit_key,
+                        stage=eff_stage,
+                    ),
+                    EtVerifyTddResult,
+                    start_to_close_s=120.0,
+                    max_attempts=det_attempts,
+                )
+                # Clean-stop boundary #6: after u_et_verify_tdd
+                ctrl = self._check_control()
+                if ctrl is not None:
+                    return ctrl
+                if not vtdd_res.ok:
+                    return self._finish(
+                        WorkflowStatus.COMPLETED,
+                        fix_outcome=vtdd_res.fix_outcome or 'retry',
+                        exit_code=0,
+                        reason=vtdd_res.reason or 'et_verify_tdd failed',
+                    )
+
+            self._et_entry_id = primary_entry
 
             # Unit 9: u_reconvert_candidates
             reconv_res = await self._run_act(

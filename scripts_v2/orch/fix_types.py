@@ -103,6 +103,7 @@ class FixBeginResult:
     src_file: str = ''
     et_already_committed: bool = False
     et_entry_id: str = ''
+    et_entry_ids: list[str] = field(default_factory=list)
     reason: str = ''
     skipped: bool = False
     corpus: str = ''
@@ -241,6 +242,7 @@ class EtCommitGapResult:
     ok: bool = False
     et_done: bool = False
     et_entry_id: str = ''
+    et_entry_ids: list[str] = field(default_factory=list)
     git_commit: str = ''
     reason: str = ''
     skipped: bool = False
@@ -281,6 +283,7 @@ class EtVerifyTddInput:
     corpus: str = ''
     key: str = ''
     et_entry_id: str = ''
+    et_entry_ids: list[str] = field(default_factory=list)
     fix_round: int = 1
     parent_workflow_id: str = ''
     parent_unit_key: str = ''

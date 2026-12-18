@@ -1,0 +1,8 @@
+# gap_converted_extension_native_vtab_dispatch — convert list
+# Mirrors the 027-dftd4 EDD layering: the pipeline converts both conv_ext.f90
+# and native_base_mod.f90 (full type context), while the mixed binary links
+# conv_ext.cpp as C++ against native Fortran native_base_mod.f90 (producer
+# stays native Fortran for this case).  driver.f90 stays native Fortran and
+# calls the external run_test directly (no converted module .mod needed).
+conv_ext.f90
+native_base_mod.f90

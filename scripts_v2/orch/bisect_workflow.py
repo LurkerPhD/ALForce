@@ -399,6 +399,7 @@ class BisectWorkflow:
                         exit_code=1,
                         reason=prep_res.reason or 'bisect_prepare failed',
                     )
+                self._fix_round = max(self._fix_round, int(prep_res.initial_fix_round))
                 ctrl = self._check_control()
                 if ctrl is not None:
                     return ctrl

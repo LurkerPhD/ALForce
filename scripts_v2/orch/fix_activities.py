@@ -46,6 +46,7 @@ from temporalio import activity
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 from git_utils import (
+    git,
     git_commit,
     git_config_user_name,
     git_head,
@@ -69,6 +70,7 @@ from edd import todo_v2
 from edd import verify as verify_mod
 from edd.gitguard import corpus_guard_paths, git_status_all, remove_untracked, verify as gverify
 from edd.modules import error_to_test_mods as et_mods
+from edd.modules import tdd_mods
 
 from .ctx_shim import CtxShim, WorkflowConfig
 from .fix_types import (
@@ -113,7 +115,7 @@ from .unit import (
     worktree_hash,
 )
 
-_FORTRAN_EXTS = ('.f', '.f90')
+_FORTRAN_EXTS = frozenset({'.f', '.f90'})
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -174,8 +176,13 @@ def _landing_status_for(fail_status: str) -> str | None:
     return None if fail_status == st.STATE_F2C_FAIL else st.STATE_WIP
 
 
-def _cleanup_untracked_tests(root: Path, paths: set[str] | list[str]) -> None:
-    """Remove invalid untracked test files/dirs under *root*/tests."""
+def _cleanup_untracked_tests(
+    root: Path,
+    paths: set[str] | list[str],
+    *,
+    store: store_mod.Store | None = None,
+) -> None:
+    """Remove invalid untracked test files/dirs under *root*/tests and prune dangling todo rows."""
     tests_dir = root / 'tests'
     for rel in sorted(set(paths), reverse=True):
         sub = rel[len('tests/'):] if rel.startswith('tests/') else rel
@@ -189,20 +196,45 @@ def _cleanup_untracked_tests(root: Path, paths: set[str] | list[str]) -> None:
                 log.raw(f'    cleaned: {sub}')
         except OSError as exc:
             log.action(f'Could not remove {sub}: {exc}', action=Action.WARN)
+        if store is not None and not p.exists():
+            tests_rel = f"tests/{sub.lstrip('/')}"
+            _fmt, tname, _cpath = gap_mod.classify_gap_test_path(tests_rel, 'gap_')
+            if tname:
+                store.todo.delete(tname)
 
 
-def _cleanup_et_tests(root: Path, et_tests: dict[str, dict[str, str]]) -> None:
-    """Remove candidate test files/dirs listed in *et_tests* under *root*."""
+def _cleanup_et_tests(
+    root: Path,
+    et_tests: dict[str, dict[str, str]],
+    *,
+    store: store_mod.Store | None = None,
+) -> None:
+    """Remove candidate untracked test files/dirs under *root*/tests without touching tracked files."""
     paths: set[str] = set()
     for mapping in et_tests.values():
         for cpath in mapping.values():
             paths.add(cpath.rstrip('/'))
+    tracked: set[str] = set()
     if (root / '.git').exists():
         gs = git_status_all(root)
         for rel in gs['by_type']['untracked']['tests']['all']:
             if gap_mod.is_gap_test_path(rel, 'gap_'):
                 paths.add(rel)
-    _cleanup_untracked_tests(root, paths)
+        tracked = {
+            p.strip()
+            for p in git(root, 'ls-files', 'tests/').stdout.splitlines()
+            if p.strip()
+        }
+    safe_paths = {
+        rel for rel in paths
+        if not any(t == rel or t.startswith(f'{rel}/') for t in tracked)
+    }
+    _cleanup_untracked_tests(root, safe_paths, store=store)
+    if store is not None:
+        for mapping in et_tests.values():
+            for tn, cpath in mapping.items():
+                if tn and not (root / cpath.rstrip('/')).exists():
+                    store.todo.delete(tn)
 
 
 def _gap_test_fortran_files_in(root: Path, fmt: str, cpath: str) -> list[Path]:
@@ -436,7 +468,10 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
         if commit_row is not None:
             data['et_already_committed'] = True
             commit_data = dict(commit_row.get('result') or {})
-            data['et_entry_id'] = str(commit_data.get('et_entry_id') or '')
+            eid = str(commit_data.get('et_entry_id') or '')
+            data['et_entry_id'] = eid
+            eids = [str(x) for x in (commit_data.get('et_entry_ids') or []) if x]
+            data['et_entry_ids'] = eids or ([eid] if eid else [])
 
     return FixBeginResult(**{k: v for k, v in data.items() if k in FixBeginResult.__dataclass_fields__})
 
@@ -455,7 +490,7 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='et_agent', attempt=inp.verify_attempt)
 
-        head_before = inp.head_before or _safe_git_head(root)
+        head_before = _safe_git_head(root) or inp.head_before
         subdir = inp.key.split('/', 1)[0] if '/' in inp.key else inp.key
         stem = inp.stem or inp.key
         prompt = _build_et_prompt(
@@ -561,7 +596,10 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='et_verify_structure', attempt=inp.verify_attempt)
 
-        # 1. HEAD guard (exact logic of error_to_test_mods.et_verify_a)
+        # 1. HEAD guard (exact logic of error_to_test_mods.et_verify_a,
+        #    while never resetting across script-authored or harness commits)
+        cfg = _load_cfg_safe(inp.config_path)
+        corpus_src, corpus_build = corpus_guard_paths(cfg, root)
         head_now = _safe_git_head(root)
         if inp.head_before and head_now and head_now != inp.head_before:
             if not git_is_ancestor(root, inp.head_before, head_now):
@@ -578,17 +616,41 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                         f'({", ".join(authors)}) — leaving HEAD untouched',
                         action=Action.WARN,
                     )
-                else:
+                elif any('/' in a for a in authors):
                     log.action(
-                        f'agent moved git HEAD during extraction '
-                        f'({head_now[:8]} -> reset to {inp.head_before[:8]})',
-                        action=Action.FAIL,
+                        f'HEAD includes script-authored commit(s) '
+                        f'({", ".join(authors)}) — leaving HEAD untouched',
+                        action=Action.WARN,
                     )
-                    git_reset_mixed(root, inp.head_before)
+                else:
+                    changed_files = [
+                        p.strip()
+                        for p in git(root, 'diff', '--name-only', inp.head_before, head_now).stdout.splitlines()
+                        if p.strip()
+                    ]
+                    protected = ('tests/', 'src/') + tuple(
+                        f"{p.rstrip('/')}/" for p in (corpus_src, corpus_build) if p
+                    )
+                    touches_protected = any(
+                        p == pref.rstrip('/') or p.startswith(pref)
+                        for p in changed_files
+                        for pref in protected
+                    )
+                    if touches_protected:
+                        log.action(
+                            f'agent moved git HEAD during extraction '
+                            f'({head_now[:8]} -> reset to {inp.head_before[:8]})',
+                            action=Action.FAIL,
+                        )
+                        git_reset_mixed(root, inp.head_before)
+                    else:
+                        log.action(
+                            f'HEAD moved on non-protected paths ({", ".join(changed_files[:4])}) '
+                            f'— leaving HEAD untouched',
+                            action=Action.WARN,
+                        )
 
         # 2. Protected-path guard
-        cfg = _load_cfg_safe(inp.config_path)
-        corpus_src, corpus_build = corpus_guard_paths(cfg, root)
         gs = git_status_all(root, source_prefix=corpus_src, build_prefix=corpus_build)
         t = gs['by_type']
         ok = True
@@ -639,7 +701,11 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
             reasons.append(f'changed src/ (deleted/staged): {src_bad}')
 
         if not ok:
-            _cleanup_untracked_tests(root, set(git_status_all(root)['by_type']['untracked']['tests']['all']))
+            _cleanup_untracked_tests(
+                root,
+                set(git_status_all(root)['by_type']['untracked']['tests']['all']),
+                store=s,
+            )
             # ``gverify(..., 'src')`` restored the tracked files only; what the
             # agent ADDED under src/ would fail the next attempt, so drop it.
             remove_untracked(root, t['untracked']['src']['all'], 'src')
@@ -658,7 +724,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
 
         if not et_tests:
             log.action('No gap test files found under tests/', action=Action.WARN)
-            _cleanup_untracked_tests(root, changed)
+            _cleanup_untracked_tests(root, changed, store=s)
             stale_reason = _stale_failure_reason(
                 s, corpus, inp.key, inp.fail_status, inp.baseline, inp.config_path,
             )
@@ -676,7 +742,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                 f'name companion headers gap_<name>.inc/.h or use tests/e2e_multi/gap_<name>/'
             )
             log.action(msg, action=Action.FAIL)
-            _cleanup_untracked_tests(root, changed)
+            _cleanup_untracked_tests(root, changed, store=s)
             out = asdict(EtVerifyStructureResult(ok=False, reason=msg))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
@@ -712,7 +778,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                         struct_reasons.append(msg)
 
         if not struct_ok:
-            _cleanup_et_tests(root, et_tests)
+            _cleanup_et_tests(root, et_tests, store=s)
             out = asdict(EtVerifyStructureResult(ok=False, reason='; '.join(struct_reasons)))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
@@ -781,7 +847,7 @@ def u_et_verify_fortran_safe(inp: EtVerifyFortranSafeInput) -> EtVerifyResult:
                             reasons.append(msg)
 
         if not ok:
-            _cleanup_et_tests(root, inp.et_tests)
+            _cleanup_et_tests(root, inp.et_tests, store=s)
 
         out = asdict(EtVerifyResult(ok=ok, reason='; '.join(reasons)))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -858,7 +924,7 @@ def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
                 break
 
         if not ok:
-            _cleanup_et_tests(root, inp.et_tests)
+            _cleanup_et_tests(root, inp.et_tests, store=s)
 
         out = asdict(EtVerifyResult(ok=ok, reason=reason))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -901,50 +967,59 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
         if existing is not None and existing.get('status') == UnitStatus.COMPLETED.value:
             prev_data = dict(existing.get('result') or {})
             prev_entry_id = str(prev_data.get('et_entry_id') or '')
+            prev_entry_ids = [str(x) for x in (prev_data.get('et_entry_ids') or []) if x]
             prev_commit = str(existing.get('git_commit') or prev_data.get('git_commit') or '')
             if prev_entry_id:
                 prev_data['skipped'] = True
                 prev_data.setdefault('ok', True)
                 prev_data.setdefault('et_done', True)
                 prev_data.setdefault('git_commit', prev_commit)
+                prev_data['et_entry_ids'] = prev_entry_ids or [prev_entry_id]
                 return EtCommitGapResult(
                     **{k: v for k, v in prev_data.items() if k in EtCommitGapResult.__dataclass_fields__}
                 )
 
             # Backfilled from git trailer by u_reconcile_crash before Store.tx() ran:
-            # skip git commit, derive entry_id from the committed files, register todo.
+            # skip git commit, derive entry_id(s) from the committed files, register todo.
             et_tests = inp.et_tests or _extract_et_tests_from_commit(root, prev_commit)
             if et_tests:
-                first_fmt = sorted(et_tests)[0]
-                first_test = sorted(et_tests[first_fmt])[0]
-                entry_id = first_test
+                all_entries = [
+                    (fmt, tn)
+                    for fmt in sorted(et_tests)
+                    for tn in sorted(et_tests[fmt])
+                ]
+                entry_id = all_entries[0][1]
+                entry_ids = [tn for _, tn in all_entries]
                 res = EtCommitGapResult(
                     ok=True,
                     et_done=True,
                     et_entry_id=entry_id,
+                    et_entry_ids=entry_ids,
                     git_commit=prev_commit,
                     reason='recovered from git trailer backfill',
                     skipped=True,
                 )
                 with s.tx():
-                    if s.todo.get(entry_id) is None:
-                        s.todo.upsert(todo_v2.Entry(
-                            id=entry_id,
-                            status='open',
-                            kind=first_fmt,
-                            stem=inp.stem or inp.key,
-                            test='',
-                            fail_type=inp.fail_status or 'OTHER',
-                            configs=[],
-                            created=log.now_str(),
-                            corpus=corpus,
-                            stage=inp.stage or '',
-                        ))
+                    for fmt, tn in all_entries:
+                        if s.todo.get(tn) is None:
+                            s.todo.upsert(todo_v2.Entry(
+                                id=tn,
+                                status='open',
+                                kind=fmt,
+                                stem=inp.stem or inp.key,
+                                test='',
+                                fail_type=inp.fail_status or 'OTHER',
+                                configs=[],
+                                created=log.now_str(),
+                                corpus=corpus,
+                                stage=inp.stage or '',
+                            ))
                     s.units.finish(
                         unit_key,
                         status=UnitStatus.COMPLETED.value,
                         result=asdict(res),
                         git_commit=prev_commit,
+                        finished=str(existing.get('finished') or existing.get('started') or '') or None,
                         corpus=corpus,
                         stage=inp.stage,
                         parent_workflow_id=inp.parent_workflow_id,
@@ -993,8 +1068,13 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 else []
             )
             commit_paths = gap_mod.collect_gap_commit_paths(inp.et_tests, untracked_tests, 'gap_')
-            first_fmt = sorted(inp.et_tests)[0]
-            first_test = sorted(inp.et_tests[first_fmt])[0]
+            all_entries = [
+                (fmt, tn)
+                for fmt in sorted(inp.et_tests)
+                for tn in sorted(inp.et_tests[fmt])
+            ]
+            first_fmt, first_test = all_entries[0]
+            entry_ids = [tn for _, tn in all_entries]
             base_msg = et_mods.gap_commit_message(first_test)
             msg = append_unit_trailer(base_msg, unit_key)
 
@@ -1006,8 +1086,12 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 rc, out_msg = git_commit(root, commit_paths, msg, author=author)
                 if rc != 0:
                     log.action(f'git commit gap failed: {out_msg[-200:]}', action=Action.WARN)
-                    _cleanup_et_tests(root, inp.et_tests)
-                    _cleanup_untracked_tests(root, [p for p in commit_paths if p.startswith('tests/')])
+                    _cleanup_et_tests(root, inp.et_tests, store=s)
+                    _cleanup_untracked_tests(
+                        root,
+                        [p for p in commit_paths if p.startswith('tests/')],
+                        store=s,
+                    )
                     res = EtCommitGapResult(
                         ok=False,
                         et_done=False,
@@ -1032,24 +1116,33 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 ok=True,
                 et_done=True,
                 et_entry_id=entry_id,
+                et_entry_ids=entry_ids,
                 git_commit=commit_sha,
                 skipped=False,
             )
 
-            # Single atomic transaction: register todo entry + mark unit completed
+            # Single atomic transaction: register all extracted todo entries + mark unit completed
             with s.tx():
-                s.todo.upsert(todo_v2.Entry(
-                    id=entry_id,
-                    status='open',
-                    kind=first_fmt,
-                    stem=inp.stem or inp.key,
-                    test='',
-                    fail_type=inp.fail_status or 'OTHER',
-                    configs=[],
-                    created=log.now_str(),
-                    corpus=corpus,
-                    stage=inp.stage or '',
-                ))
+                for fmt, tn in all_entries:
+                    prev_entry = s.todo.get(tn)
+                    kept_configs = list(prev_entry.configs) if prev_entry is not None and prev_entry.configs else []
+                    kept_ft = (
+                        prev_entry.fail_type
+                        if prev_entry is not None and prev_entry.fail_type and prev_entry.fail_type != 'OTHER'
+                        else (inp.fail_status or 'OTHER')
+                    )
+                    s.todo.upsert(todo_v2.Entry(
+                        id=tn,
+                        status='open',
+                        kind=fmt,
+                        stem=inp.stem or inp.key,
+                        test='',
+                        fail_type=kept_ft,
+                        configs=kept_configs,
+                        created=(prev_entry.created if prev_entry is not None and prev_entry.created else log.now_str()),
+                        corpus=corpus,
+                        stage=inp.stage or '',
+                    ))
                 s.units.finish(
                     unit_key,
                     status=UnitStatus.COMPLETED.value,
@@ -1062,7 +1155,7 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 )
 
             gap_mod.archive_et_reports(root, entry_id)
-            log.action(f'registered todo entry {entry_id} ({first_fmt})', action=Action.INFO)
+            log.action(f'registered todo entry {", ".join(entry_ids)} ({first_fmt})', action=Action.INFO)
             events.emit_unit_finish(
                 sink,
                 unit_key,
@@ -1110,7 +1203,7 @@ def u_et_check_extracted(inp: EtCheckExtractedInput) -> EtCheckExtractedResult:
                 f for f in gs['by_type']['untracked']['tests']['all']
                 if gap_mod.is_gap_test_path(f, 'gap_')
             }
-            _cleanup_untracked_tests(root, files)
+            _cleanup_untracked_tests(root, files, store=s)
 
         status = _landing_status_for(inp.fail_status)
         if status is None:
@@ -1189,15 +1282,42 @@ def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
                 events.emit_unit_finish(sink, unit_key, status='completed', result=out)
                 return out
 
-        entry = s.todo.get(inp.et_entry_id)
+        check_ids = list(inp.et_entry_ids) or ([inp.et_entry_id] if inp.et_entry_id else [])
+        for eid in check_ids:
+            entry = s.todo.get(eid)
+            done = entry is not None and entry.status == 'done'
+            if not done:
+                st_val = entry.status if entry is not None else 'missing'
+                out = asdict(EtVerifyTddResult(
+                    ok=False,
+                    fix_outcome='retry',
+                    reason=f'todo entry {eid} not marked done (status={st_val})',
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
 
-        done = entry is not None and entry.status == 'done'
-        if not done:
-            st_val = entry.status if entry is not None else 'missing'
+        tests_root = (root / 'tests') if (root / 'tests').is_dir() else None
+        all_entries = s.todo.list_all()
+        remaining_open = [
+            e.id
+            for e in tdd_mods.dispatchable_open_entries(all_entries, tests_root=tests_root)
+            if e.kind != 'requirement'
+        ]
+        if remaining_open:
             out = asdict(EtVerifyTddResult(
                 ok=False,
                 fix_outcome='retry',
-                reason=f'todo entry {inp.et_entry_id} not marked done (status={st_val})',
+                reason=f'remaining open todo entries not drained: {", ".join(remaining_open[:5])}',
+            ))
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
+        remaining_pending = [e.id for e in all_entries if e.status == 'pending']
+        if remaining_pending:
+            out = asdict(EtVerifyTddResult(
+                ok=False,
+                fix_outcome='retry',
+                reason=f'remaining pending todo entries: {", ".join(remaining_pending[:5])}',
             ))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out

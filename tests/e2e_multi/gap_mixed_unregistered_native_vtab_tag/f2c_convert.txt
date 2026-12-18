@@ -1,0 +1,6 @@
+# gap_mixed_unregistered_native_vtab_tag
+#
+# Only conv_use.f90 is converted.  mod_native_hier.f90 (the type-defining
+# module) and driver.f90 stay native Fortran, mirroring the EDD layering (a
+# MODULE producer stays Fortran while its consumer is converted).
+conv_use.f90

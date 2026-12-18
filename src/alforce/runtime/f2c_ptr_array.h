@@ -1575,6 +1575,35 @@ struct ptr_array {
         for (int k = 0; k < ndim_; ++k) ext_[k] = ext[k];
         for (int k = 0; k < 7; ++k) steps_[k] = 0;
     }
+    // F2018 10.2.2.3 (bounds-remapping-list): ``p(lo1:hi1, ...) => target``.
+    // The pointer object takes ITS OWN shape from the list — one lower:upper
+    // pair per dimension of the POINTER — and its elements are associated
+    // with the target's in array element order (9.5.3.3).  The binding has
+    // already established the storage base and element stride, so this
+    // replaces the shape, lower bounds and element COUNT the target gave;
+    // target elements beyond the remapped size are not associated.  Without
+    // it the pointer inherited the TARGET's rank and extents, so a rank-2
+    // view of a rank-3 target indexed the wrong stride (measured:
+    // gap_pointer_rank_remap_association's ``dr(1:ndim, 1:nat) => dcndr``).
+    void remap_bounds(std::initializer_list<int> lbs,
+                      std::initializer_list<int> ubs) {
+        int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+        const int r = static_cast<int>(
+            lbs.size() < 7 ? lbs.size() : static_cast<std::size_t>(7));
+        auto li = lbs.begin();
+        auto ui = ubs.begin();
+        std::size_t total = r > 0 ? 1 : 0;
+        for (int k = 0; k < r; ++k) {
+            const int lo = *li++;
+            const int hi = ui != ubs.end() ? static_cast<int>(*ui++) : lo;
+            const int ext = hi >= lo ? (hi - lo + 1) : 0;
+            _e[k] = ext;
+            total *= static_cast<std::size_t>(ext);
+            set_lbound(k, lo);
+        }
+        size_ = total;
+        set_shape(r, _e);
+    }
     int dims() const { return 1; }
     int shape_at(int i) const { return i == 0 ? static_cast<int>(size_) : 0; }
 

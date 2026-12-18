@@ -91,11 +91,15 @@
 // by address (``is_abi_descriptor``).
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace f2c {
@@ -328,7 +332,7 @@ inline void poly_destroy_scalar(void* p, size_t n) {
         delete[] static_cast<char*>(p);
     } else {
         (void)n;
-        delete static_cast<E*>(p);
+        scalar_delete<E>(static_cast<E*>(p));
     }
 }
 
@@ -341,13 +345,7 @@ inline void* poly_clone_scalar(const void* p, size_t n) {
         return d;
     } else {
         (void)n;
-        if constexpr (std::is_default_constructible_v<E> && std::is_copy_assignable_v<E>) {
-            E* d = new E();
-            *d = *static_cast<const E*>(p);
-            return d;
-        } else {
-            return new E(*static_cast<const E*>(p));
-        }
+        return scalar_value_new<E>(*static_cast<const E*>(p));
     }
 }
 
@@ -378,7 +376,7 @@ inline void* poly_create_scalar() {
     if constexpr (std::is_same_v<E, char>) {
         return new char[1]();
     } else {
-        return new E();
+        return scalar_new<E>();
     }
 }
 
@@ -570,6 +568,31 @@ inline const poly_type* poly_tag_scalar() {
 template<typename T>
 struct poly_parent { using type = void; };
 
+template<typename Derived, typename Base, typename = void>
+struct is_poly_extends : std::false_type {};
+
+template<typename Derived, typename Base>
+struct is_poly_extends<Derived, Base,
+    std::enable_if_t<!std::is_void_v<typename poly_parent<Derived>::type>>>
+    : std::conditional_t<
+        std::is_same_v<typename poly_parent<Derived>::type, Base>,
+        std::true_type,
+        is_poly_extends<typename poly_parent<Derived>::type, Base>> {};
+
+template<typename Derived, typename Base>
+inline constexpr bool is_poly_extends_v = is_poly_extends<Derived, Base>::value;
+
+template<typename Base, typename Derived>
+inline Base& poly_upcast_ref(Derived& obj) {
+    if constexpr (std::is_same_v<Derived, Base> || std::is_base_of_v<Base, Derived>) {
+        return static_cast<Base&>(obj);
+    } else {
+        using Parent = typename poly_parent<Derived>::type;
+        static_assert(!std::is_void_v<Parent>, "poly_upcast_ref: unrelated types");
+        return poly_upcast_ref<Base>(static_cast<Parent&>(obj));
+    }
+}
+
 // The operations a derived type implements, for the calls its dynamic type
 // decides.  Defaulted empty and specialised by the emitter BESIDE THE
 // STRUCT DECLARATION — the same arrangement, and for the same reason, as
@@ -642,19 +665,18 @@ inline const poly_type* poly_tag_derived_parent() {
     }
 }
 
-#ifdef F2C_ABI_IFORT
-template<typename T>
-inline const ifort_dyntype_t* poly_ifort_dyntype(const poly_type* parent) {
-    static const ifort_dyntype_t dt = {
-        poly_ifort_type_name<T>::value(),
-        parent ? parent->ifort_dyntype : nullptr,
-    };
-    return &dt;
-}
-
-inline void poly_apply_ifort_bindings(const poly_binding* bt, size_t nb,
-                                      std::vector<const char*>& names,
-                                      std::vector<const void*>& addrs) {
+// The inherited type-bound bindings of a type: its PARENT's effective list
+// (recursively, in the parent's own order) with this type's own bindings
+// applied on top — an overridden binding replaces the parent's entry IN
+// PLACE and a new binding is appended.  That is the order a native compiler's
+// vtable lays the procedure-pointer components in (gfortran
+// ``copy_vtab_proc_comps`` then ``add_procs_to_declared_vtab1``; ifort's
+// ``_TBPLIST_PACK``), so every consumer that must present the type's
+// bindings to a native compiler — the gfortran synthetic vtable below and
+// the ifort tbplist — reads this ONE traversal instead of re-deriving it.
+inline void poly_apply_bindings(const poly_binding* bt, size_t nb,
+                                std::vector<const char*>& names,
+                                std::vector<const void*>& addrs) {
     for (size_t k = 0; k < nb; ++k) {
         const char* bname = bt[k].name;
         const void* baddr = bt[k].addr;
@@ -674,14 +696,24 @@ inline void poly_apply_ifort_bindings(const poly_binding* bt, size_t nb,
     }
 }
 
-inline void poly_collect_ifort_tbps(const poly_type* t,
-                                    std::vector<const char*>& names,
-                                    std::vector<const void*>& addrs) {
+inline void poly_collect_tbps(const poly_type* t,
+                              std::vector<const char*>& names,
+                              std::vector<const void*>& addrs) {
     if (t == nullptr) return;
     if (t->extends != nullptr) {
-        poly_collect_ifort_tbps(t->extends, names, addrs);
+        poly_collect_tbps(t->extends, names, addrs);
     }
-    poly_apply_ifort_bindings(t->bindings, t->n_bindings, names, addrs);
+    poly_apply_bindings(t->bindings, t->n_bindings, names, addrs);
+}
+
+#ifdef F2C_ABI_IFORT
+template<typename T>
+inline const ifort_dyntype_t* poly_ifort_dyntype(const poly_type* parent) {
+    static const ifort_dyntype_t dt = {
+        poly_ifort_type_name<T>::value(),
+        parent ? parent->ifort_dyntype : nullptr,
+    };
+    return &dt;
 }
 
 template<typename T>
@@ -691,8 +723,8 @@ inline const void* const* poly_ifort_tbplist(const poly_type* parent,
     static auto* tbl = [&]() {
         std::vector<const char*> names;
         std::vector<const void*> addrs;
-        poly_collect_ifort_tbps(parent, names, addrs);
-        poly_apply_ifort_bindings(own_bt, own_nb, names, addrs);
+        poly_collect_tbps(parent, names, addrs);
+        poly_apply_bindings(own_bt, own_nb, names, addrs);
         return new std::vector<const void*>(std::move(addrs));
     }();
     return tbl->empty() ? nullptr : tbl->data();
@@ -712,6 +744,326 @@ inline const ifort_info_list_t* poly_ifort_infolist() {
 }
 #endif
 
+#ifdef F2C_ABI_IFORT
+#else
+// The gfortran unique type string (``<module>_<Type>`` with the type name's
+// first letter capitalised, ``get_unique_type_string`` in gfortran class.cc)
+// of a derived type, specialised by the emitter BESIDE THE STRUCT DECLARATION
+// exactly like ``poly_native_vtab``.  Its SDBM hash is the vtable's ``_hash``
+// field, which a native ``SELECT TYPE`` compares.
+template<typename T>
+struct poly_gfortran_type_name {
+    static const char* value() { return ""; }
+};
+
+// gfortran's procedure-pointer component order for this type's bindings, in
+// vtable slot order, as recorded in the reference compiler's module artifact
+// and emitted beside the struct declaration.  gfortran's slot order follows
+// the compiler's internal type-bound symtree treap and depends on the whole
+// module's parse history, so it is not derivable from the declaration; this
+// table is the compiler's own answer.  Empty when the reference order was not
+// available at conversion time.
+template<typename T>
+struct poly_gfortran_binding_order {
+    static const char* const* names(size_t& n) { n = 0; return nullptr; }
+};
+
+inline int32_t poly_gfortran_type_hash(const char* c) {
+    uint32_t hash = 0;
+    for (; c != nullptr && *c != '\0'; ++c) {
+        hash = (hash << 6) + (hash << 16) - hash
+               + static_cast<unsigned char>(*c);
+    }
+    return static_cast<int32_t>(hash % 100000000u);
+}
+
+// The wire layout gfortran reads through a ``class(t)`` descriptor's second
+// word: the fixed vtable header followed by one function-pointer component
+// per specific type-bound procedure, in the order ``poly_collect_tbps``
+// produces (measured against ``gfortran -S``: ``_hash`` 4 bytes + 4 pad at
+// 0, ``_size`` at 8, ``_extends`` at 16, ``_def_init`` at 24, ``_copy`` at
+// 32, ``_final`` at 40, ``_deallocate`` at 48, first binding at 56).
+struct poly_gfortran_vtab {
+    int32_t hash;
+    int32_t pad;
+    uint64_t size;
+    const void* extends;
+    const void* def_init;
+    const void* copy;
+    const void* final;
+    const void* deallocate;
+};
+static_assert(sizeof(poly_gfortran_vtab) == 56,
+              "gfortran vtable header is seven 8-byte words");
+
+// gfortran emits a vtype's procedure-pointer components in the post-order of
+// its type-bound-procedure symtree (``add_procs_to_declared_vtab1`` in
+// class.cc), a binary search tree keyed by ``strcmp`` of the lowercased
+// binding names: for a subtree over the sorted keys [lo, hi) placed at slots
+// [off, off + hi - lo), the root is the last slot of that range, the keys
+// below the root form the left post-order in the range's prefix, and the
+// keys above it form the right post-order in the remaining prefix.
+//
+// ``fixed[k]`` is the slot already attributed to sorted key k (-1 unknown)
+// and ``slot_key[s]`` the sorted key already placed at slot s (-1 unknown).
+// ``solve`` pushes the solutions (at most two, each a sorted-key ->
+// absolute-slot vector) and returns their count, or -1 when the search
+// budget runs out.
+struct poly_vtab_postorder {
+    int n = 0;
+    const int* fixed = nullptr;
+    const int* slot_key = nullptr;
+    int budget = 4096;
+
+    bool range_ok(int lo, int hi, int off) const {
+        const int end = off + (hi - lo);
+        for (int k = lo; k < hi; ++k) {
+            const int s = fixed[k];
+            if (s >= 0 && (s < off || s >= end)) return false;
+        }
+        for (int s = off; s < end; ++s) {
+            const int k = slot_key[s];
+            if (k >= 0 && (k < lo || k >= hi)) return false;
+        }
+        return true;
+    }
+
+    int solve(int lo, int hi, int off, std::vector<std::vector<int>>& out) {
+        if (budget-- <= 0) return -1;
+        if (!range_ok(lo, hi, off)) return 0;
+        if (lo == hi) {
+            out.emplace_back(static_cast<size_t>(n), -1);
+            return 1;
+        }
+        const int root_pos = off + (hi - lo) - 1;
+        const int forced = slot_key[root_pos];
+        int total = 0;
+        auto try_root = [&](int r) {
+            if (total < 0 || total >= 2) return;
+            std::vector<std::vector<int>> left;
+            const int nl = solve(lo, r, off, left);
+            if (nl < 0) { total = -1; return; }
+            if (nl == 0) return;
+            std::vector<std::vector<int>> right;
+            const int nr = solve(r + 1, hi, off + (r - lo), right);
+            if (nr < 0) { total = -1; return; }
+            if (nr == 0) return;
+            for (const auto& a : left) {
+                for (const auto& b : right) {
+                    std::vector<int> sol(static_cast<size_t>(n), -1);
+                    for (int k = lo; k < r; ++k)
+                        sol[static_cast<size_t>(k)] = a[static_cast<size_t>(k)];
+                    for (int k = r + 1; k < hi; ++k)
+                        sol[static_cast<size_t>(k)] = b[static_cast<size_t>(k)];
+                    sol[static_cast<size_t>(r)] = root_pos;
+                    out.push_back(std::move(sol));
+                    ++total;
+                    if (total >= 2) return;
+                }
+            }
+        };
+        if (forced >= 0) {
+            if (forced < lo || forced >= hi) return 0;
+            try_root(forced);
+        } else {
+            for (int r = lo; r < hi; ++r) {
+                if (fixed[r] >= 0) continue;
+                try_root(r);
+                if (total < 0 || total >= 2) break;
+            }
+        }
+        return total;
+    }
+};
+
+// Reorder the parent's effective bindings (name/address, currently in the
+// declaration-merge order ``poly_collect_tbps`` produced) into the slot order
+// gfortran's NATIVE vtable for that parent uses.  The parent's own vtable is
+// the authority: every binding whose procedure address appears in it is put
+// at that exact slot.  Bindings whose parent slot is null (DEFERRED on the
+// abstract parent) carry no address to match, so they are placed by
+// completing the BST post-order when that completion is unique; otherwise
+// they keep declaration order in the remaining slots.
+inline void poly_gfortran_order_parent(const poly_type* parent,
+                                       std::vector<const char*>& names,
+                                       std::vector<const void*>& addrs) {
+    const size_t n = names.size();
+    if (parent == nullptr || parent->native_vtab == nullptr || n == 0)
+        return;
+    const void* const* pslots = reinterpret_cast<const void* const*>(
+        static_cast<const unsigned char*>(parent->native_vtab)
+        + sizeof(poly_gfortran_vtab));
+    std::vector<int> slot_src(n, -1);   // slot -> original binding index
+    std::vector<char> used(n, 0);
+    for (size_t s = 0; s < n; ++s) {
+        const void* p = pslots[s];
+        if (p == nullptr) continue;
+        for (size_t k = 0; k < n; ++k) {
+            if (used[k] || addrs[k] == nullptr || addrs[k] != p) continue;
+            slot_src[s] = static_cast<int>(k);
+            used[k] = 1;
+            break;
+        }
+    }
+    std::vector<size_t> free_keys;
+    for (size_t k = 0; k < n; ++k) {
+        if (!used[k]) free_keys.push_back(k);
+    }
+    bool placed = free_keys.empty();
+    if (!placed) {
+        std::vector<size_t> ord(n);
+        for (size_t i = 0; i < n; ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+            return std::strcmp(names[a], names[b]) < 0;
+        });
+        std::vector<int> fixed(n, -1);
+        std::vector<int> slot_key(n, -1);
+        for (size_t s = 0; s < n; ++s) {
+            if (slot_src[s] < 0) continue;
+            const size_t orig = static_cast<size_t>(slot_src[s]);
+            for (size_t q = 0; q < n; ++q) {
+                if (ord[q] != orig) continue;
+                fixed[q] = static_cast<int>(s);
+                slot_key[s] = static_cast<int>(q);
+                break;
+            }
+        }
+        poly_vtab_postorder solver;
+        solver.n = static_cast<int>(n);
+        solver.fixed = fixed.data();
+        solver.slot_key = slot_key.data();
+        std::vector<std::vector<int>> sols;
+        const int nsol = solver.solve(0, static_cast<int>(n), 0, sols);
+        if (nsol == 1 && sols.size() == 1) {
+            std::vector<int> new_src(n, -1);
+            bool ok = true;
+            for (size_t q = 0; q < n; ++q) {
+                const int s = sols[0][q];
+                if (s < 0 || static_cast<size_t>(s) >= n
+                        || new_src[static_cast<size_t>(s)] >= 0) {
+                    ok = false;
+                    break;
+                }
+                new_src[static_cast<size_t>(s)] =
+                    static_cast<int>(ord[q]);
+            }
+            for (size_t s = 0; ok && s < n; ++s) {
+                if (slot_src[s] >= 0 && new_src[s] != slot_src[s])
+                    ok = false;
+            }
+            if (ok) {
+                slot_src.swap(new_src);
+                placed = true;
+            }
+        }
+    }
+    if (!placed) {
+        size_t j = 0;
+        for (size_t s = 0; s < n; ++s) {
+            if (slot_src[s] < 0) {
+                slot_src[s] = static_cast<int>(free_keys[j++]);
+            }
+        }
+    }
+    std::vector<const char*> onames(n, nullptr);
+    std::vector<const void*> oaddrs(n, nullptr);
+    for (size_t s = 0; s < n; ++s) {
+        const int k = slot_src[s];
+        if (k < 0) return;
+        onames[s] = names[static_cast<size_t>(k)];
+        oaddrs[s] = addrs[static_cast<size_t>(k)];
+    }
+    names.swap(onames);
+    addrs.swap(oaddrs);
+}
+
+// The native compiler's vtable for a derived type that only exists in this
+// build's converted code: no native object emits ``__vtab_<mod>_<Type>``
+// (the weak extern resolves to null), yet a NATIVE module procedure receiving
+// the type as a ``class(parent)`` actual reads the descriptor's second word
+// as a gfortran vtable and calls through its binding slots.  Handing it the
+// f2c ``poly_type*`` token instead makes it interpret token fields as a
+// function pointer and jump into data.  Build the compiler-layout vtable from
+// the type's declared bindings: inherited slots first in the order the
+// parent's native vtable lays them out (so an overridden binding replaces the
+// parent's entry at the same index), then new ones in declaration order, with
+// the header a native ``class`` consumer also reads (``_size``, ``_extends``,
+// ``_hash``).  A converted-only parent already carries its own synthetic
+// vtable in ``native_vtab``, in the same wire layout, so the same ordering
+// applies recursively.  ``_def_init``/``_copy``/``_final``/``_deallocate``
+// stay null, as they are on an abstract native type's own vtable.
+template<typename T>
+inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
+                                            const poly_binding* own_bt,
+                                            size_t own_nb) {
+    std::vector<const char*> names;
+    std::vector<const void*> addrs;
+    poly_collect_tbps(parent, names, addrs);
+    // The reference compiler's recorded slot order is the authority when it is
+    // present: it covers the type's full effective binding set (inherited
+    // bindings, overrides in place, and own additions — DEFERRED ones
+    // included, which the parent's native vtable cannot identify), so every
+    // slot is placed where gfortran's own vtable puts it.  Only when it is
+    // absent does the parent-vtable matching heuristic run.
+    size_t order_n = 0;
+    const char* const* order =
+        poly_gfortran_binding_order<T>::names(order_n);
+    bool ordered = false;
+    if (order != nullptr && order_n > 0) {
+        std::vector<const char*> full_names = names;
+        std::vector<const void*> full_addrs = addrs;
+        poly_apply_bindings(own_bt, own_nb, full_names, full_addrs);
+        if (order_n == full_names.size()) {
+            std::vector<const char*> onames(order_n, nullptr);
+            std::vector<const void*> oaddrs(order_n, nullptr);
+            std::vector<char> taken(order_n, 0);
+            bool ok = true;
+            for (size_t s = 0; s < order_n; ++s) {
+                bool found = false;
+                for (size_t k = 0; k < full_names.size(); ++k) {
+                    if (!taken[k] && full_names[k] != nullptr
+                            && std::strcmp(full_names[k], order[s]) == 0) {
+                        taken[k] = 1;
+                        onames[s] = full_names[k];
+                        oaddrs[s] = full_addrs[k];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                names.swap(onames);
+                addrs.swap(oaddrs);
+                ordered = true;
+            }
+        }
+    }
+    if (!ordered) {
+        poly_gfortran_order_parent(parent, names, addrs);
+        poly_apply_bindings(own_bt, own_nb, names, addrs);
+    }
+    const size_t n = addrs.size();
+    unsigned char* mem =
+        new unsigned char[sizeof(poly_gfortran_vtab) + n * sizeof(const void*)]();
+    poly_gfortran_vtab* vt = reinterpret_cast<poly_gfortran_vtab*>(mem);
+    vt->hash = poly_gfortran_type_hash(poly_gfortran_type_name<T>::value());
+    vt->pad = 0;
+    vt->size = static_cast<uint64_t>(sizeof(T));
+    vt->extends = parent != nullptr ? parent->native_vtab : nullptr;
+    vt->def_init = nullptr;
+    vt->copy = nullptr;
+    vt->final = nullptr;
+    vt->deallocate = nullptr;
+    const void** slots = reinterpret_cast<const void**>(mem + sizeof(poly_gfortran_vtab));
+    for (size_t k = 0; k < n; ++k) slots[k] = addrs[k];
+    return mem;
+}
+#endif
+
 // One token per derived type.  ``extends`` is part of the DECLARATION's
 // trait, so every site that tags a value of this type gets the same chain.
 template<typename T>
@@ -725,6 +1077,9 @@ inline const poly_type* poly_tag_derived() {
     const ifort_info_list_t* il = poly_ifort_infolist<T>();
 #else
     const void* nv = poly_native_vtab<T>::ptr();
+    if (nv == nullptr) {
+        nv = poly_gfortran_synth_vtab<T>(parent, bt, nb);
+    }
 #endif
     static const poly_type tag = {
         POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),
@@ -750,6 +1105,18 @@ inline const poly_type* poly_tag_derived() {
     (void)_reg;
     return &tag;
 }
+
+// Instantiate each given type's token once, so its native compiler vtab or
+// dyntype is registered in the process even when no call site in the
+// translation unit names that type (needed by a converted SELECT TYPE over
+// a native actual whose dynamic type only an imported module declares —
+// F2018 11.1.3.3 falls to CLASS DEFAULT instead of an abort).  A generated
+// header emits one static instance per translation unit with its own
+// identifier, because the type set belongs to that header's declaration.
+template<typename... Ts>
+struct poly_register_native_types {
+    poly_register_native_types() { ((void)poly_tag_derived<Ts>(), ...); }
+};
 
 // The DECLARED type of a polymorphic entity (``class(t)``): its own token,
 // which is what ALLOCATE without a type-spec makes the dynamic type.
@@ -899,9 +1266,9 @@ struct class_desc {
     template<typename U, std::enable_if_t<
         !std::is_same_v<U, T>
         && (std::is_base_of_v<T, U>
-            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+            || is_poly_extends_v<U, T>), int> = 0>
     void bind_ptr(U* p, const poly_type* tag) {
-        data = p ? &static_cast<T&>(*p) : nullptr;
+        data = p ? &poly_upcast_ref<T>(*p) : nullptr;
         set_tag(tag);
     }
     void bind_ptr(const class_desc& other) {
@@ -948,13 +1315,13 @@ struct class_desc {
     // struct types.
     template<typename U, std::enable_if_t<
         std::is_same_v<U, T> || std::is_base_of_v<T, U>
-        || std::is_same_v<typename poly_parent<U>::type, T>, int> = 0>
+        || is_poly_extends_v<U, T>, int> = 0>
     void bind_ptr(const f2c::scalar_ptr<U>& p, const poly_type* tag) {
         // The SAME conversion ``operator=(U*)`` uses — the pointee IS the
         // target object, and an ``EXTENDS`` child reaches its parent
         // through the struct's own converting operator.
         U* _u = const_cast<U*>(p.data());
-        data = _u ? &static_cast<T&>(*_u) : nullptr;
+        data = _u ? &poly_upcast_ref<T>(*_u) : nullptr;
         set_tag(tag);
     }
 
@@ -1008,7 +1375,7 @@ struct class_desc {
     template<typename U, std::enable_if_t<
         !std::is_same_v<U, T>
         && (std::is_base_of_v<T, U>
-            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+            || is_poly_extends_v<U, T>), int> = 0>
     class_desc& operator=(const U& v) {
         assign_value(v, poly_tag_derived<U>());
         return *this;
@@ -1017,7 +1384,7 @@ struct class_desc {
     template<typename U, std::enable_if_t<
         !std::is_same_v<U, T>
         && (std::is_base_of_v<T, U>
-            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+            || is_poly_extends_v<U, T>), int> = 0>
     class_desc& operator=(const class_desc<U>& rhs) {
         if (rhs.data == nullptr) {
             deallocate();
@@ -1027,7 +1394,7 @@ struct class_desc {
         if (data != nullptr && self_tag != nullptr) {
             self_tag->destroy(data, 1);
         } else {
-            delete data;
+            scalar_delete<T>(data);
         }
         data = nullptr;
         const poly_type* rtag = rhs.resolved_tag();
@@ -1036,7 +1403,7 @@ struct class_desc {
             data = static_cast<T*>(tag->clone(rhs.data, 1));
             set_tag(tag);
         } else {
-            data = reinterpret_cast<T*>(new U(*rhs.data));
+            data = reinterpret_cast<T*>(scalar_value_new<U>(*rhs.data));
             set_tag(poly_tag_derived<U>());
         }
         return *this;
@@ -1051,7 +1418,7 @@ struct class_desc {
         if (data != nullptr && self_tag != nullptr) {
             self_tag->destroy(data, 1);
         } else {
-            delete data;
+            scalar_delete<T>(data);
         }
         data = nullptr;
         const poly_type* rtag = rhs.resolved_tag();
@@ -1062,7 +1429,7 @@ struct class_desc {
             // No tag on the source: the value's DECLARED type is the only
             // type this descriptor knows, and a copy of exactly that type is
             // the declared-type answer.
-            data = new T(*rhs.data);
+            data = scalar_value_new<T>(*rhs.data);
             set_tag(tag_of<T>());
         }
     }
@@ -1079,13 +1446,13 @@ struct class_desc {
     // the same object either way.
     template<typename U>
     void assign_value(const U& v, const poly_type* tag) {
-        static_assert(std::is_convertible_v<U&, T&>,
+        static_assert(std::is_convertible_v<U&, T&> || is_poly_extends_v<U, T>,
                       "only the descriptor's declared type or an extension of "
                       "it can be stored into it");
-        U* fresh = new U(v);
+        U* fresh = scalar_value_new<U>(v);
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = reinterpret_cast<T*>(fresh);
         if (tag != nullptr) set_tag(tag);
         else set_tag(tag_of<U>());
@@ -1106,10 +1473,10 @@ struct class_desc {
     // 9.7.1.2 p3 — the type is the declared one unless the type-spec or
     // MOLD/SOURCE states another).
     int resize() {
-        T* fresh = new T();
+        T* fresh = scalar_new<T>();
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = fresh;
         set_tag(tag_of<T>());
         return 0;
@@ -1131,7 +1498,7 @@ struct class_desc {
     // ``scalar_ptr::resize_ptr``: the previous target stays allocated, so
     // this allocates without releasing it.
     int resize_ptr() {
-        data = new T();
+        data = scalar_new<T>();
         set_tag(tag_of<T>());
         return 0;
     }
@@ -1147,7 +1514,7 @@ struct class_desc {
         T* fresh = static_cast<T*>(tag->create());
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = fresh;
         set_tag(tag);
         return 0;
@@ -1170,7 +1537,7 @@ struct class_desc {
         const bool was = (data != nullptr);
         const poly_type* self_tag = resolved_tag();
         if (data != nullptr && self_tag != nullptr) self_tag->destroy(data, 1);
-        else delete data;
+        else scalar_delete<T>(data);
         data = nullptr;
         clear_tag();
         return was ? 0 : 1;
@@ -1549,7 +1916,7 @@ struct poly {
                 for (size_t k = cp; k < el; ++k) d[k] = ' ';
                 fresh = d;
             } else {
-                fresh = new E(v);
+                fresh = scalar_new<E>(v);
             }
             const poly_type* old_tag = resolved_tag();
             if (data != nullptr && old_tag != nullptr) {
@@ -2219,6 +2586,23 @@ struct poly_array {
     size_t extent(int d) const { return static_cast<size_t>(_ext[d]); }
     ptrdiff_t lbound(int d) const { return _lb[d]; }
     ptrdiff_t ubound(int d) const { return _lb[d] + _ext[d] - 1; }
+    // F2018 10.2.2.3 (bounds-remapping-list): replace the shape the binding
+    // took from the target with the POINTER's own bounds.  One lower:upper
+    // pair per dimension; target elements beyond the remapped size are not
+    // associated (their storage stays the target's, which still owns it).
+    void remap_bounds(std::initializer_list<int> lbs,
+                      std::initializer_list<int> ubs) {
+        const int r = _nd();
+        auto li = lbs.begin();
+        auto ui = ubs.begin();
+        for (int k = 0; k < r; ++k) {
+            const ptrdiff_t lo = li != lbs.end() ? *li++ : 1;
+            const ptrdiff_t hi = ui != ubs.end() ? *ui++ : lo - 1;
+            _lb[k] = lo;
+            _ext[k] = hi >= lo ? (hi - lo + 1) : 0;
+        }
+        has_lower = true;
+    }
 
     // The STRIDE of one element in the buffer: a CHARACTER element is
     // ``len`` characters, everything else is one storage element.
@@ -2231,6 +2615,51 @@ struct poly_array {
     // the SHAPE's size, not SIZE(): an allocation is asked for the storage it
     // is about to take, before any is held.
     size_t bytes() const { return count_of_shape() * stride(); }
+
+    // The STORAGE DISCIPLINE of this descriptor's buffer.  A rank-0
+    // descriptor designates ONE scalar value (``poly_scalar_assoc`` /
+    // ``poly_class_assoc`` / ``make_poly_scalar`` — an assumed-rank dummy
+    // bound to a scalar actual), and its storage is the tag's SCALAR
+    // storage (``create``/``clone``/``destroy``), which matches the ABI's
+    // scalar allocator.  Every other descriptor holds the tag's ARRAY
+    // storage (``alloc_array``/``clone_array``/``destroy_array``).  Mixing
+    // the two hands an ifort aligned scalar block to ``delete[]`` (measured:
+    // gap_dg_intent_out_19's ``_f2c_arg_1_ar.deallocate()`` after
+    // ``poly_scalar_assoc`` aborted with "double free or corruption").  The
+    // rank read is the object's own, so the rank-erased form answers it the
+    // same way every other walk here does.
+    bool _scalar_storage() const { return rank() == 0; }
+    size_t _scalar_units() const {
+        return (type != nullptr && type->category == poly_character)
+                   ? len : static_cast<size_t>(1);
+    }
+    void _destroy_storage() {
+        if (_data == nullptr || type == nullptr) return;
+        if (_scalar_storage()) {
+            type->destroy(_data, _scalar_units());
+        } else {
+            type->destroy_array(_data);
+        }
+    }
+    void* _clone_storage() const {
+        if (_data == nullptr || type == nullptr) return nullptr;
+        if (_scalar_storage()) {
+            return type->clone ? type->clone(_data, _scalar_units())
+                               : nullptr;
+        }
+        return type->clone_array(_data, bytes());
+    }
+    void* _alloc_storage() const {
+        if (type == nullptr) return nullptr;
+        if (_scalar_storage()) {
+            if (type->category == poly_character) {
+                const size_t n = len > 0 ? len : 1;
+                return new char[n]();
+            }
+            return type->create();
+        }
+        return type->alloc_array(bytes());
+    }
 
     // FINALIZE every element by its DYNAMIC type (F2018 7.5.6.2(1)).
     //
@@ -2309,7 +2738,7 @@ struct poly_array {
 
     void deallocate() {
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         type = nullptr;
@@ -2348,7 +2777,7 @@ struct poly_array {
 
     int resize(std::initializer_list<ptrdiff_t> dims) {
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         const int nd = _nd();
@@ -2356,7 +2785,7 @@ struct poly_array {
         for (ptrdiff_t e : dims) { if (d < nd) { _ext[d] = e; _lb[d] = 1; } ++d; }
         for (; d < nd; ++d) { _ext[d] = 1; _lb[d] = 1; }
         has_lower = false;
-        if (type != nullptr) _data = type->alloc_array(bytes());
+        if (type != nullptr) _data = _alloc_storage();
         return 0;
     }
 
@@ -2375,7 +2804,7 @@ struct poly_array {
     // Fortran declaration), exactly as ``assign_from`` receives it.
     int resize_as(const poly_type* t, std::initializer_list<ptrdiff_t> dims) {
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         type = resolve_poly_tag(t);
@@ -2398,9 +2827,9 @@ struct poly_array {
             deallocate();
             return;
         }
-        void* fresh = rhs.type->clone_array(rhs._data, rhs.bytes());
+        void* fresh = rhs._clone_storage();
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = fresh;
         type = rhs.type;
@@ -2466,7 +2895,7 @@ struct poly_array {
     void _assign_dense(const A& a, const poly_type* tag) {
         const size_t n = poly_count_of(a);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         type = tag;
         len = 0;
@@ -2536,7 +2965,7 @@ struct poly_array {
         }
         const size_t n = poly_count_of(a);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         type = tag;
         // The storage allocated below is DENSE (this copy is
@@ -2603,7 +3032,7 @@ struct poly_array {
                     size_t elen = POLY_LEN_FROM_VALUE) {
         const auto& a = poly_arr_of(src);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         type = tag;
         // The storage this allocates is DENSE — MOLD= copies no value, it
@@ -2624,7 +3053,7 @@ struct poly_array {
             for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
         }
         has_lower = true;
-        _data = type->alloc_array(bytes());
+        _data = _alloc_storage();
         owns = true;
     }
 
@@ -3038,12 +3467,12 @@ struct poly_array {
         } else if (type != tag || stride() != tag->size) {
             // The dynamic type is changing (or the storage was sized for a
             // different one): the existing buffer cannot hold these elements.
-            if (type != nullptr && owns) type->destroy_array(_data);
+            if (type != nullptr && owns) _destroy_storage();
             _data = nullptr;
         }
         type = tag;
         if (_data == nullptr) {
-            _data = tag->alloc_array(bytes());
+            _data = _alloc_storage();
             owns = true;
         }
         char* base = static_cast<char*>(_data);
@@ -3128,12 +3557,12 @@ struct poly_array {
             for (int d = 1; d < _nd(); ++d) { _ext[d] = 1; _lb[d] = 1; }
             has_lower = false;
         } else if (type != t_src || stride() != t_src->size) {
-            if (type != nullptr && owns) type->destroy_array(_data);
+            if (type != nullptr && owns) _destroy_storage();
             _data = nullptr;
         }
         type = t_src;
         if (_data == nullptr) {
-            _data = t_src->alloc_array(bytes());
+            _data = _alloc_storage();
             owns = true;
         }
         const size_t n = count_of_shape();
@@ -3142,8 +3571,12 @@ struct poly_array {
         for (size_t i = 0; i < n; ++i) {
             void* cloned = t_src->clone ? t_src->clone(src.data, 1) : nullptr;
             if (cloned != nullptr) {
+                // Ownership of the clone's members transfers BITWISE to the
+                // element slot; the clone's destructor must not run (the
+                // slot's element destructor owns that value now), so only
+                // the allocation is handed back.
                 std::memcpy(base + i * st, cloned, t_src->size);
-                ::operator delete(cloned);
+                scalar_free_raw(cloned);
             } else {
                 std::memcpy(base + i * st, src.data, t_src->size);
             }
@@ -3154,7 +3587,7 @@ struct poly_array {
     int resize_like(const A& a) {
         const auto& av = poly_arr_of(a);
         if (_data != nullptr && type != nullptr && owns) {
-            type->destroy_array(_data);
+            _destroy_storage();
         }
         _data = nullptr;
         _stride = 1;
@@ -3169,7 +3602,7 @@ struct poly_array {
         }
         has_lower = true;
         if (type != nullptr) {
-            _data = type->alloc_array(bytes());
+            _data = _alloc_storage();
             owns = true;
         }
         return 0;
@@ -3212,7 +3645,7 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N, P>& s) {
 template <int N, typename T, int M, typename U>
 inline void ptr_array_bind_section(poly_array<N, T>& p, const poly_array<M, U>& s) {
     if (p._data != nullptr && p.type != nullptr && p.owns) {
-        p.type->destroy_array(p._data);
+        p._destroy_storage();
     }
     p._data = s._data;
     p.type = s.type;

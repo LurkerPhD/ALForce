@@ -580,6 +580,58 @@ class GenericBuilder:
         return r.ok, r.output
 
     # ── stranded objects ──────────────────────────────────────
+    def _protocol_object_index(
+        self,
+        build_dir: Path,
+    ) -> tuple[dict[str, list[Path]], dict[str, list[Path]], dict] | None:
+        """Return ``(f_objs_by_stem, c_objs_by_stem, by_stem)`` from protocol, or None."""
+        try:
+            fortran = self.layout.load_fortran()
+        except ProtocolError:
+            return None
+        cpp = self._derive_cpp(build_dir, fortran)
+        by_stem = flip.variants_of(fortran)
+
+        def _index_entries(entries) -> dict[str, list[Path]]:
+            by: dict[str, list[Path]] = {}
+            for entry in entries:
+                out = Path(expand_tree(entry.output, build_dir))
+                if not out.is_absolute():
+                    out = Path(expand_tree(entry.directory, build_dir)) / out
+                by.setdefault(entry.stem, []).append(out)
+            return by
+
+        return _index_entries(fortran.compilation), _index_entries(cpp.compilation), by_stem
+
+    def _protocol_objects_for_stem(
+        self,
+        build_dir: Path,
+        stem: str,
+        *,
+        converted: bool,
+        index: tuple[dict[str, list[Path]], dict[str, list[Path]], dict] | None = None,
+    ) -> tuple[list[Path] | None, bool]:
+        """Resolve exact object path(s) for *stem* and whether basename rglob is safe."""
+        idx = index if index is not None else self._protocol_object_index(build_dir)
+        if idx is None:
+            return None, True
+        f_by_stem, c_by_stem, by_stem = idx
+        base = flip._comps(Path(stem).name)[-1].lower()
+        same_base_count = sum(1 for k in by_stem if flip._comps(k)[-1].lower() == base)
+        allow_rglob = same_base_count <= 1
+        matched = flip._state_for_stems({stem: flip.CONVERTED_STATES[0]}, by_stem)
+        if not matched:
+            return None, allow_rglob
+        src_map = c_by_stem if converted else f_by_stem
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        for m_stem in matched:
+            for obj in src_map.get(m_stem, ()):
+                if obj not in seen:
+                    seen.add(obj)
+                    paths.append(obj)
+        return (paths or None), allow_rglob
+
     def _clear_stranded_objects(self, build_dir: Path, state_map: dict,
                                 prev_converted) -> None:
         """Remove the objects of stems that changed which side they build on.
@@ -589,20 +641,30 @@ class GenericBuilder:
         object.  Only stems that CHANGED are touched, so an unchanged tree
         costs nothing and keeps its incremental reuse.
         """
+        build_dir = Path(build_dir)
         prev = (prev_converted
                 if isinstance(prev_converted, (set, frozenset))
                 else set(prev_converted or ()))
         now = {s for s, v in (state_map or {}).items()
                if v in flip.CONVERTED_STATES}
+        proto_idx = self._protocol_object_index(build_dir)
         for stem in sorted(prev ^ now):
-            stale = (_stem_object_names(stem) if stem in prev
-                     else _fortran_objects(stem))
-            for name in stale:
-                for obj in list(Path(build_dir).rglob(name)):
-                    try:
-                        obj.unlink()
-                    except OSError:
-                        pass
+            exact_objs, allow_rglob = self._protocol_objects_for_stem(
+                build_dir, stem, converted=(stem in prev), index=proto_idx,
+            )
+            if exact_objs is not None:
+                targets = exact_objs
+            elif allow_rglob:
+                stale = (_stem_object_names(stem) if stem in prev
+                         else _fortran_objects(stem))
+                targets = [obj for name in stale for obj in build_dir.rglob(name)]
+            else:
+                targets = []
+            for obj in targets:
+                try:
+                    obj.unlink()
+                except OSError:
+                    pass
 
     def _forget_build(self, build_dir: Path) -> None:
         """Discard what this build DERIVED, keeping what the corpus ships.
@@ -656,8 +718,13 @@ class GenericBuilder:
         build_dir = Path(build_dir)
         if not build_dir.is_dir():
             return False
-        objs = [p for name in _stem_object_names(stem)
-                for p in build_dir.rglob(name)]
+        proto_objs, allow_rglob = self._protocol_objects_for_stem(
+            build_dir, stem, converted=True,
+        )
+        objs = [p for p in proto_objs if p.is_file()] if proto_objs is not None else []
+        if not objs and allow_rglob:
+            objs = [p for name in _stem_object_names(stem)
+                    for p in build_dir.rglob(name)]
         if not objs:
             return False
         if cpp_candidates is None:

@@ -40,6 +40,25 @@
   #define F2C_API __attribute__((visibility("default")))
 #endif
 
+// ── Zero-width member attribute ──
+// Marks a data member that must occupy no storage bytes — an empty class
+// subobject that would otherwise claim one byte and shift every later member.
+// [[no_unique_address]] is the standard spelling; GCC and Clang accept it in
+// C++17 mode (alforce's standard), with the GNU attribute as the fallback
+// where the feature macro is unavailable.
+#if defined(__has_cpp_attribute)
+  #if __has_cpp_attribute(no_unique_address)
+    #define F2C_NO_UNIQUE_ADDRESS [[no_unique_address]]
+  #endif
+#endif
+#ifndef F2C_NO_UNIQUE_ADDRESS
+  #if defined(__GNUC__) || defined(__clang__)
+    #define F2C_NO_UNIQUE_ADDRESS __attribute__((__no_unique_address__))
+  #else
+    #define F2C_NO_UNIQUE_ADDRESS
+  #endif
+#endif
+
 // ── Character buffer helper (for CHARACTER*(*) function result) ──
 // Copies a string to a char buffer with Fortran space-padding semantics
 inline void f2c_strcpy(char* dst, size_t dst_len, const char* src, size_t src_len) {
@@ -277,6 +296,28 @@ struct f2c_l8 {
 
 inline constexpr f2c_l8 F2C_TRUE8  = F2C_LOGICAL_TRUE_8;
 inline constexpr f2c_l8 F2C_FALSE8 = 0;
+
+// OpenMP reductions for the LOGICAL wrapper types.  f2c_l4/f2c_l8 are class
+// types, so OpenMP's built-in ``||``/``&&`` reduction identifiers are not
+// available for them (g++: "user defined reduction not found").  Declare the
+// Fortran logical reductions once, here, where the types are defined.
+// Fortran ``!$omp reduction(.or.: flag)`` / ``.and.`` lowers to the C
+// operators ``||`` / ``&&`` (see lowering/bound_omp.py), so the declarations
+// use those identifiers.  f2c_l1/f2c_l2/f2c_l16 are integral types and use
+// OpenMP's built-in reduction.
+#ifdef _OPENMP
+// The initializer is restricted by the OpenMP grammar to literals and the
+// omp_priv/omp_orig variables, so spell the logical values as constructor
+// calls on literal arguments rather than naming the F2C_TRUE/FALSE globals.
+#pragma omp declare reduction(|| : f2c_l4 : omp_out = omp_out || omp_in) \
+    initializer(omp_priv = f2c_l4(false))
+#pragma omp declare reduction(&& : f2c_l4 : omp_out = omp_out && omp_in) \
+    initializer(omp_priv = f2c_l4(F2C_LOGICAL_TRUE_4))
+#pragma omp declare reduction(|| : f2c_l8 : omp_out = omp_out || omp_in) \
+    initializer(omp_priv = f2c_l8(false))
+#pragma omp declare reduction(&& : f2c_l8 : omp_out = omp_out && omp_in) \
+    initializer(omp_priv = f2c_l8(F2C_LOGICAL_TRUE_8))
+#endif
 
 // LOGICAL widths that are DISTINCT types (f2c_l1/f2c_l2 are plain int8_t/
 // int16_t).  A read of one of these cannot ride the integral path: f2c_l4 and
@@ -2718,12 +2759,6 @@ inline std::string transfer_bits(const T& v) {
 // A runtime-width CHARACTER VALUE (a concatenation / TRIM / REPEAT result):
 // its characters, exactly as above.
 inline std::string transfer_bits(const std::string& v) { return v; }
-
-// The DEFERRED-LENGTH descriptor: its value is the characters it designates.
-inline std::string transfer_bits(const fortran_char& v) {
-    if (!v.data()) return std::string();
-    return std::string(static_cast<const char*>(v.data()), v.size());
-}
 
 // A CHARACTER LITERAL: N-1 characters (the bracket carries a terminating NUL).
 template<std::size_t N>

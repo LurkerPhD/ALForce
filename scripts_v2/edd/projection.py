@@ -19,6 +19,8 @@ from . import pricing, store
 
 _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
+_BUILT_RAW_STATUSES = frozenset({'DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'})
+_NOT_BUILT_RAW_STATUSES = frozenset({'F2C_FAIL', 'CONVERT_FAIL', 'BUILD_FAIL'})
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -317,6 +319,219 @@ def _safe_rows(
         return []
 
 
+def _parse_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def _corpus_dependency_layers(
+    conn: sqlite3.Connection,
+    corpus: str,
+    target_dir: str,
+) -> dict[str, Any]:
+    """Build consumer-to-producer dependency layer view for one corpus."""
+    stem_rows = _safe_rows(
+        conn,
+        'SELECT stem, status FROM stems '
+        'WHERE corpus = ? AND status != "" AND stem != ? '
+        'ORDER BY sort_order ASC, stem ASC',
+        (corpus, store.BASELINE_KEY),
+    )
+    stem_raw: dict[str, str] = {
+        str(r['stem']): str(r['status'] or '')
+        for r in stem_rows
+        if r['stem']
+    }
+
+    bs_rows = _safe_rows(
+        conn,
+        'SELECT clean_json, suspect_json, bad_json, layer_queue_json, cur_converted_json '
+        'FROM bisect_state WHERE corpus = ?',
+        (corpus,),
+    )
+    clean_set: set[str] = set()
+    bad_set: set[str] = set()
+    suspect_set: set[str] = set()
+    cur_converted_set: set[str] = set()
+    layer_queue: list[Any] = []
+    if bs_rows:
+        bs = bs_rows[0]
+        clean_set = {str(s) for s in _parse_json_list(bs['clean_json']) if s}
+        bad_set = {str(s) for s in _parse_json_list(bs['bad_json']) if s}
+        suspect_set = {str(s) for s in _parse_json_list(bs['suspect_json']) if s}
+        cur_converted_set = {str(s) for s in _parse_json_list(bs['cur_converted_json']) if s}
+        layer_queue = _parse_json_list(bs['layer_queue_json'])
+
+    raw_layers: list[list[str]] = []
+    mode = ''
+    if target_dir:
+        graph_path = Path(target_dir) / 'progress_graph.json'
+        if graph_path.is_file():
+            try:
+                gdata = json.loads(graph_path.read_text(encoding='utf-8'))
+                if isinstance(gdata, dict) and isinstance(gdata.get('layers'), list):
+                    candidate = [
+                        [str(s) for s in grp if s]
+                        for grp in gdata['layers']
+                        if isinstance(grp, list)
+                    ]
+                    if candidate:
+                        raw_layers = candidate
+                        mode = str(gdata.get('mode') or 'target')
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    if not raw_layers and layer_queue:
+        by_idx: dict[int, list[str]] = {}
+        seen_in_q: set[str] = set()
+        for entry in layer_queue:
+            if not (isinstance(entry, (list, tuple)) and len(entry) >= 2):
+                continue
+            try:
+                lidx = int(entry[0])
+            except (TypeError, ValueError):
+                continue
+            stems_in_layer = [str(s) for s in entry[1] if s] if isinstance(entry[1], list) else []
+            if stems_in_layer:
+                by_idx[lidx] = stems_in_layer
+                seen_in_q.update(stems_in_layer)
+        known_ordered = list(stem_raw.keys()) + sorted(
+            (clean_set | bad_set | suspect_set) - set(stem_raw)
+        )
+        missing = [s for s in known_ordered if s not in seen_in_q]
+        if missing:
+            by_idx[0] = missing + by_idx.get(0, [])
+        if by_idx:
+            raw_layers = [by_idx[k] for k in sorted(by_idx)]
+            mode = 'bisect'
+
+    if not raw_layers:
+        ordered = list(stem_raw.keys()) + sorted(
+            (clean_set | bad_set | suspect_set) - set(stem_raw)
+        )
+        if ordered:
+            raw_layers = [ordered]
+            mode = 'flat'
+
+    scanned, all_built = _corpus_gate_flags(conn, corpus, len(stem_raw))
+
+    layers_out: list[dict[str, Any]] = []
+    tot_unprocessed = 0
+    tot_converted = 0
+    tot_built = 0
+    tot_tested = 0
+    tot_stems = 0
+
+    for idx, grp in enumerate(raw_layers):
+        l_unprocessed = 0
+        l_converted = 0
+        l_built = 0
+        l_tested = 0
+        items: list[dict[str, Any]] = []
+        for s in grp:
+            raw_st = stem_raw.get(s, '')
+            if raw_st == 'PASS' or s in clean_set:
+                st_cat = 'tested'
+                l_tested += 1
+            elif (
+                raw_st in _BUILT_RAW_STATUSES
+                or (raw_st in ('TODO', 'WIP') and all_built)
+                or (s in cur_converted_set and all_built and raw_st not in _NOT_BUILT_RAW_STATUSES)
+            ):
+                st_cat = 'built'
+                l_built += 1
+            elif raw_st == 'BUILD_FAIL' or (raw_st in ('TODO', 'WIP') and scanned and not all_built):
+                st_cat = 'converted'
+                l_converted += 1
+            else:
+                st_cat = 'unprocessed'
+                l_unprocessed += 1
+            items.append({
+                'stem': s,
+                'state': st_cat,
+                'raw_status': raw_st,
+                'in_cpp': s in cur_converted_set,
+            })
+        tot_unprocessed += l_unprocessed
+        tot_converted += l_converted
+        tot_built += l_built
+        tot_tested += l_tested
+        tot_stems += len(items)
+        layers_out.append({
+            'index': idx,
+            'total': len(items),
+            'unprocessed': l_unprocessed,
+            'converted': l_converted,
+            'built': l_built,
+            'tested': l_tested,
+            'stems': items,
+        })
+
+    return {
+        'mode': mode,
+        'total': tot_stems,
+        'unprocessed': tot_unprocessed,
+        'converted': tot_converted,
+        'built': tot_built,
+        'tested': tot_tested,
+        'layers': layers_out,
+    }
+
+
+def _corpus_gate_flags(
+    conn: sqlite3.Connection,
+    corpus: str,
+    total: int,
+) -> tuple[bool, bool]:
+    """Return ``(scanned, all_built)`` flags for a corpus without letting
+    resumed-run ``stage_gate(convert)`` invalidate an existing C++ build gate.
+    """
+    conv_rows = _safe_rows(
+        conn,
+        """SELECT id, status FROM units WHERE corpus=? AND
+           kind='u_convert_candidates' ORDER BY id DESC LIMIT 1""",
+        (corpus,),
+    )
+    conv_row = conv_rows[0] if conv_rows else None
+    last_conv_id = int(conv_row['id']) if conv_row else 0
+    if conv_row and conv_row['status'] != 'completed':
+        return False, False
+
+    rows = _safe_rows(
+        conn,
+        """SELECT status, result_json FROM units WHERE corpus=? AND
+           (kind='u_convert_candidates' OR (kind='stage_gate' AND stage='convert'))
+           ORDER BY id DESC LIMIT 1""",
+        (corpus,),
+    )
+    scanned = False
+    if rows and rows[0]['status'] == 'completed':
+        result = _parse_json(rows[0]['result_json'])
+        scanned = result.get('ok') is True or (
+            result.get('passed') is True and result.get('n_total') == total
+        )
+
+    b_rows = _safe_rows(
+        conn,
+        """SELECT status, result_json FROM units WHERE corpus=? AND id>? AND
+           (kind='u_sweep_build_all_cpp' OR (kind='stage_gate' AND stage='build'))
+           ORDER BY id DESC LIMIT 1""",
+        (corpus, last_conv_id),
+    )
+    all_built = False
+    if b_rows and b_rows[0]['status'] == 'completed':
+        result = _parse_json(b_rows[0]['result_json'])
+        all_built = (result.get('passed') is True and result.get('n_total') == total) or (
+            result.get('build_ok') is True and result.get('n_stems') == total
+        )
+    return scanned, all_built
+
+
 def _corpus_progress(conn: sqlite3.Connection, corpus: str,
                      counts: dict[str, int]) -> dict[str, int]:
     """Count stems with evidence for each phase, excluding the baseline."""
@@ -326,31 +541,7 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
     converted = built + counts.get('BUILD_FAIL', 0)
     # TODO and WIP alone say nothing about conversion. After a completed
     # scan they are candidates, and after the all-C++ gate they also built.
-    rows = _safe_rows(
-        conn,
-        """SELECT id, status, result_json FROM units WHERE corpus=? AND
-           (kind='u_convert_candidates' OR (kind='stage_gate' AND stage='convert'))
-           ORDER BY id DESC LIMIT 1""", (corpus,),
-    )
-    scan = rows[0] if rows else None
-    scanned = False
-    if scan and scan['status'] == 'completed':
-        result = _parse_json(scan['result_json'])
-        scanned = result.get('ok') is True or (
-            result.get('passed') is True and result.get('n_total') == total)
-    # A later scan invalidates the previous build gate. A running build
-    # preserves the conversion evidence but cannot prove a successful link.
-    rows = _safe_rows(
-        conn,
-        """SELECT status, result_json FROM units WHERE corpus=? AND id>? AND
-           (kind='u_sweep_build_all_cpp' OR (kind='stage_gate' AND stage='build'))
-           ORDER BY id DESC LIMIT 1""", (corpus, scan['id'] if scan else 0),
-    )
-    all_built = False
-    if rows and rows[0]['status'] == 'completed':
-        result = _parse_json(rows[0]['result_json'])
-        all_built = (result.get('passed') is True and result.get('n_total') == total) or (
-            result.get('build_ok') is True and result.get('n_stems') == total)
+    scanned, all_built = _corpus_gate_flags(conn, corpus, total)
     if scanned or all_built:
         converted += counts.get('TODO', 0) + counts.get('WIP', 0)
     if all_built:
@@ -736,10 +927,13 @@ def collect_snapshot(
                 (cname,),
             )
             latest_bench = dict(br_rows[0]) if br_rows else None
+            target_dir = str(cr['target_dir'] or '')
             corpora[cname] = {
                 'total': sum(scounts.values()),
                 'counts': scounts,
                 'progress': _corpus_progress(conn, cname, scounts),
+                'target_dir': target_dir,
+                'dependency_layers': _corpus_dependency_layers(conn, cname, target_dir),
                 'origin_ok': bool(cr['origin_ok']),
                 'updated': cr['updated'],
                 'latest_bench': latest_bench,

@@ -1497,6 +1497,11 @@ template<size_t N> struct is_fstring_like<fstring<N>> : std::true_type {};
 template<> struct is_fstring_like<fstring_view> : std::true_type {};
 template<> struct is_fstring_like<fstring_dyn> : std::true_type {};
 template<typename S> struct is_fstring_like<substr_proxy<S>> : std::true_type {};
+// The DEFERRED-LENGTH allocatable descriptor is a CHARACTER value as well:
+// its type parameters are its runtime LENGTH and it exposes the same
+// data()/size() surface (``fortran_char`` is only forward-declared here; the
+// specialization is still well-formed over the incomplete type).
+template<> struct is_fstring_like<fortran_char> : std::true_type {};
 template<typename T>
 inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
 
@@ -1763,6 +1768,25 @@ public:
         section& operator=(const S& s) {
             for (int i = 0; i < _count; ++i) {
                 flat_elem(i) = s;
+            }
+            return *this;
+        }
+        // An ARRAY of CHARACTER VALUES assigned to the section: Fortran's
+        // intrinsic array assignment (F2018 10.2.1.3), one element per
+        // element in order, each space-padded/truncated to the ELEMENT's own
+        // length.  The scalar template above answers only fstring-like
+        // values, so a section destination reached through ``to_arr()``
+        // (e.g. ``lhs(1:n) = transfer(...)``) had no candidate at all —
+        // the mirror of ``fstrs_view::operator=`` for its array operand.
+        template<typename X,
+                 std::enable_if_t<_has_to_arr<std::decay_t<X>>::value, int> = 0>
+        section& operator=(const X& x) {
+            auto v = x.to_arr();
+            const int n = static_cast<int>(size());
+            const int m = static_cast<int>(v.capacity());
+            const int k = n < m ? n : m;
+            for (int i = 0; i < k; ++i) {
+                flat_elem(i) = v.data()[i];
             }
             return *this;
         }

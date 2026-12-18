@@ -39,6 +39,7 @@
 #include <type_traits>
 #include <utility>
 #include "f2c_null.h"
+#include "f2c_scalar_alloc.h"
 
 namespace f2c {
 
@@ -98,7 +99,7 @@ struct scalar_ptr {
     // initializer had no way to reach the component's storage and the
     // whole constructor failed to compile (measured:
     // gap_dg_finalize_38's ``notfinalizable{simple{42}}``).
-    scalar_ptr(const T& v) : ptr_(new T(v)) {}
+    scalar_ptr(const T& v) : ptr_(scalar_value_new<T>(v)) {}
 
     // Fortran pointer assignment: p => target  →  p = &target
     scalar_ptr& operator=(T* p) { ptr_ = p; return *this; }
@@ -191,7 +192,7 @@ struct scalar_ptr {
     // program fails visibly instead of corrupting memory.
     scalar_ptr& operator=(const T& v) {
         if (ptr_) *ptr_ = v;
-        else ptr_ = new T(v);
+        else ptr_ = scalar_value_new<T>(v);
         return *this;
     }
 
@@ -236,7 +237,7 @@ struct scalar_ptr {
             // the element type's assignment but not by any constructor it
             // has (``fstring_dyn`` has an explicit SIZE constructor, so
             // forwarding a character literal to ``new T(...)`` selected it).
-            ptr_ = new T;
+            ptr_ = scalar_new<T>();
             *ptr_ = std::forward<U>(v);
         }
         return *this;
@@ -261,12 +262,12 @@ struct scalar_ptr {
             // destination (F2018 10.2.1.3).  An association is never the
             // destination of this statement: a POINTER component is copied
             // by ``bind_ptr`` in the owning type's generated assignment.
-            delete ptr_;
+            scalar_delete(ptr_);
             ptr_ = nullptr;
             return *this;
         }
         if (ptr_) *ptr_ = *rhs.ptr_;
-        else ptr_ = new T(*rhs.ptr_);
+        else ptr_ = scalar_value_new<T>(*rhs.ptr_);
         return *this;
     }
 
@@ -285,7 +286,7 @@ struct scalar_ptr {
         static_assert(std::is_convertible_v<U&, T&>,
                       "MOVE_ALLOC needs the source's type to be an extension "
                       "of the destination's");
-        delete ptr_;
+        scalar_delete(ptr_);
         if constexpr (std::is_convertible_v<U*, T*>) {
             ptr_ = from.ptr_;
         } else {
@@ -395,8 +396,8 @@ struct scalar_ptr {
         // so the second ``allocate(e, stat=ios)`` set ``ios`` non-zero and
         // the program's own sign test failed (measured:
         // gap_allocate_pointer_stat's "again ok = 0").
-        T* fresh = new T();
-        delete ptr_;
+        T* fresh = scalar_new<T>();
+        scalar_delete(ptr_);
         ptr_ = fresh;
         return 0;
     }
@@ -425,7 +426,7 @@ struct scalar_ptr {
     // Releasing it here invalidated exactly those associations, so this
     // entry point allocates WITHOUT touching the old target.
     int resize_ptr() {
-        ptr_ = new T();
+        ptr_ = scalar_new<T>();
         return 0;
     }
 
@@ -449,8 +450,8 @@ struct scalar_ptr {
                       "constructed from a length");
         // Same rule as ``resize()`` above: a POINTER's re-ALLOCATE is not
         // an error condition (F2018 7.5.6.3).
-        T* fresh = new T(static_cast<std::size_t>(n));
-        delete ptr_;
+        T* fresh = scalar_new<T>(static_cast<std::size_t>(n));
+        scalar_delete(ptr_);
         ptr_ = fresh;
         return 0;
     }
@@ -466,7 +467,7 @@ struct scalar_ptr {
     // the unallocated case too — measured: gap_dg_allocatable_scalar_6).
     int deallocate() {
         const bool was = (ptr_ != nullptr);
-        delete ptr_;
+        scalar_delete(ptr_);
         ptr_ = nullptr;
         return was ? 0 : 1;
     }

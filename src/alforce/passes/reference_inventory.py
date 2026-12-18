@@ -940,17 +940,20 @@ class ReferenceInventoryPass(Pass):
         for unit in builder.units():
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
             seen_nodes: set[NodeID] = set()
-            if unit.unit_kind == "Function":
-                for hdr_nid in (unit.prefix_return_kind_node, unit.prefix_return_len_node):
-                    if hdr_nid is not None:
-                        _collect_refs_recursive(
-                            builder,
-                            unit.unit_scope,
-                            hdr_nid,
-                            dc,
-                            seen_nodes,
-                            decls_by_key=decls_by_key, call_keys=call_keys,
-                        )
+            hdr_nodes = (
+                (unit.prefix_return_kind_node, unit.prefix_return_len_node)
+                if unit.unit_kind == "Function" else ()
+            )
+            for hdr_nid in (*hdr_nodes, unit.bind_c_name_expr_node):
+                if hdr_nid is not None:
+                    _collect_refs_recursive(
+                        builder,
+                        unit.unit_scope,
+                        hdr_nid,
+                        dc,
+                        seen_nodes,
+                        decls_by_key=decls_by_key, call_keys=call_keys,
+                    )
             is_ext_file = builder.is_external_file(unit.unit_node_id.origin.file_id)
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 if is_ext_file and phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):

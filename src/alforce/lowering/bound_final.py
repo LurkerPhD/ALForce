@@ -653,7 +653,7 @@ def emit_finalize_object(
                 )
             )
         if include_parents:
-            for pgv in layout.parent_types:
+            for pgv in layout.parent_types[:1]:
                 ptid = guarded_case_value_or_none(pgv, g)
                 if ptid is not None and is_finalizable_type(program, ptid):
                     pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
@@ -701,7 +701,7 @@ def emit_finalize_object(
                     lambda el: _emit_components_on(_apply_chain(el), include_parents=False),
                 )
             )
-        for pgv in layout.parent_types:
+        for pgv in layout.parent_types[:1]:
             ptid = guarded_case_value_or_none(pgv, g)
             if ptid is not None and is_finalizable_type(program, ptid):
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
@@ -821,7 +821,7 @@ def emit_finalize_and_dealloc_subcomponents(
                         _seen_types=next_seen,
                     )
                 )
-        for pgv in layout.parent_types:
+        for pgv in layout.parent_types[:1]:
             ptid = guarded_case_value_or_none(pgv, g)
             if ptid is not None and ptid not in next_seen and has_alloc_or_finalizable_subcomp(program, ptid):
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)

@@ -11,6 +11,7 @@ from alforce.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPl
 from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
     DerivedTypeExpr,
+    EntityID,
     EntityKind,
     FileID,
     GuardedCase,
@@ -245,6 +246,10 @@ class NameExportPlanPass(Pass):
                 file_epochs[sf.file_id] = sp_epochs
         proc_by_plan_id = {p.plan_id: p for p in builder.procedure_plans()}
         call_scope_by_node = {call.node_id: call.scope_id for call in builder.calls()}
+        proc_file_by_entity: dict[EntityID, FileID] = {
+            p.procedure: p.owner.file_id
+            for p in builder.procedure_plans()
+        }
         proc_file_by_abi_name: dict[str, FileID] = {
             p.fixed_abi_name: p.owner.file_id
             for p in builder.procedure_plans()
@@ -273,7 +278,14 @@ class NameExportPlanPass(Pass):
                         and pa.kind is ProcedureActualKind.EXTERNAL_PROCEDURE
                         and pa.fixed_abi_name
                     ):
-                        def_fid = proc_file_by_abi_name.get(pa.fixed_abi_name)
+                        # Prefer the resolved entity's own definition: with
+                        # duplicate MODULE names in distinct module
+                        # directories the same ABI name is defined in several
+                        # files, and the USE closure has already selected the
+                        # provider visible to this consumer.
+                        def_fid = proc_file_by_entity.get(pa.entity)
+                        if def_fid is None:
+                            def_fid = proc_file_by_abi_name.get(pa.fixed_abi_name)
                         if def_fid is not None and def_fid != dep_file:
                             call_header_deps_by_scope.setdefault(dep_scope, set()).add(def_fid)
 

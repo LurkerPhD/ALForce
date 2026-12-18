@@ -519,3 +519,45 @@ def test_monitor_emits_critical_tree_monotonic_violation_and_auto_resolves(
     with store.Store(db_path) as s:
         assert s.alerts.list(status='active') == []
         assert s.alerts.get(mono_alerts[0]['id'])['status'] == 'resolved'
+
+
+def test_monitor_does_not_reopen_resolved_workflow_abnormal_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / '.alforce' / 'state.db'
+    now_ts = datetime(2026, 12, 17, 11, 20, 0).timestamp()
+    wf_id = 'EDD主流程-demo-1217_111500'
+    run_id = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+
+    with store.Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(tmp_path))
+        s.units.start(
+            f'wf_enter:{run_id}', workflow_id=wf_id, run_id=run_id,
+            corpus='demo', kind='wf_enter', started='2026-12-17 11:15:00',
+        )
+
+    monkeypatch.setattr(monitor, '_list_running_workflows', lambda _r, _a: ([], None))
+    monkeypatch.setattr(
+        monitor, '_describe_workflow',
+        lambda _r, _a, wid, rid: {'workflowExecutionInfo': {'status': 'WORKFLOW_EXECUTION_STATUS_COMPLETED', 'startTime': '2026-12-17T03:15:00Z'}},
+    )
+    monkeypatch.setattr(
+        monitor.daemon,
+        'inspect_daemons',
+        lambda **_kw: {'temporal': [{}], 'worker': [{}], 'monitor': [{}], 'mcp': [{}], 'run_wait': [], 'warnings': []},
+    )
+
+    sweep1 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=False, now_ts=now_ts)
+    assert len(sweep1['upserted']) == 1
+    aid = sweep1['upserted'][0]['id']
+    assert sweep1['upserted'][0]['kind'] == 'workflow_abnormal_exit'
+
+    with store.Store(db_path) as s:
+        s.alerts.resolve(aid, resolution='handled by supervisor', ts='2026-12-17 11:20:05')
+
+    sweep2 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=False, now_ts=now_ts + 30)
+    assert sweep2['upserted'] == []
+    with store.Store(db_path) as s:
+        assert s.alerts.list(status='active') == []
+        assert s.alerts.get(aid)['status'] == 'resolved'

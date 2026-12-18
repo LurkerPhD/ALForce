@@ -899,6 +899,10 @@ class EddWorkflow:
                         if ctrl is not None:
                             return ctrl
 
+                        sweep_fix_round = max(
+                            sweep_round,
+                            int(getattr(sb_res, 'next_fix_round', 0) or 0),
+                        )
                         fix_res = await self._run_fix_child(
                             inp,
                             corpus=corpus,
@@ -909,8 +913,8 @@ class EddWorkflow:
                             fail_status=sweep_fail_status,
                             fail_details=sweep_fail_details,
                             log_path=sweep_log_path,
-                            fix_round=sweep_round,
-                            max_fix_attempts=max(inp.max_fix_attempts, sweep_round + 1),
+                            fix_round=sweep_fix_round,
+                            max_fix_attempts=max(inp.max_fix_attempts, sweep_fix_round + 1),
                             parent_unit_key=sweep_parent_unit_key,
                         )
                         term = self._check_fix_child_terminal(fix_res)

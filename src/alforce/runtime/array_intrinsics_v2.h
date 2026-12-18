@@ -2556,16 +2556,31 @@ F2C_BIT_REDUCTION_LIST(iparity, bit_fold::parity)
 // 1.0 real(4) values and 3.1622776601683795E+00 for real(8), so the two
 // widths really are different computations and one shared double body would
 // print the wrong answer for the narrow one.
-template<typename A, typename = array_like_rank1<A>>
+// F2018 16.9.142 Case (i): the result is SCALAR of the same type as X and
+// the generalized L2 norm of X, whatever X's rank — written "NORM2(X)",
+// with DIM absent, there is no rank restriction on the argument.  The walk
+// therefore goes through the runtime's one pair for reading any array
+// representation (``array_operand_count`` / ``array_operand_at``), not
+// ``data()``/``capacity()``: the latter excludes the native descriptor
+// (``fortran_array``, the shape an assumed-shape rank-2 dummy like
+// ``real :: g(:, :)`` is emitted as), which ``data`` as a FIELD and addresses
+// its elements through ``flat_elem`` — measured as "no matching function
+// for call to norm2(f2c::array<f2c_r4, 2, f2c::abi>&)".
+template<typename A, typename = array_operand<A>>
 inline auto norm2(const A& a) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-    auto* d = a.data();
-    const int n = static_cast<int>(a.capacity());
+    using T = std::decay_t<decltype(array_operand_at(a, 0))>;
+    const int n = static_cast<int>(array_operand_count(a));
     T scale = T(0);
-    for (int i = 0; i < n; ++i) { const T v = std::abs(d[i]); if (v > scale) scale = v; }
+    for (int i = 0; i < n; ++i) {
+        const T v = std::abs(static_cast<T>(array_operand_at(a, i)));
+        if (v > scale) scale = v;
+    }
     if (scale == T(0)) return T(0);
     T s = T(0);
-    for (int i = 0; i < n; ++i) { const T q = d[i] / scale; s += q * q; }
+    for (int i = 0; i < n; ++i) {
+        const T q = static_cast<T>(array_operand_at(a, i)) / scale;
+        s += q * q;
+    }
     return static_cast<T>(scale * std::sqrt(s));
 }
 
@@ -2628,6 +2643,15 @@ inline typename reduce_shape<T, Rank>::type norm2(
                          [](norm2_acc<T> x) { return norm2_finish<T>(x); },
                          [](int) { return true; });
 }
+
+// Element-wise array expressions (``_ew_*``) expose ``to_arr()`` to
+// materialize their element values into an ``arr``, which the array-operand
+// and DIM-reduction overloads above accept directly.
+template<typename A, std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value, int> = 0>
+inline auto norm2(const A& a) { return f2c::norm2(a.to_arr()); }
+
+template<typename A, std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value, int> = 0>
+inline auto norm2(const A& a, int dim) { return f2c::norm2(a.to_arr(), dim); }
 
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
 inline f2c_c8 _dot_lhs(f2c_c8 v) { return {v.r, -v.i}; }
@@ -5968,6 +5992,71 @@ template<typename A, typename B, typename L,
                                    int> = 0>
 inline auto merge(const A& tsource, const B& fsource, const L& mask) {
     return merge(tsource.to_arr(), fsource.to_arr(), mask);
+}
+
+// SCALAR BROADCAST with ANY array representation as the array operand.
+// MERGE is elemental (F2018 16.9.129, 10.1.10), so one source may be a
+// scalar broadcast over the array's shape, and the result takes its shape
+// from MASK when MASK is an array (16.9.129 p4 says "same type and type
+// parameters as TSOURCE"; its elemental shape comes from whichever operand
+// is an array).  The overloads above name ``arr`` for the array side, so an
+// assumed-shape dummy / view / native descriptor (``fortran_array``, a
+// section, a part reference) had no candidate when the OTHER source was a
+// scalar — measured: gap_merge_array_scalar_mask's
+// ``merge(en, 1.30, num < 90)`` with ``en(:)`` an assumed-shape dummy.
+// Each array-representation operand materializes through the one
+// ``to_arr()`` hook and the call delegates to the ``arr`` overloads above.
+template<typename L>
+struct _merge_logical_mask
+    : std::integral_constant<bool,
+          is_logical_mask<L>::value
+          || (_has_to_arr<std::decay_t<L>>::value
+              && is_logical_elem<_to_arr_elem_t<std::decay_t<L>>>::value)> {};
+
+template<typename A, typename U, typename L,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                          && (!_is_arr_type<std::decay_t<A>>::value
+                              || (_has_to_arr<std::decay_t<L>>::value
+                                  && !_is_arr_type<std::decay_t<L>>::value))
+                          && !_is_bounded_array<std::decay_t<U>>::value
+                          && !_has_to_arr<std::decay_t<U>>::value
+                          && _merge_logical_mask<std::decay_t<L>>::value,
+                          int> = 0>
+inline auto merge(const A& tsource, const U& fsource, const L& mask) {
+    if constexpr (_has_to_arr<std::decay_t<L>>::value)
+        return merge(tsource.to_arr(), fsource, mask.to_arr());
+    else
+        return merge(tsource.to_arr(), fsource, mask);
+}
+
+template<typename U, typename A, typename L,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                          && (!_is_arr_type<std::decay_t<A>>::value
+                              || (_has_to_arr<std::decay_t<L>>::value
+                                  && !_is_arr_type<std::decay_t<L>>::value))
+                          && !_is_bounded_array<std::decay_t<U>>::value
+                          && !_has_to_arr<std::decay_t<U>>::value
+                          && _merge_logical_mask<std::decay_t<L>>::value,
+                          int> = 0>
+inline auto merge(const U& tsource, const A& fsource, const L& mask) {
+    if constexpr (_has_to_arr<std::decay_t<L>>::value)
+        return merge(tsource, fsource.to_arr(), mask.to_arr());
+    else
+        return merge(tsource, fsource.to_arr(), mask);
+}
+
+// ... and the same mirror for a pair of SCALAR sources with an array MASK
+// of any representation: MASK decides the result's shape (F2018 16.9.129),
+// so the two scalar values are broadcast over it.
+template<typename T, typename U, typename M,
+         std::enable_if_t<!_has_to_arr<std::decay_t<T>>::value
+                          && !_has_to_arr<std::decay_t<U>>::value
+                          && _has_to_arr<std::decay_t<M>>::value
+                          && !_is_arr_type<std::decay_t<M>>::value
+                          && is_logical_elem<_to_arr_elem_t<std::decay_t<M>>>::value,
+                          int> = 0>
+inline auto merge(const T& tsource, const U& fsource, const M& mask) {
+    return merge(tsource, fsource, mask.to_arr());
 }
 
 // ── MERGE's arguments, evaluated in SOURCE ORDER ─────────────────────

@@ -14,6 +14,7 @@ from alforce.cpp_ir.cpp_types import (
     CppType,
 )
 from alforce.cpp_ir.expressions import (
+    CppAggregateInit,
     CppBinaryOp,
     CppConstCast,
     CppExpression,
@@ -25,6 +26,7 @@ from alforce.cpp_ir.expressions import (
     CppMemberAccess,
     CppMethodCall,
     CppParenExpr,
+    CppStaticCast,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -138,22 +140,33 @@ def _resolve_alloc_item_target(
             if isinstance(base_f, SourceChild):
                 base_t = expr_type_in_domain(program, base_f.node_id)
                 if isinstance(base_t, DerivedTypeExpr):
-                    ly = program.type_layout(base_t.type_id)
-                    for mgv in ly.members:
-                        if not mgv.cases:
+                    pending_tids: list[TypeID] = [base_t.type_id]
+                    seen_tids: set[TypeID] = set()
+                    while pending_tids:
+                        cur_tid = pending_tids.pop(0)
+                        if cur_tid in seen_tids:
                             continue
-                        comp = guarded_case_value(mgv, t_node.source_guard)
-                        cname = source_scalar_str(
-                            program.node(comp.entity.declaration_node).syntax.source, "name"
-                        ).strip().lower()
-                        if cname == mem_name:
-                            cdecls = program.entity(comp.entity).declarations
-                            if cdecls:
-                                c_t = guarded_comp_type_or_none(cdecls[0].type, t_node.source_guard, program.guard_arena())
-                                c_s = guarded_case_value(cdecls[0].shape, t_node.source_guard)
-                                c_r = guarded_case_value(cdecls[0].role, t_node.source_guard)
-                                if c_t is not None:
-                                    return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r, c_t
+                        seen_tids.add(cur_tid)
+                        ly = program.type_layout(cur_tid)
+                        for mgv in ly.members:
+                            if not mgv.cases:
+                                continue
+                            comp = guarded_case_value(mgv, t_node.source_guard)
+                            cname = source_scalar_str(
+                                program.node(comp.entity.declaration_node).syntax.source, "name"
+                            ).strip().lower()
+                            if cname == mem_name:
+                                cdecls = program.entity(comp.entity).declarations
+                                if cdecls:
+                                    c_t = guarded_comp_type_or_none(cdecls[0].type, t_node.source_guard, program.guard_arena())
+                                    c_s = guarded_case_value(cdecls[0].shape, t_node.source_guard)
+                                    c_r = guarded_case_value(cdecls[0].role, t_node.source_guard)
+                                    if c_t is not None:
+                                        return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r, c_t
+                        for pt_gv in ly.parent_types:
+                            pt_id = guarded_case_value_or_none(pt_gv, t_node.source_guard)
+                            if pt_id is not None and pt_id not in seen_tids:
+                                pending_tids.append(pt_id)
         if isinstance(t_node.records, tuple):
             ref_id = next((r for r in t_node.records if isinstance(r, ReferenceID)), None)
             if ref_id is not None:
@@ -770,6 +783,12 @@ def _lower_pointer_assignment(
         return []
 
     lhs_lb_remaps: list[tuple[int, CppExpression]] = []
+    # F2018 10.2.2.3 bounds-remapping-list ``p(lo:hi, ...) => target``: one
+    # lower:upper pair per dimension of the POINTER, not of the target.  The
+    # association takes its shape from THIS list and associates its elements
+    # with the target's in array element order, so the list is recorded here
+    # and applied to the pointer after the binding establishes the storage.
+    lhs_bound_list: list[tuple[CppExpression, CppExpression]] = []
     tgt_bnode = program.node(tgt_f.node_id)
     tgt_syn = tgt_bnode.syntax.source
     tgt_st = tgt_syn.node_id.structural_path
@@ -778,16 +797,38 @@ def _lower_pointer_assignment(
     if tgt_tag == "ArrayRef":
         t_parts = source_array_subscripts(tgt_syn)
         if t_parts is not None and any(s.is_range for s in t_parts[1]):
-            for dim_i, sub in enumerate(t_parts[1]):
-                if sub.is_range and sub.lower_node is not None:
-                    lhs_lb_remaps.append((
-                        dim_i,
+            all_bounds = all(
+                s.is_range and s.lower_node is not None and s.upper_node is not None
+                for s in t_parts[1]
+            )
+            if all_bounds:
+                lhs_bound_list = []
+                for s in t_parts[1]:
+                    if s.lower_node is None or s.upper_node is None:
+                        continue
+                    lhs_bound_list.append((
                         lower_bound_expr(
-                            program, sub.lower_node, int_width, real_width,
+                            program, s.lower_node, int_width, real_width,
+                            local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
+                            non_ptr_shadows=state.non_ptr_shadows,
+                        ),
+                        lower_bound_expr(
+                            program, s.upper_node, int_width, real_width,
                             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
                             non_ptr_shadows=state.non_ptr_shadows,
                         ),
                     ))
+            else:
+                for dim_i, sub in enumerate(t_parts[1]):
+                    if sub.is_range and sub.lower_node is not None:
+                        lhs_lb_remaps.append((
+                            dim_i,
+                            lower_bound_expr(
+                                program, sub.lower_node, int_width, real_width,
+                                local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
+                                non_ptr_shadows=state.non_ptr_shadows,
+                            ),
+                        ))
             raw_tname = source_scalar_str(tgt_syn, "name").strip().lower()
             if raw_tname and raw_tname in state.local_vars:
                 lhs = CppVariableRef(name=state.local_vars[raw_tname])
@@ -809,6 +850,29 @@ def _lower_pointer_assignment(
         for dim_i, lb_e in lhs_lb_remaps:
             stmts_out.append(CppExprStmt(expr_obj=CppMethodCall(
                 target=lhs, method="set_lbound", args=[CppLiteral(value=str(dim_i)), lb_e],
+            )))
+        if lhs_bound_list:
+            # The bounds-remapping-list replaces the shape the binding took
+            # from the target: same storage base and element stride, but the
+            # POINTER's own extents and lower bounds (F2018 10.2.2.3).  The
+            # runtime takes the two lists as ``std::initializer_list<int>``;
+            # every bound is cast so the i8 configuration (f2c_i8) still
+            # narrows without ambiguity.
+            def _as_int(e: CppExpression) -> CppExpression:
+                return CppStaticCast(target_type="int", inner=e)
+            stmts_out.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=lhs,
+                method="remap_bounds",
+                args=[
+                    CppAggregateInit(
+                        type_name="std::initializer_list<int>",
+                        elements=[_as_int(lo) for lo, _ in lhs_bound_list],
+                    ),
+                    CppAggregateInit(
+                        type_name="std::initializer_list<int>",
+                        elements=[_as_int(hi) for _, hi in lhs_bound_list],
+                    ),
+                ],
             )))
         return stmts_out
 

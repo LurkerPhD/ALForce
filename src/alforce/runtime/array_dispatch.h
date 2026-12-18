@@ -164,4 +164,149 @@ inline array<T, static_cast<int>(N)> view_lb(void* p, std::array<int, N> extents
     return array<T, static_cast<int>(N)>(static_cast<T*>(p), extents, lbs);
 }
 
+// ── OpenMP array reductions over class-type arrays ───────────────
+//
+// Fortran allows an array list item in an OpenMP reduction clause; C/C++
+// OpenMP's predefined reduction identifiers accept only scalars and raw
+// pointer array sections, while every generated array object (arr, farrs,
+// farrs_view, fortran_array) is a class type.  Lowering rewrites such a
+// clause into an array-section reduction over a contiguous pack of the
+// array's elements (see lowering/bound_omp.py):
+//
+//   auto& _proto = d;
+//   auto _buf = f2c::omp_array_reduction_pack(_proto);   // flat element order
+//   auto _ptr = _buf.data();
+//   auto _len = static_cast<long long>(_buf.size());
+//   #pragma omp parallel for ... shared(_proto, d) reduction(op:_ptr[0:_len])
+//   for (...) { auto d = f2c::omp_array_reduction_view(_proto, _ptr); ... }
+//   f2c::omp_array_reduction_unpack(d, _buf);
+//
+// The pack/unpack pair walks the flat element sequence every array
+// representation already states (flat_elem(i) / size()), so one body serves
+// all four.  `view` rebuilds the original logical shape (extents and lower
+// bounds) over the packed buffer, so the body's subscripts name the same
+// elements as before; the buffer's column-major layout is the flat order.
+template<typename A>
+inline auto omp_array_reduction_pack(const A& a) {
+    using elem_t = std::decay_t<decltype(a.flat_elem(0))>;
+    const long long n = static_cast<long long>(a.size());
+    std::vector<elem_t> buf(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i)
+        buf[static_cast<std::size_t>(i)] = a.flat_elem(static_cast<int>(i));
+    return buf;
+}
+
+template<typename A, typename Buf>
+inline void omp_array_reduction_unpack(A& a, const Buf& buf) {
+    const long long n = static_cast<long long>(a.size());
+    for (long long i = 0; i < n; ++i)
+        a.flat_elem(static_cast<int>(i)) = buf[static_cast<std::size_t>(i)];
+}
+
+template<typename T, int N>
+inline arr<T, N> omp_array_reduction_view(const arr<T, N>& proto, T* p) {
+    std::array<int, N> dims{}, lbs{};
+    for (int k = 0; k < N; ++k) {
+        dims[k] = proto.extent(k);
+        lbs[k] = proto.lbound(k);
+    }
+    return arr<T, N>(p, dims, lbs);
+}
+
+template<typename T, int... Spec>
+inline farrs_view<T, Spec...> omp_array_reduction_view(const farrs_view<T, Spec...>&, T* p) {
+    return farrs_view<T, Spec...>(p);
+}
+
+template<typename T, int... Spec>
+inline farrs_view<T, Spec...> omp_array_reduction_view(const farrs<T, Spec...>&, T* p) {
+    return farrs_view<T, Spec...>(p);
+}
+
+template<typename T, int Rank>
+inline fortran_array<T, Rank> omp_array_reduction_view(const fortran_array<T, Rank>& proto, T* p) {
+    static_assert(Rank > 0, "omp_array_reduction_view: rank-erased descriptor");
+    ptrdiff_t extents[Rank];
+    ptrdiff_t lbs[Rank];
+    for (int k = 0; k < Rank; ++k) {
+        extents[k] = proto.extent(k);
+        lbs[k] = proto.lbound(k);
+    }
+    return fortran_array<T, Rank>::from_contiguous(p, extents, lbs);
+}
+
+// ── OpenMP private allocatable arrays ────────────────────────────
+//
+// Fortran's OpenMP private clause creates a new list item per implicit
+// task.  For an ALLOCATABLE list item that is allocated on entry to the
+// region, the new list item is allocated with the SAME bounds (OpenMP
+// 5.2 §2.21.3.5 data-sharing attribute rules; the value is undefined);
+// when the list item is unallocated on entry, the private copy is
+// unallocated as well.
+//
+// C++ OpenMP implements ``private(x)`` on a class type by
+// DEFAULT-constructing it per thread.  A ``fortran_array`` descriptor's
+// default construction is the UNALLOCATED state (null data pointer, zero
+// bounds), so the per-thread copy lost both the bounds and the storage
+// a Fortran body's whole-array assignments write through.
+//
+// Lowering therefore keeps the private list item and adds a
+// ``firstprivate`` helper of this type to the same construct
+// (``lowering/bound_omp.py``).  C++ OpenMP COPY-CONSTRUCTS a firstprivate
+// class item once per thread and destroys it when the implicit task
+// ends: the prototype records only the bounds and allocation state, the
+// per-thread copy allocates fresh storage with those bounds, and the
+// destructor releases it.  Inside the construct the Fortran name is
+// bound to ``get()``.
+template<typename T, int Rank>
+class omp_private_array {
+public:
+    omp_private_array() = default;
+    // Prototype: snapshots the bounds and allocation state; owns nothing.
+    omp_private_array(const fortran_array<T, Rank>& proto) {
+        allocated_ = static_cast<bool>(f2c::allocated(proto));
+        elem_len_ = static_cast<size_t>(proto.elem_len_bytes());
+        if (allocated_ && elem_len_ == 0) elem_len_ = sizeof(T);
+        for (int k = 0; k < Rank; ++k) {
+            extents_[k] = proto.extent(k);
+            lbs_[k] = proto.lbound(k);
+        }
+    }
+    // Per-thread copy: the new private list item.  Allocated with the
+    // prototype's bounds (lower bounds included), values undefined; an
+    // unallocated prototype leaves the copy unallocated.
+    omp_private_array(const omp_private_array& o) {
+        allocated_ = o.allocated_;
+        elem_len_ = o.elem_len_;
+        for (int k = 0; k < Rank; ++k) {
+            extents_[k] = o.extents_[k];
+            lbs_[k] = o.lbs_[k];
+        }
+        if (!allocated_) return;
+        if (desc_.resize_with_elem(extents_, Rank, elem_len_) != 0) {
+            allocated_ = false;
+            return;
+        }
+        for (int k = 0; k < Rank; ++k)
+            desc_.set_lbound(k, static_cast<int>(lbs_[k]));
+    }
+    omp_private_array& operator=(const omp_private_array&) = delete;
+    omp_private_array& operator=(omp_private_array&&) = delete;
+    ~omp_private_array() {
+        // A private copy may also be ALLOCATEd inside the region (an
+        // allocatable named private and allocated by the body), so release
+        // whatever the descriptor holds at task end; deallocate() is a
+        // no-op on an unallocated descriptor.
+        desc_.deallocate();
+    }
+    fortran_array<T, Rank>& get() { return desc_; }
+    const fortran_array<T, Rank>& get() const { return desc_; }
+private:
+    fortran_array<T, Rank> desc_{};
+    bool allocated_ = false;
+    size_t elem_len_ = 0;
+    ptrdiff_t extents_[Rank] = {};
+    ptrdiff_t lbs_[Rank] = {};
+};
+
 }  // namespace f2c

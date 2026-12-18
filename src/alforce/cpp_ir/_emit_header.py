@@ -104,13 +104,19 @@ def emit_header(tu: CppTranslationUnit) -> str:
     return "\n".join(lines)
 
 
-def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
-    """Emit the include guard and runtime includes; returns the guard name."""
+def _header_guard_name(tu: CppTranslationUnit) -> str:
+    """The include-guard identifier for this header (also a unique suffix)."""
     guard_src = tu.header_guard_path or tu.header_name
     guard = re.sub(r"[^A-Za-z0-9_]", "_", guard_src.upper()) \
         if guard_src else "HEADER_H"
     if guard and guard[0].isdigit():
         guard = "F2C_" + guard
+    return guard
+
+
+def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
+    """Emit the include guard and runtime includes; returns the guard name."""
+    guard = _header_guard_name(tu)
     lines.append(f"// Header for: {tu.source_path}")
     lines.append("#pragma once")
     lines.append(f"#ifndef {guard}")
@@ -373,7 +379,11 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             # type's name — without it the declaration "changes the meaning"
             # of the injected class name and is rejected.
             _p = safe_ident(sd.extends)
-            lines.append(f"    struct {_p} {_p};")
+            # An EMPTY parent class must stay zero-width: C++ would otherwise
+            # give the member one byte and shift every following member
+            # (measured: gap_empty_abstract_parent_layout).
+            _z = "F2C_NO_UNIQUE_ADDRESS " if sd.extends_zero_sized else ""
+            lines.append(f"    {_z}struct {_p} {_p};")
             # Intrinsic assignment to a NONPOLYMORPHIC variable copies the
             # DECLARED type's part of the value (F2018 10.2.1.3): assigning a
             # ``class(t)`` that holds a ``v`` to a ``type(t)`` copies the
@@ -426,11 +436,12 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             mtype = _qualify_self_named_type(mtype, mname,
                                              tuple(_declared_members))
             init = _member_init_text(m, emit_type)
+            _z = "F2C_NO_UNIQUE_ADDRESS " if m.is_zero_sized else ""
             if m.array_extents:
                 lines.append(
                     f"    {mtype} {mname}[{']['.join(m.array_extents)}]{init};")
             else:
-                lines.append(f"    {mtype} {mname}{init};")
+                lines.append(f"    {_z}{mtype} {mname}{init};")
             _declared_members.append(mname)
 
         for m in sd.members:
@@ -553,6 +564,8 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
         if sd.module:
             ft_name = sd.fortran_name or sd.name
             vtab_sym = DEFAULT_TARGET.gfortran_vtab_symbol(sd.module, ft_name)
+            gfortran_type_name = DEFAULT_TARGET.gfortran_unique_type_string(
+                sd.module, ft_name)
             ifort_name = DEFAULT_TARGET.ifort_dyntype_name(sd.module, ft_name)
             poly_lines.extend([
                 "#ifdef F2C_ABI_IFORT",
@@ -562,13 +575,43 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 f'extern "C" {{ extern const char {vtab_sym} __attribute__((weak)); }}',
                 f"namespace f2c {{ template<> struct poly_native_vtab<::{sd.name}> "
                 f"{{ static const void* ptr() {{ return static_cast<const void*>(&{vtab_sym}); }} }}; }}",
-                "#endif",
+                f'namespace f2c {{ template<> struct poly_gfortran_type_name<::{sd.name}> '
+                f'{{ static const char* value() {{ return "{gfortran_type_name}"; }} }}; }}',
             ])
+            if flat and sd.gfortran_vtab_order:
+                names = ", ".join(f'"{n}"' for n in sd.gfortran_vtab_order)
+                poly_lines.append(
+                    f"namespace f2c {{ template<> struct poly_gfortran_binding_order<::{sd.name}> "
+                    f"{{ static const char* const* names(size_t& n) {{ "
+                    f"static const char* const _n[] = {{{names}}}; "
+                    f"n = sizeof(_n) / sizeof(_n[0]); return _n; }} }}; }}")
+            poly_lines.append("#endif")
         if not sd.extends:
             continue
         poly_lines.append(
             f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
             f"{{ using type = ::{sd.extends}; }}; }}")
+    native_types = list(dict.fromkeys(
+        sd.name for sd in tu.struct_defs if sd.module))
+    if native_types:
+        # A native TYPE's token registers its compiler vtab/dyntype, and
+        # ``resolve_poly_tag`` resolves a descriptor's native type_info only
+        # through that registration.  Template tokens are built lazily, so a
+        # type named only in an imported module (never named by a guard or a
+        # value in this TU) would otherwise never register its native vtab,
+        # and SELECT TYPE over a native actual of that dynamic type would
+        # take the "unregistered foreign tag" abort instead of CLASS DEFAULT
+        # (F2018 11.1.3.3).  Registration is a fact about the type
+        # DECLARATION in this TU, not about the call sites that happen to
+        # mention it, so instantiate every module type's token once here.
+        # The registrar template lives in the runtime; each header gets its
+        # own instance identifier (its include guard) so two headers with
+        # module types can be included in one translation unit.
+        type_args = ", ".join(f"::{name}" for name in native_types)
+        inst = f"_f2c_poly_register_native_types_{_header_guard_name(tu)}"
+        poly_lines.extend([
+            f"static const f2c::poly_register_native_types<{type_args}> {inst};",
+        ])
     if poly_lines:
         lines.append(f"#ifndef {POLY_OPT_OUT_MACRO}")
         lines.extend(poly_lines)

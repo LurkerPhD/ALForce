@@ -139,3 +139,90 @@ def test_decision_skips_blocked_producer(tmp_path):
     deps = dependency.build_index(cpp, status, [], {})
     assert decision.select_next_stem(
         status, deps.order, deps) == 'consumer/a.f'
+
+
+def _file_with_flags(
+    source_path, module_name=None, uses=(), *, module_dir=None, include_dirs=()
+):
+    entry = _file(source_path, module_name=module_name, uses=uses)
+    entry['flags'] = {
+        'module_dir': module_dir,
+        'include_dirs': list(include_dirs),
+    }
+    return entry
+
+
+def test_same_named_modules_in_disjoint_module_dirs_resolved_per_target(tmp_path):
+    mod_dir_a = str(tmp_path / 'build' / 'target_a')
+    mod_dir_b = str(tmp_path / 'build' / 'target_b')
+    cpp = _write_parse(tmp_path, [
+        _file_with_flags(
+            str(tmp_path / 'target_a' / 'test_model.f90'),
+            module_name='test_model',
+            module_dir=mod_dir_a,
+        ),
+        _file_with_flags(
+            str(tmp_path / 'target_a' / 'main.f90'),
+            uses=['test_model'],
+            module_dir=mod_dir_a,
+            include_dirs=[mod_dir_a],
+        ),
+        _file_with_flags(
+            str(tmp_path / 'target_b' / 'test_model.f90'),
+            module_name='test_model',
+            module_dir=mod_dir_b,
+        ),
+        _file_with_flags(
+            str(tmp_path / 'target_b' / 'main.f90'),
+            uses=['test_model'],
+            module_dir=mod_dir_b,
+            include_dirs=[mod_dir_b],
+        ),
+    ])
+    status = {
+        'target_a/test_model.f90': 'TODO',
+        'target_a/main.f90': 'TODO',
+        'target_b/test_model.f90': 'TODO',
+        'target_b/main.f90': 'TODO',
+    }
+    deps = dependency.build_index(cpp, status, [], {})
+    assert deps.consumers('target_a/test_model.f90') == {'target_a/main.f90'}
+    assert deps.consumers('target_b/test_model.f90') == {'target_b/main.f90'}
+    assert deps.order.index('target_a/main.f90') < deps.order.index('target_a/test_model.f90')
+    assert deps.order.index('target_b/main.f90') < deps.order.index('target_b/test_model.f90')
+    assert not deps.producer_ready('target_a/test_model.f90', status)
+    status['target_a/main.f90'] = 'PASS'
+    assert deps.producer_ready('target_a/test_model.f90', status)
+    assert not deps.producer_ready('target_b/test_model.f90', status)
+
+
+def test_duplicate_module_in_same_visible_module_dir_rejected(tmp_path):
+    shared_dir = str(tmp_path / 'build' / 'shared')
+    cpp = _write_parse(tmp_path, [
+        _file_with_flags(
+            str(tmp_path / 'pkg' / 'm1.f90'),
+            module_name='dup_mod',
+            module_dir=shared_dir,
+        ),
+        _file_with_flags(
+            str(tmp_path / 'pkg' / 'm2.f90'),
+            module_name='dup_mod',
+            module_dir=shared_dir,
+        ),
+        _file_with_flags(
+            str(tmp_path / 'pkg' / 'main.f90'),
+            uses=['dup_mod'],
+            module_dir=shared_dir,
+        ),
+    ])
+    status = {
+        'pkg/m1.f90': 'TODO',
+        'pkg/m2.f90': 'TODO',
+        'pkg/main.f90': 'TODO',
+    }
+    try:
+        dependency.build_index(cpp, status, [], {})
+    except ValueError as exc:
+        assert 'dup_mod' in str(exc)
+    else:
+        raise AssertionError('duplicate module in shared module_dir was not rejected')

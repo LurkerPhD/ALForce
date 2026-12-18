@@ -1,0 +1,5 @@
+# gap_native_getarg_under_cpp_main — convert list
+# Mirrors the dftd4 EDD bisect state: the multicharge test driver main.f90 is
+# converted to C++ (becoming the executable's weak C++ main), while the
+# library code it calls (mctc get_argument) stays native Fortran.
+main.f90

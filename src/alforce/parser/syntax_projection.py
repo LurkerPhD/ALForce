@@ -286,7 +286,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.FUNCTION: frozenset({
         "name", "params", "body", "contains", "entries", "return_type",
         "return_kind", "is_elemental", "is_pure", "is_bind_c",
-        "bind_c_name", "result_name", "module_scope",
+        "bind_c_name", "bind_c_name_expr", "result_name", "module_scope",
     }),
     SourceSyntaxClass.FUNCTIONCALL: frozenset({
         "name", "args", "is_intrinsic", "keyword_args", "paren_args",
@@ -329,7 +329,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.SUBROUTINE: frozenset({
         "name", "params", "body", "contains", "entries", "alternate_returns",
         "is_entry", "result_name", "is_elemental", "is_pure", "is_bind_c",
-        "bind_c_name", "module_scope", "body_pos",
+        "bind_c_name", "bind_c_name_expr", "module_scope", "body_pos",
     }),
     SourceSyntaxClass.SUBSTRINGREF: frozenset({"target", "start", "end"}),
     SourceSyntaxClass.TYPEBOUNDPROCEDURE: frozenset(

@@ -481,6 +481,11 @@ class TddWorkflow:
                     continue
 
                 # Unit 6: u_tdd_full_regression
+                completed_set = set(self._completed_entries)
+                active_ignored = [
+                    oid for oid in inp.ignored_open_ids
+                    if oid not in completed_set and oid != entry_id
+                ]
                 full_res = await self._run_act(
                     ACT_TDD_FULL_REGRESSION,
                     TddFullRegInput(
@@ -494,6 +499,7 @@ class TddWorkflow:
                         parent_workflow_id=inp.parent_workflow_id,
                         corpus=inp.corpus,
                         stage=inp.stage,
+                        ignored_open_ids=active_ignored,
                     ),
                     TddVerifyResult,
                     start_to_close_s=verify_timeout,

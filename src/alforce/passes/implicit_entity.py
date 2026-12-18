@@ -729,17 +729,20 @@ class ImplicitEntityPass(Pass):
             known_names = frozenset(existing.keys())
             designators: list[tuple[NodeID, str]] = []
             seen_nodes: set[NodeID] = set()
-            if unit.unit_kind == "Function":
-                for hdr_nid in (unit.prefix_return_kind_node, unit.prefix_return_len_node):
-                    if hdr_nid is not None:
-                        _collect_designators_in_node(
-                            builder,
-                            hdr_nid,
-                            dc,
-                            designators,
-                            seen_nodes,
-                            known_names=known_names,
-                        )
+            hdr_nodes = (
+                (unit.prefix_return_kind_node, unit.prefix_return_len_node)
+                if unit.unit_kind == "Function" else ()
+            )
+            for hdr_nid in (*hdr_nodes, unit.bind_c_name_expr_node):
+                if hdr_nid is not None:
+                    _collect_designators_in_node(
+                        builder,
+                        hdr_nid,
+                        dc,
+                        designators,
+                        seen_nodes,
+                        known_names=known_names,
+                    )
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 child = builder.source_node(child_id)
                 stmt_func = stmt_func_by_scope_node.get((unit.unit_scope, child_id))
@@ -861,9 +864,12 @@ class ImplicitEntityPass(Pass):
                 *(
                     (unit.unit_scope, SourceChild(hdr_nid))
                     for hdr_nid in (
-                        (unit.prefix_return_kind_node, unit.prefix_return_len_node)
-                        if unit.unit_kind == "Function"
-                        else ()
+                        *(
+                            (unit.prefix_return_kind_node, unit.prefix_return_len_node)
+                            if unit.unit_kind == "Function"
+                            else ()
+                        ),
+                        unit.bind_c_name_expr_node,
                     )
                     if hdr_nid is not None
                 ),

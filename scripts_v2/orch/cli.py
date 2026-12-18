@@ -251,6 +251,33 @@ def _wait_mcp_ready(host: str, port: int, pid: int, timeout: float = 5.0) -> boo
     return False
 
 
+def _ensure_db_initialized(root: Path, db_path: Path | None) -> Path:
+    """Stamp ``history_base = HEAD`` when creating a brand-new state DB.
+
+    Without ``history_base``, the first ``reconcile_crash`` run scans up to
+    500 prior git commits with ``ALForce-Unit:`` trailers and backfills them
+    as ``workflow_id=''`` units under ``Global`` in Watch. Existing databases
+    are never modified.
+    """
+    from edd import store as store_mod
+    from util.git_utils import git_head
+
+    target = (
+        db_path.resolve()
+        if db_path is not None
+        else store_mod.db_path_for_repo(root)
+    )
+    if target.exists():
+        return target
+    head = git_head(root)
+    if not head or head == 'HEAD':
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with store_mod.Store(target) as db:
+        db.meta.set('history_base', head)
+    return target
+
+
 def _cmd_server_up(args: argparse.Namespace) -> int:
     from edd import supervisor_api
 
@@ -266,6 +293,7 @@ def _cmd_server_up(args: argparse.Namespace) -> int:
 
     db_arg = getattr(args, 'db', None)
     db_p = Path(db_arg).resolve() if db_arg else None
+    _ensure_db_initialized(root, db_p)
     mcp_host = str(getattr(args, 'mcp_host', supervisor_api.DEFAULT_MCP_HOST))
     mcp_port = int(getattr(args, 'mcp_port', supervisor_api.DEFAULT_MCP_PORT))
     mcp_path = str(getattr(args, 'mcp_path', supervisor_api.DEFAULT_MCP_PATH))
@@ -572,6 +600,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     ).resolve()
     db_arg = getattr(args, 'db', None)
     db_p = Path(db_arg).resolve() if db_arg else None
+    _ensure_db_initialized(root, db_p)
     pid_arg = getattr(args, 'pid_file', None)
     pid_p = Path(pid_arg).resolve() if pid_arg else (root / '.alforce' / 'worker.pid')
     log_arg = getattr(args, 'log_file', None)

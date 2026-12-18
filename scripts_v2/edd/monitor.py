@@ -40,6 +40,12 @@ AUTO_RESOLVE_KINDS = frozenset({
     'tree_monotonic_violation',
 })
 
+# Alerts keyed to an immutable terminal workflow run: once resolved, a later
+# sweep over historical runs must not reopen the same incident row.
+TERMINAL_ONCE_KINDS = frozenset({
+    'workflow_abnormal_exit',
+})
+
 
 def _slug(text: str) -> str:
     cleaned = re.sub(r'[^a-zA-Z0-9._-]+', '_', str(text or '')).strip('_')
@@ -508,6 +514,8 @@ def inspect_once(
         upserted: list[dict[str, Any]] = []
         active_auto_keys: set[str] = set()
         for item in candidates:
+            if item['kind'] in TERMINAL_ONCE_KINDS and s.alerts.has_resolved(item['dedupe_key']):
+                continue
             res = s.alerts.upsert_open(ts=now_str, **item)
             upserted.append({
                 'id': res['id'],

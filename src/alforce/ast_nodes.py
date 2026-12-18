@@ -336,6 +336,7 @@ class Subroutine(ASTNode):
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
     bind_c_name: str = ""             # BIND(C, NAME='x'): the C linker symbol
+    bind_c_name_expr: Any = None      # BIND(C, NAME=<const-expr>): the expression AST
     # The module/submodule whose INTERFACE BLOCK declared this procedure, when
     # that is not the unit it is written in.  A separate module procedure may
     # be implemented in a SUBMODULE while its interface body sits in an
@@ -362,6 +363,7 @@ class Function(ASTNode):
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
     bind_c_name: str = ""             # BIND(C, NAME='x'): the C linker symbol
+    bind_c_name_expr: Any = None      # BIND(C, NAME=<const-expr>): the expression AST
     result_name: str = ""  # Name from RESULT(result_name) clause
     # Declaring scope of a separate module procedure whose interface body is
     # in an ancestor — see ``Subroutine.module_scope``.
@@ -1488,6 +1490,8 @@ class InterfaceBlock(ASTNode):
     # which is why an ABI decision keyed on the callee's own declaration
     # reads it (``hir.iface_dummies``).
     proc_params: dict = field(default_factory=dict)
+    # proc_name → the NAME= constant expression AST of a BIND(C) interface body.
+    bind_c_name_exprs: dict = field(default_factory=dict)
     # Interface blocks written INSIDE this block's procedure bodies, one level
     # per nested block: ``interface ... module subroutine s(x, f) ... interface
     # / function f(y) ... / end interface ...``.  Such a nested block is a

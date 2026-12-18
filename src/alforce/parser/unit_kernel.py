@@ -1204,16 +1204,92 @@ class UnitKernel:
                     return ContinueProductionEffect(frame.evolve(prefix_stage=""))
                 return ContinueProductionEffect(frame.evolve(prefix_stage=""))
             if frame.prefix_stage == "SUFFIX_BIND":
-                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
-                    return ContinueProductionEffect(frame.evolve(prefix_stage=""))
-                if obs is not None and obs.kind is TokenKind.STRING_LIT and not frame.bind_c_name:
-                    raw = obs.value
-                    bname = raw[1:-1] if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"') else raw
-                    return ContinueProductionEffect(frame.evolve(bind_c_name=bname))
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+                    _, after_open = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(prefix_stage="SUFFIX_BIND_LANG"), cursor=after_open)
                 if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
                     return ReadTokenEffect(consume=True)
                 return ContinueProductionEffect(frame.evolve(prefix_stage=""))
-            if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "BIND":
+            if frame.prefix_stage == "SUFFIX_BIND_LANG":
+                if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                        and obs.value.upper() == "C"):
+                    _, after_lang = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(is_bind_c=True, prefix_stage="SUFFIX_BIND_SPEC"),
+                        cursor=after_lang)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(is_bind_c=False, prefix_stage=""), cursor=after_close)
+                if obs is not None and obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    return ContinueProductionEffect(frame.evolve(is_bind_c=False, prefix_stage=""))
+                return ReadTokenEffect(consume=True)
+            if frame.prefix_stage == "SUFFIX_BIND_SPEC":
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""), cursor=after_close)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                    _, after_comma = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(prefix_stage="SUFFIX_BIND_SPEC_ITEM"), cursor=after_comma)
+                if obs is not None and obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""))
+                return ReadTokenEffect(consume=True)
+            if frame.prefix_stage == "SUFFIX_BIND_SPEC_ITEM":
+                if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                        and obs.value.upper() == "NAME"):
+                    _, after_name = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(prefix_stage="SUFFIX_BIND_EQ"), cursor=after_name)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""), cursor=after_close)
+                if obs is not None and obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""))
+                return ReadTokenEffect(consume=True)
+            if frame.prefix_stage == "SUFFIX_BIND_EQ":
+                if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
+                    _, after_eq = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(prefix_stage="SUFFIX_BIND_EXPR"), cursor=after_eq)
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""), cursor=after_close)
+                if obs is not None and obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""))
+                return ReadTokenEffect(consume=True)
+            if frame.prefix_stage == "SUFFIX_BIND_EXPR":
+                cur_b = item.cursor
+                if cur_b.returns is None and obs is not None:
+                    inp_b = cur_b.current.input
+                    pos_b = cur_b.current.position
+                    expr_res = _read_simple_expr_at(inp_b, pos_b)
+                    if expr_res is not None:
+                        expr_node, after_pos = expr_res
+                        return ContinueProductionEffect(
+                            frame.evolve(
+                                bind_c_name=_bind_c_literal_name(expr_node),
+                                bind_c_name_expr=expr_node,
+                                prefix_stage="SUFFIX_BIND_AFTER_EXPR",
+                            ),
+                            cursor=cur_b.at_position(after_pos),
+                        )
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""), cursor=after_close)
+                if obs is not None and obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""))
+                return ReadTokenEffect(consume=True)
+            if frame.prefix_stage == "SUFFIX_BIND_AFTER_EXPR":
+                if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    _, after_close = item.cursor.advance()
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""), cursor=after_close)
+                if obs is not None and obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    return ContinueProductionEffect(frame.evolve(prefix_stage=""))
+                return ReadTokenEffect(consume=True)
+            if (obs is not None and obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                    and obs.value.upper() == "BIND"):
                 return ContinueProductionEffect(frame.evolve(is_bind_c=True, prefix_stage="SUFFIX_BIND"))
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "RESULT":
                 return ContinueProductionEffect(frame.evolve(prefix_stage="SUFFIX_RESULT_OPEN"))
@@ -4749,12 +4825,13 @@ def _resolve_module_procedures(
                     if cls is SourceSyntaxClass.FUNCTION:
                         for k in ("return_type", "return_kind", "result_name",
                                   "return_kind_selector", "return_length_selector",
-                                  "is_elemental", "is_pure", "is_bind_c", "bind_c_name"):
+                                  "is_elemental", "is_pure", "is_bind_c", "bind_c_name",
+                                  "bind_c_name_expr"):
                             if k in sf:
                                 fields_list.append(SyntaxField(k, sf[k]))
                     else:
                         for k in ("alternate_returns", "is_elemental", "is_pure",
-                                  "is_bind_c", "bind_c_name"):
+                                  "is_bind_c", "bind_c_name", "bind_c_name_expr"):
                             if k in sf:
                                 fields_list.append(SyntaxField(k, sf[k]))
                     for loc_k in ("label", "line", "col"):
@@ -4785,6 +4862,7 @@ def _build_interface_node(frame: InterfaceFrame) -> SyntaxNode:
     proc_return_types: list[tuple[str, SyntaxBuildValue]] = []
     proc_result_names: list[tuple[str, SyntaxBuildValue]] = []
     bind_c_names: list[tuple[str, SyntaxBuildValue]] = []
+    bind_c_name_exprs: list[tuple[str, SyntaxBuildValue]] = []
     uses_list: list[str] = []
 
     for pnode in frame.proc_bodies:
@@ -4811,8 +4889,11 @@ def _build_interface_node(frame: InterfaceFrame) -> SyntaxNode:
 
         bc = pf.get("is_bind_c")
         bcn = pf.get("bind_c_name")
+        bexpr = pf.get("bind_c_name_expr")
         if bc == SyntaxScalar(True):
             bind_c_names.append((pname, bcn if isinstance(bcn, SyntaxScalar) else SyntaxScalar("")))
+        if isinstance(bexpr, SyntaxNode):
+            bind_c_name_exprs.append((pname, bexpr))
 
         ptypes: list[tuple[str, SyntaxBuildValue]] = []
         pranks: list[tuple[str, SyntaxBuildValue]] = []
@@ -4893,6 +4974,7 @@ def _build_interface_node(frame: InterfaceFrame) -> SyntaxNode:
         SyntaxField("proc_return_types", SyntaxMapping(tuple(proc_return_types))),
         SyntaxField("proc_result_names", SyntaxMapping(tuple(proc_result_names))),
         SyntaxField("bind_c_names", SyntaxMapping(tuple(bind_c_names))),
+        SyntaxField("bind_c_name_exprs", SyntaxMapping(tuple(bind_c_name_exprs))),
         SyntaxField("uses", SyntaxSequence(tuple(SyntaxScalar(u) for u in dict.fromkeys(uses_list)))),
     ]
 
@@ -4902,6 +4984,23 @@ def _build_interface_node(frame: InterfaceFrame) -> SyntaxNode:
         *(cast(SyntaxBuildValue, f.value) for f in fields),
         leading_tokens=(frame.first_token,) if frame.first_token is not None else (),
     )
+
+
+def _bind_c_literal_name(expr: Any) -> str:
+    """Return the decoded string when *expr* is a plain CHARACTER literal, else ''."""
+    if type(expr) is not SyntaxNode or expr.syntax_class is not SourceSyntaxClass.LITERAL:
+        return ""
+    fmap = {f.key: f.value for f in expr.fields}
+    lt = fmap.get("lit_type")
+    val = fmap.get("value")
+    if (type(lt) is SyntaxScalar and isinstance(lt.value, str)
+            and lt.value.upper() in ("CHARACTER", "STRING")
+            and type(val) is SyntaxScalar and isinstance(val.value, str)):
+        raw = val.value
+        if len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
+            return raw[1:-1].replace(raw[0] * 2, raw[0])
+        return raw
+    return ""
 
 
 def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
@@ -4959,6 +5058,8 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("is_pure", SyntaxScalar(frame.is_pure)),
                 SyntaxField("is_bind_c", SyntaxScalar(frame.is_bind_c)),
                 SyntaxField("bind_c_name", SyntaxScalar(frame.bind_c_name)),
+                *((SyntaxField("bind_c_name_expr", frame.bind_c_name_expr),)
+                  if frame.bind_c_name_expr is not None else ()),
                 *extra,
                 *loc,
             ),
@@ -5012,6 +5113,8 @@ def _build_unit_node(frame: UnitFrame) -> SyntaxNode:
                 SyntaxField("is_pure", SyntaxScalar(frame.is_pure)),
                 SyntaxField("is_bind_c", SyntaxScalar(frame.is_bind_c)),
                 SyntaxField("bind_c_name", SyntaxScalar(frame.bind_c_name)),
+                *((SyntaxField("bind_c_name_expr", frame.bind_c_name_expr),)
+                  if frame.bind_c_name_expr is not None else ()),
                 SyntaxField("result_name", SyntaxScalar(frame.result_name)),
                 *extra_fn,
                 *loc,

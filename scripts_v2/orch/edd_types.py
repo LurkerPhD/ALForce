@@ -240,6 +240,7 @@ class SweepBuildResult:
     reason: str = ''
     skipped: bool = False
     unit_key: str = ''
+    next_fix_round: int = 0
 
 
 @dataclass

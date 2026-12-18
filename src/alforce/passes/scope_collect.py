@@ -36,19 +36,21 @@ from alforce.hir.semantic_values import (
     NodeID,
     ScopeID,
     ScopeKind,
+    SourceFormatHint,
 )
 from alforce.hir.source_macro_provenance import canonical_normalized_dag
+from alforce.hir.source_normalization import program_text_events
 from alforce.hir.source_model import (
     NoSourceValue,
     SourceChild,
     SourceChoice,
     SourceEventBundle,
+    SourceForm,
     SourceMacroEnvironmentEvent,
     SourceNode,
     SourceNodeKind,
     SourceProgram,
     SourceSequenceValue,
-    SourceTextEvent,
     SourceToken,
     SourceTypeSelectorKind,
     SourceTypeSelectorSyntax,
@@ -66,28 +68,27 @@ from alforce.passes.infrastructure import (
 
 _LOGICAL_EVENT_INDEX_CACHE: dict[
     tuple[int, Any],
-    dict[FileID, tuple[list[int], list[int], list[tuple[int, int, int, SourceTextEvent, GuardID]]]],
+    dict[FileID, tuple[list[int], list[int], list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]]],
 ] = {}
 
 
 def _get_logical_event_index(
     builder: SemanticBuilder,
     file_id: FileID,
-) -> tuple[list[int], list[int], list[tuple[int, int, int, SourceTextEvent, GuardID]]]:
+) -> tuple[list[int], list[int], list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]]:
     key = (id(builder), builder.compilation_id)
     by_fid = _LOGICAL_EVENT_INDEX_CACHE.get(key)
     if by_fid is None:
         if len(_LOGICAL_EVENT_INDEX_CACHE) >= 8:
             _LOGICAL_EVENT_INDEX_CACHE.clear()
-        raw_by_fid: dict[FileID, list[tuple[int, int, int, SourceTextEvent, GuardID]]] = {}
+        raw_by_fid: dict[FileID, list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]] = {}
         for prog_idx, sp_prog in enumerate(builder.source_programs()):
             for sf in sp_prog.files:
+                fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
                 bucket = raw_by_fid.setdefault(sf.file_id, [])
-                for ev in sf.events:
-                    if not isinstance(ev.payload, SourceTextEvent):
-                        continue
+                for ev, tokens in program_text_events(sf, fixed_form=fixed_form):
                     sp_ev = ev.origin.source_span
-                    bucket.append((sp_ev.start_line, sp_ev.end_line, prog_idx, ev.payload, ev.guard))
+                    bucket.append((sp_ev.start_line, sp_ev.end_line, prog_idx, tokens, ev.guard))
         by_fid = {}
         for fid, items in raw_by_fid.items():
             items.sort(key=lambda it: (it[0], it[1]))
@@ -117,7 +118,7 @@ def _collect_logical_statements_for_origin(
     if items:
         lo = bisect_left(max_ends, start_line)
         hi = bisect_right(starts, end_line) if end_line is not None else len(items)
-        for ev_s, ev_e, prog_idx, tev, raw_guard in items[lo:hi]:
+        for ev_s, ev_e, prog_idx, tokens, raw_guard in items[lo:hi]:
             if ev_e < start_line:
                 continue
             if end_line is not None and ev_s > end_line:
@@ -125,7 +126,7 @@ def _collect_logical_statements_for_origin(
             ev_guard = builder.remap_guard(raw_guard, prog_idx)
             if arena.satisfiable(arena.and_(guard, ev_guard)) is Proof.NO:
                 continue
-            for tok in tev.tokens:
+            for tok in tokens:
                 s = tok.spelling.strip()
                 if not s:
                     continue
@@ -905,6 +906,7 @@ def _collect_unit_node(
 
     is_bind_c = False
     bind_c_name = ""
+    bind_c_name_expr_node: NodeID | None = None
     is_elemental = False
 
     entry_records: list[CollectedEntryRecord] = []
@@ -920,6 +922,9 @@ def _collect_unit_node(
         builder.set_entity_name(proc_eid, raw_unit_name)
         is_bind_c = source_scalar_bool(node, "is_bind_c", False)
         bind_c_name = source_scalar_str(node, "bind_c_name").strip()
+        bind_expr_f = source_single_field(node, "bind_c_name_expr")
+        if isinstance(bind_expr_f, SourceChild):
+            bind_c_name_expr_node = bind_expr_f.node_id
         if not is_bind_c:
             tok_bc, tok_bc_name = extract_unit_bind_c_from_source(
                 builder, node, builder.node_guard(node.node_id), raw_unit_name
@@ -1098,6 +1103,7 @@ def _collect_unit_node(
         alt_return_count=alt_return_count,
         is_bind_c=is_bind_c,
         bind_c_name=bind_c_name,
+        bind_c_name_expr_node=bind_c_name_expr_node,
         is_elemental=is_elemental,
         entries=tuple(entry_records),
         parent_scope=parent_scope,
@@ -1197,6 +1203,17 @@ class ScopeCollectPass(Pass):
                 fno_automatic=bool(ff.fno_automatic),
                 finit_local_zero=bool(ff.finit_local_zero),
                 module_dir=ff.module_dir or "",
+                compiler=ff.compiler or ctx.fortran_compiler,
+                include_dirs=tuple(ff.include_dirs),
+                defines=tuple(ff.defines),
+                source_format=(
+                    SourceFormatHint.AUTO
+                    if ff.fixed_format is None
+                    else (
+                        SourceFormatHint.FIXED if ff.fixed_format
+                        else SourceFormatHint.FREE
+                    )
+                ),
             )
         builder.set_file_compile_options(fopts)
         ctx.semantic_builder = builder

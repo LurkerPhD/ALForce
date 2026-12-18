@@ -315,8 +315,8 @@ class SourceSyntaxClass(Enum):
 SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.ASTNODE: ('node_type', 'line', 'col', 'source_file', 'label'),
     SourceSyntaxClass.PROGRAM: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body', 'contains'),
-    SourceSyntaxClass.SUBROUTINE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'params', 'body', 'contains', 'entries', 'alternate_returns', 'is_entry', 'result_name', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'module_scope', 'body_pos'),
-    SourceSyntaxClass.FUNCTION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'params', 'body', 'contains', 'entries', 'return_type', 'return_kind', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'result_name', 'module_scope'),
+    SourceSyntaxClass.SUBROUTINE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'params', 'body', 'contains', 'entries', 'alternate_returns', 'is_entry', 'result_name', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'bind_c_name_expr', 'module_scope', 'body_pos'),
+    SourceSyntaxClass.FUNCTION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'params', 'body', 'contains', 'entries', 'return_type', 'return_kind', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'bind_c_name_expr', 'result_name', 'module_scope'),
     SourceSyntaxClass.BLOCKDATA: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body'),
     SourceSyntaxClass.MODULE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body', 'contains', 'private_default', 'private_names', 'public_names'),
     SourceSyntaxClass.SUBMODULE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'ancestor_module', 'parent_submodule', 'body', 'contains', 'private_default', 'private_names', 'public_names'),
@@ -369,7 +369,7 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.TYPEBOUNDPROCEDURE: ('name', 'target', 'nopass', 'pass_arg', 'generics', 'deferred', 'non_overridable', 'iface', 'is_final'),
     SourceSyntaxClass.TYPEDECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'members', 'is_sequence', 'bindings', 'finals', 'extends', 'access'),
     SourceSyntaxClass.STRUCTUREDECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'members'),
-    SourceSyntaxClass.INTERFACEBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'is_abstract', 'procedures', 'module_procedures', 'bind_c_names', 'proc_return_types', 'proc_result_names', 'proc_param_types', 'proc_param_ranks', 'proc_param_lengths', 'proc_param_dims', 'bind_c_params', 'bind_c_result', 'uses', 'proc_params', 'nested'),
+    SourceSyntaxClass.INTERFACEBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'is_abstract', 'procedures', 'module_procedures', 'bind_c_names', 'proc_return_types', 'proc_result_names', 'proc_param_types', 'proc_param_ranks', 'proc_param_lengths', 'proc_param_dims', 'bind_c_params', 'bind_c_result', 'uses', 'proc_params', 'bind_c_name_exprs', 'nested'),
 })
 
 # The parser currently publishes two syntax-bearing dynamic payloads: a

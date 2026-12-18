@@ -131,6 +131,7 @@ class BisectPrepareResult:
     has_work: bool = False
     resume_mode: bool = False
     suspect_count: int = 0
+    initial_fix_round: int = 0
     agent_failed: bool = False
     reason: str = ''
     skipped: bool = False

@@ -204,7 +204,8 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
                 events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
                 return res
         else:
-            entry = tdd_mods._dispatchable_open(entries)
+            tests_root = (root / 'tests') if (root / 'tests').is_dir() else None
+            entry = tdd_mods._dispatchable_open(entries, tests_root=tests_root)
             if entry is None:
                 res = TddSelectResult(
                     has_entry=False,
@@ -759,10 +760,11 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
 
         newly_broken: list[str] = []
         pending: list[str] = []
+        ignored_open = set(inp.ignored_open_ids)
         for e in s.todo.list_all():
             if e.status == 'pending':
                 pending.append(e.id)
-            if e.status != 'open' or e.id == inp.entry_id:
+            if e.status != 'open' or e.id == inp.entry_id or e.id in ignored_open:
                 continue
             prev = before_open.get(e.id)
             if prev is None:

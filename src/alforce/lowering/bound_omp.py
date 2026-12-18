@@ -2,24 +2,57 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 import re
+from typing import TYPE_CHECKING
 
 from alforce.abi.mangle import safe_ident as _safe_ident
-from alforce.cpp_ir.expressions import CppBinaryOp, CppVariableRef
+from alforce.abi.names import (
+    omp_array_reduction_pack_fn_name,
+    omp_array_reduction_unpack_fn_name,
+    omp_array_reduction_view_fn_name,
+)
+from alforce.cpp_ir.cpp_types import (
+    CppFundamentalType,
+    CppNamedType,
+    CppPointerType,
+    CppReferenceType,
+)
+from alforce.cpp_ir.expressions import (
+    CppBinaryOp,
+    CppFunctionCall,
+    CppMethodCall,
+    CppStaticCast,
+    CppVariableRef,
+)
 from alforce.cpp_ir.nodes import (
+    CppCase,
     CppCompound,
+    CppElsewhere,
     CppExprStmt,
     CppFor,
     CppForallStmt,
+    CppOmpArrayReduction,
     CppOmpDirective,
+    CppOmpPrivateArray,
     CppPreprocDirective,
     CppPreprocessorArm,
     CppPreprocessorChoice,
     CppStatement,
     CppVarDecl,
     CppWhile,
+    cpp_stmt_body_attrs,
 )
+
+if TYPE_CHECKING:
+    from alforce.cpp_ir.cpp_types import CppArrayType
+    from alforce.hir.bound_program import BoundProgram
+    from alforce.hir.guards import GuardArena
+    from alforce.hir.semantic_values import EntityID, GuardID, NodeID, ScopeID
+    from alforce.hir.semantic_plans import NamePlan
+    from alforce.lowering.bound_context import OptionalBindings
+    from alforce.lowering.bound_stmt import BoundLoweringState
 
 _OPENMP_GUARD_RE = re.compile(
     r"^#\s*(?:ifdef\s+_OPENMP|if\s+defined\s*\(\s*_OPENMP\s*\)|if\s+defined\s+_OPENMP)\s*$"
@@ -93,6 +126,37 @@ _OMP_CLAUSE_KEYWORDS = frozenset((
 ))
 
 
+# Fortran OpenMP reduction identifiers that have a distinct C/C++ spelling.
+# OpenMP names the operator in the clause; Fortran spells bitwise operators as
+# intrinsic names (IAND/IOR/IEOR) and logical ones as dotted tokens (.AND./.OR.),
+# while the C/C++ pragma parser expects the C operators below.
+_OMP_REDUCTION_OPERATORS = {
+    ".and.": "&&",
+    ".or.": "||",
+    "iand": "&",
+    "ior": "|",
+    "ieor": "^",
+}
+
+_OMP_REDUCTION_OP_RE = re.compile(
+    r"(?P<pre>\b(?:reduction|task_reduction|in_reduction)\s*\(\s*(?:inscan\s*,\s*)?)"
+    r"(?P<op>[^\s:(),]+)(?P<post>\s*:)"
+)
+
+
+def _translate_reduction_operators(tail: str) -> str:
+    """Replace Fortran reduction-operator spellings in *tail* with C/C++ ones."""
+
+    def _replace(match: re.Match[str]) -> str:
+        op = match.group("op")
+        c_op = _OMP_REDUCTION_OPERATORS.get(op)
+        if c_op is None:
+            return match.group(0)
+        return match.group("pre") + c_op + match.group("post")
+
+    return _OMP_REDUCTION_OP_RE.sub(_replace, tail)
+
+
 def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
     """Translate a Fortran OpenMP directive payload into ``(c_payload, mapped)``."""
     text = " ".join(payload.split()).lower()
@@ -111,6 +175,7 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
                 return word
             return _safe_ident(word)
 
+        tail = _translate_reduction_operators(tail)
         text = head + re.sub(r"[A-Za-z_]\w*", _mangle, tail)
     if not text:
         return None, True
@@ -137,7 +202,677 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
     return text, all(w in _OMP_SAME_SPELLING for w in name_words) and bool(name_words)
 
 
-def lower_omp_directive(payload: str) -> list[CppStatement]:
+_REDUCTION_CLAUSE_KEYWORDS = ("reduction", "task_reduction", "in_reduction")
+
+
+def _iter_clause_spans(text: str, keywords: Sequence[str]) -> Iterator[tuple[str, int, int]]:
+    """Yield ``(keyword, open_paren_index, close_paren_index)`` for each clause."""
+    pattern = re.compile(r"\b(" + "|".join(keywords) + r")\s*\(", re.IGNORECASE)
+    pos = 0
+    while True:
+        match = pattern.search(text, pos)
+        if match is None:
+            return
+        open_idx = match.end() - 1
+        depth = 0
+        k = open_idx
+        while k < len(text):
+            ch = text[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if depth != 0:
+            return
+        yield match.group(1).lower(), open_idx, k
+        pos = k + 1
+
+
+def _parse_reduction_clause_items(content: str) -> list[tuple[str, int, int]] | None:
+    """Split a reduction clause's content into ``(item_token, start, end)`` spans.
+
+    Offsets are relative to *content* and delimit the trimmed item text.  The
+    operator and optional ``inscan,`` modifier are skipped: only the variable
+    list items are returned.
+    """
+    body = content
+    lead = 0
+    m_inscan = re.match(r"\s*inscan\s*,", body, re.IGNORECASE)
+    if m_inscan is not None:
+        lead = m_inscan.end()
+    depth = 0
+    colon = -1
+    for idx in range(len(body)):
+        ch = body[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            colon = idx
+            break
+    if colon < 0:
+        return None
+    items_start = lead + colon + 1
+    rest = body[items_start:]
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(rest):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            spans.append((start, idx))
+            start = idx + 1
+    spans.append((start, len(rest)))
+    items: list[tuple[str, int, int]] = []
+    for a, b in spans:
+        raw = rest[a:b]
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        lead_ws = len(raw) - len(raw.lstrip())
+        trail_ws = len(raw) - len(raw.rstrip())
+        items.append((stripped.lower(), items_start + a + lead_ws, items_start + b - trail_ws))
+    return items
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def _entity_declared_name(program: "BoundProgram", entity_id: "EntityID") -> str:
+    """Return the Fortran source name of *entity_id* from its declaration node."""
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_builder import source_scalar_str
+
+    if not program.has_entity(entity_id):
+        return ""
+    for decl in program.entity(entity_id).declarations:
+        nid = decl.entity.declaration_node
+        try:
+            syn = program.node(nid).syntax.source
+        except MissingBoundRecord:
+            syn = None
+        if syn is None:
+            continue
+        name = source_scalar_str(syn, "base_name") or source_scalar_str(syn, "name")
+        if name:
+            return name.strip().lower()
+    return ""
+
+
+def _entity_is_reducible_array(
+    program: "BoundProgram",
+    entity_id: "EntityID",
+    arena: "GuardArena",
+    guard: "GuardID",
+) -> bool:
+    """True when *entity_id* is an array DATA entity a packed reduction can view."""
+    from alforce.hir.guards import Proof
+    from alforce.hir.semantic_plans import ShapeForm, ShapeSpec
+    from alforce.hir.semantic_values import (
+        EntityKind,
+        IntrinsicCategory,
+        IntrinsicTypeExpr,
+    )
+    from alforce.lowering.bound_guards import guarded_case_value_or_none
+
+    if entity_id.kind is not EntityKind.DATA:
+        return False
+    if not program.has_entity(entity_id):
+        return False
+    decls = program.entity(entity_id).declarations
+    if not decls:
+        return False
+    decl = decls[0]
+    for rc in decl.role.cases:
+        if arena.satisfiable(arena.and_(guard, rc.guard)) is Proof.NO:
+            continue
+        role = rc.value
+        if (
+            role.parameter
+            or role.pointer
+            or role.component
+            or role.external
+            or role.statement_function
+            or role.polymorphic
+            or role.intrinsic
+        ):
+            return False
+    shape = guarded_case_value_or_none(decl.shape, guard, arena)
+    if not isinstance(shape, ShapeSpec) or not shape.dimensions:
+        return False
+    if any(fc.value is ShapeForm.ASSUMED_RANK for fc in shape.form.cases):
+        return False
+    type_expr = guarded_case_value_or_none(decl.type, guard, arena) if decl.type.cases else None
+    if not isinstance(type_expr, IntrinsicTypeExpr):
+        # Derived-type / polymorphic arrays have no packed-buffer view helper.
+        return False
+    if type_expr.category is IntrinsicCategory.CHARACTER:
+        return False
+    return True
+
+
+def _resolve_entity_name_plan(
+    program: "BoundProgram",
+    entity_id: "EntityID",
+    guard: "GuardID",
+    arena: "GuardArena",
+) -> "NamePlan | None":
+    from alforce.hir.bound_program import MissingBoundRecord
+
+    try:
+        return program.name_for(entity_id, guard, arena)
+    except (ValueError, MissingBoundRecord):
+        try:
+            return program.single_name_for(entity_id)
+        except (ValueError, MissingBoundRecord):
+            return None
+
+
+def resolve_omp_array_reductions(
+    program: "BoundProgram",
+    arena: "GuardArena",
+    node_id: "NodeID",
+    state: "BoundLoweringState",
+    payload: str,
+) -> tuple[CppOmpArrayReduction, ...]:
+    """Resolve reduction-clause arrays of *payload* in the current scope.
+
+    Only a directive that opens a parallel region is eligible: its prologue
+    and epilogue run in the enclosing (serial) context, where the packed
+    buffer and its shared view are declared.  An orphaned ``do``/``for``
+    directive inside an enclosing parallel region is left untouched.
+    """
+    words = _omp_construct_words(payload)
+    if "end" in words or "parallel" not in words:
+        return ()
+    items: list[str] = []
+    for _kw, op, cl in _iter_clause_spans(payload, _REDUCTION_CLAUSE_KEYWORDS):
+        parsed = _parse_reduction_clause_items(payload[op + 1:cl])
+        if parsed is None:
+            continue
+        for token, _a, _b in parsed:
+            if _IDENTIFIER_RE.match(token) and token not in items:
+                items.append(token)
+    if not items:
+        return ()
+    scope = state.scope_id
+    if scope is None:
+        return ()
+    guard = program.node(node_id).source_guard
+    local_vars = state.local_vars or {}
+    wanted = set(items)
+    found: dict[str, str] = {}
+    cur: ScopeID | None = scope
+    while cur is not None and len(found) < len(wanted):
+        for ent in program.entities_in_scope(cur):
+            if len(found) >= len(wanted):
+                break
+            eid = ent.entity_id
+            name = _entity_declared_name(program, eid)
+            if name not in wanted or name in found or name in local_vars:
+                continue
+            if not _entity_is_reducible_array(program, eid, arena, guard):
+                continue
+            np = _resolve_entity_name_plan(program, eid, guard, arena)
+            if np is None or np.module_name:
+                continue
+            var_name = np.emitted_name
+            if not var_name or not _IDENTIFIER_RE.match(var_name):
+                continue
+            found[name] = var_name
+        cur = cur.parent
+    if not found:
+        return ()
+    result: list[CppOmpArrayReduction] = []
+    for token in items:
+        resolved_name = found.get(token)
+        if resolved_name is None:
+            continue
+        state.omp_tmp_counter += 1
+        prefix = f"_f2c_omp_{resolved_name}_{state.omp_tmp_counter}"
+        result.append(CppOmpArrayReduction(
+            source_name=token,
+            var_name=resolved_name,
+            prefix=prefix,
+        ))
+    return tuple(result)
+
+
+def _private_allocatable_array_type(
+    program: "BoundProgram",
+    entity_id: "EntityID",
+    arena: "GuardArena",
+    guard: "GuardID",
+    int_width: int,
+    real_width: int,
+) -> "CppArrayType | None":
+    """The owning-descriptor type of *entity_id* when it is a local allocatable array."""
+    from alforce.cpp_ir.cpp_types import CppArrayType
+    from alforce.hir.guards import Proof
+    from alforce.hir.semantic_plans import ShapeForm, ShapeSpec
+    from alforce.hir.semantic_values import EntityKind
+    from alforce.lowering.bound_array import decl_cpp_type
+    from alforce.lowering.bound_guards import guarded_case_value_or_none
+
+    if entity_id.kind is not EntityKind.DATA:
+        return None
+    if not program.has_entity(entity_id):
+        return None
+    decls = program.entity(entity_id).declarations
+    if not decls:
+        return None
+    decl = decls[0]
+    role = None
+    for rc in decl.role.cases:
+        if arena.satisfiable(arena.and_(guard, rc.guard)) is Proof.NO:
+            continue
+        rc_role = rc.value
+        if (
+            not rc_role.allocatable
+            or rc_role.pointer
+            or rc_role.parameter
+            or rc_role.component
+            or rc_role.dummy
+            or rc_role.external
+            or rc_role.statement_function
+            or rc_role.polymorphic
+            or rc_role.intrinsic
+        ):
+            return None
+        if role is None:
+            role = rc_role
+    if role is None:
+        return None
+    shape = guarded_case_value_or_none(decl.shape, guard, arena)
+    if not isinstance(shape, ShapeSpec) or not shape.dimensions:
+        return None
+    if not any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in shape.form.cases):
+        return None
+    if any(fc.value is ShapeForm.ASSUMED_RANK for fc in shape.form.cases):
+        return None
+    type_expr = guarded_case_value_or_none(decl.type, guard, arena) if decl.type.cases else None
+    if type_expr is None:
+        return None
+    cpp_t = decl_cpp_type(type_expr, shape, role, int_width, real_width, program=program)
+    if isinstance(cpp_t, CppArrayType) and cpp_t.owning_descriptor:
+        return cpp_t
+    return None
+
+
+def resolve_omp_private_arrays(
+    program: "BoundProgram",
+    arena: "GuardArena",
+    node_id: "NodeID",
+    state: "BoundLoweringState",
+    payload: str,
+    int_width: int,
+    real_width: int,
+) -> tuple[CppOmpPrivateArray, ...]:
+    """Resolve allocatable array items in *payload*'s ``private(...)`` clauses.
+
+    OpenMP Fortran semantics for a private list item: the construct creates
+    a new list item per implicit task; an ALLOCATABLE item that is allocated
+    on entry is allocated in the new item with the same bounds (the value is
+    undefined), and an unallocated one stays unallocated (OpenMP 5.2
+    §2.21.3.5).  A generated ``fortran_array`` descriptor cannot express
+    that from its default constructor alone, so the lowering wraps each such
+    item in a ``firstprivate`` helper whose per-thread copy allocates the
+    storage with the prototype's bounds.
+    """
+    words = _omp_construct_words(payload)
+    if "end" in words:
+        return ()
+    items: list[str] = []
+    for _kw, op, cl in _iter_clause_spans(payload, ("private",)):
+        for part in payload[op + 1:cl].split(","):
+            tok = part.strip().lower()
+            if _IDENTIFIER_RE.match(tok) and tok not in items:
+                items.append(tok)
+    if not items:
+        return ()
+    scope = state.scope_id
+    if scope is None:
+        return ()
+    guard = program.node(node_id).source_guard
+    local_vars = state.local_vars or {}
+    wanted = set(items)
+    found: dict[str, tuple[str, str]] = {}
+    cur: ScopeID | None = scope
+    while cur is not None and len(found) < len(wanted):
+        for ent in program.entities_in_scope(cur):
+            if len(found) >= len(wanted):
+                break
+            eid = ent.entity_id
+            name = _entity_declared_name(program, eid)
+            if name not in wanted or name in found or name in local_vars:
+                continue
+            cpp_t = _private_allocatable_array_type(
+                program, eid, arena, guard, int_width, real_width,
+            )
+            if cpp_t is None:
+                continue
+            np = _resolve_entity_name_plan(program, eid, guard, arena)
+            if np is None or np.module_name:
+                continue
+            var_name = np.emitted_name
+            if not var_name or not _IDENTIFIER_RE.match(var_name):
+                continue
+            from alforce.abi.names import omp_private_array_type_name
+            from alforce.abi.types import descriptor_element_name
+
+            found[name] = (
+                var_name,
+                omp_private_array_type_name(
+                    descriptor_element_name(cpp_t), len(cpp_t.extents),
+                ),
+            )
+        cur = cur.parent
+    if not found:
+        return ()
+    result: list[CppOmpPrivateArray] = []
+    for token in items:
+        resolved = found.get(token)
+        if resolved is None:
+            continue
+        var_name, type_name = resolved
+        state.omp_tmp_counter += 1
+        prefix = f"_f2c_omp_priv_{var_name}_{state.omp_tmp_counter}"
+        result.append(CppOmpPrivateArray(
+            source_name=token,
+            var_name=var_name,
+            prefix=prefix,
+            type_name=type_name,
+        ))
+    return tuple(result)
+
+
+def _rewrite_omp_array_reduction_payload(
+    payload: str,
+    specs: Sequence[CppOmpArrayReduction],
+) -> str:
+    """Rewrite reduced array items into packed array-section reductions."""
+    token_to_prefix: dict[str, str] = {}
+    for spec in specs:
+        for tok in (
+            spec.source_name.lower(),
+            spec.var_name.lower(),
+            _safe_ident(spec.source_name.lower()),
+        ):
+            if tok:
+                token_to_prefix.setdefault(tok, spec.prefix)
+    replacements: list[tuple[int, int, str]] = []
+    for _kw, op, cl in _iter_clause_spans(payload, _REDUCTION_CLAUSE_KEYWORDS):
+        parsed = _parse_reduction_clause_items(payload[op + 1:cl])
+        if parsed is None:
+            continue
+        for token, a, b in parsed:
+            prefix = token_to_prefix.get(token)
+            if prefix is None:
+                continue
+            replacements.append((
+                op + 1 + a,
+                op + 1 + b,
+                f"{prefix}_p[0:{prefix}_len]",
+            ))
+    for a, b, text in sorted(replacements, key=lambda r: r[0], reverse=True):
+        payload = payload[:a] + text + payload[b:]
+    extra: list[str] = []
+    for spec in specs:
+        extra.append(f"{spec.prefix}_proto")
+        extra.append(f"{spec.prefix}_len")
+    if extra:
+        shared = next(iter(_iter_clause_spans(payload, ("shared",))), None)
+        if shared is not None:
+            _kw, _op, cl = shared
+            payload = payload[:cl] + ", " + ", ".join(extra) + payload[cl:]
+        else:
+            payload = payload + " shared(" + ", ".join(extra) + ")"
+    return payload
+
+
+def _omp_array_reduction_prologue(
+    specs: Sequence[CppOmpArrayReduction],
+) -> list[CppStatement]:
+    stmts: list[CppStatement] = []
+    for spec in specs:
+        proto = f"{spec.prefix}_proto"
+        buf = f"{spec.prefix}_buf"
+        ptr = f"{spec.prefix}_p"
+        length = f"{spec.prefix}_len"
+        stmts.append(CppVarDecl(
+            name=proto,
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=CppVariableRef(name=spec.var_name),
+        ))
+        stmts.append(CppVarDecl(
+            name=buf,
+            type=CppFundamentalType("auto", 0),
+            init_expr=CppFunctionCall(
+                name=omp_array_reduction_pack_fn_name(),
+                args=[CppVariableRef(name=proto)],
+            ),
+        ))
+        stmts.append(CppVarDecl(
+            name=ptr,
+            type=CppPointerType(pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=CppMethodCall(
+                target=CppVariableRef(name=buf),
+                method="data",
+                args=[],
+            ),
+        ))
+        stmts.append(CppVarDecl(
+            name=length,
+            type=CppFundamentalType("long long", 8),
+            is_const=True,
+            init_expr=CppStaticCast(
+                target_type="long long",
+                inner=CppMethodCall(
+                    target=CppVariableRef(name=buf),
+                    method="size",
+                    args=[],
+                ),
+            ),
+        ))
+    return stmts
+
+
+def _omp_array_reduction_shadows(
+    specs: Sequence[CppOmpArrayReduction],
+) -> list[CppStatement]:
+    return [
+        CppVarDecl(
+            name=spec.var_name,
+            type=CppFundamentalType("auto", 0),
+            is_shadow=True,
+            init_expr=CppFunctionCall(
+                name=omp_array_reduction_view_fn_name(),
+                args=[
+                    CppVariableRef(name=f"{spec.prefix}_proto"),
+                    CppVariableRef(name=f"{spec.prefix}_p"),
+                ],
+            ),
+        )
+        for spec in specs
+    ]
+
+
+def _omp_array_reduction_epilogue(
+    specs: Sequence[CppOmpArrayReduction],
+) -> list[CppStatement]:
+    return [
+        CppExprStmt(expr_obj=CppFunctionCall(
+            name=omp_array_reduction_unpack_fn_name(),
+            args=[
+                CppVariableRef(name=spec.var_name),
+                CppVariableRef(name=f"{spec.prefix}_buf"),
+            ],
+        ))
+        for spec in specs
+    ]
+
+
+def _expand_omp_stmt_children(
+    stmt: object,
+    expand: Callable[[list[CppStatement]], list[CppStatement]] | None = None,
+) -> None:
+    fn = expand if expand is not None else _expand_omp_array_reductions
+    if isinstance(stmt, (CppPreprocessorArm, CppCase, CppElsewhere)):
+        stmt.body = fn(stmt.body)
+        return
+    for attr in cpp_stmt_body_attrs(stmt):
+        children = getattr(stmt, attr, None)
+        if not children:
+            continue
+        if attr == "arms":
+            for arm in children:
+                arm.body = fn(arm.body)
+        elif attr == "cases":
+            for case in children:
+                if hasattr(case, "body"):
+                    case.body = fn(case.body)
+        else:
+            setattr(stmt, attr, fn(children))
+
+
+def _expand_omp_array_reductions(stmts: list[CppStatement]) -> list[CppStatement]:
+    """Expand array reductions into pack/view/unpack around their construct."""
+    result: list[CppStatement] = []
+    i = 0
+    n = len(stmts)
+    while i < n:
+        st = stmts[i]
+        if isinstance(st, CppOmpDirective) and st.array_reductions:
+            j = i + 1
+            while j < n and isinstance(stmts[j], CppOmpDirective):
+                j += 1
+            if j < n and not any(
+                isinstance(m, CppOmpDirective) and m.array_reductions
+                for m in stmts[i + 1:j]
+            ):
+                target = stmts[j]
+                middle = stmts[i + 1:j]
+                specs = st.array_reductions
+                new_payload = _rewrite_omp_array_reduction_payload(st.payload, specs)
+                new_dir = replace(st, payload=new_payload, array_reductions=())
+                prologue = _omp_array_reduction_prologue(specs)
+                shadows = _omp_array_reduction_shadows(specs)
+                epilogue = _omp_array_reduction_epilogue(specs)
+                result.extend(prologue)
+                result.append(new_dir)
+                result.extend(middle)
+                if isinstance(target, CppFor):
+                    target.body = _expand_omp_array_reductions([*shadows, *target.body])
+                    result.append(target)
+                elif isinstance(target, CppCompound):
+                    target.stmts = _expand_omp_array_reductions([*shadows, *target.stmts])
+                    result.append(target)
+                else:
+                    result.append(CppCompound(stmts=[*shadows, target]))
+                result.extend(epilogue)
+                i = j + 1
+                continue
+        _expand_omp_stmt_children(st)
+        result.append(st)
+        i += 1
+    return result
+
+
+def _omp_private_array_prologue(
+    specs: Sequence[CppOmpPrivateArray],
+) -> list[CppStatement]:
+    return [
+        CppVarDecl(
+            name=spec.prefix,
+            type=CppNamedType(name=spec.type_name),
+            init_expr=CppVariableRef(name=spec.var_name),
+        )
+        for spec in specs
+    ]
+
+
+def _omp_private_array_shadows(
+    specs: Sequence[CppOmpPrivateArray],
+) -> list[CppStatement]:
+    return [
+        CppVarDecl(
+            name=spec.var_name,
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+            is_shadow=True,
+            init_expr=CppMethodCall(
+                target=CppVariableRef(name=spec.prefix),
+                method="get",
+                args=[],
+            ),
+        )
+        for spec in specs
+    ]
+
+
+def _expand_omp_private_arrays(stmts: list[CppStatement]) -> list[CppStatement]:
+    """Expand private allocatable arrays into per-thread ``firstprivate`` helpers.
+
+    The pragma keeps the Fortran ``private`` item; a prototype helper is
+    constructed before the construct, named ``firstprivate`` so OpenMP
+    copy-constructs it once per implicit task, and the name is shadowed in
+    the construct's body by a reference to the helper's allocated descriptor.
+    """
+    result: list[CppStatement] = []
+    i = 0
+    n = len(stmts)
+    while i < n:
+        st = stmts[i]
+        if isinstance(st, CppOmpDirective) and st.private_arrays:
+            j = i + 1
+            while j < n and isinstance(stmts[j], CppOmpDirective):
+                j += 1
+            if j < n and not any(
+                isinstance(m, CppOmpDirective)
+                and (m.private_arrays or m.array_reductions)
+                for m in stmts[i + 1:j]
+            ):
+                target = stmts[j]
+                middle = stmts[i + 1:j]
+                specs = st.private_arrays
+                new_payload = st.payload
+                for spec in specs:
+                    new_payload = _add_omp_clause(
+                        new_payload, "firstprivate", [spec.prefix],
+                    )
+                new_dir = replace(st, payload=new_payload, private_arrays=())
+                prologue = _omp_private_array_prologue(specs)
+                shadows = _omp_private_array_shadows(specs)
+                result.extend(prologue)
+                result.append(new_dir)
+                result.extend(middle)
+                if isinstance(target, CppFor):
+                    target.body = _expand_omp_private_arrays([*shadows, *target.body])
+                    result.append(target)
+                elif isinstance(target, CppCompound):
+                    target.stmts = _expand_omp_private_arrays([*shadows, *target.stmts])
+                    result.append(target)
+                else:
+                    result.append(CppCompound(stmts=[*shadows, target]))
+                i = j + 1
+                continue
+        _expand_omp_stmt_children(st, _expand_omp_private_arrays)
+        result.append(st)
+        i += 1
+    return result
+
+
+def lower_omp_directive(
+    payload: str,
+    array_reductions: Sequence[CppOmpArrayReduction] = (),
+    private_arrays: Sequence[CppOmpPrivateArray] = (),
+) -> list[CppStatement]:
     """Lower an OpenMP sentinel directive payload into ``CppOmpDirective`` nodes."""
     words = _omp_construct_words(payload)
     if len(words) >= 2 and words[0] == "end":
@@ -148,7 +883,12 @@ def lower_omp_directive(payload: str) -> list[CppStatement]:
     c_payload, mapped = omp_payload_to_c(payload)
     if c_payload is None:
         return []
-    return [CppOmpDirective(payload=c_payload, mapped=mapped)]
+    return [CppOmpDirective(
+        payload=c_payload,
+        mapped=mapped,
+        array_reductions=tuple(array_reductions),
+        private_arrays=tuple(private_arrays),
+    )]
 
 
 def _insert_before_last_loop(
@@ -238,7 +978,677 @@ def _extract_omp_choice(choice: CppPreprocessorChoice) -> tuple[str, list[CppSta
     return "other", []
 
 
-def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
+_OMP_DATA_SHARING_CLAUSES = (
+    "shared", "private", "firstprivate", "lastprivate", "copyin",
+    "copyprivate", "linear", "reduction", "defaultmap", "in_reduction",
+    "task_reduction",
+)
+
+_DEFAULT_NONE_RE = re.compile(r"\bdefault\s*\(\s*none\s*\)", re.IGNORECASE)
+
+_OMP_CONSTANT_NAMES_CACHE: dict[tuple[object, object], frozenset[str]] = {}
+_COLLAPSE_RE = re.compile(r"\bcollapse\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
+
+
+def _scope_unit_node(scope_id: "ScopeID | None") -> "NodeID | None":
+    """Return the owner node of the program unit enclosing *scope_id*."""
+    from alforce.hir.semantic_values import ScopeKind
+
+    cur: "ScopeID | None" = scope_id
+    unit_kinds = (
+        ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.MODULE,
+        ScopeKind.SUBMODULE, ScopeKind.BLOCK_DATA,
+    )
+    while cur is not None:
+        if cur.kind in unit_kinds:
+            return cur.owner_node
+        cur = cur.parent
+    return None
+
+
+def omp_constant_names_for_scope(
+    program: "BoundProgram",
+    scope_id: "ScopeID | None",
+) -> frozenset[str]:
+    """C++ identifiers of named constants referenced in the unit of *scope_id*.
+
+    A Fortran named constant is not a variable (F2018 8.5.13) and needs no
+    data-sharing attribute.  The generated C++ may nevertheless materialize it
+    as a ``static`` variable (``_make_cpp_var_decl``), which g++ requires to be
+    named in a ``default(none)`` region.  This set is the authority those
+    names derive from: only entities whose role is PARAMETER throughout and
+    whose NamePlan emits a plain identifier (not a module-mangled symbol and
+    not folded at use sites) qualify; a name also emitted for a non-constant
+    entity in the same unit is excluded to keep shadowing safe.
+    """
+    if scope_id is None:
+        return frozenset()
+    unit_node = _scope_unit_node(scope_id)
+    if unit_node is None:
+        return frozenset()
+    key = (program.compilation_id, unit_node)
+    cached = _OMP_CONSTANT_NAMES_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_values import EntityKind
+    from alforce.lowering._expr_helpers import local_mod_param_array_eids
+
+    local_mpa = local_mod_param_array_eids(program)
+    owner_path = unit_node.structural_path[2:]
+    unit_file = unit_node.origin.file_id
+    param_names: set[str] = set()
+    other_names: set[str] = set()
+    for rid, ref in program.references:
+        nid = rid.node_id
+        if nid.origin.file_id != unit_file:
+            continue
+        r_sp = nid.structural_path
+        if len(r_sp) < 2 + len(owner_path):
+            continue
+        if r_sp[2:2 + len(owner_path)] != owner_path:
+            continue
+        if "contains" in r_sp[2 + len(owner_path):]:
+            continue
+        for tcase in ref.targets.cases:
+            eid = tcase.value
+            if eid.kind is not EntityKind.DATA or not program.has_entity(eid):
+                continue
+            ent = program.entity(eid)
+            if not ent.declarations:
+                continue
+            roles = [
+                rc.value
+                for decl in ent.declarations
+                for rc in decl.role.cases
+            ]
+            if not roles:
+                continue
+            is_param = all(role.parameter for role in roles)
+            try:
+                plans = program.names_for(eid)
+            except MissingBoundRecord:
+                continue
+            for plan in plans:
+                if plan.module_name and eid not in local_mpa:
+                    continue
+                name = plan.emitted_name.lower()
+                if not name:
+                    continue
+                if is_param:
+                    param_names.add(name)
+                else:
+                    other_names.add(name)
+
+    result = frozenset(param_names - other_names)
+    if len(_OMP_CONSTANT_NAMES_CACHE) > 64:
+        _OMP_CONSTANT_NAMES_CACHE.clear()
+    _OMP_CONSTANT_NAMES_CACHE[key] = result
+    return result
+
+
+_OMP_PRIVATE_ENTITY_CACHE: dict[tuple[object, object], frozenset["EntityID"]] = {}
+
+
+def _omp_unit_scopes(program: "BoundProgram") -> "dict[NodeID, ScopeID]":
+    """Map each program-unit owner node to its ScopeID."""
+    from alforce.hir.semantic_values import ScopeKind
+
+    unit_kinds = (
+        ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.MODULE,
+        ScopeKind.SUBMODULE, ScopeKind.BLOCK_DATA,
+    )
+    out: dict[NodeID, ScopeID] = {}
+    for ent in program.entities:
+        sc = ent.entity_id.scope
+        if sc.kind in unit_kinds and sc.owner_node not in out:
+            out[sc.owner_node] = sc
+    return out
+
+
+def _omp_unit_private_tokens(
+    program: "BoundProgram",
+    unit_scope: "ScopeID",
+) -> frozenset[str]:
+    """Lowercased identifiers named in ``private(...)`` clauses of a unit's directives."""
+    from alforce.hir.bound_program import MissingBoundRecord
+    from alforce.hir.semantic_builder import source_scalar_str, source_single_field
+    from alforce.hir.source_model import (
+        SourceNode,
+        SourceSyntaxClass,
+        SourceUnitBodySyntax,
+        iter_source_nested_stmt_ids,
+    )
+
+    unit_node = program.node(unit_scope.owner_node)
+    body = source_single_field(unit_node.syntax.source, "body")
+    if not isinstance(body, SourceUnitBodySyntax):
+        return frozenset()
+
+    def _get_node(nid: "NodeID") -> SourceNode | None:
+        try:
+            return program.node(nid).syntax.source
+        except MissingBoundRecord:
+            return None
+
+    tokens: set[str] = set()
+    for item in body.source_order:
+        for nid in iter_source_nested_stmt_ids(item.child, _get_node):
+            try:
+                syn = program.node(nid).syntax.source
+            except MissingBoundRecord:
+                continue
+            if syn.syntax_class is not SourceSyntaxClass.OMPDIRECTIVE:
+                continue
+            payload = source_scalar_str(syn, "payload")
+            words = _omp_construct_words(payload)
+            if "end" in words:
+                continue
+            for _kw, op, cl in _iter_clause_spans(payload, ("private",)):
+                for part in payload[op + 1:cl].split(","):
+                    tok = part.strip().lower()
+                    if _IDENTIFIER_RE.match(tok):
+                        tokens.add(tok)
+    return frozenset(tokens)
+
+
+def _scope_is_descendant_scope(scope: "ScopeID", ancestor: "ScopeID") -> bool:
+    cur: "ScopeID | None" = scope
+    while cur is not None:
+        if cur == ancestor:
+            return True
+        cur = cur.parent
+    return False
+
+
+def omp_private_entity_ids(
+    program: "BoundProgram",
+    scope_id: "ScopeID | None",
+) -> frozenset["EntityID"]:
+    """Entities an OpenMP ``private(...)`` clause privatizes for *scope_id*.
+
+    A private list item is privatized by DEFAULT-constructing a fresh C++
+    object in each thread (OpenMP 5.2 §2.21.3.5; the C++ implementation calls
+    the default constructor).  For a fixed-shape Fortran array the bounds are
+    part of the declaration, not a value, so they survive privatization only
+    when the shape is part of the C++ type.  Lowering reads this set to
+    declare such an array with the shape-carrying inline-storage type.
+
+    Directives in program units CONTAINED in *scope_id*'s unit can name
+    host-associated variables of *scope_id*, so their directives are scanned
+    too.
+    """
+    if scope_id is None:
+        return frozenset()
+    key = (program.compilation_id, scope_id)
+    cached = _OMP_PRIVATE_ENTITY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    unit_scopes = _omp_unit_scopes(program)
+    unit_node = _scope_unit_node(scope_id)
+    target_scope = unit_scopes.get(unit_node) if unit_node is not None else None
+    if target_scope is None:
+        return frozenset()
+
+    tokens: set[str] = set()
+    for scope in unit_scopes.values():
+        if _scope_is_descendant_scope(scope, target_scope):
+            tokens |= _omp_unit_private_tokens(program, scope)
+    frozen: frozenset[EntityID]
+    if not tokens:
+        frozen = frozenset()
+    else:
+        # Candidate entities: the unit's own locals, host-associated entities
+        # in enclosing scopes, and block-local entities nested inside the unit.
+        candidate_scopes: set[ScopeID] = set()
+        cur: ScopeID | None = target_scope
+        while cur is not None:
+            candidate_scopes.add(cur)
+            cur = cur.parent
+        for ent in program.entities:
+            if _scope_is_descendant_scope(ent.entity_id.scope, target_scope):
+                candidate_scopes.add(ent.entity_id.scope)
+        found: set[EntityID] = set()
+        for cscope in candidate_scopes:
+            for ent in program.entities_in_scope(cscope):
+                eid = ent.entity_id
+                if _entity_declared_name(program, eid) in tokens:
+                    found.add(eid)
+        frozen = frozenset(found)
+
+    if len(_OMP_PRIVATE_ENTITY_CACHE) > 64:
+        _OMP_PRIVATE_ENTITY_CACHE.clear()
+    _OMP_PRIVATE_ENTITY_CACHE[key] = frozen
+    return frozen
+
+
+def _explicit_omp_data_sharing_names(payload: str) -> set[str]:
+    """Identifiers already given an explicit data-sharing attribute in *payload*."""
+    names: set[str] = set()
+    for _kw, op, cl in _iter_clause_spans(payload, _OMP_DATA_SHARING_CLAUSES):
+        for tok in re.findall(r"[A-Za-z_]\w*", payload[op + 1:cl]):
+            names.add(tok.lower())
+    return names
+
+
+def _add_default_none_shared(payload: str, names: Sequence[str]) -> str:
+    """Name *names* in the ``shared`` clause of a ``default(none)`` pragma."""
+    if not _DEFAULT_NONE_RE.search(payload):
+        return payload
+    return _add_omp_clause(payload, "shared", names)
+
+
+def _add_omp_private(payload: str, names: Sequence[str]) -> str:
+    """Name *names* in the ``private`` clause of an OpenMP pragma."""
+    return _add_omp_clause(payload, "private", names)
+
+
+def _add_omp_clause(payload: str, clause: str, names: Sequence[str]) -> str:
+    """Append *names* as an explicit ``clause(...)`` on the pragma."""
+    if not names:
+        return payload
+    already = _explicit_omp_data_sharing_names(payload)
+    extra = sorted(n for n in names if n.lower() not in already)
+    if not extra:
+        return payload
+    return payload + f" {clause}(" + ", ".join(extra) + ")"
+
+
+def _directive_with_constant_shared(
+    stmt: CppOmpDirective,
+    names: Sequence[str],
+) -> CppOmpDirective:
+    new_payload = _add_default_none_shared(stmt.payload, names)
+    if new_payload == stmt.payload:
+        return stmt
+    return replace(stmt, payload=new_payload)
+
+
+def _with_constant_shared(stmt: CppStatement, names: Sequence[str]) -> CppStatement:
+    if isinstance(stmt, CppOmpDirective):
+        return _directive_with_constant_shared(stmt, names)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[_with_constant_shared(s, names) for s in arm.body],
+                )
+                for arm in stmt.arms
+            ],
+            end_directive=stmt.end_directive,
+        )
+    return stmt
+
+
+def _stmt_has_default_none(stmt: CppStatement) -> bool:
+    if isinstance(stmt, CppOmpDirective):
+        return bool(_DEFAULT_NONE_RE.search(stmt.payload))
+    if isinstance(stmt, CppPreprocessorChoice):
+        return any(_stmt_has_default_none(s) for arm in stmt.arms for s in arm.body)
+    return False
+
+
+def _region_ref_bases(target: CppStatement) -> set[str]:
+    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+    body = target.stmts if isinstance(target, CppCompound) else [target]
+    return collect_cpp_reference_bases(list(body))
+
+
+def omp_abi_companions(
+    program: "BoundProgram",
+    optional_bindings: "OptionalBindings | None",
+) -> dict[str, tuple[str, ...]]:
+    """Map lowercased emitted dummy names to ABI companion parameter names."""
+    if optional_bindings is None:
+        return {}
+    from alforce.abi.target import DEFAULT_TARGET
+    from alforce.hir.bound_program import MissingBoundRecord
+
+    companions: dict[str, list[str]] = {}
+    for mapping in (
+        optional_bindings.optional_ptr_names,
+        optional_bindings.optional_value_flags,
+    ):
+        for eid, cname in mapping.items():
+            if not cname:
+                continue
+            try:
+                base = DEFAULT_TARGET.safe_ident(
+                    program.single_name_for(eid).emitted_name
+                ).lower()
+            except MissingBoundRecord:
+                continue
+            bucket = companions.setdefault(base, [])
+            if cname not in bucket:
+                bucket.append(cname)
+    return {k: tuple(v) for k, v in companions.items()}
+
+
+def _max_collapse_depth(stmts: Sequence[CppStatement]) -> int:
+    """Return the maximum ``collapse(N)`` depth across loop directives in *stmts*."""
+    depth = 1
+    for st in stmts:
+        if isinstance(st, CppOmpDirective):
+            for match in _COLLAPSE_RE.finditer(st.payload):
+                depth = max(depth, int(match.group(1)))
+        elif isinstance(st, CppPreprocessorChoice):
+            for arm in st.arms:
+                depth = max(depth, _max_collapse_depth(arm.body))
+    return depth
+
+
+def _is_do_bound_prelude_stmt(stmt: CppStatement) -> bool:
+    """Return True for compiler-generated DoLoop ``_do_*`` decls and init assigns."""
+    if isinstance(stmt, CppVarDecl):
+        return stmt.name.startswith("_do_")
+    if isinstance(stmt, CppExprStmt) and isinstance(stmt.expr_obj, CppBinaryOp) and stmt.expr_obj.op == " = ":
+        lhs = stmt.expr_obj.left
+        if isinstance(lhs, CppVariableRef) and lhs.name.startswith("_do_"):
+            return True
+    return False
+
+
+def _do_prelude_decl_names(stmts: Sequence[CppStatement]) -> set[str]:
+    return {
+        st.name
+        for st in stmts
+        if isinstance(st, CppVarDecl) and st.name.startswith("_do_")
+    }
+
+
+def _hoist_collapsed_loop_preludes(
+    pending: list[CppStatement],
+    target: CppStatement,
+) -> list[CppStatement]:
+    """Lift intervening ``_do_*`` bound preludes out of ``collapse(N)`` loop nests."""
+    depth = _max_collapse_depth(pending)
+    if depth < 2:
+        return []
+    attached = _find_attached_loop(target)
+    if not isinstance(attached, CppFor):
+        return []
+    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+    hoisted: list[CppStatement] = []
+    hoisted_decl_names: set[str] = set()
+    outer_vars: set[str] = {attached.iter_var} if attached.iter_var else set()
+    cur: CppFor = attached
+    rem = depth - 1
+    while rem > 0 and cur.body:
+        inner = cur.body[-1]
+        if not isinstance(inner, CppFor):
+            break
+        prelude = cur.body[:-1]
+        if prelude:
+            if not all(_is_do_bound_prelude_stmt(s) for s in prelude):
+                break
+            decl_names = _do_prelude_decl_names(prelude)
+            if decl_names & hoisted_decl_names:
+                break
+            if collect_cpp_reference_bases(list(prelude)) & outer_vars:
+                break
+            hoisted.extend(prelude)
+            hoisted_decl_names |= decl_names
+            cur.body = [inner]
+        if inner.iter_var:
+            outer_vars.add(inner.iter_var)
+        cur = inner
+        rem -= 1
+    return hoisted
+
+
+def _inject_region_shared(
+    pending: list[CppStatement],
+    target: CppStatement,
+    constant_names: frozenset[str],
+    abi_companions: Mapping[str, tuple[str, ...]],
+) -> list[CppStatement]:
+    """Add referenced named constants and ABI companions to ``default(none)`` pragmas."""
+    if not constant_names and not abi_companions:
+        return pending
+    if not any(_stmt_has_default_none(p) for p in pending):
+        return pending
+    refs = _region_ref_bases(target)
+    out = pending
+    if constant_names:
+        needed = sorted(refs & constant_names)
+        if needed:
+            out = [_with_constant_shared(p, needed) for p in out]
+    if abi_companions:
+        out = [_with_abi_companions(p, refs, abi_companions) for p in out]
+    return out
+
+
+def _directive_with_abi_companions(
+    stmt: CppOmpDirective,
+    refs_lower: Mapping[str, str],
+    abi_companions: Mapping[str, tuple[str, ...]],
+) -> CppOmpDirective:
+    if not _DEFAULT_NONE_RE.search(stmt.payload):
+        return stmt
+    declared = _explicit_omp_data_sharing_names(stmt.payload)
+    needed: list[str] = []
+    for var in declared:
+        for comp in abi_companions.get(var, ()):
+            actual_ref = refs_lower.get(comp.lower())
+            if actual_ref and actual_ref not in needed:
+                needed.append(actual_ref)
+    if not needed:
+        return stmt
+    return _directive_with_constant_shared(stmt, needed)
+
+
+def _with_abi_companions(
+    stmt: CppStatement,
+    refs: set[str],
+    abi_companions: Mapping[str, tuple[str, ...]],
+) -> CppStatement:
+    refs_lower = {r.lower(): r for r in refs}
+    if isinstance(stmt, CppOmpDirective):
+        return _directive_with_abi_companions(stmt, refs_lower, abi_companions)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[_with_abi_companions(s, refs, abi_companions) for s in arm.body],
+                )
+                for arm in stmt.arms
+            ],
+            end_directive=stmt.end_directive,
+        )
+    return stmt
+
+
+# Constructs whose region establishes the data-sharing environment that makes
+# a sequential loop's iteration variable private (OpenMP 4.5 §2.15.1.1: "A
+# loop iteration variable for a sequential loop in a parallel or task
+# generating construct is private in the innermost such construct that
+# encloses the loop").  The C++ loop index is declared in the enclosing
+# function scope, so under ``default(none)`` the pragma must name it.
+_OMP_PRIVATIZING_CONSTRUCTS = frozenset(("parallel", "task", "taskloop", "teams"))
+
+
+def _omp_words_privatize(words: Sequence[str]) -> bool:
+    return bool(set(words) & _OMP_PRIVATIZING_CONSTRUCTS)
+
+
+def _omp_directive_stmts(stmt: object) -> list[CppOmpDirective] | None:
+    """The pragmas *stmt* carries, when it is a pragma or a pragma-only choice."""
+    if isinstance(stmt, CppOmpDirective):
+        return [stmt]
+    if isinstance(stmt, CppPreprocessorChoice):
+        found: list[CppOmpDirective] = []
+        for arm in stmt.arms:
+            for s in arm.body:
+                inner = _omp_directive_stmts(s)
+                if inner is None:
+                    return None
+                found.extend(inner)
+        return found
+    return None
+
+
+def _find_attached_loop(
+    stmt: CppStatement,
+) -> CppFor | CppWhile | CppForallStmt | None:
+    """The loop statement a loop pragma placed before *stmt* attaches to.
+
+    Mirrors ``_insert_before_last_loop``'s selection so the caller excludes
+    exactly the loop the pragma governs.
+    """
+    if isinstance(stmt, (CppFor, CppWhile, CppForallStmt)):
+        return stmt
+    if isinstance(stmt, CppCompound):
+        for idx in range(len(stmt.stmts) - 1, -1, -1):
+            inner = _find_attached_loop(stmt.stmts[idx])
+            if inner is not None:
+                return inner
+    return None
+
+
+def _collect_sequential_loop_vars(stmts: Sequence[CppStatement]) -> set[str]:
+    """Iteration variables of sequential loops in a construct's statement list.
+
+    A pragma at index *i* governs the statement at *i + 1*.  A privatizing
+    construct (``parallel``/``task``/``taskloop``/``teams``) opens its own
+    data-sharing environment, so its target's loops belong to that pragma, not
+    to the enclosing region.  A loop construct supplies the index of its
+    associated loop as a predetermined private variable (OpenMP 4.5
+    §2.15.1.1), so the construct skips that index but its inner sequential
+    loops are still collected for the enclosing region.  Other directives
+    (``single``, ``critical``, ...) do not create a data-sharing environment;
+    their target is walked normally.
+    """
+    names: set[str] = set()
+    i = 0
+    n = len(stmts)
+    while i < n:
+        st = stmts[i]
+        directives = _omp_directive_stmts(st)
+        if directives is None:
+            names |= _collect_stmt_loop_vars(st)
+            i += 1
+            continue
+        i += 1
+        while i < n:
+            more = _omp_directive_stmts(stmts[i])
+            if not more:
+                break
+            directives.extend(more)
+            i += 1
+        if i >= n:
+            break
+        target = stmts[i]
+        i += 1
+        words_seq = [_omp_construct_words(d.payload) for d in directives]
+        if any(_omp_words_privatize(w) for w in words_seq):
+            continue
+        if any(set(w) & _OMP_LOOP_NAMES for w in words_seq):
+            loop = _find_attached_loop(target)
+            if loop is not None:
+                names |= _collect_sequential_loop_vars(loop.body)
+            else:
+                names |= _collect_stmt_loop_vars(target)
+            continue
+        names |= _collect_stmt_loop_vars(target)
+    return names
+
+
+def _collect_stmt_loop_vars(stmt: CppStatement) -> set[str]:
+    """Iteration variables of sequential loops nested inside *stmt*."""
+    names: set[str] = set()
+    if isinstance(stmt, CppFor):
+        if stmt.iter_var:
+            names.add(stmt.iter_var)
+        names |= _collect_sequential_loop_vars(stmt.body)
+        return names
+    if isinstance(stmt, CppPreprocessorChoice):
+        for arm in stmt.arms:
+            names |= _collect_sequential_loop_vars(arm.body)
+        return names
+    for attr in cpp_stmt_body_attrs(stmt):
+        children = getattr(stmt, attr, None)
+        if not children:
+            continue
+        if attr == "cases":
+            for case in children:
+                body = getattr(case, "body", None)
+                if body:
+                    names |= _collect_sequential_loop_vars(body)
+        else:
+            names |= _collect_sequential_loop_vars(children)
+    return names
+
+
+def _directive_loop_vars(
+    stmt: CppOmpDirective,
+    target: CppStatement,
+) -> set[str]:
+    """Sequential loop indices a privatizing pragma must give private storage.
+
+    The Fortran DO variable is emitted as a function-scope C++ variable, so
+    C++ would otherwise treat it as shared; OpenMP makes it private only when
+    the pragma says so (or, for an associated loop, by the loop construct's
+    predetermined rule).
+    """
+    words = _omp_construct_words(stmt.payload)
+    if not _omp_words_privatize(words):
+        return set()
+    if set(words) & _OMP_LOOP_NAMES:
+        loop = _find_attached_loop(target)
+        if loop is None:
+            return set()
+        return _collect_sequential_loop_vars(loop.body)
+    if isinstance(target, CppFor):
+        own = {target.iter_var} if target.iter_var else set()
+        return own | _collect_sequential_loop_vars(target.body)
+    return _collect_stmt_loop_vars(target)
+
+
+def _with_loop_private(
+    stmt: CppStatement,
+    target: CppStatement,
+) -> CppStatement:
+    if isinstance(stmt, CppOmpDirective):
+        loop_vars = _directive_loop_vars(stmt, target)
+        if not loop_vars:
+            return stmt
+        new_payload = _add_omp_private(stmt.payload, sorted(loop_vars))
+        if new_payload == stmt.payload:
+            return stmt
+        return replace(stmt, payload=new_payload)
+    if isinstance(stmt, CppPreprocessorChoice):
+        return CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive=arm.directive,
+                    body=[_with_loop_private(s, target) for s in arm.body],
+                )
+                for arm in stmt.arms
+            ],
+            end_directive=stmt.end_directive,
+        )
+    return stmt
+
+
+def _inject_region_loop_private(
+    pending: list[CppStatement],
+    target: CppStatement,
+) -> list[CppStatement]:
+    """Privatize sequential loop indices of pending OpenMP pragmas."""
+    return [_with_loop_private(p, target) for p in pending]
+
+
+def _wrap_omp_blocks(
+    stmts: list[CppStatement],
+    constant_names: frozenset[str] = frozenset(),
+    abi_companions: Mapping[str, tuple[str, ...]] | None = None,
+) -> list[CppStatement]:
     """Wrap paired Fortran ``!$omp <block> ... !$omp end <block>`` bodies in ``CppCompound``."""
     expanded: list[CppStatement] = []
     for st in stmts:
@@ -273,7 +1683,22 @@ def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
                     frames[-1][2].append(inner_d)
                     frames[-1][2].extend(inner_body)
                 _, d, body = frames.pop()
-                body = reattach_pending_omp_directives(body)
+                body = reattach_pending_omp_directives(
+                    body, constant_names=constant_names, abi_companions=abi_companions,
+                )
+                if (constant_names or abi_companions) and _stmt_has_default_none(d):
+                    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+                    refs = collect_cpp_reference_bases(list(body))
+                    if constant_names:
+                        needed = sorted(refs & constant_names)
+                        d = _directive_with_constant_shared(d, needed)
+                    if abi_companions:
+                        refs_lower = {r.lower(): r for r in refs}
+                        d = _directive_with_abi_companions(d, refs_lower, abi_companions)
+                updated = _with_loop_private(d, CppCompound(stmts=body))
+                if isinstance(updated, CppOmpDirective):
+                    d = updated
                 dst = frames[-1][2] if frames else result
                 loop_insert_at = _find_single_loop_insert_idx(body)
                 if len(body) == 1 and isinstance(body[0], CppCompound) and _find_single_loop_insert_idx(body[0].stmts) is not None:
@@ -302,9 +1727,15 @@ def _wrap_omp_blocks(stmts: list[CppStatement]) -> list[CppStatement]:
     return result
 
 
-def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatement]:
+def reattach_pending_omp_directives(
+    stmts: list[CppStatement],
+    *,
+    constant_names: frozenset[str] = frozenset(),
+    abi_companions: Mapping[str, tuple[str, ...]] | None = None,
+) -> list[CppStatement]:
     """Pass pending OpenMP pragmas through preprocessor markers and loop bound declarations."""
-    stmts = _wrap_omp_blocks(stmts)
+    companions: Mapping[str, tuple[str, ...]] = abi_companions or {}
+    stmts = _wrap_omp_blocks(stmts, constant_names=constant_names, abi_companions=companions)
     out: list[CppStatement] = []
     pending: list[CppStatement] = []
     i = 0
@@ -354,7 +1785,9 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
                 arms=[
                     CppPreprocessorArm(
                         directive=arm.directive,
-                        body=reattach_pending_omp_directives(arm.body),
+                        body=reattach_pending_omp_directives(
+                            arm.body, constant_names=constant_names, abi_companions=companions,
+                        ),
                     )
                     for arm in st.arms
                 ],
@@ -368,16 +1801,32 @@ def reattach_pending_omp_directives(stmts: list[CppStatement]) -> list[CppStatem
                 while j < n and _is_loop_prelude_stmt(stmts[j]):
                     j += 1
                 if j < n and isinstance(stmts[j], (CppFor, CppWhile, CppForallStmt, CppCompound)):
-                    placed = _insert_before_last_loop(pending, stmts[j])
+                    hoisted_collapse = _hoist_collapsed_loop_preludes(pending, stmts[j])
+                    prelude_do_names = (
+                        _do_prelude_decl_names(stmts[i:j])
+                        | _do_prelude_decl_names(hoisted_collapse)
+                    )
+                    eff_constants = (
+                        constant_names | frozenset(prelude_do_names)
+                        if prelude_do_names
+                        else constant_names
+                    )
+                    pending = _inject_region_loop_private(pending, stmts[j])
+                    pending = _inject_region_shared(
+                        pending, stmts[j], eff_constants, companions,
+                    )
+                    placed = _insert_before_last_loop([*hoisted_collapse, *pending], stmts[j])
                     if placed is not None:
                         out.extend(stmts[i:j])
                         out.extend(placed)
                         pending = []
                         i = j + 1
                         continue
+            pending = _inject_region_loop_private(pending, st)
+            pending = _inject_region_shared(pending, st, constant_names, companions)
             out.extend(pending)
             pending = []
         out.append(st)
         i += 1
     out.extend(pending)
-    return out
+    return _expand_omp_private_arrays(_expand_omp_array_reductions(out))

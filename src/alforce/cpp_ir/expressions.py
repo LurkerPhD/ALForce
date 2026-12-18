@@ -109,6 +109,15 @@ class CppNamedBase(CppExpression):
             return DEFAULT_TARGET.module_symbol(self.module_name, self.name)
         return fallback
 
+    def reference_base(self) -> str:
+        """The base identifier this reference renders for its named object.
+
+        The same rule every ``render`` uses, exposed structurally so lowering
+        can ask "which named objects does this expression reference?" without
+        matching on rendered text.
+        """
+        return self._named_base(getattr(self, "safe_name", "") or self.name)
+
 
 @dataclass
 class CppLiteral(CppExpression):

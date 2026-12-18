@@ -66,6 +66,12 @@ class CppStructDef:
     # component, so the emitted struct holds it under ``parent`` — the name a
     # part reference to an inherited component resolves through.
     extends: str = ""
+    #: True when the EXTENDS parent is an EMPTY class — zero-width as a
+    #: subobject.  C++ gives any data member at least one byte, which would
+    #: shift every member after the parent; the emitter puts
+    #: ``F2C_NO_UNIQUE_ADDRESS`` on the member so it occupies no storage
+    #: (measured: gap_empty_abstract_parent_layout).
+    extends_zero_sized: bool = False
     #: The module whose scoping unit declares the type, lowercased; empty for
     #: a type declared outside a module.  A type-bound binding's target is a
     #: module procedure of THAT module (F2018 C774), so the spelling a
@@ -76,6 +82,12 @@ class CppStructDef:
     #: escaping (``safe_ident`` / ``derived_type_name``), needed for native
     #: compiler vtab/dyntype symbol naming.
     fortran_name: str = ""
+    #: gfortran's procedure-pointer component order for this type's bindings,
+    #: as recorded in the reference compiler's module artifact at conversion
+    #: time.  The runtime's synthetic gfortran vtable lays its slots out in
+    #: this order; empty means the reference order was not available and the
+    #: runtime falls back to parent-vtable address matching.
+    gfortran_vtab_order: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -183,6 +195,11 @@ class CppStructMember:
     # through it injects the object unless the declaration says NOPASS.
     is_proc_component: bool = False
     is_allocatable: bool = False
+    # True for a scalar value member whose type is an EMPTY class.  The
+    # emitter marks it ``F2C_NO_UNIQUE_ADDRESS`` so it stays zero-width
+    # instead of adding the one byte C++ gives any member (see
+    # ``CppStructDef.extends_zero_sized``).
+    is_zero_sized: bool = False
     # The component's own ``NOPASS`` spec (F2018 R742).  Absent it, the
     # interface's first dummy is the passed-object dummy, so a call through
     # the component passes the object as its first actual argument.
@@ -345,6 +362,7 @@ class CppParam:
     is_proc_pointer: bool = False
     is_entry_nullable: bool = False      # ENTRY union param: may be nullptr when absent from entry
     alloc_char_len_name: Optional[str] = None
+    alloc_char_dummy_len_name: Optional[str] = None
     guard_arms: List[CppPreprocessorParamArm] = field(default_factory=list)
     guard_end_directive: str = "#endif"
 
@@ -489,6 +507,45 @@ class CppPreprocDirective(CppStatement):
     text: str = ""
 
 
+@dataclass(frozen=True)
+class CppOmpArrayReduction:
+    """One array variable an OpenMP reduction clause is lowered for.
+
+    C/C++ OpenMP's predefined reduction identifiers accept only scalars and
+    raw pointer sections, while every generated Fortran array is a class type.
+    A whole-array reduction is therefore lowered to an array-section reduction
+    over a contiguous pack of the array's elements, with the array name
+    shadowed inside the construct by a view over that pack and unpacked back
+    afterwards.  ``source_name`` is the clause item's Fortran spelling (the
+    token the pragma text carries); ``var_name`` is the emitted C++ variable
+    the view shadows and the unpack writes into; ``prefix`` names the
+    generated temporaries (``<prefix>_proto``, ``<prefix>_buf``,
+    ``<prefix>_p``, ``<prefix>_len``).
+    """
+    source_name: str = ""
+    var_name: str = ""
+    prefix: str = ""
+
+
+@dataclass(frozen=True)
+class CppOmpPrivateArray:
+    """One allocatable array named in an OpenMP ``private(...)`` clause.
+
+    Fortran's private clause creates a new list item per implicit task; for
+    an ALLOCATABLE list item allocated on entry the new item gets the same
+    bounds, unallocated on entry it stays unallocated.  Lowering turns the
+    item into a ``firstprivate`` helper whose per-thread copy allocates that
+    storage and destroys it with the implicit task, and binds the Fortran
+    name to the copy inside the construct.  ``var_name`` is the emitted C++
+    variable; ``prefix`` names the helper; ``type_name`` is the helper's
+    rendered C++ type.
+    """
+    source_name: str = ""
+    var_name: str = ""
+    prefix: str = ""
+    type_name: str = ""
+
+
 @dataclass
 class CppOmpDirective(CppStatement):
     """An OpenMP pragma, at its statement position.
@@ -504,9 +561,17 @@ class CppOmpDirective(CppStatement):
     mapping table recognises: the pragma is still emitted (dropping it would
     delete a requirement the source stated), and the PASS that owns
     diagnostics reports it, because lowering itself has no reporting channel.
+
+    ``array_reductions`` lists the array variables of this directive's
+    reduction clauses that lowering resolved to packed element-buffer
+    reductions; the construct expander in ``lowering/bound_omp.py`` turns
+    them into the pack/view/unpack statements and rewrites the pragma's
+    section reduction.  Empty for every ordinary directive.
     """
     payload: str = ""
     mapped: bool = True
+    array_reductions: Tuple[CppOmpArrayReduction, ...] = ()
+    private_arrays: Tuple[CppOmpPrivateArray, ...] = ()
 
 
 @dataclass
@@ -559,6 +624,12 @@ class CppFor(CppStatement):
     cond_obj: Optional[CppExpression] = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
+    #: Name of the loop-control variable emitted under ``init`` as an ordinary
+    #: assignment (a Fortran DO variable, declared in the enclosing scope);
+    #: ``None`` for compiler-synthesized loops whose index is declared in
+    #: ``init`` itself.  Consumers that reason about OpenMP data sharing read
+    #: this instead of parsing the ``init`` fragment.
+    iter_var: Optional[str] = None
 
 
 @dataclass

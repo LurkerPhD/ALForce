@@ -756,6 +756,18 @@ struct poly_gfortran_type_name {
     static const char* value() { return ""; }
 };
 
+// gfortran's procedure-pointer component order for this type's bindings, in
+// vtable slot order, as recorded in the reference compiler's module artifact
+// and emitted beside the struct declaration.  gfortran's slot order follows
+// the compiler's internal type-bound symtree treap and depends on the whole
+// module's parse history, so it is not derivable from the declaration; this
+// table is the compiler's own answer.  Empty when the reference order was not
+// available at conversion time.
+template<typename T>
+struct poly_gfortran_binding_order {
+    static const char* const* names(size_t& n) { n = 0; return nullptr; }
+};
+
 inline int32_t poly_gfortran_type_hash(const char* c) {
     uint32_t hash = 0;
     for (; c != nullptr && *c != '\0'; ++c) {
@@ -987,8 +999,53 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
     std::vector<const char*> names;
     std::vector<const void*> addrs;
     poly_collect_tbps(parent, names, addrs);
-    poly_gfortran_order_parent(parent, names, addrs);
-    poly_apply_bindings(own_bt, own_nb, names, addrs);
+    // The reference compiler's recorded slot order is the authority when it is
+    // present: it covers the type's full effective binding set (inherited
+    // bindings, overrides in place, and own additions — DEFERRED ones
+    // included, which the parent's native vtable cannot identify), so every
+    // slot is placed where gfortran's own vtable puts it.  Only when it is
+    // absent does the parent-vtable matching heuristic run.
+    size_t order_n = 0;
+    const char* const* order =
+        poly_gfortran_binding_order<T>::names(order_n);
+    bool ordered = false;
+    if (order != nullptr && order_n > 0) {
+        std::vector<const char*> full_names = names;
+        std::vector<const void*> full_addrs = addrs;
+        poly_apply_bindings(own_bt, own_nb, full_names, full_addrs);
+        if (order_n == full_names.size()) {
+            std::vector<const char*> onames(order_n, nullptr);
+            std::vector<const void*> oaddrs(order_n, nullptr);
+            std::vector<char> taken(order_n, 0);
+            bool ok = true;
+            for (size_t s = 0; s < order_n; ++s) {
+                bool found = false;
+                for (size_t k = 0; k < full_names.size(); ++k) {
+                    if (!taken[k] && full_names[k] != nullptr
+                            && std::strcmp(full_names[k], order[s]) == 0) {
+                        taken[k] = 1;
+                        onames[s] = full_names[k];
+                        oaddrs[s] = full_addrs[k];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                names.swap(onames);
+                addrs.swap(oaddrs);
+                ordered = true;
+            }
+        }
+    }
+    if (!ordered) {
+        poly_gfortran_order_parent(parent, names, addrs);
+        poly_apply_bindings(own_bt, own_nb, names, addrs);
+    }
     const size_t n = addrs.size();
     unsigned char* mem =
         new unsigned char[sizeof(poly_gfortran_vtab) + n * sizeof(const void*)]();

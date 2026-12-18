@@ -420,6 +420,7 @@ def lower_bound_program(
     output_dirs: Mapping[Path, str],
     f2cmod_headers: Mapping[FileID, str] | None = None,
     allow_local_mpa: bool = True,
+    gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     from alforce.lowering.bound_expr import _LOCAL_MPA_ENABLED
@@ -432,6 +433,7 @@ def lower_bound_program(
             real_width=real_width,
             output_dirs=output_dirs,
             f2cmod_headers=f2cmod_headers,
+            gfortran_vtab_orders=gfortran_vtab_orders,
         )
     finally:
         _LOCAL_MPA_ENABLED.reset(mpa_token)
@@ -444,6 +446,7 @@ def _lower_bound_program_impl(
     real_width: int,
     output_dirs: Mapping[Path, str],
     f2cmod_headers: Mapping[FileID, str] | None = None,
+    gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
 ) -> list[CppTranslationUnit]:
     default_int_width = int_width
     default_real_width = real_width
@@ -1863,6 +1866,11 @@ def _lower_bound_program_impl(
                     extends_zero_sized=extends_zero_sized,
                     module=mod_name_str,
                     fortran_name=dt_fortran_name,
+                    gfortran_vtab_order=list(
+                        (gfortran_vtab_orders or {}).get(
+                            (mod_name_str, dt_fortran_name), ()
+                        )
+                    ),
                 )
             )
 

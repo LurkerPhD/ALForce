@@ -577,8 +577,15 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 f"{{ static const void* ptr() {{ return static_cast<const void*>(&{vtab_sym}); }} }}; }}",
                 f'namespace f2c {{ template<> struct poly_gfortran_type_name<::{sd.name}> '
                 f'{{ static const char* value() {{ return "{gfortran_type_name}"; }} }}; }}',
-                "#endif",
             ])
+            if flat and sd.gfortran_vtab_order:
+                names = ", ".join(f'"{n}"' for n in sd.gfortran_vtab_order)
+                poly_lines.append(
+                    f"namespace f2c {{ template<> struct poly_gfortran_binding_order<::{sd.name}> "
+                    f"{{ static const char* const* names(size_t& n) {{ "
+                    f"static const char* const _n[] = {{{names}}}; "
+                    f"n = sizeof(_n) / sizeof(_n[0]); return _n; }} }}; }}")
+            poly_lines.append("#endif")
         if not sd.extends:
             continue
         poly_lines.append(

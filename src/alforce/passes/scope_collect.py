@@ -36,6 +36,7 @@ from alforce.hir.semantic_values import (
     NodeID,
     ScopeID,
     ScopeKind,
+    SourceFormatHint,
 )
 from alforce.hir.source_macro_provenance import canonical_normalized_dag
 from alforce.hir.source_normalization import program_text_events
@@ -1202,6 +1203,17 @@ class ScopeCollectPass(Pass):
                 fno_automatic=bool(ff.fno_automatic),
                 finit_local_zero=bool(ff.finit_local_zero),
                 module_dir=ff.module_dir or "",
+                compiler=ff.compiler or ctx.fortran_compiler,
+                include_dirs=tuple(ff.include_dirs),
+                defines=tuple(ff.defines),
+                source_format=(
+                    SourceFormatHint.AUTO
+                    if ff.fixed_format is None
+                    else (
+                        SourceFormatHint.FIXED if ff.fixed_format
+                        else SourceFormatHint.FREE
+                    )
+                ),
             )
         builder.set_file_compile_options(fopts)
         ctx.semantic_builder = builder

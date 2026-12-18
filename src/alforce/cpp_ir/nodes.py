@@ -82,6 +82,12 @@ class CppStructDef:
     #: escaping (``safe_ident`` / ``derived_type_name``), needed for native
     #: compiler vtab/dyntype symbol naming.
     fortran_name: str = ""
+    #: gfortran's procedure-pointer component order for this type's bindings,
+    #: as recorded in the reference compiler's module artifact at conversion
+    #: time.  The runtime's synthetic gfortran vtable lays its slots out in
+    #: this order; empty means the reference order was not available and the
+    #: runtime falls back to parent-vtable address matching.
+    gfortran_vtab_order: List[str] = field(default_factory=list)
 
 
 @dataclass

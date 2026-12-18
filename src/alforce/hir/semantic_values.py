@@ -766,6 +766,14 @@ class InvalidSubdomainRecord:
     candidate_entities: tuple[EntityID, ...] = ()
 
 
+class SourceFormatHint(Enum):
+    """Command-line source-form flag; AUTO infers fixed/free from the file."""
+
+    AUTO = "auto"
+    FIXED = "fixed"
+    FREE = "free"
+
+
 @dataclass(frozen=True, slots=True)
 class FileCompileOptions:
     """Per-file compiler options propagated onto SemanticBuilder and BoundProgram."""
@@ -775,3 +783,7 @@ class FileCompileOptions:
     fno_automatic: bool = False
     finit_local_zero: bool = False
     module_dir: str = ""
+    compiler: str = "gfortran"
+    include_dirs: tuple[str, ...] = ()
+    defines: tuple[str, ...] = ()
+    source_format: SourceFormatHint = SourceFormatHint.AUTO

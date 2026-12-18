@@ -108,7 +108,7 @@ end program main
     ctx, res = _transpile_files(tmp_path, {"r1.f90": src})
     assert res.ok
     cpp = next(iter(ctx._emitted.values()))["cpp"]
-    assert "goto f2c_do_exit_" in cpp
+    assert "goto f2c_exit_do_" in cpp
     out = _compile_and_run(tmp_path, ctx._emitted)
     assert out.strip().split() == ["11", "32"]
 

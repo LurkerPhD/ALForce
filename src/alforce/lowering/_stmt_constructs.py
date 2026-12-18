@@ -830,7 +830,7 @@ def _lower_do_loop(
         exit_label = f"f2c_exit_{cname}"
     else:
         state.do_exit_counter += 1
-        exit_label = f"f2c_do_exit_{state.do_exit_counter}"
+        exit_label = f"f2c_exit_do_{state.do_exit_counter}"
     exit_frame = _DoExitFrame(label=exit_label)
     state.do_exit_stack.append(exit_frame)
     try:

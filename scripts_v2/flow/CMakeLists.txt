@@ -133,6 +133,7 @@ endforeach()
 # alforce_test.cmake) and call its alforce_add_convert API.  That file
 # includes the same flow_cmake.cmake module this top level does, so the dirs
 # are registered unchanged and run on the same engine.
+file(WRITE "${CMAKE_BINARY_DIR}/f2c_not_applicable.txt" "")
 option(FLOW_MULTI "register e2e_multi" ON)
 if(FLOW_MULTI)
 # each dir has its own CMakeLists (add_subdirectory keeps them

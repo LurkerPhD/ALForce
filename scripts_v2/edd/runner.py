@@ -173,6 +173,7 @@ CPP_BUILD_FAIL = 'CPP_BUILD_FAIL'
 FORTRAN_BUILD_FAIL = 'FORTRAN_BUILD_FAIL'
 SKIP = 'SKIP'
 NOT_FOUND = 'NOT_FOUND'
+NOT_APPLICABLE_DETAIL = 'not applicable to this config'
 
 CONFIGS = [('gfortran', False), ('gfortran', True),
            ('ifort', False), ('ifort', True)]

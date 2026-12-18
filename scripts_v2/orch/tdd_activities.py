@@ -32,7 +32,7 @@ from temporalio import activity
 
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
-from git_utils import git_checkout, git_config_user_name, git_head
+from git_utils import git, git_checkout, git_config_user_name, git_head
 
 from edd import agent as agent_mod
 from edd import config as edd_config
@@ -205,7 +205,16 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
                 return res
         else:
             tests_root = (root / 'tests') if (root / 'tests').is_dir() else None
-            entry = tdd_mods._dispatchable_open(entries, tests_root=tests_root)
+            entry = None
+            if inp.prefer_entry_id:
+                pref = next(
+                    (e for e in entries if e.id == inp.prefer_entry_id and e.status == 'open'),
+                    None,
+                )
+                if pref is not None:
+                    entry = tdd_mods._dispatchable_open([pref], tests_root=tests_root)
+            if entry is None:
+                entry = tdd_mods._dispatchable_open(entries, tests_root=tests_root)
             if entry is None:
                 res = TddSelectResult(
                     has_entry=False,
@@ -464,7 +473,6 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
 
         src_committed = False
         commit_sha = ''
-        src_before_repair: str | None = None
         if inp.need_help_src_fixed and not inp.dry_run:
             declared_src = [
                 f for f in ((inp.report or {}).get('files_changed') or [])
@@ -496,7 +504,6 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                     ))
                     events.emit_unit_finish(sink, unit_key, status='completed', result=out)
                     return out
-                src_before_repair = worktree_hash(root, 'src')
 
         # Roll back only tests/ modifications/deletions newly introduced by the fixer.
         if (root / '.git').exists():
@@ -544,6 +551,16 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
 
         hb_bridge = _make_hb_bridge(handle)
         handle.heartbeat({'phase': 'repair_start', 'entry_id': entry.id})
+
+        git_exists = (root / '.git').exists()
+        head_before_repair = _safe_git_head(root) if git_exists else ''
+        src_before_repair = worktree_hash(root, 'src') if git_exists else None
+        scripts_before_repair = worktree_hash(root, 'scripts_v2') if git_exists else None
+        blacklist_path = root / 'tests' / 'blacklist.json'
+        blacklist_before = (
+            blacklist_path.read_bytes()
+            if (git_exists and blacklist_path.is_file()) else None
+        )
 
         if inp.dry_run:
             rc = 0
@@ -594,13 +611,30 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 git_commit=commit_sha,
             )
 
-        if src_before_repair is not None and (root / '.git').exists():
-            if worktree_hash(root, 'src') != src_before_repair:
+        if git_exists:
+            violated: list[str] = []
+            if src_before_repair is not None and worktree_hash(root, 'src') != src_before_repair:
+                violated.append('src/')
+            if (scripts_before_repair is not None
+                    and worktree_hash(root, 'scripts_v2') != scripts_before_repair):
+                violated.append('scripts_v2/')
+            blacklist_after = blacklist_path.read_bytes() if blacklist_path.is_file() else None
+            if blacklist_after != blacklist_before:
+                violated.append('tests/blacklist.json')
+            head_now = _safe_git_head(root)
+            if head_before_repair and head_now and head_now != head_before_repair:
+                diff_res = git(root, 'diff', '--name-only', head_before_repair, head_now)
+                for line in (diff_res.stdout or '').splitlines():
+                    p = line.strip()
+                    if p == 'tests/blacklist.json' or p.startswith('src/') or p.startswith('scripts_v2/'):
+                        violated.append(p)
+            if violated:
                 _reopen_entry(s, entry.id)
+                bad = ', '.join(dict.fromkeys(violated))
                 out = asdict(TddRepairResult(
                     outcome='retry',
                     src_committed=False,
-                    reason='repair agent modified src/ during need_help repair',
+                    reason=f'repair agent modified out-of-scope path(s): {bad}',
                 ))
                 events.emit_unit_finish(sink, unit_key, status='completed', result=out)
                 return out

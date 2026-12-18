@@ -250,6 +250,21 @@ def _registered(bd: Path) -> list[str]:
     return re.findall(r'Test\s+#\d+:\s+(\S+)', out)
 
 
+def _not_applicable(bd: Path, fc: str, int8: bool) -> set[str]:
+    """Tests declared inapplicable to this configuration in CMakeLists.txt."""
+    record = bd / 'f2c_not_applicable.txt'
+    if not record.is_file():
+        return set()
+    width = 'i8' if int8 else 'i4'
+    keys = {width, f'{fc}_{width}', f'{width}_{fc}'}
+    names: set[str] = set()
+    for line in record.read_text(encoding='utf-8').splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in keys:
+            names.add(parts[1])
+    return names
+
+
 def _targets_for_tests(bd: Path, tests: list[str]) -> list[str]:
     """Resolve each test to its isolated Ninja verdict target.
 
@@ -582,9 +597,30 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         fp_file.write_text(args_fp)
         tests = _registered(bd)
         reg_file.write_text('\n'.join(tests))
+    def _not_applicable_skips(active_tests: list[str]) -> list[runner.RunResult]:
+        active_set = set(active_tests)
+        selected_set = set(selected) if selected is not None else None
+        na_selected = sorted(
+            t for t in _not_applicable(bd, fc, int8)
+            if t not in active_set and (selected_set is None or t in selected_set)
+        )
+        return [
+            runner.RunResult(t, fc, int8, runner.SKIP, elapsed=0.0,
+                             detail=runner.NOT_APPLICABLE_DETAIL)
+            for t in na_selected
+        ]
+
     if selected is not None:
         tests = [t for t in tests if t in set(selected)]
+    na_results = _not_applicable_skips(tests)
     if not tests:
+        if na_results:
+            if on_result:
+                for r in na_results:
+                    on_result(r)
+            log.action(f"[config] {label} — end (0 tests selected, "
+                       f"{len(na_results)} not applicable)", action=Action.INFO)
+            return na_results
         log.action(f"[config] {label} — end (0 tests selected)",
                    action=Action.INFO)
         return []
@@ -644,7 +680,15 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             reg_file.write_text('\n'.join(tests))
             if selected is not None:
                 tests = [t for t in tests if t in set(selected)]
+            na_results = _not_applicable_skips(tests)
             if not tests:
+                if na_results:
+                    if on_result:
+                        for r in na_results:
+                            on_result(r)
+                    log.action(f"[config] {label} — end (0 tests selected, "
+                               f"{len(na_results)} not applicable)", action=Action.INFO)
+                    return na_results
                 return []
             targets = (_targets_for_tests(bd, tests)
                        if selected is not None else [])
@@ -704,6 +748,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             st, detail = runner.BUILD_FAIL, 'no verdict'
         results.append(runner.RunResult(
             t, fc, int8, st, elapsed=elapsed_by_test.get(t, 0.0), detail=detail))
+    results.extend(na_results)
     if on_result:
         for r in results:
             on_result(r)

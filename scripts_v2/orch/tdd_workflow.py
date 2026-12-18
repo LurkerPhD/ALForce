@@ -222,6 +222,7 @@ class TddWorkflow:
         run_key = f'{info.workflow_id}:{info.run_id}'
         attempts_by_entry: dict[str, int] = {}
         retry_reasons_by_entry: dict[str, str] = {}
+        sticky_entry_id = ''
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
         verify_timeout = float(inp.verify_timeout) if inp.verify_timeout > 0 else 3600.0
@@ -282,6 +283,7 @@ class TddWorkflow:
                         focus_entry_id=inp.focus_entry_id,
                         iteration=iteration,
                         run_key=run_key,
+                        prefer_entry_id=sticky_entry_id,
                     ),
                     TddSelectResult,
                     start_to_close_s=120.0,
@@ -355,6 +357,7 @@ class TddWorkflow:
                         reason=fix_res.reason or 'early exit',
                     )
                 if fix_res.outcome == 'retry':
+                    sticky_entry_id = entry_id
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
                     if ctrl is not None:
@@ -408,6 +411,7 @@ class TddWorkflow:
                     if ctrl is not None:
                         return ctrl
                     if rep_res.outcome == 'retry':
+                        sticky_entry_id = entry_id
                         if rep_res.reason:
                             retry_reasons_by_entry[entry_id] = str(rep_res.reason).strip()
                         continue
@@ -451,6 +455,7 @@ class TddWorkflow:
                         reason=guard_res.reason or 'git guard exit',
                     )
                 if not guard_res.passed or guard_res.outcome == 'retry':
+                    sticky_entry_id = entry_id
                     retry_reasons_by_entry[entry_id] = str(guard_res.reason or '').strip()
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
@@ -480,6 +485,7 @@ class TddWorkflow:
                     max_attempts=det_attempts,
                 )
                 if not tgt_res.passed or tgt_res.outcome == 'retry':
+                    sticky_entry_id = entry_id
                     retry_reasons_by_entry[entry_id] = str(tgt_res.reason or '').strip()
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
@@ -514,6 +520,7 @@ class TddWorkflow:
                     max_attempts=det_attempts,
                 )
                 if not full_res.passed or full_res.outcome == 'retry':
+                    sticky_entry_id = entry_id
                     retry_reasons_by_entry[entry_id] = str(full_res.reason or '').strip()
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
@@ -544,9 +551,11 @@ class TddWorkflow:
                     max_attempts=det_attempts,
                 )
                 if commit_res.marked_done:
+                    sticky_entry_id = ''
                     retry_reasons_by_entry.pop(entry_id, None)
                     self._completed_entries.append(entry_id)
                 else:
+                    sticky_entry_id = entry_id
                     retry_reasons_by_entry[entry_id] = str(
                         commit_res.reason or 'git commit src/ failed (pre-commit rejected)'
                     ).strip()

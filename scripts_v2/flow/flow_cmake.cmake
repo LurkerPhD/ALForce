@@ -704,6 +704,14 @@ string(REPLACE "," ";" ONLY "${ONLY}")
 set(SKIP "" CACHE STRING "names never registered (blacklist)")
 string(REPLACE "," ";" SKIP "${SKIP}")
 
+function(alforce_declare_not_applicable)
+    get_filename_component(_name "${CMAKE_CURRENT_SOURCE_DIR}" NAME)
+    foreach(_cfg ${ARGN})
+        file(APPEND "${CMAKE_BINARY_DIR}/f2c_not_applicable.txt"
+             "${_cfg} ${_name}\n")
+    endforeach()
+endfunction()
+
 function(flow_wanted NAME OUT)
     set(${OUT} TRUE PARENT_SCOPE)
     if(NOT ONLY STREQUAL "")

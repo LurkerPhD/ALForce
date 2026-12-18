@@ -210,13 +210,21 @@ def sync_with_results(entries: list[Entry], results: list,
     exp_cfgs = set(expected_configs or ())
     bl_groups = blacklist_by_group or {}
 
-    def _missing_expected_configs(t: str, real_results: list) -> list[str]:
+    def _missing_expected_configs(t: str, real_results: list,
+                                  all_results: list) -> list[str]:
         if not exp_cfgs or known_tests.get(t) == 'unit':
             return []
         present = {getattr(r, 'config', '') for r in real_results}
         missing: list[str] = []
         for cfg in sorted(exp_cfgs):
             if cfg in present:
+                continue
+            if any(
+                getattr(r, 'config', '') == cfg
+                and getattr(r, 'status', '') == 'SKIP'
+                and getattr(r, 'detail', '') == runner.NOT_APPLICABLE_DETAIL
+                for r in all_results
+            ):
                 continue
             width, _, fc = cfg.partition('_')
             if (
@@ -246,7 +254,7 @@ def sync_with_results(entries: list[Entry], results: list,
         if any(r.status != 'PASS' for r in real):
             outcome[t] = 'open'
         else:
-            missing_cfgs = _missing_expected_configs(t, real)
+            missing_cfgs = _missing_expected_configs(t, real, rs)
             if missing_cfgs:
                 outcome[t] = 'open'
                 missing_cfgs_by_test[t] = missing_cfgs

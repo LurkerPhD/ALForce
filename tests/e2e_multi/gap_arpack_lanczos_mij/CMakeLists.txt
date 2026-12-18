@@ -6,6 +6,7 @@ include(../../cmake/alforce_test.cmake)
 # la_isnan ambiguous; ARPACK_LANCZOS_EIG.f mixes INTEGER kinds), so the
 # test must not be registered in i8 builds.
 if(INT8)
+    alforce_declare_not_applicable(i8)
     return()
 endif()
 

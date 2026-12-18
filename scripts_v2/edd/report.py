@@ -23,10 +23,13 @@ def report_candidates(root: Path, entry_id: str) -> list[Path]:
     """
     rdir = root / REPORT_DIR
     cands = [rdir / f'{entry_id}_report.json']
-    cands += sorted(rdir.glob(f'*_{entry_id}_report.json'),
+    cands += sorted(rdir.glob(f'tdd_*_{entry_id}_report.json'),
                     key=lambda p: p.stat().st_mtime, reverse=True)
     if entry_id.startswith('test_'):
-        cands.append(rdir / f'{entry_id[len("test_"):]}_report.json')
+        stripped = entry_id[len('test_'):]
+        cands.append(rdir / f'{stripped}_report.json')
+        cands += sorted(rdir.glob(f'tdd_*_{stripped}_report.json'),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
     return list(dict.fromkeys(cands))
 
 

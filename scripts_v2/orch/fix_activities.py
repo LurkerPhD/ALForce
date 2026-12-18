@@ -47,6 +47,7 @@ from alcorpora.verify import log
 from alcorpora.verify.log import Action
 from git_utils import (
     git,
+    git_checkout,
     git_commit,
     git_config_user_name,
     git_head,
@@ -208,16 +209,22 @@ def _cleanup_et_tests(
     et_tests: dict[str, dict[str, str]],
     *,
     store: store_mod.Store | None = None,
+    preexisting_untracked: set[str] | list[str] | tuple[str, ...] = (),
 ) -> None:
-    """Remove candidate untracked test files/dirs under *root*/tests without touching tracked files."""
+    """Remove candidate untracked test files/dirs under *root*/tests without touching tracked or pre-existing files."""
+    pre = set(preexisting_untracked)
     paths: set[str] = set()
     for mapping in et_tests.values():
         for cpath in mapping.values():
-            paths.add(cpath.rstrip('/'))
+            norm_cp = cpath.rstrip('/')
+            if norm_cp not in pre and cpath not in pre:
+                paths.add(norm_cp)
     tracked: set[str] = set()
     if (root / '.git').exists():
         gs = git_status_all(root)
         for rel in gs['by_type']['untracked']['tests']['all']:
+            if rel in pre:
+                continue
             if gap_mod.is_gap_test_path(rel, 'gap_'):
                 paths.add(rel)
         tracked = {
@@ -491,6 +498,22 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
         events.emit_unit_start(sink, unit_key, kind='et_agent', attempt=inp.verify_attempt)
 
         head_before = _safe_git_head(root) or inp.head_before
+        pre_untracked_tests: list[str] = []
+        pre_dirty_tests: list[str] = []
+        pre_dirty_src: list[str] = []
+        if (root / '.git').exists():
+            gs0 = git_status_all(root)['by_type']
+            pre_untracked_tests = sorted(gs0['untracked']['tests']['all'])
+            pre_dirty_tests = sorted(set(
+                gs0['modified']['tests']['all']
+                + gs0['deleted']['tests']['all']
+            ))
+            pre_dirty_src = sorted(set(
+                gs0['modified']['src']['all']
+                + gs0['deleted']['src']['all']
+                + gs0['untracked']['src']['all']
+                + gs0['staged']['src']['all']
+            ))
         subdir = inp.key.split('/', 1)[0] if '/' in inp.key else inp.key
         stem = inp.stem or inp.key
         prompt = _build_et_prompt(
@@ -560,6 +583,9 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
             ok=True,
             agent_failed=False,
             head_before=head_before,
+            preexisting_untracked_tests=pre_untracked_tests,
+            preexisting_dirty_src=pre_dirty_src,
+            preexisting_dirty_tests=pre_dirty_tests,
         ))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
@@ -650,29 +676,40 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                             action=Action.WARN,
                         )
 
-        # 2. Protected-path guard
+        # 2. Protected-path guard (scoped against pre-existing dirty files — H01)
+        pre_untracked_tests = set(inp.preexisting_untracked_tests)
+        pre_dirty_src = set(inp.preexisting_dirty_src)
+        pre_dirty_tests = set(inp.preexisting_dirty_tests)
+
         gs = git_status_all(root, source_prefix=corpus_src, build_prefix=corpus_build)
         t = gs['by_type']
         ok = True
         reasons: list[str] = []
 
-        old_test_mods = t['modified']['tests']['all'] + t['deleted']['tests']['all']
+        old_test_mods = [
+            p for p in (t['modified']['tests']['all'] + t['deleted']['tests']['all'])
+            if p not in pre_dirty_tests
+        ]
         if not gverify(
             not old_test_mods,
             f'Agent modified existing test files: {old_test_mods}',
             root,
-            'tests',
+            '',
             ok_msg='Agent did not modify existing test files',
         ):
             ok = False
             reasons.append(f'modified existing tests: {old_test_mods}')
+            git_checkout(root, old_test_mods)
 
-        src_mods = t['modified']['src']['all'] + t['untracked']['src']['all']
+        src_mods = [
+            p for p in (t['modified']['src']['all'] + t['untracked']['src']['all'])
+            if p not in pre_dirty_src
+        ]
         if not gverify(
             not src_mods,
             f'Agent modified src/: {src_mods}',
             root,
-            'src',
+            '',
             ok_msg='Agent did not modify src/',
         ):
             ok = False
@@ -689,33 +726,49 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
             ok = False
             reasons.append(f'modified corpus: {corpus_mods}')
 
-        src_bad = t['deleted']['src']['all'] + t['staged']['src']['all']
+        src_bad = [
+            p for p in (t['deleted']['src']['all'] + t['staged']['src']['all'])
+            if p not in pre_dirty_src
+        ]
         if not gverify(
             not src_bad,
             f'Agent changed src/ (deleted/staged): {src_bad}',
             root,
-            'src',
+            '',
             ok_msg='Agent did not change src/ (deleted/staged)',
         ):
             ok = False
             reasons.append(f'changed src/ (deleted/staged): {src_bad}')
 
         if not ok:
-            _cleanup_untracked_tests(
-                root,
-                set(git_status_all(root)['by_type']['untracked']['tests']['all']),
-                store=s,
+            owned_untracked_tests = (
+                set(git_status_all(root)['by_type']['untracked']['tests']['all'])
+                - pre_untracked_tests
             )
-            # ``gverify(..., 'src')`` restored the tracked files only; what the
-            # agent ADDED under src/ would fail the next attempt, so drop it.
-            remove_untracked(root, t['untracked']['src']['all'], 'src')
+            _cleanup_untracked_tests(root, owned_untracked_tests, store=s)
+            tracked_new_src = sorted({
+                p for p in (
+                    t['modified']['src']['all']
+                    + t['deleted']['src']['all']
+                    + t['staged']['src']['all']
+                )
+                if p not in pre_dirty_src
+            })
+            if tracked_new_src:
+                git_checkout(root, tracked_new_src)
+            untracked_new_src = [
+                p for p in t['untracked']['src']['all']
+                if p not in pre_dirty_src
+            ]
+            if untracked_new_src:
+                remove_untracked(root, untracked_new_src, 'src')
             out = asdict(EtVerifyStructureResult(ok=False, reason='; '.join(reasons)))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
 
-        # 3. Collect untracked gap tests
+        # 3. Collect untracked gap tests (owned by this extraction run only)
         gs2 = git_status_all(root)
-        changed = set(gs2['by_type']['untracked']['tests']['all'])
+        changed = set(gs2['by_type']['untracked']['tests']['all']) - pre_untracked_tests
         et_tests: dict[str, dict[str, str]] = {}
         for rel in sorted(changed):
             fmt, tname, cpath = gap_mod.classify_gap_test_path(rel, 'gap_')
@@ -778,7 +831,12 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
                         struct_reasons.append(msg)
 
         if not struct_ok:
-            _cleanup_et_tests(root, et_tests, store=s)
+            _cleanup_et_tests(
+                root,
+                et_tests,
+                store=s,
+                preexisting_untracked=pre_untracked_tests,
+            )
             out = asdict(EtVerifyStructureResult(ok=False, reason='; '.join(struct_reasons)))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
@@ -790,6 +848,7 @@ def u_et_verify_structure(inp: EtVerifyStructureInput) -> EtVerifyStructureResul
             test_names=test_names,
             et_tests=et_tests,
             tests_worktree_hash=tests_wh,
+            preexisting_untracked_tests=sorted(pre_untracked_tests),
         ))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
@@ -847,7 +906,12 @@ def u_et_verify_fortran_safe(inp: EtVerifyFortranSafeInput) -> EtVerifyResult:
                             reasons.append(msg)
 
         if not ok:
-            _cleanup_et_tests(root, inp.et_tests, store=s)
+            _cleanup_et_tests(
+                root,
+                inp.et_tests,
+                store=s,
+                preexisting_untracked=inp.preexisting_untracked_tests,
+            )
 
         out = asdict(EtVerifyResult(ok=ok, reason='; '.join(reasons)))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -924,7 +988,12 @@ def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
                 break
 
         if not ok:
-            _cleanup_et_tests(root, inp.et_tests, store=s)
+            _cleanup_et_tests(
+                root,
+                inp.et_tests,
+                store=s,
+                preexisting_untracked=inp.preexisting_untracked_tests,
+            )
 
         out = asdict(EtVerifyResult(ok=ok, reason=reason))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -1063,7 +1132,10 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 return res
 
             untracked_tests = (
-                git_status_all(root)['by_type']['untracked']['tests']['all']
+                [
+                    p for p in git_status_all(root)['by_type']['untracked']['tests']['all']
+                    if p not in set(inp.preexisting_untracked_tests)
+                ]
                 if (root / '.git').exists()
                 else []
             )
@@ -1086,7 +1158,12 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
                 rc, out_msg = git_commit(root, commit_paths, msg, author=author)
                 if rc != 0:
                     log.action(f'git commit gap failed: {out_msg[-200:]}', action=Action.WARN)
-                    _cleanup_et_tests(root, inp.et_tests, store=s)
+                    _cleanup_et_tests(
+                        root,
+                        inp.et_tests,
+                        store=s,
+                        preexisting_untracked=inp.preexisting_untracked_tests,
+                    )
                     _cleanup_untracked_tests(
                         root,
                         [p for p in commit_paths if p.startswith('tests/')],

@@ -1,5 +1,5 @@
 {
-  "comment": "How each compiler driver SPELLS its options, as DATA rather than as an if-chain. The set is enumerable: a driver's option grammar is a fixed, documented thing, and every entry here is a fact about the DRIVER, never about a project. Consumer: src/flat_cmake.py, recovering a unit's own flags from its recorded command.",
+  "comment": "LEGACY/REFERENCE SNAPSHOT — How each compiler driver SPELLS its options as DATA. Authoritative runtime copy: ALCorpora/alcorpora/data/compiler_flags.json (read directly by alcorpora.flat_cmake, which scripts_v2/edd/generic_builder.py invokes). Keep changes synchronized in ALCorpora first; do not diverge.",
   "why_arity_matters": "Arity is the only thing that has to be right. A flag that takes an operand but is counted as taking none leaves the operand behind as a bare token, and the compiler reads it as another input file. A flag with NO operand counted as taking one swallows whatever follows it. Both are silent: the build either fails far away or quietly compiles something else.",
   "arity": {
     "structural_pair": {

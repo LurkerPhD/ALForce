@@ -339,7 +339,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         verify_only = False
         if errs:
             if (rep and rep.get('conclusion') == 'fixed'
-                    and 'files_changed must be a non-empty list' in errs):
+                    and errs == ['files_changed must be a non-empty list']):
                 verify_only = True
             else:
                 for e in errs:
@@ -360,19 +360,27 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
 
         if conclusion == 'need_help':
-            gs = git_status_all(root) if (root / '.git').exists() else {}
-            by_type = gs.get('by_type', {})
-            src_dirty = (
-                by_type.get('modified', {}).get('src', {}).get('all', [])
-                + by_type.get('deleted', {}).get('src', {}).get('all', [])
-            )
+            declared_src = [
+                f for f in (rep.get('files_changed') or [])
+                if isinstance(f, str) and f.startswith('src/')
+            ]
+            src_dirty: set[str] = set()
+            if declared_src and (root / '.git').exists():
+                gs = git_status_all(root)
+                by_type = gs.get('by_type', {})
+                src_dirty = set(
+                    by_type.get('modified', {}).get('src', {}).get('all', [])
+                    + by_type.get('deleted', {}).get('src', {}).get('all', [])
+                    + by_type.get('untracked', {}).get('src', {}).get('all', [])
+                )
+            need_help_src_fixed = any(f in src_dirty for f in declared_src)
             out = asdict(TddFixResult(
                 outcome='need_help',
                 conclusion='need_help',
                 head_before=head_before,
                 report=rep,
                 verify_only=False,
-                need_help_src_fixed=bool(src_dirty),
+                need_help_src_fixed=need_help_src_fixed,
                 src_worktree_hash=src_wh,
                 tests_worktree_hash=tests_wh,
                 reason='need_help',
@@ -450,17 +458,28 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
         if inp.need_help_src_fixed and not inp.dry_run:
             me = git_config_user_name(root)
             aname = _safe_agent_name(inp.agent)
-            files_changed = (inp.report or {}).get('files_changed')
+            declared_src = [
+                f for f in ((inp.report or {}).get('files_changed') or [])
+                if isinstance(f, str) and f.startswith('src/')
+            ]
+            if not declared_src:
+                _reopen_entry(s, entry.id)
+                out = asdict(TddRepairResult(
+                    outcome='retry',
+                    src_committed=False,
+                    reason='need_help_src_fixed set without declared src/ files_changed',
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
             src_committed, commit_err = tdd_mod.commit_src_with_output(
                 root,
                 entry,
                 f'{me}/{aname}',
-                files_changed=files_changed,
+                files_changed=declared_src,
                 unit_key=unit_key,
             )
             if src_committed:
                 commit_sha = _safe_git_head(root)
-                report_mod.remove_report(root, entry.id)
             else:
                 _reopen_entry(s, entry.id)
                 out = asdict(TddRepairResult(
@@ -497,12 +516,15 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
             events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
             return out
 
+        root_cause_note = str((inp.report or {}).get('root_cause') or '').strip()
+        cause_block = f'Reported root_cause: {root_cause_note}\n' if root_cause_note else ''
         prompt = (
             f"Repair the test case for entry {entry.id} following the "
             f"repair-test-case skill below. The fixer reported "
-            f"conclusion=need_help; read tdd_log/{entry.id}_report.json "
-            f"and the newest tdd_log/tdd_*_{entry.id}.log for the "
-            f"root cause. Repair ONLY the test infra (never src/, never "
+            f"conclusion=need_help; {cause_block}read "
+            f"{report_mod.report_path(root, entry.id).relative_to(root).as_posix() if (root / '.git').exists() else f'tdd_log/{entry.id}_report.json'} "
+            f"and the newest tdd_log/tdd_*_{entry.id}.log for details. "
+            f"Repair ONLY the test infra (never src/, never "
             f"weaken the test), verify the test still FAILs for the "
             f"intended reason, then commit ONLY the repaired test file(s) "
             f"as: git commit -m \"test: {entry.id} — test-infra fix\" "
@@ -562,6 +584,9 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 data=out,
                 git_commit=commit_sha,
             )
+
+        if src_committed and not inp.dry_run:
+            report_mod.remove_report(root, entry.id)
 
         src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''

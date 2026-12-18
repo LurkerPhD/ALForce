@@ -79,31 +79,36 @@ def load_agent_config(name: Optional[str] = None,
     """Load an agent profile from config.json's `agent` array.
 
     Args:
-        name: profile name to select. None → first profile.
+        name: profile name to select. None -> first profile.
         config_path: config.json path (default: project root config.json).
 
     Returns:
-        The matching profile dict {"name": str, "args": list}. Falls back to
-        {"name": "agy", "args": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]}
-        if the config is missing/invalid or the name is not found.
+        The matching profile dict {"name": str, "args": list}.
+
+    Raises:
+        RuntimeError: if the config file is missing/unreadable, contains
+            invalid JSON, or defines no usable agent profiles.
     """
     path = Path(config_path) if config_path else _CONFIG_PATH
-    default = {"name": "agy",
-               "args": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]}
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
-    except (json.JSONDecodeError, OSError):
-        return default
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f'Failed to load agent config from {path}: {exc}') from exc
+    if not isinstance(cfg, dict):
+        raise RuntimeError(f'Failed to load agent config from {path}: root must be a JSON object')
     agents = cfg.get('agent') or []
     if isinstance(agents, dict):  # tolerate old single-object form
         agents = [agents]
-    if not agents:
-        return default
+    if not isinstance(agents, list) or not agents:
+        raise RuntimeError(f'Failed to load agent config from {path}: empty agent profile list')
     if name is not None:
         for profile in agents:
-            if profile.get('name') == name:
+            if isinstance(profile, dict) and profile.get('name') == name:
                 return profile
-    return agents[0]
+    first = agents[0]
+    if not isinstance(first, dict) or not first.get('name') or not first.get('args'):
+        raise RuntimeError(f'Failed to load agent config from {path}: invalid agent profile entry')
+    return first
 
 
 def list_agent_names(config_path: Optional[str] = None) -> list[str]:
@@ -112,21 +117,24 @@ def list_agent_names(config_path: Optional[str] = None) -> list[str]:
     Args:
         config_path: config.json path (default: project root config.json).
 
-    Returns:
-        Profile names, e.g. ['agy', 'claude', 'opencode', 'copilot', 'codex'].
-        Falls back to ``['agy']`` when the config is missing/invalid or has no
-        named profiles.
+    Raises:
+        RuntimeError: if the config file is missing/unreadable, contains
+            invalid JSON, or defines no named agent profiles.
     """
     path = Path(config_path) if config_path else _CONFIG_PATH
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
-    except (json.JSONDecodeError, OSError):
-        return ['agy']
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f'Failed to load agent config from {path}: {exc}') from exc
+    if not isinstance(cfg, dict):
+        raise RuntimeError(f'Failed to load agent config from {path}: root must be a JSON object')
     agents = cfg.get('agent') or []
     if isinstance(agents, dict):  # tolerate old single-object form
         agents = [agents]
     names = [a.get('name') for a in agents if isinstance(a, dict) and a.get('name')]
-    return names or ['agy']
+    if not names:
+        raise RuntimeError(f'Failed to load agent config from {path}: no named agent profiles')
+    return names
 
 
 def _stream_process(

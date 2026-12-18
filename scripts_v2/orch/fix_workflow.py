@@ -457,6 +457,9 @@ class FixWorkflow:
                             key=inp.key,
                             stem=inp.stem,
                             head_before=agent_res.head_before or begin_res.head_before,
+                            preexisting_untracked_tests=list(agent_res.preexisting_untracked_tests),
+                            preexisting_dirty_src=list(agent_res.preexisting_dirty_src),
+                            preexisting_dirty_tests=list(agent_res.preexisting_dirty_tests),
                             verify_attempt=verify_attempt,
                             fix_round=inp.fix_round,
                             parent_workflow_id=inp.parent_workflow_id,
@@ -491,6 +494,10 @@ class FixWorkflow:
                             fix_round=inp.fix_round,
                             tests_worktree_hash=struct_res.tests_worktree_hash,
                             et_tests=struct_res.et_tests,
+                            preexisting_untracked_tests=list(
+                                struct_res.preexisting_untracked_tests
+                                or agent_res.preexisting_untracked_tests
+                            ),
                             parent_workflow_id=inp.parent_workflow_id,
                             parent_unit_key=inp.parent_unit_key,
                             stage=eff_stage,
@@ -518,6 +525,10 @@ class FixWorkflow:
                             fix_round=inp.fix_round,
                             tests_worktree_hash=struct_res.tests_worktree_hash,
                             et_tests=struct_res.et_tests,
+                            preexisting_untracked_tests=list(
+                                struct_res.preexisting_untracked_tests
+                                or agent_res.preexisting_untracked_tests
+                            ),
                             dry_run=inp.dry_run,
                             parent_workflow_id=inp.parent_workflow_id,
                             parent_unit_key=inp.parent_unit_key,
@@ -548,6 +559,10 @@ class FixWorkflow:
                             agent=inp.agent,
                             fix_round=inp.fix_round,
                             et_tests=struct_res.et_tests,
+                            preexisting_untracked_tests=list(
+                                struct_res.preexisting_untracked_tests
+                                or agent_res.preexisting_untracked_tests
+                            ),
                             dry_run=inp.dry_run,
                             parent_workflow_id=inp.parent_workflow_id,
                             parent_unit_key=inp.parent_unit_key,

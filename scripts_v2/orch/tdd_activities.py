@@ -339,7 +339,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         verify_only = False
         if errs:
             if (rep and rep.get('conclusion') == 'fixed'
-                    and 'files_changed must be a non-empty list' in errs):
+                    and errs == ['files_changed must be a non-empty list']):
                 verify_only = True
             else:
                 for e in errs:
@@ -360,19 +360,27 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
 
         if conclusion == 'need_help':
-            gs = git_status_all(root) if (root / '.git').exists() else {}
-            by_type = gs.get('by_type', {})
-            src_dirty = (
-                by_type.get('modified', {}).get('src', {}).get('all', [])
-                + by_type.get('deleted', {}).get('src', {}).get('all', [])
-            )
+            declared_src = [
+                f for f in (rep.get('files_changed') or [])
+                if isinstance(f, str) and f.startswith('src/')
+            ]
+            src_dirty: set[str] = set()
+            if declared_src and (root / '.git').exists():
+                gs = git_status_all(root)
+                by_type = gs.get('by_type', {})
+                src_dirty = set(
+                    by_type.get('modified', {}).get('src', {}).get('all', [])
+                    + by_type.get('deleted', {}).get('src', {}).get('all', [])
+                    + by_type.get('untracked', {}).get('src', {}).get('all', [])
+                )
+            need_help_src_fixed = any(f in src_dirty for f in declared_src)
             out = asdict(TddFixResult(
                 outcome='need_help',
                 conclusion='need_help',
                 head_before=head_before,
                 report=rep,
                 verify_only=False,
-                need_help_src_fixed=bool(src_dirty),
+                need_help_src_fixed=need_help_src_fixed,
                 src_worktree_hash=src_wh,
                 tests_worktree_hash=tests_wh,
                 reason='need_help',
@@ -450,17 +458,28 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
         if inp.need_help_src_fixed and not inp.dry_run:
             me = git_config_user_name(root)
             aname = _safe_agent_name(inp.agent)
-            files_changed = (inp.report or {}).get('files_changed')
+            declared_src = [
+                f for f in ((inp.report or {}).get('files_changed') or [])
+                if isinstance(f, str) and f.startswith('src/')
+            ]
+            if not declared_src:
+                _reopen_entry(s, entry.id)
+                out = asdict(TddRepairResult(
+                    outcome='retry',
+                    src_committed=False,
+                    reason='need_help_src_fixed set without declared src/ files_changed',
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
             src_committed, commit_err = tdd_mod.commit_src_with_output(
                 root,
                 entry,
                 f'{me}/{aname}',
-                files_changed=files_changed,
+                files_changed=declared_src,
                 unit_key=unit_key,
             )
             if src_committed:
                 commit_sha = _safe_git_head(root)
-                report_mod.remove_report(root, entry.id)
             else:
                 _reopen_entry(s, entry.id)
                 out = asdict(TddRepairResult(
@@ -497,12 +516,15 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
             events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
             return out
 
+        root_cause_note = str((inp.report or {}).get('root_cause') or '').strip()
+        cause_block = f'Reported root_cause: {root_cause_note}\n' if root_cause_note else ''
         prompt = (
             f"Repair the test case for entry {entry.id} following the "
             f"repair-test-case skill below. The fixer reported "
-            f"conclusion=need_help; read tdd_log/{entry.id}_report.json "
-            f"and the newest tdd_log/tdd_*_{entry.id}.log for the "
-            f"root cause. Repair ONLY the test infra (never src/, never "
+            f"conclusion=need_help; {cause_block}read "
+            f"{report_mod.report_path(root, entry.id).relative_to(root).as_posix() if (root / '.git').exists() else f'tdd_log/{entry.id}_report.json'} "
+            f"and the newest tdd_log/tdd_*_{entry.id}.log for details. "
+            f"Repair ONLY the test infra (never src/, never "
             f"weaken the test), verify the test still FAILs for the "
             f"intended reason, then commit ONLY the repaired test file(s) "
             f"as: git commit -m \"test: {entry.id} — test-infra fix\" "
@@ -562,6 +584,9 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 data=out,
                 git_commit=commit_sha,
             )
+
+        if src_committed and not inp.dry_run:
+            report_mod.remove_report(root, entry.id)
 
         src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
@@ -763,10 +788,23 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
                     return True
             return False
 
+        sig_params = inspect.signature(verify.run_full_regression).parameters
         fullreg_kw: dict[str, Any] = {'jobs': inp.jobs, 'todo_path': dpath}
-        if 'stop_after_config' in inspect.signature(
-                verify.run_full_regression).parameters:
+        if 'stop_after_config' in sig_params:
             fullreg_kw['stop_after_config'] = _rejects_fix
+        passed_keep_open: set[str] = set()
+        uses_keep_open = (
+            'keep_open_ids' in sig_params
+            and (
+                not hasattr(verify, 'sync_todo_v2_from_results')
+                or 'passed_ids' in inspect.signature(verify.sync_todo_v2_from_results).parameters
+            )
+        )
+        if uses_keep_open:
+            fullreg_kw['keep_open_ids'] = {inp.entry_id}
+            fullreg_kw['passed_ids'] = passed_keep_open
+        if 'expected_configs' in sig_params and hasattr(verify, 'expected_build_configs'):
+            fullreg_kw['expected_configs'] = verify.expected_build_configs()
         with verify.capture_stats() as stats:
             ret = verify.run_full_regression(**fullreg_kw)
 
@@ -789,6 +827,11 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
                 newly_broken.append(e.id)
         newly_broken.sort()
         cur = s.todo.get(inp.entry_id)
+        entry_verified = (
+            inp.entry_id in passed_keep_open
+            if uses_keep_open
+            else (cur is not None and cur.status == 'done')
+        )
         if cur is not None and cur.status == 'done':
             # Only commit_src may close this entry durably.
             _reopen_entry(s, inp.entry_id)
@@ -797,7 +840,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
         elif newly_broken:
             reason = f'full regression broke other test(s): {", ".join(newly_broken[:5])}'
-        elif cur is None or cur.status != 'done':
+        elif not entry_verified:
             reason = 'entry not verified by full regression'
         elif ret is False:
             reason = 'full regression returned False'
@@ -879,6 +922,44 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
             committed = False
             commit_sha = ''
             commit_err = ''
+            drift_reason = ''
+            if needs_commit and inp.src_worktree_hash and (root / '.git').exists():
+                cur_src_wh = worktree_hash(root, 'src')
+                if cur_src_wh != inp.src_worktree_hash:
+                    drift_reason = (
+                        'src/ worktree changed after verification '
+                        f'(expected {inp.src_worktree_hash[:12]}, got {cur_src_wh[:12]}) '
+                        '— re-verification required'
+                    )
+            if drift_reason:
+                res = TddCommitResult(
+                    committed=False,
+                    marked_done=False,
+                    git_commit='',
+                    report_removed=False,
+                    reason=drift_reason,
+                    skipped=False,
+                )
+                with s.tx():
+                    _reopen_entry(s, inp.entry_id)
+                    s.units.finish(
+                        unit_key,
+                        exec_id=exec_id,
+                        status=UnitStatus.COMPLETED.value,
+                        result=asdict(res),
+                        git_commit='',
+                        corpus=eff_corpus,
+                        stage=eff_stage,
+                        parent_workflow_id=inp.parent_workflow_id,
+                    )
+                events.emit_unit_finish(
+                    sink,
+                    unit_key,
+                    status='completed',
+                    git_commit='',
+                    result=asdict(res),
+                )
+                return res
             if needs_commit:
                 me = git_config_user_name(root)
                 aname = _safe_agent_name(inp.agent)

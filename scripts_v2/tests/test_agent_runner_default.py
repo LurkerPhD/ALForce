@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 _UTIL = Path(__file__).resolve().parents[1] / "util"
 if str(_UTIL) not in sys.path:
     sys.path.insert(0, str(_UTIL))
@@ -20,9 +22,21 @@ def test_default_agent_is_the_first_configured_profile() -> None:
     assert list_agent_names()[0] == "claude"
 
 
-def test_missing_config_falls_back_to_agy(tmp_path: Path) -> None:
+def test_missing_or_invalid_config_raises_runtime_error(tmp_path: Path) -> None:
     missing = str(tmp_path / "nonexistent.json")
-    profile = load_agent_config(config_path=missing)
-    assert profile["name"] == "agy"
-    assert profile["args"][0] == "agy"
-    assert list_agent_names(config_path=missing) == ["agy"]
+    with pytest.raises(RuntimeError):
+        load_agent_config(config_path=missing)
+    with pytest.raises(RuntimeError):
+        list_agent_names(config_path=missing)
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        load_agent_config(config_path=str(bad_json))
+
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"agent": []}', encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        load_agent_config(config_path=str(empty))
+    with pytest.raises(RuntimeError):
+        list_agent_names(config_path=str(empty))

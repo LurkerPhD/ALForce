@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import hashlib
+import inspect
 import os
 import re
 import select
@@ -40,21 +41,21 @@ from alcorpora.verify.log import Action                   # noqa: E402
 _kind = runner.classify_test
 
 
-def build_dir(fc: str, int8: bool, tests_root: Path | None = None) -> Path:
-    # The SAME directory the original flow used.  The replacement must be
-    # invisible: everything a run produces — the reference executables and
-    # their .mod files, the input samples, the generated C++ — stays inside
-    # build_test_v2_<i4|i8>_<fc>, exactly where it has always been.
-    #
-    # The naming rule (including the suffix a NON-default test tree gets, so
-    # two roots cannot share one build dir) lives in ``runner._build_dir``:
-    # the cache fingerprint reads the same dir to find a test's generated
-    # artifacts, so a second spelling of the name here would let the two
-    # disagree about which tree a build dir belongs to.  The root is resolved
-    # here because the suffix IS a digest of that path: two spellings of one
-    # tree must not name two build dirs.
+def normalize_build_mode(mode: str | None) -> str:
+    """Normalize CLI/harness build mode to ``'release'`` or ``'debug'``."""
+    raw = str(mode or 'release').strip().lower()
+    if raw in ('debug', 'd'):
+        return 'debug'
+    return 'release'
+
+
+def build_dir(fc: str, int8: bool, tests_root: Path | None = None,
+              mode: str = 'release') -> Path:
     root = Path(tests_root).resolve() if tests_root else None
-    return runner._build_dir(fc, int8, root)
+    base = runner._build_dir(fc, int8, root)
+    if normalize_build_mode(mode) == 'debug':
+        return base.with_name(f'{base.name}_debug')
+    return base
 
 
 def _foreign_source(bd: Path) -> str | None:
@@ -452,19 +453,26 @@ def _blacklist() -> dict:
 def run_config(fc: str, int8: bool, selected: list[str] | None,
                on_result=None, cc: str = 'g++',
                tests_root: Path | None = None,
+               mode: str = 'release',
                on_progress: Callable[[int, int, str], None] | None = None) -> list[runner.RunResult]:
     # Every configuration brackets its work with a start and an end line, so a
     # long 4-config run reports WHICH config is in flight and how each ended.
     # These go through the unified logger, so the screen and the tee'd log both
     # carry them — and its own timestamp/elapsed is the timing.
-    label = _label(fc, int8)
+    eff_mode = normalize_build_mode(mode)
+    label = _label(fc, int8) + (' [debug]' if eff_mode == 'debug' else '')
     log.action(f"[config] {label} — start", action=Action.INFO)
     # The test TREE this config builds, resolved once: discovery already ran
     # against it (set_test_dir), and every path below — the build dir, the -D
     # that tells CMake where to glob, the configure fingerprint, the
     # registration read back from ctest — has to be the same tree.
     root = Path(tests_root).resolve() if tests_root else runner.TEST_DIR
-    bd = build_dir(fc, int8, root)
+    bd_sig = inspect.signature(build_dir)
+    bd = (
+        build_dir(fc, int8, root, mode=eff_mode)
+        if 'mode' in bd_sig.parameters
+        else build_dir(fc, int8, root)
+    )
     bd.mkdir(parents=True, exist_ok=True)
     bl = _blacklist()
     # The blacklist is keyed by COMPILER (``gfortran`` / ``ifort``), by BUILD
@@ -498,9 +506,11 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     # The fingerprint covers the WHOLE input set (see _cmake_fingerprint): the
     # -D axis, every CMake source, and the test set.  It has to, because
     # skipping the reconfigure means nothing else will regenerate build.ninja.
+    cmake_build_type = 'Debug' if eff_mode == 'debug' else 'Release'
     cfg_args = [f'-DFC_COMPILER={fc}',
                 f'-DCMAKE_Fortran_COMPILER={fc}',
                 f'-DCMAKE_CXX_COMPILER={cc}',
+                f'-DCMAKE_BUILD_TYPE={cmake_build_type}',
                 f'-DINT8={"ON" if int8 else "OFF"}',
                 *only_arg, *int_args, f'-DSKIP={",".join(skip)}',
                 f'-DCMAKE_CXX_COMPILER_LAUNCHER={shutil.which("ccache") or ""}',
@@ -754,14 +764,18 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     # would only add a giant command line.
     partial = None if want_all else build_tests
 
+    import inspect
+    eff_mode = normalize_build_mode(mode)
+    supports_mode = 'mode' in inspect.signature(run_config).parameters
     results: list[runner.RunResult] = []
     for i8 in int8_modes:
         for f in fc_list:
+            kw: dict = {'cc': cc, 'tests_root': root}
             if on_progress is not None:
-                res = run_config(f, i8, partial, cc=cc, tests_root=root,
-                                 on_progress=on_progress)
-            else:
-                res = run_config(f, i8, partial, cc=cc, tests_root=root)
+                kw['on_progress'] = on_progress
+            if supports_mode:
+                kw['mode'] = eff_mode
+            res = run_config(f, i8, partial, **kw)
             for r in res:
                 if on_result:
                     on_result(r)

@@ -7,31 +7,30 @@ user-invocable: true
 
 # commit-fix — Commit a TDD Fix
 
+> **NOT for automated `TddWorkflow` runs.** Inside `alforce_cli.py run tdd` / `tdd_loop.py`, the script (`u_tdd_commit_src`) commits `src/` after regression passes; agents must only output `tdd_log/<entry_id>_report.json` and leave git writes to orchestration. Use this skill **only** for standalone, explicitly authorized manual commits.
+
 > Commits a alforce fix that has **already passed regression**. This skill only
 > performs git operations — it never modifies source or test files.
 
 ## When to Use
 
-- After `tdd_loop.py` regression passes and the fix must be committed
-- After a manual fix passes `run.py` and needs committing
-- Replaces script-level `git commit` for TDD fixes
+- After a standalone manual fix passes `scripts_v2/test.py run` and you are explicitly authorized to commit it manually
 
-## Inputs (passed by the caller in the prompt)
+## Inputs (explicit paths required)
 
 | Input | Meaning |
 |-------|---------|
 | `stem` | Test stem used in the commit subject, e.g. `fix: <stem>` |
-| `paths` | Paths to stage & commit — `src/` for case items; `src/ tests/` for unit-test items (the fix is often test-side) |
-| `author` | (optional) Overrides `user.name` for this commit, e.g. `lurker/opencode` |
+| `paths` | Explicit file paths to stage & commit (`src/...` for code fix; test repairs must be committed separately) |
+| `author` | (optional) Overrides `user.name` for this commit, e.g. `lurker/claude` |
 
 ## Procedure
 
-1. **Inspect** — `git status --porcelain` and `git diff --name-only` to see what
-   changed under `paths`. Only commit fix-related changes.
+1. **Inspect** — `git status --porcelain` and `git diff --name-only` to verify exact changes under explicit `paths`. Do NOT mix `src/` and `tests/` in one commit.
 2. **Authority check (mandatory gate)** — a TDD fix is only committable when it
    changed the authoritative structure for the failure (single source of
    truth), not a per-instance side path:
-   - Read the fix's root cause (tdd_log/ report or the diff itself) and name
+   - Read the fix's root cause (`tdd_log/` report or the diff itself) and name
      the authority: the layer/structure that defines the behavior (HIR
      representation, ABI rule, symbol table, intrinsics.py / type_mapping.py,
      emitter rule, runtime header).
@@ -40,17 +39,14 @@ user-invocable: true
    - A diff that only touches readers/special-case branches while the authority
      is untouched is a symptom fix — reject it and send it back to the TDD
      loop.
-3. **Stage** — `git add -- <paths>`.
-4. **Verify staged set** — check `git status`; if unrelated files are staged,
-   unstage them with `git reset -- <path>`.
-5. **Commit** —
+3. **Commit only explicit paths (preserve unrelated staging)** — use `git add -- <paths>` followed by `git commit --only ... -- <paths>` so any unrelated files already staged by another writer stay intact. **Never run `git reset` on unrelated staged paths.**
    - Subject: `fix: <stem>` (optionally append a short description:
      `fix: <stem> — <short description>`).
    - Body: state the authority changed and any proxy hypotheses rejected.
    - **The commit message MUST be in English** — both subject and body. No
      Chinese in commit messages (repo hard rule).
-   - When `author` is provided, use `git -c user.name=<author> commit -m "..."`.
-6. **No-op handling** — if nothing changed under `paths`, do NOT create an
+   - When `author` is provided, use `git -c user.name=<author> commit --only -m "..." -- <paths>`.
+4. **No-op handling** — if nothing changed under `paths`, do NOT create an
    empty commit; report `no changes to commit` and stop.
 
 ## Constraints

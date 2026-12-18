@@ -10,7 +10,8 @@ bind one area live beside it and load when you work there:
 | Transpiler | [`src/AGENTS.md`](src/AGENTS.md) | Pass architecture, IR layering, compiler invariants, root-cause discipline, the KB gate |
 | Test cases | [`tests/AGENTS.md`](tests/AGENTS.md) | Reproduction-case requirements, test system, blacklist |
 | Harness | [`scripts_v2/AGENTS.md`](scripts_v2/AGENTS.md) | The tools you must not reimplement, archiving/rebuild, generated-code freshness, efficiency criterion |
-| C++ runtime | [`src/runtime/AGENTS.md`](src/runtime/AGENTS.md) | The four codegen constraints that bind every generated translation unit |
+| C++ runtime | [`src/alforce/runtime/AGENTS.md`](src/alforce/runtime/AGENTS.md) | The four codegen constraints that bind every generated translation unit |
+| Docs | [`docs/AGENTS.md`](docs/AGENTS.md) | Durable docs vs `docs/ignore/` investigation scratch |
 
 **Knowledge base:** any task touching Fortran syntax/types/intrinsics/I/O/ABI or
 compiler/IR/pass architecture must search the `刀盾` KB first — the rule is in
@@ -237,7 +238,6 @@ to revert (`git revert`).
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping |
 | [`docs/project/workflows.md`](docs/project/workflows.md) | TDD / EDD / find_bad_apples operating procedure |
 | [`docs/project/`](docs/project/) | Corpus build protocols |
-| [`ROADMAP.md`](ROADMAP.md) | O1 optimization pipeline plan |
 | [`.github/skills/`](.github/skills/) | Skill definitions per EDD layer |
 
 ---

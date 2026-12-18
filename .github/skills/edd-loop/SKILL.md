@@ -1,7 +1,7 @@
 ---
 name: edd-loop
 description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls alforce externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: edd-loop, edd loop, incremental replacement, outer loop, edd_loop.'
-argument-hint: '--config PATH [--resume] [--fix AGENT] [--incremental] [--keep-going] — EDD loop: 1-by-1 incremental replacement'
+argument-hint: '<resume|reset|retry|allcpp|stop> -c CONFIG [--fix] [--agent PROFILE] [-i] [-k] [-m debug|release] [--runtime-mode bisect|stem]'
 user-invocable: true
 ---
 
@@ -32,47 +32,52 @@ The target project must have been through initial conversion via `convert`:
 
 ```bash
 python3 .github/skills/convert/scripts/convert_project.py \
-    --project <target>/f2c_nastran95.json --init
+    --project configs/f2c_nastran95.json --init
 ```
 
-## Config JSON (`f2c_nastran95.json`)
+## Config JSON (e.g. `configs/f2c_nastran95.json`, `configs/f2c_tblite.json`)
+
+Every corpus config is protocol-driven (`protocol` captured by [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md)):
 
 ```json
 {
-    "target_dir": "/path/to/build_nastran",
-    "source_dirs": ["path/to/source/mis", ...],
-    "include_dirs": [...],
+    "name": "nastran95",
+    "protocol": "/path/to/build_nastran/protocol_fortran.json",
+    "target_dir": "build_nastran",
     "fc": "gfortran",
-    "pipeline_args": []
+    "mode_flags": {
+        "debug": ["-O0", "-g"],
+        "release": ["-O2"]
+    }
 }
 ```
 
 ## Usage
 
 ```bash
-# Start or resume edd loop (drives Temporal EddWorkflow by default)
-python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json --incremental
+# Start or resume edd loop (via unified CLI; always use default --agent claude unless instructed otherwise)
+python3 scripts_v2/alforce_cli.py run edd -c configs/f2c_nastran95.json --action resume --fix --agent claude -k
 
-# With auto-fix
-python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json --fix -k
+# Or direct edd_loop.py positional action (scripts_v2/edd_loop.py:142-185)
+python3 scripts_v2/edd_loop.py resume -c configs/f2c_nastran95.json --fix --agent claude -k
 
 # Graceful stop at next unit boundary (Temporal signal, exit 76)
-python3 scripts_v2/edd_loop.py stop -c f2c_nastran95.json
+python3 scripts_v2/edd_loop.py stop -c configs/f2c_nastran95.json
 
-# Or via the unified orchestration CLI
-python3 scripts_v2/alforce_cli.py run edd -c f2c_nastran95.json --fix -k
+# Watch live status
 python3 scripts_v2/alforce_cli.py watch
 ```
 
-| Flag | Description |
-|------|-------------|
-| `resume\|reset\|retry\|allcpp\|stop` | Positional command (required): resume from `state.db`, reset all stems to TODO, retry non-PASS stems, run all-C++ baseline check, or send Temporal stop signal |
-| `-c`, `--config PATH` | Project JSON config (required) |
+| Flag / Action | Description |
+|---|---|
+| `resume\|reset\|retry\|allcpp\|stop` | Positional action (required): resume from `state.db`, reset stems to TODO, retry non-PASS, all-C++ baseline check, or send stop signal |
+| `-c`, `--config PATH` | Project JSON config (default: `f2c_nastran95.json`; pass `configs/f2c_<name>.json` from repo root) |
 | `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
-| `--fix` | Auto-fix failures via agent (profile from `config.json["agent"]`) |
-| `--agent` | Agent profile name from `config.json["agent"]` (default: first) |
-| `-k`, `--keep-going` | Continue after build/benchmark failures |
+| `--fix` | Auto-fix single-stem failures (`et_agent` → verify → `tdd_loop` → reconvert) |
+| `--agent` | Agent profile from `configs/config.json["agent"]` (`claude`, `agy`, `codex`; default: `claude`) |
+| `-k`, `--keep-going` | Continue after stem failures |
 | `-m`, `--mode` | Build mode: `debug` or `release` |
+| `--runtime-mode` | Phase 3 runtime verification strategy: `bisect` (default) or `stem` |
 
 ## Prod Loop Layout
 
@@ -110,7 +115,7 @@ edd-loop (resume)           # 5. rebuild + benchmark {key}
                              # 6. PASS → advance; FAIL → revisit
 ```
 
-The `config.json` `nastran` template encodes this handoff. When `--fix` is
+The `configs/config.json` `prompt.error_to_test` and `prompt.error_to_test_baseline` templates encode this handoff. When `--fix` is
 active and a stem fails, the agent is prompted to:
 
 1. Investigate (no `src/` changes)
@@ -139,8 +144,7 @@ active and a stem fails, the agent is prompted to:
 | [`convert`](../convert/SKILL.md) | Initial bulk f2c conversion (prerequisite) |
 | [`alforce-tdd`](../alforce-tdd/SKILL.md) | Inner loop: fix alforce via TDD |
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Bridge: reduce failures to minimal test cases |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
-| [`onboard-corpus`](../onboard-corpus/SKILL.md) | Benchmark verification (the corpus's acceptance plan) |
+| [`onboard-project`](../../../ALCorpora/skills/onboard-project/SKILL.md) | 语料的私有协议与验收计划（构建协议 + `verification_plan.json`） |
 
 ## 临时文件约束 (Temp-file constraint)
 

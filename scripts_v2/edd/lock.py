@@ -28,6 +28,7 @@ point and an inner one can both ask for it without self-blocking.
 import fcntl
 import hashlib
 import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -35,7 +36,10 @@ from pathlib import Path
 from .config import PROJECT_ROOT
 
 _LOCK_NAME = '.test_build.lock'
+_THREAD_LOCK = threading.Lock()
 _HELD = None  # the open fd while THIS process holds the lock
+_HELD_THREAD: int | None = None
+_HELD_DEPTH: int = 0
 
 
 class Busy(RuntimeError):
@@ -57,34 +61,51 @@ def _holder() -> str:
 
 def acquire() -> None:
     """Take the lock, or raise :class:`Busy`.  Never blocks."""
-    global _HELD
-    if _HELD is not None:
-        return  # re-entrant: this process already holds it
-    fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        holder = _holder()
-        os.close(fd)
-        raise Busy(
-            f'another test build is already running ({holder}) — refusing to '
-            f'run two writers over the same build tree; wait for it to finish')
-    # Write who holds it, for the next caller's message.  The flock above is
-    # the actual gate; this content is only diagnostic.
-    os.ftruncate(fd, 0)
-    os.write(fd, f'pid {os.getpid()} since {time.strftime("%H:%M:%S")}'.encode())
-    _HELD = fd
+    global _HELD, _HELD_THREAD, _HELD_DEPTH
+    tid = threading.get_ident()
+    with _THREAD_LOCK:
+        if _HELD is not None:
+            if _HELD_THREAD == tid:
+                _HELD_DEPTH += 1
+                return  # re-entrant on the owning thread
+            raise Busy(
+                f'another thread in this process holds the test build lock '
+                f'(tid={_HELD_THREAD}) — refusing concurrent build'
+            )
+        fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder = _holder()
+            os.close(fd)
+            raise Busy(
+                f'another test build is already running ({holder}) — refusing to '
+                f'run two writers over the same build tree; wait for it to finish')
+        # Write who holds it, for the next caller's message.  The flock above is
+        # the actual gate; this content is only diagnostic.
+        os.ftruncate(fd, 0)
+        os.write(fd, f'pid {os.getpid()} tid {tid} since {time.strftime("%H:%M:%S")}'.encode())
+        _HELD = fd
+        _HELD_THREAD = tid
+        _HELD_DEPTH = 1
 
 
 def release() -> None:
-    global _HELD
-    if _HELD is None:
-        return
-    try:
-        fcntl.flock(_HELD, fcntl.LOCK_UN)
-    finally:
-        os.close(_HELD)   # closing also releases the flock
+    global _HELD, _HELD_THREAD, _HELD_DEPTH
+    tid = threading.get_ident()
+    with _THREAD_LOCK:
+        if _HELD is None or _HELD_THREAD != tid:
+            return
+        _HELD_DEPTH = max(0, _HELD_DEPTH - 1)
+        if _HELD_DEPTH > 0:
+            return
+        fd = _HELD
         _HELD = None
+        _HELD_THREAD = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)   # closing also releases the flock
 
 
 @contextmanager

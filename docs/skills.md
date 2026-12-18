@@ -853,19 +853,9 @@ ref_ok,ref_wall,ref_cpu,ratio`）、火焰图 `work/flame_*.svg`、逐 deck 工�
 
 ---
 
-## 14. `f2c-siege` — **不是 edd-loop 之外的第二个 skill，而是它的旧副本**
+## 14. `f2c-siege` — **已降级为指向 `edd-loop` 的迁移动作桩**
 
-**事实（以代码/文件为准）**：`.github/skills/f2c-siege/SKILL.md:2` 的 frontmatter 是
-`name: edd-loop`。它是 `edd-loop` skill 的**旧版近重复**（md5 不同）。唯一实质差异在
-交接语：
-
-| 行 | f2c-siege | edd-loop |
-|---|---|---|
-| 测试提交 | `# 2. commit it (no src/ changes)`（`:99`） | `# 2. script commits it (et_commit) — agent leaves it UNTRACKED`（`:99`） |
-| 交接步骤 3 | "commit the test case immediately once it passes the legal criteria"（`:113`） | "**Leave the test case untracked… STOP**…agent must NOT run any git write command"（`:113-118`） |
-
-`f2c-siege` 的表述**过时**（会让 agent 自己 commit，触发 §1.6 描述的永久重试缺陷）。
-→ 视为废弃副本，见 §附录 D.2。
+**现状**：已将 `.github/skills/f2c-siege/SKILL.md` 的 frontmatter 改为 `name: f2c-siege`、`user-invocable: false`，正文收敛为指向 [`edd-loop`](../.github/skills/edd-loop/SKILL.md) 的简短迁移说明，消除了与 `edd-loop` 的重名冲突及"立即自行提交"的过时指令。
 
 ---
 
@@ -1135,7 +1125,7 @@ configs,log_path,created,retries,body`；`status` 不写入文件（由 section 
 | # | 漂移 | SKILL.md 说法 | 代码事实 |
 |---|---|---|---|
 | D.1 | `commit_fix`/`commit_gap` 模板无消费者 | `alforce-tdd/SKILL.md:69` 说走 `prompt.commit_fix` | 全库仅 2 处 `_load_prompt`，不读这两键（`tdd.py:36`、`fix.py:43`） |
-| D.2 | `f2c-siege` 是 edd-loop 旧副本 | 目录名 `f2c-siege` | frontmatter `name: edd-loop`（`f2c-siege/SKILL.md:2`），表述过时（§14） |
+| D.2 | `f2c-siege` 重名与过时指令已收敛 | 目录名 `f2c-siege` | 已改为 `name: f2c-siege`、`user-invocable: false` 的迁移动作桩（§14） |
 | D.3 | `edd-loop` 的 `-j/--jobs` | flag 表列出 `-j/--jobs`（`edd-loop/SKILL.md:69`） | CLI **无** `--jobs`；恒定全核（`edd_loop.py:93`） |
 | D.4 | codegen-check 目录两种拼写 | `tests/codegen_check/`（`f2c-error-to-test/SKILL.md:34`） | `config.json` 与 `edd-error-to-test` 用 `tests/e2e_codegen_check/` |
 | D.5 | isolate 的基准跑法 | `scripts_v2.edd.bench_cli`（`edd-error-to-test/SKILL.md:170-175`） | `python3 -m alcorpora.verify.cli`（`isolate_stem_check.py:312-314`） |

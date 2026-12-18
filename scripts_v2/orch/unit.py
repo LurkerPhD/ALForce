@@ -268,8 +268,9 @@ _ROLLBACK_SCOPES = {
 }
 
 
-def _baseline_path(root: Path, unit_key: str) -> Path:
-    digest = hashlib.sha256(unit_key.encode()).hexdigest()
+def _baseline_path(root: Path, unit_key: str, exec_id: int | None = None) -> Path:
+    raw = f'{unit_key}:{exec_id}' if exec_id is not None else unit_key
+    digest = hashlib.sha256(raw.encode()).hexdigest()
     return root / '.alforce' / 'rollback' / f'{digest}.json'
 
 
@@ -287,9 +288,11 @@ def _dirty_paths(root: Path, scope: str) -> set[bytes]:
     return paths
 
 
-def _capture_rollback_baseline(root: Path, unit_key: str, kind: str) -> None:
+def _capture_rollback_baseline(
+    root: Path, unit_key: str, kind: str, *, exec_id: int | None = None,
+) -> None:
     """Persist only paths clean at entry; dirty and new files are never owned."""
-    path = _baseline_path(root, unit_key)
+    path = _baseline_path(root, unit_key, exec_id=exec_id)
     scope = _ROLLBACK_SCOPES.get(kind)
     baseline: dict[str, Any] = {'head': '', 'paths': [], 'scope': scope or ''}
     if scope:
@@ -310,6 +313,7 @@ def salvage_and_rollback(
     repo_root: str | Path,
     unit_key: str,
     *,
+    exec_id: int | None = None,
     salvage_dir: str | Path | None = None,
     rollback: bool = True,
     dry_run: bool = False,
@@ -340,7 +344,10 @@ def salvage_and_rollback(
     patch_path.write_bytes(staged + unstaged or b'# git status\n' + status)
     if rollback:
         try:
-            baseline = json.loads(_baseline_path(root, unit_key).read_text())
+            bpath = _baseline_path(root, unit_key, exec_id=exec_id)
+            if not bpath.exists() and exec_id is not None:
+                bpath = _baseline_path(root, unit_key)
+            baseline = json.loads(bpath.read_text())
             head = _git(root, 'rev-parse', 'HEAD').decode().strip()
             scope = baseline.get('scope')
             paths = baseline['paths']
@@ -496,6 +503,7 @@ class UnitHandle:
                 self.last_salvage_patch = salvage_and_rollback(
                     self.repo_root,
                     self.unit_key,
+                    exec_id=self.exec_id,
                     salvage_dir=self.salvage_dir,
                     rollback=rollback_on_cancel,
                 )
@@ -566,8 +574,6 @@ def run_unit(
                 )
 
         wf_id, run_id, attempt = _activity_meta()
-        if rroot is not None:
-            _capture_rollback_baseline(rroot, unit_key, kind if rollback_on_cancel else '')
         exec_id = store.units.start(
             unit_key,
             workflow_id=wf_id,
@@ -579,6 +585,10 @@ def run_unit(
             kind=kind,
             attempt=attempt,
         )
+        if rroot is not None:
+            _capture_rollback_baseline(
+                rroot, unit_key, kind if rollback_on_cancel else '', exec_id=exec_id,
+            )
         handle = UnitHandle(
             unit_key,
             store,
@@ -623,6 +633,7 @@ def run_unit(
                     patch = salvage_and_rollback(
                         rroot,
                         unit_key,
+                        exec_id=exec_id,
                         salvage_dir=sdir,
                         rollback=rollback_on_cancel,
                     )
@@ -738,6 +749,7 @@ def reconcile_crash(
 
     killed_pgids: list[int] = []
     aborted_units: list[str] = []
+    aborted_execs: list[tuple[str, int]] = []
     backfilled_units: list[str] = []
     salvage_patch: str = ''
     now_ts = log.now_str()
@@ -803,13 +815,15 @@ def reconcile_crash(
                     ts=last_ts,
                 )
             aborted_units.append(ukey)
+            aborted_execs.append((ukey, exec_id))
 
-        # No orphan means no worktree recovery. Active units may share paths;
-        # in that case preserve the tree and salvage only.
-        for salvage_label in aborted_units:
+        # Never roll back shared checkout paths while ANY active unit or active
+        # workflow shares the repository; salvage patches still capture diffs.
+        allow_rollback = not active and not active_wfs
+        for salvage_label, orphan_exec_id in aborted_execs:
             patch = salvage_and_rollback(
-                root, salvage_label, salvage_dir=sdir,
-                rollback=not active, dry_run=dry_run,
+                root, salvage_label, exec_id=orphan_exec_id,
+                salvage_dir=sdir, rollback=allow_rollback, dry_run=dry_run,
             )
             if patch is not None:
                 salvage_patch = str(patch)

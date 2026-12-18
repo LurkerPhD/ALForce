@@ -823,6 +823,39 @@ def _lower_do_loop(
     emitted_entities: set[EntityID],
     state: BoundLoweringState,
 ) -> list[CppStatement]:
+    from alforce.lowering.bound_stmt import _DoExitFrame
+
+    cname = source_scalar_str(syntax, "construct_name").strip()
+    if cname:
+        exit_label = f"f2c_exit_{cname}"
+    else:
+        state.do_exit_counter += 1
+        exit_label = f"f2c_exit_do_{state.do_exit_counter}"
+    exit_frame = _DoExitFrame(label=exit_label)
+    state.do_exit_stack.append(exit_frame)
+    try:
+        stmts = _lower_do_loop_impl(
+            program, arena, bnode_records, syntax, int_width, real_width,
+            emitted_entities, state, cname,
+        )
+    finally:
+        state.do_exit_stack.pop()
+    if exit_frame.used and not cname:
+        return [*stmts, CppLabel(name=exit_label)]
+    return stmts
+
+
+def _lower_do_loop_impl(
+    program: BoundProgram,
+    arena: GuardArena,
+    bnode_records: object,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    emitted_entities: set[EntityID],
+    state: BoundLoweringState,
+    cname: str,
+) -> list[CppStatement]:
     body = _lower_body_fields(
         program, arena, source_field(syntax, "body"), int_width, real_width, emitted_entities, state
     )
@@ -836,7 +869,6 @@ def _lower_do_loop(
         elif not body_defines_label(body, terminal_label):
             body.append(CppLabel(label=terminal_label))
 
-    cname = source_scalar_str(syntax, "construct_name").strip()
     is_while = source_scalar_bool(syntax, "is_do_while", False)
     do_domain_g = program.node(syntax.node_id).source_guard
     if is_while:
@@ -1250,7 +1282,8 @@ def _lower_select_case(
                     if op_s == "*":
                         return lv * rv
                     if op_s == "/" and rv != 0:
-                        return int(lv / rv)
+                        q = abs(lv) // abs(rv)
+                        return -q if (lv < 0) != (rv < 0) else q
         return None
 
     has_nonconst_case = any(
@@ -1265,11 +1298,21 @@ def _lower_select_case(
     if has_open or is_char or has_nonconst_case:
         state.select_counter += 1
         temp_name = f"_f2c_sw_val_{state.select_counter}"
-        temp_type = (
-            CppFundamentalType(name="auto", size=0)
-            if is_char
-            else CppFundamentalType(name=default_int_type_name(int_width), size=int_width)
-        )
+        if is_char:
+            temp_type: CppType = CppFundamentalType(name="auto", size=0)
+        else:
+            sel_types: list[CppType] = []
+            for _arm_g, arm_nid in expr_arms:
+                sel_texpr = expr_type_in_domain(program, arm_nid)
+                if isinstance(sel_texpr, IntrinsicTypeExpr) and sel_texpr.category in (
+                    IntrinsicCategory.INTEGER,
+                    IntrinsicCategory.LOGICAL,
+                ):
+                    sel_types.append(type_expr_to_cpp(sel_texpr, int_width, real_width, program=program))
+            if sel_types:
+                temp_type = max(sel_types, key=lambda t: getattr(t, "size", 0) or 0)
+            else:
+                temp_type = CppFundamentalType(name=default_int_type_name(int_width), size=int_width)
         temp_decl = CppVarDecl(name=temp_name, type=temp_type, init_expr=expr_obj)
         expr_ref = CppVariableRef(name=temp_name)
         inner_else: list[CppStatement] = (
@@ -1333,40 +1376,47 @@ def _lower_select_case(
         result = [temp_decl, *inner_else]
     else:
         cpp_cases: list[CppCase] = []
-        for sels, body_items in case_pairs:
-            body_stmts = _lower_body_fields(
-                program, arena, body_items, int_width, real_width, emitted_entities, state
-            )
-            body_stmts.append(CppBreak())
+        active_do = state.do_exit_stack[-1] if state.do_exit_stack else None
+        if active_do is not None:
+            active_do.switch_depth += 1
+        try:
+            for sels, body_items in case_pairs:
+                body_stmts = _lower_body_fields(
+                    program, arena, body_items, int_width, real_width, emitted_entities, state
+                )
+                body_stmts.append(CppBreak())
 
-            def _case_bound_text(bound_nid: NodeID) -> str:
-                cv = _eval_case_const(bound_nid)
-                if isinstance(cv, bool):
-                    return "true" if cv else "false"
-                if isinstance(cv, int):
-                    return str(cv)
-                return lower_bound_expr(
-                    program,
-                    bound_nid,
-                    int_width,
-                    real_width,
-                    local_vars=state.local_vars or None,
-                    optional_bindings=state.optional_bindings,
-                ).render()
+                def _case_bound_text(bound_nid: NodeID) -> str:
+                    cv = _eval_case_const(bound_nid)
+                    if isinstance(cv, bool):
+                        return "true" if cv else "false"
+                    if isinstance(cv, int):
+                        return str(cv)
+                    return lower_bound_expr(
+                        program,
+                        bound_nid,
+                        int_width,
+                        real_width,
+                        local_vars=state.local_vars or None,
+                        optional_bindings=state.optional_bindings,
+                    ).render()
 
-            labels: list[str] = []
-            for low_id, high_id in sels:
-                assert low_id is not None and high_id is not None
-                lo_txt = _case_bound_text(low_id)
-                hi_txt = _case_bound_text(high_id)
-                labels.append(lo_txt if hi_txt == lo_txt else f"{lo_txt} ... {hi_txt}")
-            if labels:
-                cpp_cases.append(CppCase(value=labels[0], body=body_stmts, extra_labels=labels[1:]))
-        if default_items:
-            def_stmts = _lower_body_fields(
-                program, arena, default_items, int_width, real_width, emitted_entities, state
-            )
-            cpp_cases.append(CppCase(value="", body=def_stmts, is_default=True))
+                labels: list[str] = []
+                for low_id, high_id in sels:
+                    assert low_id is not None and high_id is not None
+                    lo_txt = _case_bound_text(low_id)
+                    hi_txt = _case_bound_text(high_id)
+                    labels.append(lo_txt if hi_txt == lo_txt else f"{lo_txt} ... {hi_txt}")
+                if labels:
+                    cpp_cases.append(CppCase(value=labels[0], body=body_stmts, extra_labels=labels[1:]))
+            if default_items:
+                def_stmts = _lower_body_fields(
+                    program, arena, default_items, int_width, real_width, emitted_entities, state
+                )
+                cpp_cases.append(CppCase(value="", body=def_stmts, is_default=True))
+        finally:
+            if active_do is not None:
+                active_do.switch_depth -= 1
         result = [CppSwitch(cases=cpp_cases, expr_obj=expr_obj)]
 
     end_label = source_scalar_int(syntax, "end_label", 0)

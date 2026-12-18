@@ -196,6 +196,7 @@ class BoundLoweringPass(Pass):
                 bool(ctx.mod_out_dir) or ctx.session_has_program_override is not None
             ),
             gfortran_vtab_orders=_gfortran_vtab_orders(ctx, program, abi),
+            diagnostics=dc,
         )
         from alforce.cpp_ir.emitter import CppEmitter
 
@@ -217,4 +218,6 @@ class BoundLoweringPass(Pass):
         ctx._common_blocks = unique_cbs
         ctx._cpp_units = units
         ctx.cpp_program = units
+        if dc.has_errors:
+            return PassResult.failure(dc, partial_output=input_data)
         return PassResult.success(input_data, diagnostics=dc)

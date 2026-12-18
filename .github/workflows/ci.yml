@@ -16,10 +16,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install pytest
+      - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest==9.1.1 pyyaml==6.0.3
+          python -m pip install ".[test]"
       - name: Run unit test suite
         run: python -m pytest tests/unit/ -q --tb=short
 
@@ -33,10 +33,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install pytest
+      - name: Install orchestration and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest==9.1.1 pyyaml==6.0.3
+          python -m pip install ".[orchestration,test]"
       - name: Run scripts_v2 test suite
         run: python -m pytest scripts_v2/tests/ -q --tb=short
 

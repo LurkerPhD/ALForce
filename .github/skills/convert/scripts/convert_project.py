@@ -130,7 +130,7 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
     if not cfg.get('protocol'):
         print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} {config_path.name}: missing "
               f"'protocol' — every corpus is described by its private protocol "
-              f"now (see .github/skills/onboard-corpus)",
+              f"now (see ALCorpora/skills/onboard-project)",
               file=sys.stderr)
         sys.exit(1)
 

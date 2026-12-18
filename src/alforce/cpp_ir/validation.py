@@ -96,40 +96,62 @@ def _stmt_child_bodies(s: Any) -> List[List[Any]]:
 
 
 def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
-    """Check that all goto targets have matching labels."""
+    """Check that all goto targets have matching labels within each callable scope."""
     diags: List[Diagnostic] = []
-    # Label → the node that declared it, and goto target → the statement that
-    # jumped there, so the diagnostic can name the position of the construct
-    # instead of only the unit it is in (round-20 audit, group D finding 1).
-    goto_sites: dict = {}
-    label_targets = set()
+    _fallback = _tu_loc(tu)
 
-    def _collect(stmts: List[Any]) -> None:
+    def _check_scope(stmts: List[Any]) -> None:
         # Uses the single body-field authority below, so this walker and
         # _validate_stmt_types can never disagree about which constructs nest a
-        # body (round-20 audit, group D finding 2: they did, and both were
-        # incomplete).  tests/unit/test_cpp_validation.py
-        # ::TestLabelTraversalCoversEveryContainer exercises one container per
-        # class so a future addition fails visibly.
-        for s in stmts:
-            if isinstance(s, CppGoto):
-                goto_sites.setdefault(s.label, s)
-            elif isinstance(s, CppLabel):
-                label_targets.add(s.label)
-            for child in _stmt_child_bodies(s):
-                _collect(child)
+        # body (round-20 audit, group D finding 2). Every function leaf and every
+        # nested CppLambda owns an independent C++ label namespace, and mutually
+        # exclusive CppPreprocessorChoice arms are tracked by arm path.
+        goto_sites: list[tuple[tuple[str, int | str], tuple[tuple[int, int], ...], CppGoto]] = []
+        label_paths: dict[tuple[str, int | str], list[tuple[tuple[int, int], ...]]] = {}
+        nested_lambdas: list[CppLambda] = []
+
+        def _collect(body_stmts: List[Any], path: tuple[tuple[int, int], ...]) -> None:
+            for s in body_stmts:
+                if isinstance(s, CppLambda):
+                    nested_lambdas.append(s)
+                    continue
+                if isinstance(s, CppPreprocessorChoice):
+                    cid = id(s)
+                    for idx, arm in enumerate(s.arms):
+                        _collect(arm.body, (*path, (cid, idx)))
+                    continue
+                if isinstance(s, CppGoto):
+                    key: tuple[str, int | str] = (
+                        ("name", s.name) if s.name else ("num", s.label)
+                    )
+                    goto_sites.append((key, path, s))
+                elif isinstance(s, CppLabel):
+                    lkey: tuple[str, int | str] = (
+                        ("name", s.name) if s.name else ("num", s.label)
+                    )
+                    label_paths.setdefault(lkey, []).append(path)
+                for child in _stmt_child_bodies(s):
+                    _collect(child, path)
+
+        _collect(stmts, ())
+        seen_errors: set[tuple[str, int | str]] = set()
+        for key, gpath, site in goto_sites:
+            lpaths = label_paths.get(key, ())
+            covered = any(gpath[:len(lp)] == lp for lp in lpaths)
+            if not covered and key not in seen_errors:
+                seen_errors.add(key)
+                kind, target = key
+                label_desc = str(target) if kind == "name" else f"label_{target}"
+                diags.append(_diag(
+                    "V001", f"goto {label_desc} has no matching label",
+                    _loc_of(site, _fallback)))
+        for lam in nested_lambdas:
+            _check_scope(lam.body)
 
     for block in tu.extern_c_blocks:
         for root in block.functions:
             for func in cpp_function_leaves(root):
-                _collect(func.body)
-
-    _fallback = _tu_loc(tu)
-    for target, site in goto_sites.items():
-        if target not in label_targets:
-            diags.append(_diag(
-                "V001", f"goto label_{target} has no matching label",
-                _loc_of(site, _fallback)))
+                _check_scope(func.body)
 
     return diags
 

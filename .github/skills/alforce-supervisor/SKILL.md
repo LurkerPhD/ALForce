@@ -18,6 +18,19 @@ user-invocable: true
 - 切换模型不改变底层 agent。不要因交班而启停、重放、重启、清库、修改 HEAD 或重启后台栈。`monitor` 与 `streamable-http` MCP（默认 `http://127.0.0.1:7234/mcp`）独立常驻运行，仅在确认某个守护进程已退出且无冲突时用 `server up` 拉起缺失服务。操作回执缺失时先对账，再决定是否补做。
 - 接班人复核从交班时间至当前的所有告警、实际产出及在途动作，尤其是交接期间已经结束或切换的子流程。工作流终态以 Temporal 结果、业务退出码、回归及数据库共同判定。
 
+### 控制动作决策表（Supervisor 统一裁决边界）
+
+| 场景 / 依据 | 允许动作 | 禁止动作 |
+|---|---|---|
+| 健康检查正常，工作流正在推进、或局部定位收敛中 | 继续观察；必要时 `ack_alert` 记结论 | 擅自 `stop` / `abort` / 改代码 |
+| 需要暂停主流程、用户要求“停下主流程”、或方法低效/跑偏需带 `--supervisor-hint` 重拉 | **干净停止**：`stop_workflow` / `alforce_cli.py stop`（等当前 unit 收尾） | 擅自 `abort_workflow` |
+| 用户明确要求「强行停止/强行终止」，或**已取证确认卡死/应急止损**（§3A/§3C） | **应急中止**：`abort_workflow` / `alforce_cli.py abort` | 未取证就直接 `kill -9` |
+| 语料全部 `PASS` 且经通关门禁实测验证（§5） | 按仓库规则（经授权/计划）合并 `master`、删旧分支、切新语料 | 在有活跃 `et_agent`/`tdd_agent_fix` 时改 `HEAD` 或重启 `worker` |
+
+各告警分类的详细取证与处置步骤见下文第 3 节。
+
+---
+
 ## 1. 铁律与红线（绝对遵守）
 
 1. **严禁直接开发转译器或手写测试用例**：
@@ -79,8 +92,8 @@ user-invocable: true
    - 绝不手改 `src/`；把实测超时的具体文件列表、起点提交和 `SIGALRM` 调用栈写入 `--fail-details`，拉起 `alforce_cli.py run fix` 交给底层 agent 提炼最小性能/复杂度单测并修复。
 
 ### B. `todo` 队列遗留 `open > 0` 或既有测试被新提交打坏
-1. 若 `status` 显示 `Todo: open > 0`（例如上轮提交引入了回归）：
-   - 先暂停/等待当前语料周期，使用 `alforce_cli.py run tdd --entry <id> --agent claude --wait` 清空 `open` 条目，确认 `open == 0` 后再续跑语料。
+1. 若 `status` 显示 `Todo: open > 0` 或 `pending > 0`（例如上轮提交引入了回归）：
+   - 先干净停止/等待当前语料周期收尾，使用 `python3 scripts_v2/alforce_cli.py run tdd --entry <id> --agent claude` 逐一清空条目（标准不带 `--wait`，由后台完成并在下次恢复前复核），确认 **`Todo: open == 0 且 pending == 0`** 后再续跑语料。
 
 ### C. 编排 / 守门 / 可观测性缺陷（Harness Bug）
 - 若发现如下基础设施漏洞：
@@ -104,7 +117,7 @@ user-invocable: true
 - **收到告警后的必做审计流程**：
   1. **调用 `get_agent_trace` 审计完整工具轨迹**：重点检查它是否先阅读抛出报错的源码/日志并做小步白盒探针，还是在未读源码前反复拉起大文件黑盒 `ddmin`、报错死循环、或查错了无辜文件。
   2. **若定位思路合理且正在收敛**（例如已转向核实非确定性 `PYTHONHASHSEED` / 边界条件、正做针对性验证）：通过 `ack_alert` 记录审计结论并继续观察，不打断当前执行。
-  3. **若确认方法明显不合理或低效空转**：先整理审计到的明确线索（真凶文件、精确诊断、对应 `src/alforce/` 抛出位置、需避开的误区），调用 `abort_workflow` / `stop_workflow` 安全停掉当前跑偏子流程，再携带 `--supervisor-hint "<定向定位提示>"` 重新拉起（如 `run fix ... --fix-round <N+1> --supervisor-hint "..."` 或 `run tdd --entry <id> --supervisor-hint "..."`）。仍必须严守第 1 节红线：绝不亲自改 `src/`、绝不手写 `tests/gap_*`、保持默认 `--agent claude`。
+  3. **若确认方法明显不合理或低效空转**：先整理审计到的明确线索（真凶文件、精确诊断、对应 `src/alforce/` 抛出位置、需避开的误区），调用 `stop_workflow`（或 `alforce_cli.py stop`，等当前安全边界退出）停掉当前跑偏子流程（禁止把 `abort_workflow` 用于常规方法纠偏；`abort` 仅保留给用户明确强停或第 3A 节确认进程卡死的应急止损），再携带 `--supervisor-hint "<定向定位提示>"` 重新拉起（如 `run fix ... --fix-round <N+1> --supervisor-hint "..."` 或 `run tdd --entry <id> --supervisor-hint "..."`）。仍必须严守第 1 节红线：绝不亲自改 `src/`、绝不手写 `tests/gap_*`、保持默认 `--agent claude`。
 
 ---
 
@@ -126,4 +139,4 @@ user-invocable: true
    - `state.db` 中该语料所有 stem 均为 `PASS`（0 个 `TODO`/`WIP`/`F2C_FAIL`/`BUILD_FAIL`/`DIFF`/`CRASHED`/`TIMEOUT`）；
    - 独立运行 `alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp --wait` 退出码为 0（纯 C++ 全量构建 + 100% PASS）；
    - `Todo: open == 0 且 pending == 0` 且全量 4 配置回归全绿；
-   - 按仓库规则合入 `master`（多提交分支 `git merge --no-ff`，单提交快进），删除已合入的旧语料分支（`git branch -d`），再从最新 `master` 切出下一个语料的新分支并自动切入队列中的下一个语料，直到全部完成或用户喊停。
+   - 确认已获得仓库/任务授权前提（无未提交脏工作树、全量门禁已实证全绿），再按仓库规则合入 `master`（多提交分支 `git merge --no-ff`，单提交快进；禁止未经要求执行 `git push`），删除已合入的旧语料分支（`git branch -d`），从最新 `master` 切出下一个语料的新分支并续跑下一语料，直到全部完成或用户喊停。

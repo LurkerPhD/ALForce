@@ -23,68 +23,52 @@ user-invocable: true
 
 ## When to Use
 
-- After the gap test case passes verification and must be committed
-- Replaces the script-level `git commit` for gap test cases in the EDD loop
+- Only for **standalone manual** gap extraction outside `alforce_cli.py run edd` / `FixWorkflow` (in automated flows, `u_et_commit_gap` handles git commits exclusively)
 
-## Inputs (passed by the caller in the prompt)
+## Inputs (explicit paths required)
 
 | Input | Meaning |
 |-------|---------|
 | `stem` | Test stem used in the commit subject, e.g. `gap: <stem>` |
-| `paths` | New test paths to stage — single-file tests by path, multi-file tests by directory (pulls in `CMakeLists.txt`, `f2c_convert.txt`, and all `.f` files together) |
+| `paths` | Explicit gap test paths to verify and stage |
 | `description` | (optional) Short failure summary appended to the subject, e.g. `gap: <stem> — <description>` |
-| `author` | (optional) Overrides `user.name` for this commit, e.g. `lurker/opencode` |
+| `author` | (optional) Overrides `user.name` for this commit, e.g. `lurker/claude` |
 
 ## Procedure
 
-1. **Inspect** — `git status --porcelain` to see the new/modified test files
-   under `tests/` and confirm which paths exist.
-2. **Verify each test individually** — for every newly added or modified test
-   under `tests/`, run `python3 run.py <name>` (one test per run) and record
-   the result. This is the gate for what gets committed:
-   - **Only failing tests are worth committing.** A test that already PASSes
-     on the current `src/` provides no gap to fix — it is dead weight and
-     MUST NOT be committed.
-   - Tests that currently PASS are **discarded** (see step 4) — unless the
-     user explicitly instructed to force-commit a specific case.
-3. **Filter the commit set** — keep only the `paths` whose verification
-   actually FAILED (conversion error, build failure, or output DIFF). Drop
-   every test that passed.
-4. **Discard the useless cases** — remove the passing (non-committable) test
-   files entirely so the working tree stays clean:
-   - Single-file tests: `git rm -f -- <path>` (or `rm` if still untracked).
-   - Multi-file tests: remove the whole directory.
-   - Never keep an uncommitted passing test behind — it will confuse the next
-     EDD cycle and the `tests/` clean-tree invariant.
-5. **Stage** — `git add -- <kept paths>` (only the verified-failing tests).
-6. **Verify staged set** — check `git status`; if anything outside the kept
-   test paths is staged, unstage it with `git reset -- <path>`.
-7. **Commit** —
+1. **Inspect** — `git status --porcelain -- <paths>` to confirm which explicitly authorized test files exist under `tests/`.
+2. **Verify each test individually** — run `python3 scripts_v2/test.py run <name>` (plus Fortran reference check) and classify each candidate into three buckets:
+   - **Committable (valid repro)**: passes Fortran reference baseline and actually FAILs on current `src/`.
+   - **Non-reproducing (PASS)**: passes on current `src/` (does not prove file ownership or safe deletion).
+   - **Invalid baseline (FORTRAN_FAIL)**: broken Fortran baseline.
+3. **Commit ONLY the authorized committable set (never unstage unrelated files)** —
+   - Stage with `git add -- <committable paths>` and commit strictly those paths using `git commit --only ... -- <committable paths>` so any unrelated staged changes remain untouched.
+   - **Never delete files/directories by default** (`non-reproducing` or `invalid-baseline` paths must be reported cleanly; only remove a path when you created it in the same standalone session and removing it is explicitly authorized).
    - Subject: `gap: <stem>` (optionally `gap: <stem> — <description>`).
-   - **The commit message MUST be in English** — both subject and body. No
-     Chinese in commit messages (repo hard rule).
-   - When `author` is provided, use `git -c user.name=<author> commit -m "..."`.
-8. **No-op handling** — if nothing changed under the kept `paths`, do NOT create an
-    empty commit; report `no changes to commit` and stop.
+   - **The commit message MUST be in English** — both subject and body.
+   - When `author` is provided, use `git -c user.name=<author> commit --only -m "..." -- <committable paths>`.
+4. **No-op handling** — if nothing in the authorized `committable` set applies, do NOT create an
+    empty commit; report the three bucket lists (`committable`, `non-reproducing`, `invalid-baseline`) and stop.
 
 ## Example
 
 ```bash
-# new test gap_foo.f currently PASSes on src/ → worthless, discard
-python3 run.py gap_foo          # → PASS
-rm tests/e2e_single/gap_foo.f   # discard
+# new test gap_foo.f currently PASSes on src/ → report under non-reproducing (do not delete by default)
+python3 scripts_v2/test.py run gap_foo   # → PASS
 
-# new test gap_bar.f FAILs → worth committing
-python3 run.py gap_bar          # → FAIL (BUILD_FAIL / DIFF / ...)
-git add tests/e2e_single/gap_bar.f
-git commit -m "gap: bar — <failure reason>"
+# new test gap_bar.f FAILs → commit ONLY that explicit path
+python3 scripts_v2/test.py run gap_bar   # → FAIL (BUILD_FAIL / DIFF / ...)
+git add -- tests/e2e_single/gap_bar.f
+git commit --only -m "gap: bar — <failure reason>" -- tests/e2e_single/gap_bar.f
 ```
 
 ## Constraints
 
 - **Verification before commit** — never commit without first running
-  `python3 run.py <name>` for each candidate test; only FAILing tests are
-  committed, PASSing tests are discarded (unless force-committed by the user).
+  `python3 scripts_v2/test.py run <name>` for each candidate test; only FAILing
+  tests are committable.
+- **Preserve others' staging and files** — never run `git reset` on unrelated
+  staged entries and never delete existing directories by default.
 - **Never modify test files** — verification and commit only; fixing the test
   is out of scope (that is the TDD phase).
 - **Do not stage or commit anything outside the given test paths.**

@@ -5,10 +5,11 @@ argument-hint: '[<plan or topic>] — Relentless Q&A to align on a plan'
 user-invocable: true
 ---
 
-Interview me relentlessly about every aspect of this plan untile we reach a shread understanding.
+# grill-me — Design Alignment Interview
 
-Walk down each branch of the design tree. resolving dependencies between decisions on-by-one.
-
-## 临时文件约束 (Temp-file constraint)
-
-任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。
+1. Ask about the highest-impact unresolved design choice first, one focused question per turn.
+2. Walk each branch of the decision tree sequentially and resolve dependencies between choices before moving on.
+3. Stop when all critical constraints are clear or the user asks to stop, and output a structured summary of:
+   - **Confirmed decisions**
+   - **Explicit assumptions**
+   - **Open items**

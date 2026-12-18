@@ -183,6 +183,13 @@ __all__ = [
 
 
 @dataclass(slots=True)
+class _DoExitFrame:
+    label: str
+    switch_depth: int = 0
+    used: bool = False
+
+
+@dataclass(slots=True)
 class BoundLoweringState:
     """Mutable per-unit counters for synthetic control-flow temporaries."""
 
@@ -213,6 +220,8 @@ class BoundLoweringState:
     res_tmp_counter: list[int] = field(default_factory=lambda: [0])
     omp_tmp_counter: int = 0
     scope_id: ScopeID | None = None
+    do_exit_stack: list[_DoExitFrame] = field(default_factory=list)
+    do_exit_counter: int = 0
 
 
 def collect_unit_assign_labels(
@@ -1815,11 +1824,13 @@ def _lower_bound_stmt_body(
                 else [CppContinue()]
             )
         elif nt == NodeType.EXIT.value:
-            stmts = (
-                [CppGoto(name=f"f2c_exit_{loop_name}")]
-                if loop_name
-                else [CppBreak()]
-            )
+            if loop_name:
+                stmts = [CppGoto(name=f"f2c_exit_{loop_name}")]
+            elif active_state.do_exit_stack and active_state.do_exit_stack[-1].switch_depth > 0:
+                active_state.do_exit_stack[-1].used = True
+                stmts = [CppGoto(name=active_state.do_exit_stack[-1].label)]
+            else:
+                stmts = [CppBreak()]
         else:
             raise ValueError(f"unsupported ASTNode statement type in bound lowering: {nt!r}")
 

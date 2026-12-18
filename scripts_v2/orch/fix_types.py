@@ -141,6 +141,9 @@ class EtAgentResult:
     ok: bool = False
     agent_failed: bool = False
     head_before: str = ''
+    preexisting_untracked_tests: list[str] = field(default_factory=list)
+    preexisting_dirty_src: list[str] = field(default_factory=list)
+    preexisting_dirty_tests: list[str] = field(default_factory=list)
     reason: str = ''
     skipped: bool = False
 
@@ -158,6 +161,9 @@ class EtVerifyStructureInput:
     key: str = ''
     stem: str = ''
     head_before: str = ''
+    preexisting_untracked_tests: list[str] = field(default_factory=list)
+    preexisting_dirty_src: list[str] = field(default_factory=list)
+    preexisting_dirty_tests: list[str] = field(default_factory=list)
     verify_attempt: int = 1
     fix_round: int = 1
     parent_workflow_id: str = ''
@@ -172,6 +178,7 @@ class EtVerifyStructureResult:
     test_names: list[str] = field(default_factory=list)
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
     tests_worktree_hash: str = ''
+    preexisting_untracked_tests: list[str] = field(default_factory=list)
     reason: str = ''
     skipped: bool = False
 
@@ -188,6 +195,7 @@ class EtVerifyFortranSafeInput:
     fix_round: int = 1
     tests_worktree_hash: str = ''
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
+    preexisting_untracked_tests: list[str] = field(default_factory=list)
     parent_workflow_id: str = ''
     parent_unit_key: str = ''
     stage: str = ''
@@ -205,6 +213,7 @@ class EtVerifyFailsInput:
     fix_round: int = 1
     tests_worktree_hash: str = ''
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
+    preexisting_untracked_tests: list[str] = field(default_factory=list)
     dry_run: bool = False
     parent_workflow_id: str = ''
     parent_unit_key: str = ''
@@ -231,6 +240,7 @@ class EtCommitGapInput:
     agent: str = ''
     fix_round: int = 1
     et_tests: dict[str, dict[str, str]] = field(default_factory=dict)
+    preexisting_untracked_tests: list[str] = field(default_factory=list)
     dry_run: bool = False
     parent_workflow_id: str = ''
     parent_unit_key: str = ''

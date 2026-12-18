@@ -1,97 +1,58 @@
 ---
 name: repair-test-case
-description: 'Repair a broken gap test case that made the TDD fixer report need_help. Trigger: an entry in todo_v2.yml sits in skip because tdd_log/<entry>_report.json has conclusion=need_help — the committed test itself cannot build/run (build-config / test-infra defect). Fixes only the test infra (e.g. CMakeLists.txt wiring), verifies the test still FAILs for the intended reason, commits the repair separately, and reopens the entry for TDD. Trigger words: need_help, 补修案例, 案例坏了, 测试案例修补, 补修测试, repair test case, repair gap test.'
-argument-hint: 'entry_id — the skip entry id from todo_v2.yml (e.g. gap_xxx)'
+description: 'Repair a broken gap test case that made the TDD fixer report need_help (broken test-infra / CMake wiring, not a src/ semantic gap). Fixes only the test infra, verifies the 4-config Fortran baseline and that the test still FAILs for the intended reason, and commits ONLY the repaired test file(s). Trigger words: need_help, 补修案例, 案例坏了, 测试案例修补, 补修测试, repair test case, repair gap test.'
+argument-hint: '<entry_id> — broken test entry id (e.g. gap_xxx)'
 user-invocable: true
 ---
 
 # repair-test-case — Repair a Broken Gap Test Case
 
-> Triggered ONLY by a `need_help` conclusion: the TDD fixer declared the
-> committed test case itself is broken (build config / infra), so no `src/`
-> fix can make it pass. The TDD loop moved the entry to `skip` and stopped.
-> This skill repairs the **test**, then reopens the entry so TDD retries the
-> real fix.
+> Invoked when the TDD fixer reported `conclusion=need_help` because the
+> committed test case itself has a **test-infra defect** (CMake wiring, target
+> naming, missing `Fortran_MODULE_DIRECTORY`, etc.) so no `src/` edit can make
+> it pass.
 
-## When to Use
+For standalone/manual invocation outside Temporal TDD orchestration (checking
+status queues and manual reopening), see [`MANUAL.md`](MANUAL.md).
 
-- `todo_v2.yml` has a `skip:` entry whose report
-  `tdd_log/<entry_id>_report.json` carries `"conclusion": "need_help"`.
-- The TDD loop stopped with a message like
-  `conclusion=need_help — <id> moved to skip (human review)`.
+## Inputs (automated `u_tdd_repair_test` handoff)
 
-The fixer's `root_cause` explains why: usually the test cannot build under
-`test.py` for an infra reason (e.g. CMakeLists wiring — a module compiled by
-two targets without `Fortran_MODULE_DIRECTORY`, missing link/include lines,
-wrong target composition).
+- `entry_id` — failing test entry ID (passed in the prompt)
+- Reported `root_cause` in the prompt + `tdd_log/<entry_id>_report.json` (plus
+  the newest `tdd_log/tdd_*_<entry_id>.log`)
 
-## Inputs
+## Automated Handoff Procedure
 
-| Input | Meaning |
-|-------|---------|
-| `entry_id` | The skip entry id from `todo_v2.yml`, e.g. `gap_xxx` |
-
-## Procedure
-
-1. **Locate** — read `todo_v2.yml` (`skip:` section) for the entry; read its
-   report `tdd_log/<entry_id>_report.json` (the `root_cause` field) and the
-   newest `tdd_log/tdd_*_<entry_id>.log` to understand why the fixer hit
-   `need_help`.
-2. **Diagnose** — confirm the defect is **test infra**, not a alforce
-   semantic gap. Compare the test's `CMakeLists.txt` with sibling tests in
-   `tests/e2e_multi/` for the standard pattern (module dirs, target
-   composition, include/link lines, `alforce_add_convert` wiring).
-3. **Repair** — fix only the test-infra file(s), typically
-   `tests/**/CMakeLists.txt`. Never weaken the test: do NOT touch
-   `add_test` / `set_tests_properties` semantics, sources, `f2c_convert.txt`,
-   or any expected output — those define the reproduction intent and are
-   immutable here.
-4. **Verify** — must hold before reopening:
-   - The Fortran reference builds and runs on all 4 configs
-     (gfortran/ifort × i4/i8).
-   - The test **still FAILs on the current `src/` for the intended reason**
-     (conversion / C++ build / output DIFF). A repaired test that PASSes
-     means the gap is already closed or the repair weakened the test — STOP
-     and report to the user instead of reopening.
-   - Run the single test, not the full suite:
-     `python3 scripts_v2/test.py run <entry_id>`
-5. **Commit** — stage ONLY the repaired test file(s) and commit separately
-   (one commit, one layer; no `src/` files in this commit):
-   - `git add -- <repaired test paths>`
-   - `git commit -m "test: <entry_id> — test-infra fix"`
-   - Commit message MUST be in English (repo hard rule).
-6. **Reopen** — `python3 scripts_v2/tdd_loop.py --reopen <entry_id>` so the
-   next TDD run re-dispatches the entry with the working test.
-7. **Report** — summarize the diagnosis, the exact infra change, the
-   verification output, the commit, and the reopen status.
-
-## Example
-
-```bash
-# entry gap_select_case_call_missing_include is skip; report says need_help
-# root_cause: gap_outa_interface.f90 compiled by two targets without
-# Fortran_MODULE_DIRECTORY → ninja "multiple rules generate", test.py gate
-# cannot build it.
-python3 scripts_v2/test.py run gap_select_case_call_missing_include  # BUILD_FAIL (infra)
-# fix the wiring in tests/e2e_multi/.../CMakeLists.txt (module dir, ...)
-python3 scripts_v2/test.py run gap_select_case_call_missing_include  # FAILs for the real gap
-git add tests/e2e_multi/gap_select_case_call_missing_include/CMakeLists.txt
-git commit -m "test: gap_select_case_call_missing_include — test-infra fix"
-python3 scripts_v2/tdd_loop.py --reopen gap_select_case_call_missing_include
-```
-
-## Constraints
-
-- **Repair, never weaken** — the verification oracle (`add_test` /
-  `set_tests_properties` / compared outputs) is the reproduction intent and
-  must not change. Only build wiring.
-- **Still-failing gate** — a repaired test that now PASSes is a red flag
-  (gap already closed or repair weakened it); report to the user, do not
-  reopen.
-- **Separate commit** — only the repaired test files; never mix `src/`.
-- **English commit message** only.
-- **Do not run `git push`.**
-- **Temp files** only under `.gitignore`-covered dirs (e.g. `/tmp/opencode`,
-  `build_*/`); never under a directory `.gitignore` does not cover.
-- **No `.mod` artifacts** — `.mod` files are Fortran compiler artifacts;
-  confirm `git status` shows none under the staged paths.
+1. **Inspect** — read the prompt's `root_cause`, `tdd_log/<entry_id>_report.json`,
+   and the newest `tdd_log/tdd_*_<entry_id>.log` to confirm the defect is
+   **test infrastructure**, not an alforce semantic gap. Compare the test's
+   `CMakeLists.txt` against sibling tests in `tests/e2e_multi/`.
+2. **Repair** — fix ONLY test-infra files (typically `tests/**/CMakeLists.txt`).
+   - **Never touch `src/`**.
+   - **Never weaken the test**: do NOT alter `add_test` / `set_tests_properties`
+     oracles, Fortran sources, `f2c_convert.txt`, or expected output.
+3. **Verify** (both required before committing):
+   - The Fortran reference builds and passes cleanly on all 4 configs
+     (`gfortran`/`ifort` × `i4`/`i8`, empty stderr).
+   - Run ONLY the repaired case and confirm it **still FAILs on current `src/`
+     for the intended reason** (`F2C_FAIL` / C++ `BUILD_FAIL` / output `DIFF`):
+     ```bash
+     python3 scripts_v2/test.py run <entry_id>
+     ```
+     If the repaired test unexpectedly PASSes, STOP and report (do NOT commit a
+     weakened test).
+4. **Commit** — stage and commit ONLY the repaired test file(s):
+   ```bash
+   git add -- <repaired test paths>
+   git commit -m "test: <entry_id> — test-infra fix"
+   ```
+   - English commit message only (subject and body).
+   - Include NO `src/` files and NO `.mod` build artifacts.
+   - Use `git commit --only -- <repaired test paths>` if other unrelated files
+     are already staged; **never unstage someone else's staged changes**.
+5. **Orchestration boundary** — when running inside automated `TddWorkflow`,
+   **do NOT modify the todo table or `.alforce/state.db`**, and do NOT invoke
+   `tdd_loop.py --reopen`; orchestration owns queue transitions and cleans up
+   the consumed report automatically.
+6. **Report** — summarize diagnosis, exact test-infra files changed,
+   verification output (`test.py run <entry_id>`), and commit SHA.

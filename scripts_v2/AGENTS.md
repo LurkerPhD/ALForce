@@ -83,7 +83,7 @@ loop regenerate `.cpp`/`.h` into `cpp_candidates/` whenever `src/` changes. If
 code is current — do not suggest re-running the pipeline.
 
 ```bash
-test build_*/cpp_candidates/<stem>.cpp -nt src/passes/pipeline_def.py && echo current || echo stale
+test build_*/cpp_candidates/<stem>.cpp -nt src/alforce/passes/pipeline_def.py && echo current || echo stale
 ls -lt build_*/cpp_candidates/_pipeline_done
 ```
 

@@ -8,6 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from alforce.diagnostics import DiagnosticCollector
+
 from alforce.abi.calling import param_void_ptr_name
 from alforce.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from alforce.cpp_ir.emitter import emit_fwd_decl
@@ -421,6 +423,7 @@ def lower_bound_program(
     f2cmod_headers: Mapping[FileID, str] | None = None,
     allow_local_mpa: bool = True,
     gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
+    diagnostics: DiagnosticCollector | None = None,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
     from alforce.lowering.bound_expr import _LOCAL_MPA_ENABLED
@@ -434,6 +437,7 @@ def lower_bound_program(
             output_dirs=output_dirs,
             f2cmod_headers=f2cmod_headers,
             gfortran_vtab_orders=gfortran_vtab_orders,
+            diagnostics=diagnostics,
         )
     finally:
         _LOCAL_MPA_ENABLED.reset(mpa_token)
@@ -447,6 +451,7 @@ def _lower_bound_program_impl(
     output_dirs: Mapping[Path, str],
     f2cmod_headers: Mapping[FileID, str] | None = None,
     gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
+    diagnostics: DiagnosticCollector | None = None,
 ) -> list[CppTranslationUnit]:
     default_int_width = int_width
     default_real_width = real_width
@@ -2089,6 +2094,10 @@ def _lower_bound_program_impl(
                             tu.cpp_forward_decls.append(f"void {p_sym}();")
         diags = validate_translation_unit(tu)
         if diags:
+            if diagnostics is not None:
+                for d in diags:
+                    diagnostics.emit(d)
+                continue
             raise ValueError("; ".join(d.message for d in diags))
         units.append(tu)
     return units

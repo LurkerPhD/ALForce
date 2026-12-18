@@ -845,15 +845,16 @@ class ImplicitEntityPass(Pass):
                     )
 
             for rule in builder.implicit_rules_for_scope(unit.unit_scope):
-                if rule.length_expr_node is not None:
-                    _collect_designators_in_node(
-                        builder,
-                        rule.length_expr_node,
-                        dc,
-                        designators,
-                        seen_nodes,
-                        known_names=known_names,
-                    )
+                for expr_node in (rule.length_expr_node, rule.kind_expr_node):
+                    if expr_node is not None:
+                        _collect_designators_in_node(
+                            builder,
+                            expr_node,
+                            dc,
+                            designators,
+                            seen_nodes,
+                            known_names=known_names,
+                        )
 
             for arms in existing.values():
                 for arm in arms:
@@ -1337,8 +1338,8 @@ class ImplicitEntityPass(Pass):
                             guard=rule_guard,
                             var_type=r_vtype,
                             kind_value=r_kind,
-                            kind_name="",
-                            kind_selector_node=None,
+                            kind_name=rule.kind_name,
+                            kind_selector_node=rule.kind_expr_node,
                             kind_selector_token="",
                             is_parameter=False,
                             initializer_node=None,
@@ -1421,7 +1422,8 @@ class ImplicitEntityPass(Pass):
                         ) = rule.to_decl_type_fields()
                         builder.add_decl_arm(CollectedDeclArm(
                             dummy_entity, dummy_entity.scope, dummy_name, active, r_vtype,
-                            r_kind, "", None, "", False, None, dummy_id, sf.origin,
+                            r_kind, rule.kind_name, rule.kind_expr_node, "", False, None,
+                            dummy_id, sf.origin,
                             char_len_value=r_clen,
                             char_len_name=r_clen_name, char_len_inquiry=r_clen_inq,
                             char_len_expr_node=r_clen_expr,

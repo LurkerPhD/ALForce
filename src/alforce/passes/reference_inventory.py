@@ -928,22 +928,23 @@ def _collect_implicit_rule_refs(
     local_vars: frozenset[str] = frozenset(),
     call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
-    """Collect identifier references in non-constant IMPLICIT length expressions."""
+    """Collect identifier references in non-constant IMPLICIT selector expressions."""
     eff_seen = seen if seen is not None else set()
     eff_decls = decls_by_key if decls_by_key is not None else {}
     for rule in builder.implicit_rules_for_scope(scope_id):
-        if rule.length_expr_node is not None:
-            _collect_refs_recursive(
-                builder,
-                scope_id,
-                rule.length_expr_node,
-                dc,
-                eff_seen,
-                decls_by_key=eff_decls,
-                local_vars=local_vars,
-                is_write_ctx=False,
-                call_keys=call_keys,
-            )
+        for expr_node in (rule.length_expr_node, rule.kind_expr_node):
+            if expr_node is not None:
+                _collect_refs_recursive(
+                    builder,
+                    scope_id,
+                    expr_node,
+                    dc,
+                    eff_seen,
+                    decls_by_key=eff_decls,
+                    local_vars=local_vars,
+                    is_write_ctx=False,
+                    call_keys=call_keys,
+                )
 
 
 class ReferenceInventoryPass(Pass):

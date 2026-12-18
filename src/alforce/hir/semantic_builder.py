@@ -1658,6 +1658,8 @@ class CollectedImplicitRule:
     length_name: str = ""
     length_inquiry: bool = False
     length_expr_node: NodeID | None = None
+    kind_name: str = ""
+    kind_expr_node: NodeID | None = None
     origin: OriginID | None = None
 
     def to_decl_type_fields(self) -> tuple[str, int, int, str, bool, NodeID | None, bool]:

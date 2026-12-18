@@ -558,7 +558,7 @@ def derive_unit_outcome(status: str, result: dict[str, Any] | None) -> str:
     """Derive explicit semantic outcome from unit terminal *status* and *result*."""
     if status == 'completed':
         data = result or {}
-        for key in ('build_ok', 'bench_ok', 'passed', 'ok'):
+        for key in ('build_ok', 'bench_ok', 'passed', 'ok', 'marked_done'):
             if data.get(key) is False:
                 return 'not_passed'
         stem_res = str(data.get('stem_result') or '').upper()

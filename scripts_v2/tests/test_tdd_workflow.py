@@ -1650,3 +1650,152 @@ def test_tdd_workflow_prunes_completed_siblings_from_ignored_open_ids(
     with Store(db_path) as s:
         assert [e.id for e in s.todo.list_all() if e.status == 'open'] == []
 
+
+def test_tdd_commit_src_precommit_rejection_reopens_and_disables_stale_cache(tmp_path):
+    """When pre-commit rejects src/ commit, todo stays open, report stays, and retry is not skipped."""
+    repo = _init_tdd_repo(tmp_path / 'commit_reject_repo')
+    db_path = tmp_path / 'commit_reject.db'
+    entry_id = 'gap_demo'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id=entry_id, status='open', kind='e2e_single',
+                          fail_type='DIFF', configs=['i4_gfortran']),
+        ])
+
+    hook = repo / '.git' / 'hooks' / 'pre-commit'
+    hook.write_text('#!/bin/sh\necho "mypy error at line 42" >&2\nexit 1\n', encoding='utf-8')
+    hook.chmod(0o755)
+
+    (repo / 'src' / 'passes' / 'a.py').write_text('edited\n', encoding='utf-8')
+    rpath = _write_report(repo, entry_id, files=['src/passes/a.py'])
+
+    inp = TddCommitInput(
+        repo_root=str(repo),
+        entry_id=entry_id,
+        attempt=1,
+        report={'files_changed': ['src/passes/a.py']},
+        db_path=str(db_path),
+    )
+    res1 = u_tdd_commit_src(inp)
+    assert res1.committed is False
+    assert res1.marked_done is False
+    assert res1.skipped is False
+    assert res1.report_removed is False
+    assert 'mypy error at line 42' in res1.reason
+    assert rpath.exists()
+    assert 'edited' in (repo / 'src' / 'passes' / 'a.py').read_text(encoding='utf-8')
+
+    unit_key = f'tdd:commit:{entry_id}:1'
+    with Store(db_path) as s:
+        entry = s.todo.get(entry_id)
+        assert entry is not None and entry.status == 'open'
+        unit = s.units.get(unit_key)
+        assert unit is not None and unit['outcome'] == 'not_passed'
+
+    # After fixing the pre-commit gate, calling u_tdd_commit_src with the same unit_key
+    # must NOT replay the failed cached row and must commit cleanly.
+    hook.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    hook.chmod(0o755)
+    res2 = u_tdd_commit_src(inp)
+    assert res2.committed is True
+    assert res2.marked_done is True
+    assert res2.skipped is False
+    assert res2.report_removed is True
+    assert res2.git_commit
+    assert not rpath.exists()
+    with Store(db_path) as s:
+        entry = s.todo.get(entry_id)
+        assert entry is not None and entry.status == 'done'
+        unit = s.units.get(unit_key)
+        assert unit is not None and unit['outcome'] == 'ok'
+
+
+def test_tdd_workflow_retries_when_commit_src_rejected(
+    tmp_path, monkeypatch, temporal_server,
+):
+    """TddWorkflow injects commit failure reason and retries attempt+1 instead of exiting done."""
+    repo = _init_tdd_repo(tmp_path / 'wf_commit_retry_repo')
+    db_path = tmp_path / 'wf_commit_retry.db'
+    entry_id = 'gap_demo'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id=entry_id, status='open', kind='e2e_single',
+                          fail_type='DIFF', configs=['i4_gfortran']),
+        ])
+
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: [entry_id])
+    monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(agent_mod, 'agent_name', lambda a=None: 'test-agent')
+
+    seen_hints: list[str] = []
+
+    def fake_agent(prompt, label, root_, **kw):
+        seen_hints.append(prompt)
+        (Path(root_) / 'src' / 'passes' / 'a.py').write_text(f'# attempt {len(seen_hints)}\n', encoding='utf-8')
+        _write_report(Path(root_), entry_id)
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent)
+    monkeypatch.setattr(verify, 'verify_regression', lambda entry, **kw: True)
+
+    def fake_fullreg(**kw):
+        with Store(db_path) as s:
+            s.todo.mark_done(entry_id)
+        return True
+
+    monkeypatch.setattr(verify, 'run_full_regression', fake_fullreg)
+
+    commit_calls = {'n': 0}
+
+    @activity.defn(name='u_tdd_commit_src')
+    def mock_commit(inp: TddCommitInput) -> TddCommitResult:
+        commit_calls['n'] += 1
+        if commit_calls['n'] == 1:
+            with Store(db_path) as s:
+                s.todo.mark_reopen(entry_id)
+            return TddCommitResult(
+                committed=False,
+                marked_done=False,
+                reason='pre-commit mypy failed',
+            )
+        with Store(db_path) as s:
+            s.todo.mark_done(entry_id)
+        return TddCommitResult(
+            committed=True,
+            marked_done=True,
+            git_commit='deadbeef',
+            report_removed=True,
+        )
+
+    acts = [
+        u_tdd_select_entry,
+        u_tdd_agent_fix,
+        u_tdd_repair_test,
+        u_tdd_git_guard,
+        u_tdd_targeted_verify,
+        u_tdd_full_regression,
+        mock_commit,
+    ]
+    tq = f'tq-commit-retry-{os.getpid()}'
+    wf_input = TddWorkflowInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        focus_entry_id=entry_id,
+        max_iterations=4,
+        deterministic_max_attempts=1,
+    )
+    res = asyncio.run(
+        _run_wf(
+            temporal_server,
+            wf_input,
+            acts,
+            wf_id=f'test-commit-retry-{int(time.time() * 1000)}',
+            task_queue=tq,
+        )
+    )
+    assert res.status == WorkflowStatus.COMPLETED.value
+    assert res.exit_code == 0
+    assert res.completed_entries == [entry_id]
+    assert len(seen_hints) == 2
+    assert 'pre-commit mypy failed' in seen_hints[1]
+

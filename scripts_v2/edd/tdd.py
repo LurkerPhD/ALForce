@@ -129,10 +129,10 @@ def new_test_files(root: Path, before: dict[str, str]) -> list[str]:
                   if p.startswith('tests/') and p not in before)
 
 
-def commit_src(root: Path, entry: todo_v2.Entry, author: str,
-               files_changed: list[str] | None = None,
-               unit_key: str | None = None) -> bool:
-    """Commit the src/ changes for this entry.
+def commit_src_with_output(root: Path, entry: todo_v2.Entry, author: str,
+                           files_changed: list[str] | None = None,
+                           unit_key: str | None = None) -> tuple[bool, str]:
+    """Commit ``src/`` changes for this entry and return ``(committed, err_out)``.
 
     When *files_changed* (from the report contract) is given, only those
     files are committed — anything else dirty in src/ is left alone (the
@@ -144,7 +144,7 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
     src_dirty = (gs['by_type']['modified']['src']['all']
                  + gs['by_type']['untracked']['src']['all'])
     if not src_dirty:
-        return False
+        return False, 'no dirty src/ files to commit'
     if files_changed:
         files_changed = [f for f in files_changed if f in src_dirty]
         undeclared = [f for f in src_dirty if f not in files_changed]
@@ -153,7 +153,10 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
                        f"in report (left uncommitted): {undeclared[:10]}",
                        action=Action.WARN)
         if not files_changed:
-            return False
+            return (
+                False,
+                f'no declared src/ files dirty to commit (undeclared: {undeclared[:10]})',
+            )
         src_dirty = files_changed
     msg = f"fix: {entry.id} — {entry.fail_type}"
     if unit_key:
@@ -162,7 +165,7 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
     if rc == 0:
         log.action(f"git commit fix: {msg} "
                    f"({len(src_dirty)} file(s))", action=Action.COMMIT)
-        return True
+        return True, ''
     # Loud on purpose.  A commit here is a real `git commit`, so it runs the
     # repo's pre-commit gate; the agent that wrote this src/ never saw that
     # gate (nothing in its task book mentions it), so a rejection is a real
@@ -177,7 +180,17 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
                action=Action.ERROR)
     for line in (out or '').splitlines():
         log.raw(f"      {line}")
-    return False
+    return False, (out or f'git commit exited rc={rc}').strip()
+
+
+def commit_src(root: Path, entry: todo_v2.Entry, author: str,
+               files_changed: list[str] | None = None,
+               unit_key: str | None = None) -> bool:
+    """Commit the src/ changes for this entry."""
+    committed, _ = commit_src_with_output(
+        root, entry, author, files_changed=files_changed, unit_key=unit_key,
+    )
+    return committed
 
 
 

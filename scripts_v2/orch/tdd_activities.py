@@ -451,7 +451,7 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
             me = git_config_user_name(root)
             aname = _safe_agent_name(inp.agent)
             files_changed = (inp.report or {}).get('files_changed')
-            src_committed = tdd_mod.commit_src(
+            src_committed, commit_err = tdd_mod.commit_src_with_output(
                 root,
                 entry,
                 f'{me}/{aname}',
@@ -461,6 +461,18 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
             if src_committed:
                 commit_sha = _safe_git_head(root)
                 report_mod.remove_report(root, entry.id)
+            else:
+                _reopen_entry(s, entry.id)
+                out = asdict(TddRepairResult(
+                    outcome='retry',
+                    src_committed=False,
+                    reason=(
+                        'git commit src/ failed before repair-test-case '
+                        f'(pre-commit rejected): {commit_err[:1500]}'
+                    ),
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
 
         # Roll back any uncommitted tests/ edits left by the fixer
         if (root / '.git').exists():
@@ -833,15 +845,17 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
     """
     root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:commit:{inp.entry_id}:{inp.attempt}'
+    needs_commit = not inp.dry_run and not inp.verify_only and not inp.need_help_src_fixed
 
     with store_mod.Store(dpath) as s:
         existing = s.units.get_completed(unit_key)
         if existing is not None:
             data = dict(existing.get('result') or {})
-            data['skipped'] = True
-            return TddCommitResult(
-                **{k: v for k, v in data.items() if k in TddCommitResult.__dataclass_fields__}
-            )
+            if data.get('marked_done') and (not needs_commit or data.get('committed')):
+                data['skipped'] = True
+                return TddCommitResult(
+                    **{k: v for k, v in data.items() if k in TddCommitResult.__dataclass_fields__}
+                )
 
         wf_id, run_id, attempt_no = _activity_meta()
         eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
@@ -864,11 +878,12 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
             entry = _get_entry(s, inp.entry_id)
             committed = False
             commit_sha = ''
-            if not inp.dry_run and not inp.verify_only and not inp.need_help_src_fixed:
+            commit_err = ''
+            if needs_commit:
                 me = git_config_user_name(root)
                 aname = _safe_agent_name(inp.agent)
                 files_changed = (inp.report or {}).get('files_changed')
-                committed = tdd_mod.commit_src(
+                committed, commit_err = tdd_mod.commit_src_with_output(
                     root,
                     entry,
                     f'{me}/{aname}',
@@ -879,9 +894,48 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                     commit_sha = _safe_git_head(root)
                 else:
                     log.action(
-                        'commit skipped/failed — src/ left uncommitted',
+                        'commit failed — reopening todo entry; src/ left uncommitted',
                         action=Action.WARN,
                     )
+
+            if needs_commit and not committed:
+                if (commit_err.startswith('no dirty src/ files')
+                        or commit_err.startswith('no declared src/ files')):
+                    reason = f'git commit src/ failed: {commit_err[:1500]}'
+                else:
+                    reason = (
+                        'git commit src/ failed (pre-commit rejected; existing src/ edits '
+                        'remain uncommitted in worktree — fix the gate error on top of them '
+                        f'and include all modified src/ files in report.files_changed): {commit_err[:1500]}'
+                    )
+                res = TddCommitResult(
+                    committed=False,
+                    marked_done=False,
+                    git_commit='',
+                    report_removed=False,
+                    reason=reason,
+                    skipped=False,
+                )
+                with s.tx():
+                    _reopen_entry(s, inp.entry_id)
+                    s.units.finish(
+                        unit_key,
+                        exec_id=exec_id,
+                        status=UnitStatus.COMPLETED.value,
+                        result=asdict(res),
+                        git_commit='',
+                        corpus=eff_corpus,
+                        stage=eff_stage,
+                        parent_workflow_id=inp.parent_workflow_id,
+                    )
+                events.emit_unit_finish(
+                    sink,
+                    unit_key,
+                    status='completed',
+                    git_commit='',
+                    result=asdict(res),
+                )
+                return res
 
             res = TddCommitResult(
                 committed=committed,

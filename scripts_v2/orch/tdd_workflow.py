@@ -406,6 +406,8 @@ class TddWorkflow:
                     if ctrl is not None:
                         return ctrl
                     if rep_res.outcome == 'retry':
+                        if rep_res.reason:
+                            retry_reasons_by_entry[entry_id] = str(rep_res.reason).strip()
                         continue
                     src_wh = rep_res.src_worktree_hash or src_wh
                     tests_wh = rep_res.tests_worktree_hash or tests_wh
@@ -538,6 +540,10 @@ class TddWorkflow:
                 if commit_res.marked_done:
                     retry_reasons_by_entry.pop(entry_id, None)
                     self._completed_entries.append(entry_id)
+                else:
+                    retry_reasons_by_entry[entry_id] = str(
+                        commit_res.reason or 'git commit src/ failed (pre-commit rejected)'
+                    ).strip()
 
                 # Clean-stop boundary #5: after u_tdd_commit_src
                 ctrl = self._check_control()

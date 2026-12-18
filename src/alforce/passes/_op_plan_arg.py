@@ -192,15 +192,8 @@ def _actual_is_descriptor(
     formal_alloc_or_ptr: bool,
     actual_is_ptr_func: bool,
     is_passed_object: bool,
-    has_elem_via_subs: bool,
-    base_arr_indexed: bool,
 ) -> bool:
     """Whether the actual argument is already represented by a Fortran descriptor."""
-    if has_elem_via_subs:
-        return bool(
-            (not base_arr_indexed and role is not None and (role.allocatable or role.pointer or role.polymorphic))
-            or actual_is_poly
-        )
     assumed_shape_actual = isinstance(actual_shape, ShapeSpec) and any(
         f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases
     )
@@ -419,8 +412,6 @@ def build_argument_plan(
     proc_actual: ProcedureActualInfo | NoProcedureActual,
     has_iface_dummy_type: bool = False,
     is_passed_object: bool = False,
-    has_elem_via_subs: bool = False,
-    base_arr_indexed: bool = False,
 ) -> ArgumentPlan:
     """Construct an authoritative ``ArgumentPlan`` for both regular and override calls."""
     builder = state.builder
@@ -482,8 +473,6 @@ def build_argument_plan(
         formal_alloc_or_ptr=formal_alloc_or_ptr,
         actual_is_ptr_func=actual_is_ptr_func,
         is_passed_object=is_passed_object,
-        has_elem_via_subs=has_elem_via_subs,
-        base_arr_indexed=base_arr_indexed,
     )
     is_elem_slot = bool(callee_is_elemental and actual_rank > 0)
     is_section = _actual_is_section(

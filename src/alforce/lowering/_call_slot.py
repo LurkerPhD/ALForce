@@ -348,8 +348,6 @@ def _slot_parts(
     *,
     target_is_bind_c: bool = False,
     non_ptr_shadows: frozenset[str] = frozenset(),
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = (),
-    called_via_node: object | None = None,
     bind_c_formal_type: object | None = None,
     inline_value: bool = False,
     is_subroutine_call: bool = False,
@@ -492,27 +490,11 @@ def _slot_parts(
             h_target_t,
         )
     else:
-        if (
-            called_via_subscripts
-            and called_via_node is not None
-            and binding.actual == called_via_node
-        ):
-            expression = _lower_called_via_expr(
-                program,
-                binding.actual,
-                called_via_subscripts,
-                int_width,
-                real_width,
-                local_vars,
-                optional_bindings=optional,
-                non_ptr_shadows=non_ptr_shadows,
-            )
-        else:
-            expression = lower_bound_expr(
-                program, binding.actual, int_width, real_width, local_vars,
-                optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                arena=arena, active_guard=active_guard,
-            )
+        expression = lower_bound_expr(
+            program, binding.actual, int_width, real_width, local_vars,
+            optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+            arena=arena, active_guard=active_guard,
+        )
     expr = expression
     actual_is_non_ptr_shadow = (
         bool(non_ptr_shadows)
@@ -2236,142 +2218,3 @@ def _lower_subscript_tokens(
         return CppLiteral(value=tk, lit_type="INTEGER")
 
     return _parse_expr()
-
-
-def _lower_called_via_expr(
-    program: BoundProgram,
-    expr_node_id: object,
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...],
-    int_width: int,
-    real_width: int,
-    local_vars: Mapping[str, str] | None,
-    *,
-    optional_bindings: OptionalBindings | None = None,
-    non_ptr_shadows: frozenset[str] = frozenset(),
-) -> CppExpression:
-    """Lower a ``called_via`` designator chain applying recovered step subscripts."""
-    from alforce.cpp_ir.expressions import CppFortranArrayRef, CppMemberAccess
-    from alforce.hir.semantic_builder import source_scalar_str, source_single_field
-    from alforce.hir.semantic_values import DerivedTypeExpr, NodeID, ReferenceID
-    from alforce.hir.source_model import SourceChild
-    from alforce.lowering.bound_array import expr_type_in_domain
-    from alforce.lowering.bound_expr import lower_bound_expr
-    from alforce.lowering.bound_guards import guarded_case_value_or_none
-
-    assert isinstance(expr_node_id, NodeID)
-    subs_map = dict(called_via_subscripts)
-    if not subs_map:
-        return lower_bound_expr(
-            program, expr_node_id, int_width, real_width, local_vars,
-            optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
-        )
-    chain: list[NodeID] = []
-    cur: NodeID | None = expr_node_id
-    while cur is not None:
-        chain.append(cur)
-        csn = program.node(cur).syntax.source
-        ctag = str(csn.node_id.structural_path[1]) if len(csn.node_id.structural_path) > 1 else ""
-        if ctag in ("MemberAccess", "MemberArrayRef"):
-            tf = source_single_field(csn, "target")
-            cur = tf.node_id if isinstance(tf, SourceChild) else None
-        else:
-            break
-    chain.reverse()
-
-    def _apply_step_indices(target_expr: CppExpression, indices: list[CppExpression]) -> CppExpression:
-        from dataclasses import replace as _dc_replace
-        from alforce.cpp_ir.expressions import CppVariableRef
-
-        if isinstance(target_expr, CppVariableRef):
-            return CppFortranArrayRef(
-                name=target_expr.name,
-                module_name=target_expr.module_name,
-                indices=indices,
-            )
-        if isinstance(target_expr, CppMemberAccess) and not target_expr.indices:
-            return _dc_replace(target_expr, indices=indices)
-        return CppIndirectCall(callee=target_expr, args=indices, parenthesize_callee=True)
-
-    root_id = chain[0]
-    root_expr = lower_bound_expr(
-        program, root_id, int_width, real_width, local_vars,
-        optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
-    )
-    cur_expr = root_expr
-    prev_indexed = False
-    if 0 in subs_map:
-        idx_exprs = [_lower_subscript_tokens(program, root_id, sg, local_vars) for sg in subs_map[0]]
-        cur_expr = _apply_step_indices(cur_expr, idx_exprs)
-        prev_indexed = all(":" not in sg for sg in subs_map[0])
-
-    for step_i in range(1, len(chain)):
-        prev_id = chain[step_i - 1]
-        step_id = chain[step_i]
-        step_bn = program.node(step_id)
-        step_sn = step_bn.syntax.source
-        mname = source_scalar_str(step_sn, "member").strip().lower()
-        prev_t = expr_type_in_domain(program, prev_id)
-        via_ptr = False
-        if isinstance(prev_t, DerivedTypeExpr):
-            if prev_t.polymorphic:
-                prev_tag = str(program.node(prev_id).syntax.source.node_id.structural_path[1])
-                via_ptr = not (
-                    not prev_indexed
-                    and prev_tag == "Identifier"
-                    and source_scalar_str(program.node(prev_id).syntax.source, "name").strip().lower() in non_ptr_shadows
-                )
-            elif not prev_indexed:
-                prev_bn = program.node(prev_id)
-                if isinstance(prev_bn.records, tuple):
-                    p_ref = next((r for r in prev_bn.records if isinstance(r, ReferenceID)), None)
-                    if p_ref is not None and program.reference(p_ref).targets.cases:
-                        p_eid = guarded_case_value_or_none(program.reference(p_ref).targets, prev_bn.source_guard, program.guard_arena())
-                        if p_eid is not None and program.has_entity(p_eid) and program.entity(p_eid).declarations:
-                            p_role = guarded_case_value_or_none(program.entity(p_eid).declarations[0].role, prev_bn.source_guard, program.guard_arena())
-                            if p_role is not None and (p_role.allocatable or p_role.pointer):
-                                via_ptr = True
-            layout = program.type_layout(prev_t.type_id)
-            cpp_member: str | None = None
-            for mgv in layout.members:
-                mc = guarded_case_value_or_none(mgv, step_bn.source_guard, program.guard_arena())
-                if mc is not None:
-                    mn = source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower()
-                    if mn == mname:
-                        cpp_member = program.single_name_for(mc.entity).emitted_name
-                        break
-            if cpp_member is None and layout.parent_types:
-                walk_expr = cur_expr
-                walk_via = via_ptr
-                for pgv in layout.parent_types:
-                    ptid = guarded_case_value_or_none(pgv, step_bn.source_guard, program.guard_arena())
-                    if ptid is None:
-                        continue
-                    pname = program.single_name_for(ptid.defining_entity).emitted_name
-                    walk_ly = program.type_layout(ptid)
-                    hit_mc = next(
-                        (
-                            mc
-                            for mgv in walk_ly.members
-                            for mc in (guarded_case_value_or_none(mgv, step_bn.source_guard, program.guard_arena()),)
-                            if mc is not None
-                            and source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower() == mname
-                        ),
-                        None,
-                    )
-                    if hit_mc is not None:
-                        cur_expr = CppMemberAccess(target=walk_expr, member=pname, via_pointer=walk_via)
-                        via_ptr = False
-                        cpp_member = program.single_name_for(hit_mc.entity).emitted_name
-                        break
-                    walk_expr = CppMemberAccess(target=walk_expr, member=pname, via_pointer=walk_via)
-                    walk_via = False
-            cur_expr = CppMemberAccess(target=cur_expr, member=cpp_member or mname, via_pointer=via_ptr)
-        else:
-            cur_expr = CppMemberAccess(target=cur_expr, member=mname, via_pointer=False)
-        if step_i in subs_map:
-            idx_exprs = [_lower_subscript_tokens(program, step_id, sg, local_vars) for sg in subs_map[step_i]]
-            cur_expr = _apply_step_indices(cur_expr, idx_exprs)
-            prev_indexed = all(":" not in sg for sg in subs_map[step_i])
-        else:
-            prev_indexed = False
-    return cur_expr

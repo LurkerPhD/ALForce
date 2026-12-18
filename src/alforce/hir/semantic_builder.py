@@ -2202,66 +2202,7 @@ class ResolvedCallOverride:
     is_dynamic: bool = False
     ppc_member: CollectedTypeMemberRecord | None = None
     ppc_expr_node: NodeID | None = None
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = ()
     specific_name: str = ""
-
-
-def extract_call_via_step_subscripts_from_tokens(
-    tokens: Sequence[str],
-) -> tuple[tuple[int, tuple[tuple[str, ...], ...]], ...]:
-    """Recover per-step subscript token tuples from a CALL statement's tokens."""
-    n = len(tokens)
-    i = 0
-    if i < n and tokens[i].isdigit():
-        i += 1
-    while i < n and tokens[i].lower() != "call":
-        i += 1
-    if i >= n:
-        return ()
-    i += 1
-    steps: list[tuple[int, tuple[tuple[str, ...], ...] | None]] = []
-    step_idx = 0
-    while i < n:
-        tok = tokens[i]
-        if not (tok[0].isalpha() or tok[0] == "_"):
-            break
-        i += 1
-        subs: tuple[tuple[str, ...], ...] | None = None
-        if i < n and tokens[i] == "(":
-            depth = 1
-            j = i + 1
-            groups: list[tuple[str, ...]] = []
-            cur: list[str] = []
-            while j < n and depth > 0:
-                tj = tokens[j]
-                if tj == "(":
-                    depth += 1
-                    cur.append(tj)
-                elif tj == ")":
-                    depth -= 1
-                    if depth == 0:
-                        groups.append(tuple(cur))
-                        break
-                    cur.append(tj)
-                elif tj == "," and depth == 1:
-                    groups.append(tuple(cur))
-                    cur = []
-                else:
-                    cur.append(tj)
-                j += 1
-            if depth != 0:
-                break
-            subs = tuple(g for g in groups if g)
-            i = j + 1
-        steps.append((step_idx, subs))
-        if i < n and tokens[i] == "%":
-            i += 1
-            step_idx += 1
-            continue
-        break
-    if len(steps) < 2:
-        return ()
-    return tuple((s_i, subs) for s_i, subs in steps[:-1] if subs)
 
 
 @dataclass(slots=True)

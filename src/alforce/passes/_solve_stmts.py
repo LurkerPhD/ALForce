@@ -13,7 +13,6 @@ from alforce.hir.semantic_builder import (
     ProcedureActualType,
     ResolvedCallOverride,
     SolvedExprFact,
-    extract_call_via_step_subscripts_from_tokens,
     interface_type_str_to_expr,
     is_assignment_shaped_data_stmt,
     make_guarded_value,
@@ -269,8 +268,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                     act_solve_stack.extend(reversed(item.items))
             called_via_fld = source_single_field(stmt, "called_via")
             if isinstance(called_via_fld, SourceChild):
-                from alforce.passes.declaration_collect import _event_tokens_for_span as _etfs_cv
-                cv_subs = extract_call_via_step_subscripts_from_tokens(_etfs_cv(builder, stmt.origin))
                 sub_name = source_scalar_str(stmt, "name").strip().lower()
                 passed_nid = called_via_fld.node_id
                 if builder.has_source_node(passed_nid):
@@ -321,7 +318,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                                     arg_nodes=tuple(aid for _kw, aid in call_acts),
                                     keyword_args=tuple(call_acts),
                                     is_dynamic=bool(sp_b.deferred or via_f[0].polymorphic),
-                                    called_via_subscripts=cv_subs,
                                 )
                             )
                     else:
@@ -368,7 +364,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                                     is_dynamic=False,
                                     ppc_member=matched_ppc,
                                     ppc_expr_node=called_via_fld.node_id,
-                                    called_via_subscripts=cv_subs,
                                 )
                             )
         elif tag == "Assignment" or (tag == "DataStmt" and is_assignment_shaped_data_stmt(stmt)):

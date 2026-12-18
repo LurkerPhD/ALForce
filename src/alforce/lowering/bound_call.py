@@ -35,7 +35,6 @@ from alforce.lowering._call_slot import (
     _first_live_arg_plan,
     _IntentOutDealloc,
     _length,
-    _lower_called_via_expr,
     _lower_subscript_tokens,
     _next_retbuf_idx,
     _slot_parts,
@@ -168,8 +167,6 @@ def _build_dynamic_binding_fn_ptr(
     non_ptr_shadows: frozenset[str],
     flag_count: int,
     len_count: int,
-    *,
-    passed_obj_nid_cv: object | None = None,
 ) -> CppExpression:
     """Build ``reinterpret_cast<Ret(*)(...)>(poly_binding_addr(obj, "name"))`` for DYNAMIC dispatch."""
     from alforce.cpp_ir.emitter import emit_type
@@ -224,16 +221,10 @@ def _build_dynamic_binding_fn_ptr(
         if isinstance(slot0.actual_binding.actual, NodeID):
             obj_nid = slot0.actual_binding.actual
     assert obj_nid is not None
-    if plan.called_via_subscripts and obj_nid == passed_obj_nid_cv:
-        obj_expr = _lower_called_via_expr(
-            program, obj_nid, plan.called_via_subscripts, int_width, real_width, local_vars,
-            optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-        )
-    else:
-        obj_expr = lower_bound_expr(
-            program, obj_nid, int_width, real_width, local_vars,
-            optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-        )
+    obj_expr = lower_bound_expr(
+        program, obj_nid, int_width, real_width, local_vars,
+        optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+    )
     fn_ptr = CppFunctionCall(
         name=runtime_name("POLY_BINDING_ADDR"),
         args=[obj_expr, CppLiteral(value=f'"{bname}"')],
@@ -602,7 +593,6 @@ def _call_parts(
     length_slot_indices: list[int] = []
     slot_deallocs: dict[int, _IntentOutDealloc] = {}
     guarded_deallocs: list[list[tuple[GuardID, list[CppStatement]]]] = []
-    passed_obj_nid_cv: object | None = _called_via_object_node(program, plan) if plan.called_via_subscripts else None
     for number, group in enumerate(plan.argument_slots):
         if not group.cases:
             raise ValueError("call argument has no covered guard")
@@ -617,8 +607,6 @@ def _call_parts(
         cases = [(case.guard, _slot_parts(program, case.value, number, int_width, real_width,
                                           local_vars, optional, target_is_bind_c=target_is_bind_c,
                                           non_ptr_shadows=non_ptr_shadows,
-                                          called_via_subscripts=plan.called_via_subscripts,
-                                          called_via_node=passed_obj_nid_cv,
                                           bind_c_formal_type=bind_c_ft,
                                           inline_value=inline_value,
                                           is_subroutine_call=is_subroutine_call,
@@ -728,7 +716,6 @@ def _call_parts(
                                 callee=_build_dynamic_binding_fn_ptr(
                                     program, arena, plan, variant, cg, int_width, real_width,
                                     local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
-                                    passed_obj_nid_cv=passed_obj_nid_cv,
                                 ),
                                 args=[*args, *flags, *lengths],
                             ),
@@ -741,7 +728,6 @@ def _call_parts(
             dyn_fn_expr = _build_dynamic_binding_fn_ptr(
                 program, arena, plan, variant, domain, int_width, real_width,
                 local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
-                passed_obj_nid_cv=passed_obj_nid_cv,
             )
             expr = CppIndirectCall(
                 callee=dyn_fn_expr,
@@ -805,17 +791,10 @@ def _call_parts(
                     if c_tag == "Call":
                         cv_f = _ssf_pp(c_src, "called_via")
                         if isinstance(cv_f, _SC_pp):
-                            if plan.called_via_subscripts:
-                                kp_expr = _lower_called_via_expr(
-                                    program, cv_f.node_id, plan.called_via_subscripts,
-                                    int_width, real_width, local_vars,
-                                    optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                                )
-                            else:
-                                kp_expr = _lbe_pp(
-                                    program, cv_f.node_id, int_width, real_width, local_vars,
-                                    optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                                )
+                            kp_expr = _lbe_pp(
+                                program, cv_f.node_id, int_width, real_width, local_vars,
+                                optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+                            )
                         else:
                             kp_expr = CppVariableRef(name=(local_vars or {}).get(kp_name, kp_name))
                     else:

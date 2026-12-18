@@ -14,6 +14,7 @@ from alforce.parser.expression_kernel import (
     _EXPR_DISPATCH,
     ExpressionKernel,
     _call_expression,
+    _combined_name,
     _literal,
     _node,
     _peek_at,
@@ -4548,10 +4549,6 @@ class StatementKernel:
                     pending_kw=f"@{obs.line}:{obs.col}"))
             raise ValueError(f"expected subroutine name after CALL, got {obs}")
         if frame.phase is CallStmtPhase.WAIT_NAME:
-            if frame.pending_kw == "SUBSCRIPT" and obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
-                if obs.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and obs.value == "%":
-                    return ContinueProductionEffect(frame.evolve(pending_kw=""))
-                return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and obs.value == "%":
                 tok_tag = f"@{obs.line}:{obs.col}"
                 if frame.pending_kw != tok_tag:
@@ -4568,7 +4565,8 @@ class StatementKernel:
                             ),
                         ), tokens=src)
                     return ContinueProductionEffect(frame.evolve(
-                        called_via=base, pending_kw=tok_tag))
+                        called_via=base, pending_kw=tok_tag,
+                        via_member_token=None))
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
                 tok_tag = f"@{obs.line}:{obs.col}"
@@ -4581,15 +4579,22 @@ class StatementKernel:
                             SyntaxField("member", SyntaxScalar(part.lower())),
                         ), frame.called_via, tokens=(tok_val,))
                         return ContinueProductionEffect(frame.evolve(
-                            called_via=ma, name=part, pending_kw=tok_tag))
+                            called_via=ma, name=part, pending_kw=tok_tag,
+                            via_member_token=tok_val))
                     return ContinueProductionEffect(frame.evolve(
                         name=frame.name + part, pending_kw=tok_tag))
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
-                # Array-element / section type-bound call: `call arr(i)%proc(...)`
+                # Procedure-designator subscript: `call arr(i)%proc(...)`,
+                # `call self%list(self%nc)%proc(...)`.  The subscript list is
+                # part of the data-ref (F2018 R1521), so it is parsed by the
+                # expression-list production exactly like an array-element
+                # designator; only the matching `)` followed by `%` makes the
+                # parenthesized group a subscript rather than the call's
+                # actual-argument list.
                 sc_cur = item.cursor
                 p_depth = 0
-                has_member_after = False
+                after_subscript: BranchCursor | None = None
                 while True:
                     st = sc_cur.peek()
                     if st is None or isinstance(st, CanonicalTokenChoice):
@@ -4599,21 +4604,68 @@ class StatementKernel:
                     elif st.kind is TokenKind.DELIMITER and st.value == ")":
                         p_depth -= 1
                         if p_depth == 0:
-                            _, after_p = sc_cur.advance()
-                            at = after_p.peek()
-                            has_member_after = (
-                                at is not None and not isinstance(at, CanonicalTokenChoice)
-                                and at.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR)
-                                and at.value == "%"
-                            )
+                            _, after_subscript = sc_cur.advance()
                             break
                     elif st.kind in (TokenKind.EOL, TokenKind.EOF):
                         break
                     _, sc_cur = sc_cur.advance()
+                has_member_after = False
+                if after_subscript is not None:
+                    at = after_subscript.peek()
+                    has_member_after = (
+                        at is not None and not isinstance(at, CanonicalTokenChoice)
+                        and at.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR)
+                        and at.value == "%"
+                    )
                 if has_member_after:
-                    return ContinueProductionEffect(frame.evolve(pending_kw="SUBSCRIPT"))
+                    open_tok = SyntaxTokenValue.from_read_token(obs)
+                    _, after_open = item.cursor.advance()
+                    return ContinueProductionEffect(
+                        frame.evolve(
+                            phase=CallStmtPhase.WAIT_SUBSCRIPT,
+                            via_subscript_open=open_tok,
+                            pending_kw="",
+                        ),
+                        cursor=after_open,
+                    )
                 return ContinueProductionEffect(frame.evolve(phase=CallStmtPhase.WAIT_ARGS, pending_kw=""))
             return self._finish_call(frame, SyntaxSequence(()))
+        if frame.phase is CallStmtPhase.WAIT_SUBSCRIPT:
+            if item.last_return is None:
+                if obs is None or obs.kind in (TokenKind.EOL, TokenKind.EOF):
+                    raise ValueError("unclosed CALL designator subscript")
+                ident = machine.child_identity(
+                    item, ProductionID.PARSE_EXPRESSION_LIST,
+                    CallSiteID.CALL_VIA_SUBSCRIPT, obs)
+                child = ExpressionListFrame(
+                    ident, ExpressionListPhase.ENTER, allow_implied_do=False,
+                    allow_keywords=False, keyword_offset=0)
+                return CallProductionEffect(child, ident.return_port, frame)
+            if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                raise ValueError("CALL designator subscript returned through the wrong port")
+            seq_val = item.last_return.value
+            if type(seq_val) is SyntaxActualArgumentSequence:
+                raw_items = tuple(actual.expression for actual in seq_val.items)
+            elif type(seq_val) is SyntaxSequence:
+                raw_items = seq_val.items
+            else:
+                raise ValueError("CALL designator subscript is not an expression list")
+            if not (obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ")"):
+                raise ValueError(f"unclosed CALL designator subscript, got {obs}")
+            close_tok = SyntaxTokenValue.from_read_token(obs)
+            _, after_close = item.cursor.advance()
+            new_via = self._designator_with_subscript(
+                frame, SyntaxSequence(raw_items), close_tok)
+            return ContinueProductionEffect(
+                frame.evolve(
+                    phase=CallStmtPhase.WAIT_NAME,
+                    called_via=new_via,
+                    via_subscript_open=None,
+                    via_member_token=None,
+                    pending_kw="",
+                ),
+                cursor=after_close,
+            )
         if frame.phase is CallStmtPhase.WAIT_ARGS:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.LIST_ITEM:
                 args_val = cast(SyntaxBuildValue, item.last_return.value)
@@ -4678,6 +4730,63 @@ class StatementKernel:
             args_v = frame.args if frame.args is not None else SyntaxSequence(frame.call_args_items)
             return self._finish_call(frame, args_v)
         raise NotImplementedError(f"call-stmt phase {frame.phase.value}")
+
+    @staticmethod
+    def _designator_with_subscript(
+        frame: CallStmtFrame,
+        indices_seq: SyntaxSequence,
+        close_tok: SyntaxTokenValue,
+    ) -> SyntaxNode:
+        """Attach a parsed subscript list to the CALL procedure designator."""
+        open_tok = frame.via_subscript_open
+        base_via = frame.called_via
+        if base_via is None:
+            name_tok = frame.name_token
+            name_syntax: SyntaxBuildValue = (
+                _combined_name((name_tok,)) if name_tok is not None else SyntaxScalar(frame.name)
+            )
+            leading: tuple[SyntaxTokenValue, ...] = (
+                (name_tok, open_tok) if name_tok is not None and open_tok is not None
+                else ((name_tok,) if name_tok is not None
+                      else ((open_tok,) if open_tok is not None else ()))
+            )
+            return _node(
+                SourceSyntaxClass.ARRAYREF,
+                (
+                    SyntaxField("name", name_syntax),
+                    SyntaxField("indices", indices_seq),
+                ),
+                *indices_seq.items,
+                leading_tokens=leading,
+                tokens=(close_tok,),
+            )
+        if (type(base_via) is SyntaxNode
+                and base_via.syntax_class is SourceSyntaxClass.MEMBERACCESS):
+            fmap = {f.key: f.value for f in base_via.fields}
+            target = cast(SyntaxBuildValue, fmap.get("target", SyntaxAbsent()))
+            member = cast(SyntaxBuildValue, fmap.get("member", SyntaxScalar("")))
+            member_syntax: SyntaxBuildValue = (
+                SyntaxNameSyntax(frame.via_member_token)
+                if frame.via_member_token is not None else member
+            )
+            extra_tokens: tuple[SyntaxTokenValue, ...] = (
+                ((frame.via_member_token,) if frame.via_member_token is not None else ())
+                + ((open_tok,) if open_tok is not None else ())
+                + (close_tok,)
+            )
+            return _node(
+                SourceSyntaxClass.MEMBERARRAYREF,
+                (
+                    SyntaxField("target", target),
+                    SyntaxField("member", member_syntax),
+                    SyntaxField("indices", indices_seq),
+                    SyntaxField("keyword_args", SyntaxAbsent()),
+                ),
+                target,
+                *indices_seq.items,
+                tokens=extra_tokens,
+            )
+        raise ValueError("CALL designator subscript follows an unsupported designator")
 
     @staticmethod
     def _build_call_node(

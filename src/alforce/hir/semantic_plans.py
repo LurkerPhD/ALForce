@@ -579,7 +579,6 @@ class CallPlan:
     guard: GuardID
     variant: GuardedValue[CallVariant]
     argument_slots: tuple[GuardedValue[ArgumentPlan], ...]
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

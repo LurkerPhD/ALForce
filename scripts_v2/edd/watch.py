@@ -1196,14 +1196,38 @@ def _collect_expanded_keys(node: Any, out: set[str]) -> None:
         _collect_expanded_keys(child, out)
 
 
+def _overview_row_budget(tree: Tree[dict[str, Any]], *, max_width: int | None = None) -> tuple[int, int]:
+    """Return `(avail_width, indent_cols)` for `#overview-tree` square wrapping."""
+    if max_width is not None and max_width > 0:
+        avail = int(max_width)
+    elif tree.is_mounted and int(tree.scrollable_content_region.width) > 0:
+        avail = int(tree.scrollable_content_region.width)
+    elif tree.is_mounted and int(tree.size.width) > 0:
+        avail = int(tree.size.width)
+    else:
+        avail = 76
+    return max(24, avail), 8
+
+
+def _append_stem_squares(target: Text, stems: list[dict[str, Any]]) -> None:
+    """Append space-separated colored `■` glyphs for a slice of *stems*."""
+    for s_idx, item in enumerate(stems):
+        if s_idx > 0:
+            target.append(' ')
+        st_cat = str(item.get('state') or 'unprocessed')
+        target.append('■', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
+
+
 def _populate_overview_layers_tree(
     tree: Tree[dict[str, Any]],
     snapshot: dict[str, Any],
     *,
     lang: str,
+    max_width: int | None = None,
 ) -> None:
     """Populate Tab 0 dependency-layer overview matching progress.html."""
     zh = lang == 'zh'
+    avail_width, indent_cols = _overview_row_budget(tree, max_width=max_width)
     had_nodes = bool(tree.root.children)
     prev_key = (
         tree.cursor_node.data.get('_node_key')
@@ -1272,38 +1296,56 @@ def _populate_overview_layers_tree(
             ltst = int(layer.get('tested', 0))
             stems = layer.get('stems') or []
 
-            l_lbl = Text()
-            l_lbl.append(f'L{lidx}', style='bold bright_white')
-            l_lbl.append(
-                f' ({ltot} 文件, {ltst}/{ltot} 运行通过)  ' if zh else f' ({ltot} stems, {ltst}/{ltot} passed)  ',
+            l_hdr = Text()
+            l_hdr.append(f'L{lidx}', style='bold bright_white')
+            l_hdr.append(
+                f' ({ltot} 文件, {ltst}/{ltot} 运行通过)' if zh else f' ({ltot} stems, {ltst}/{ltot} passed)',
                 style='dim',
             )
-            sep = ' ' if len(stems) <= 30 else ''
-            for s_idx, item in enumerate(stems):
-                if sep and s_idx > 0:
-                    l_lbl.append(sep)
-                st_cat = str(item.get('state') or 'unprocessed')
-                l_lbl.append('■', style=_STEM_STATE_STYLE.get(st_cat, 'dim'))
+            inline_budget = avail_width - indent_cols - l_hdr.cell_len - 2
+            squares_cells = (2 * len(stems) - 1) if stems else 0
+            fits_inline = not stems or squares_cells <= inline_budget
 
+            l_lbl = l_hdr.copy()
+            if stems and fits_inline:
+                l_lbl.append('  ')
+                _append_stem_squares(l_lbl, stems)
+
+            layer_data = {
+                'corpus': cname,
+                'index': lidx,
+                'total': ltot,
+                'unprocessed': int(layer.get('unprocessed', 0)),
+                'converted': int(layer.get('converted', 0)),
+                'built': int(layer.get('built', 0)),
+                'tested': ltst,
+                'stems': stems,
+            }
             l_key = f'ov:layer:{cname}:{lidx}'
             l_node = c_node.add(
                 l_lbl,
                 data={
                     '_node_key': l_key,
                     'kind': 'dep_layer',
-                    'data': {
-                        'corpus': cname,
-                        'index': lidx,
-                        'total': ltot,
-                        'unprocessed': int(layer.get('unprocessed', 0)),
-                        'converted': int(layer.get('converted', 0)),
-                        'built': int(layer.get('built', 0)),
-                        'tested': ltst,
-                        'stems': stems,
-                    },
+                    'data': layer_data,
                 },
                 expand=(l_key in expanded),
             )
+            if stems and not fits_inline:
+                row_budget = max(10, avail_width - indent_cols - 4)
+                per_row = max(1, (row_budget + 1) // 2)
+                for row_idx, start in enumerate(range(0, len(stems), per_row)):
+                    chunk = stems[start : start + per_row]
+                    row_lbl = Text('  ')
+                    _append_stem_squares(row_lbl, chunk)
+                    c_node.add_leaf(
+                        row_lbl,
+                        data={
+                            '_node_key': f'ov:layer:{cname}:{lidx}:row:{row_idx}',
+                            'kind': 'dep_layer',
+                            'data': layer_data,
+                        },
+                    )
 
             for item in stems:
                 sname = str(item.get('stem') or '')
@@ -1720,8 +1762,31 @@ class AlforceWatchApp(App[None]):
 
     def on_mount(self) -> None:
         self.refresh_snapshot()
+        self.call_after_refresh(self._refresh_overview_tree)
         self.set_interval(self.interval, self.refresh_snapshot)
         self.query_one('#overview-tree', Tree).focus()
+
+    def on_resize(self) -> None:
+        if self.snapshot:
+            self.call_after_refresh(self._refresh_overview_tree)
+
+    def _overview_effective_width(self, ov_tree: Tree[dict[str, Any]]) -> int | None:
+        reg_w = int(ov_tree.scrollable_content_region.width) if ov_tree.is_mounted else 0
+        if reg_w > 0:
+            return reg_w
+        if int(self.size.width) > 0:
+            hover_w = 44 if self.show_detail else 0
+            return max(24, int(self.size.width) - hover_w)
+        return None
+
+    def _refresh_overview_tree(self) -> None:
+        ov_tree = self.query_one('#overview-tree', Tree)
+        _populate_overview_layers_tree(
+            ov_tree,
+            self.snapshot,
+            lang=self.lang,
+            max_width=self._overview_effective_width(ov_tree),
+        )
 
     def _active_tab_id(self) -> str:
         tabs = self.query_one('#tabs', TabbedContent)
@@ -1877,11 +1942,7 @@ class AlforceWatchApp(App[None]):
         header_bar.update(_build_header_text(self.snapshot))
         header_bar.set_class(bool(self.snapshot.get('stop_requested')), 'stop-active')
 
-        _populate_overview_layers_tree(
-            self.query_one('#overview-tree', Tree),
-            self.snapshot,
-            lang=self.lang,
-        )
+        self._refresh_overview_tree()
         _populate_workflow_tree(
             self.query_one('#units-tree', Tree),
             self.snapshot,
@@ -1941,6 +2002,8 @@ class AlforceWatchApp(App[None]):
     def action_toggle_hover(self) -> None:
         self.show_detail = not self.show_detail
         self.query_one('#hover-pane', VerticalScroll).set_class(not self.show_detail, 'hidden')
+        if self.snapshot:
+            self.call_after_refresh(self._refresh_overview_tree)
 
     def action_show_tab(self, tab_id: str) -> None:
         tabs = self.query_one('#tabs', TabbedContent)

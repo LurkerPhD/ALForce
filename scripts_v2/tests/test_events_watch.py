@@ -2926,3 +2926,93 @@ def test_resumed_convert_gate_preserves_existing_build_gate_and_dep_states(tmp_p
     assert dep['built'] == 2
     assert dep['converted'] == 0
     assert dep['unprocessed'] == 0
+
+
+def test_overview_layer_squares_wrap_into_multiple_rows(tmp_path: Path):
+    """Layers with many stems wrap colored squares across multiple rows fitting the tree width."""
+    target_dir = tmp_path / 'build_many'
+    target_dir.mkdir()
+    l0_stems = [f'src/mod_{i:03d}.f90' for i in range(120)]
+    l1_stems = ['app/a.f90', 'app/b.f90', 'app/c.f90']
+    (target_dir / 'progress_graph.json').write_text(
+        json.dumps({
+            'total': len(l0_stems) + len(l1_stems),
+            'mode': 'target',
+            'layers': [l0_stems, l1_stems],
+        }),
+        encoding='utf-8',
+    )
+    stem_map = {store.BASELINE_KEY: 'PASS'}
+    for i, sname in enumerate(l0_stems):
+        if i < 30:
+            stem_map[sname] = 'PASS'
+        elif i < 60:
+            stem_map[sname] = 'WIP'
+        elif i < 90:
+            stem_map[sname] = 'BUILD_FAIL'
+        else:
+            stem_map[sname] = 'TODO'
+    for sname in l1_stems:
+        stem_map[sname] = 'TODO'
+
+    db_path = tmp_path / 'many.db'
+    with store.Store(db_path) as s:
+        s.corpus.ensure('many', target_dir=str(target_dir))
+        s.stems.replace_all('many', stem_map)
+        e1 = s.units.start('edd:convert:many', corpus='many', stage='convert', kind='u_convert_candidates')
+        s.units.finish('edd:convert:many', exec_id=e1, result={'ok': True})
+
+    def _row_nodes(root, layer_idx: int):
+        prefix = f'ov:layer:many:{layer_idx}:row:'
+        found = []
+
+        def _walk(node):
+            data = node.data if isinstance(node.data, dict) else {}
+            key = str(data.get('_node_key') or '')
+            if key.startswith(prefix):
+                found.append(node)
+            for ch in node.children:
+                _walk(ch)
+
+        _walk(root)
+        return found
+
+    async def _run() -> None:
+        app = watch.AlforceWatchApp(db_path, interval=60.0)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            ov = app.query_one('#overview-tree', Tree)
+            rows_l0 = _row_nodes(ov.root, 0)
+            rows_l1 = _row_nodes(ov.root, 1)
+
+            # Large layer (120 stems) wraps into multiple rows; small sibling layer (3 stems) stays inline.
+            assert len(rows_l0) > 1
+            assert rows_l1 == []
+            assert sum(r.label.plain.count('■') for r in rows_l0) == 120
+            tree_w = max(int(ov.scrollable_content_region.width), int(ov.size.width))
+            assert all(r.label.cell_len <= tree_w for r in rows_l0)
+
+            l0_node = watch._find_node_by_key(ov.root, 'ov:layer:many:0')
+            l1_node = watch._find_node_by_key(ov.root, 'ov:layer:many:1')
+            assert l0_node is not None and '■' not in l0_node.label.plain
+            assert l1_node is not None and l1_node.label.plain.count('■') == 3
+
+            # Selecting a wrapped square row still shows the layer details in hover-pane.
+            ov.move_cursor(rows_l0[0], animate=False)
+            await pilot.pause()
+            hover_txt = _static_text(app, '#hover-content')
+            assert 'L0 (消费者 -> 生产者)' in hover_txt
+
+            # Hiding hover-pane widens the tree and re-wraps into fewer rows.
+            narrow_rows = len(rows_l0)
+            await pilot.press('i')
+            await pilot.pause()
+            await pilot.pause()
+            rows_wide = _row_nodes(ov.root, 0)
+            assert 1 <= len(rows_wide) < narrow_rows
+            assert sum(r.label.plain.count('■') for r in rows_wide) == 120
+            await pilot.press('q')
+
+    asyncio.run(_run())
+

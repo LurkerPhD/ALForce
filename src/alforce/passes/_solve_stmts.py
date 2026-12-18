@@ -776,10 +776,16 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                         )
                         if g_kind in ("type_is", "class_is") and g_spec:
                             br_keeps_assumed_rank = sel_is_assumed_rank_st
-                            br_t: TypeExpr | None = interface_type_str_to_expr(g_spec)
+                            br_guard_st = builder.node_guard(child_id)
+                            br_t: TypeExpr | None = interface_type_str_to_expr(
+                                g_spec,
+                                builder=builder,
+                                scope_id=scope_id,
+                                guard=br_guard_st,
+                            )
                             if br_t is None:
                                 dt_br = builder.resolve_derived_type_in_scope(
-                                    scope_id, g_spec, builder.node_guard(child_id)
+                                    scope_id, g_spec, br_guard_st
                                 )
                                 if dt_br is not None:
                                     br_t = DerivedTypeExpr(

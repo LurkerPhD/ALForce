@@ -174,8 +174,11 @@ def _is_unpadded_cpp_str_expr(expr: CppExpression | None) -> bool:
     if isinstance(expr, CppBinaryOp) and expr.op == " + ":
         return True
     if isinstance(expr, CppFunctionCall):
-        return expr.name in ("std::string",) or expr.name.endswith(
-            ("::trim", "::repeat", "::char_", "::achar", "char_", "achar")
+        return (
+            expr.name in ("std::string", runtime_name("ADJUSTL"), runtime_name("ADJUSTR"))
+            or expr.name.endswith(
+                ("::trim", "::repeat", "::char_", "::achar", "char_", "achar")
+            )
         )
     return False
 

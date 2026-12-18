@@ -445,8 +445,66 @@ def _lower_select_type_stmt(
             else []
         )
         if g_kind in ("type_is", "class_is") and g_spec:
+            from alforce.hir.bound_program import MissingBoundRecord as _MBR_at
             from alforce.hir.semantic_builder import interface_type_str_to_expr
+            from alforce.hir.semantic_values import DefaultKind
             br_t = interface_type_str_to_expr(g_spec)
+            if (
+                isinstance(br_t, IntrinsicTypeExpr)
+                and isinstance(br_t.kind, DefaultKind)
+                and "(" in g_spec
+                and assoc_name
+                and b_val is not None
+            ):
+                from alforce.hir.semantic_builder import source_actual_nodes as _san_at
+                from alforce.hir.source_model import SourceActual as _SA_at
+                br_cat = br_t.category
+
+                def _find_assoc_type(v: object) -> IntrinsicTypeExpr | None:
+                    stack_at: list[object] = [v]
+                    seen_at: set[NodeID] = set()
+                    while stack_at:
+                        it_at = stack_at.pop()
+                        if isinstance(it_at, SourceChild):
+                            nid_at = it_at.node_id
+                            if nid_at in seen_at:
+                                continue
+                            seen_at.add(nid_at)
+                            try:
+                                sn_at = program.node(nid_at).syntax.source
+                            except _MBR_at:
+                                continue
+                            sp_at = sn_at.node_id.structural_path
+                            if (
+                                len(sp_at) > 1
+                                and str(sp_at[1]) == "Identifier"
+                                and source_scalar_str(sn_at, "name").strip().lower() == assoc_name
+                            ):
+                                cand_t = expr_type_in_domain(program, nid_at)
+                                if (
+                                    isinstance(cand_t, IntrinsicTypeExpr)
+                                    and cand_t.category is br_cat
+                                    and not isinstance(cand_t.kind, DefaultKind)
+                                ):
+                                    return cand_t
+                            for fld_at in sn_at.fields:
+                                stack_at.extend(fld_at.items)
+                        elif isinstance(it_at, _SA_at):
+                            for aid_at in _san_at(it_at):
+                                stack_at.append(SourceChild(aid_at))
+                        elif isinstance(it_at, SourceSequenceValue):
+                            stack_at.extend(it_at.items)
+                        elif isinstance(it_at, SourceChoice):
+                            for alt_at in it_at.alternatives:
+                                stack_at.extend(alt_at.items)
+                        elif isinstance(it_at, SourceMappingValue):
+                            for ent_at in it_at.entries:
+                                stack_at.append(ent_at.value)
+                    return None
+
+                solved_br_t = _find_assoc_type(b_val)
+                if solved_br_t is not None:
+                    br_t = solved_br_t
             br_cpp: CppType | None = None
             if br_t is not None:
                 br_cpp = type_expr_to_cpp(br_t, int_width, real_width, program=program)

@@ -593,7 +593,8 @@ def solve_expr_fact(state: SemanticSolveState,
                     if nk_cases
                     else arena.false()
                 )
-                if arena.implies(guard, covered_nk) is not Proof.YES:
+                eff_covered_nk = arena.or_(covered_nk, state.scope_invalid_guard(scope_id))
+                if arena.implies(guard, eff_covered_nk) is not Proof.YES:
                     msg = f"named literal kind '{kind_syn.name.spelling}' is unbound or non-constant"
                     builder.record_unbound_reference(
                         ReferenceID(scope_id, node_id, ("literal_kind",)),
@@ -602,6 +603,8 @@ def solve_expr_fact(state: SemanticSolveState,
                         node_id=node_id,
                     )
                     dc.error("E_UNBOUND", msg)
+                    return None
+                if not nk_cases:
                     return None
                 # The named kind is itself a guarded value: a build-supplied
                 # macro can resolve it to a kind this processor cannot

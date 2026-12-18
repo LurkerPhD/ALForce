@@ -97,6 +97,7 @@ from alforce.hir.source_model import (
     ArmID,
     GuardDomainSnapshot,
     MacroEpochID,
+    MacroExpansionArmID,
     NoActualKeyword,
     NoSourceDiagnostic,
     NoSourceValue,
@@ -1198,6 +1199,8 @@ def _bound_id_file(value: Any) -> FileID | None:
         return _bound_id_file(value.owner)
     if isinstance(value, ArmID):
         return value.conditional_origin.file_id
+    if isinstance(value, MacroExpansionArmID):
+        return value.invocation_origin.file_id
     if isinstance(value, MacroEpochID):
         return value.event_origin.file_id
     return None
@@ -1358,7 +1361,7 @@ def _filter_excluded_files(
         tuple(np for np in names if np.entity.scope.file_id not in blocked),
         tuple(item for item in exports if item[1].owner.file_id not in blocked),
         tuple(item for item in file_paths if item[0] not in blocked),
-        tuple(item for item in arm_directives if item[0].conditional_origin.file_id not in blocked),
+        tuple(item for item in arm_directives if _bound_id_file(item[0]) not in blocked),
         tuple(item for item in end_directives if item[0].file_id not in blocked),
         tuple(item for item in conditional_groups if item[0].file_id not in blocked),
         tuple(item for item in file_macro_directives if item[0] not in blocked),

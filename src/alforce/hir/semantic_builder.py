@@ -2938,6 +2938,45 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._unsupported_constructs)
 
+    def refused_file_ids(self) -> frozenset[FileID]:
+        """Source files that own at least one fatal semantic record.
+
+        A file is refused when a construct in it is unsupported, a binding
+        conflict is recorded, or a reference in it is unbound.  Every such
+        record carries the node (or entity/reference) that owns it, so the
+        failing compilation unit's FileID is read from the record itself
+        rather than guessed from diagnostics.
+        """
+        self._require_open_read()
+        files: set[FileID] = set()
+        for unsup in self._unsupported_constructs:
+            if unsup.node_id is not None:
+                files.add(unsup.node_id.origin.file_id)
+        for conf in self._conflicts:
+            if conf.node_id is not None:
+                files.add(conf.node_id.origin.file_id)
+            elif isinstance(conf.subject, EntityID):
+                files.add(conf.subject.scope.file_id)
+        for unbound in self._unbound_references:
+            if unbound.node_id is not None:
+                files.add(unbound.node_id.origin.file_id)
+            elif unbound.reference_id is not None:
+                files.add(unbound.reference_id.owner.file_id)
+        return frozenset(files)
+
+    def has_unattributed_fatal(self) -> bool:
+        """Whether a fatal semantic record names no source file."""
+        self._require_open_read()
+        if any(unsup.node_id is None for unsup in self._unsupported_constructs):
+            return True
+        for conf in self._conflicts:
+            if conf.node_id is None and not isinstance(conf.subject, EntityID):
+                return True
+        return any(
+            unbound.node_id is None and unbound.reference_id is None
+            for unbound in self._unbound_references
+        )
+
     def conflicts(self) -> tuple[BoundConflictError, ...]:
         self._require_open_read()
         return tuple(self._conflicts)

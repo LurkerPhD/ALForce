@@ -1038,6 +1038,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     "E_CONFLICT",
                     "cyclic PARAMETER dependency is not allowed",
                     subject=key.subject,
+                    node_id=key.subject.declaration_node if isinstance(key.subject, EntityID) else None,
                 )
             return
         key = scc_group[0]
@@ -1210,6 +1211,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     f"conflicting PARAMETER values for '{arms[0].var_name}' across overlapping guards",
                     subject=eid,
                     guard=gv.conflict,
+                    node_id=eid.declaration_node,
                 )
                 return
         builder.set_param_value(eid, gv)

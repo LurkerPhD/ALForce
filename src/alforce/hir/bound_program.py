@@ -1158,8 +1158,233 @@ def _verify_sealed_immutable(
     return value
 
 
-def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> BoundProgram:
-    """Verify recursive immutability of semantic artifacts, seal *builder*, and return BoundProgram."""
+_FILE_BEARING_ID_TYPES = (
+    FileID,
+    OriginID,
+    NodeID,
+    ScopeID,
+    EntityID,
+    TypeID,
+    ReferenceID,
+    StorageID,
+    OperationID,
+    PlanID,
+    ArmID,
+    MacroEpochID,
+)
+
+
+def _bound_id_file(value: Any) -> FileID | None:
+    """Return the source FileID that owns *value* when it is a file-scoped ID."""
+    if isinstance(value, FileID):
+        return value
+    if isinstance(value, OriginID):
+        return value.file_id
+    if isinstance(value, NodeID):
+        return value.origin.file_id
+    if isinstance(value, ScopeID):
+        return value.file_id
+    if isinstance(value, EntityID):
+        return value.scope.file_id
+    if isinstance(value, TypeID):
+        return value.defining_entity.scope.file_id
+    if isinstance(value, ReferenceID):
+        return value.owner.file_id
+    if isinstance(value, StorageID):
+        return value.owner.file_id
+    if isinstance(value, OperationID):
+        return value.node_id.origin.file_id
+    if isinstance(value, PlanID):
+        return _bound_id_file(value.owner)
+    if isinstance(value, ArmID):
+        return value.conditional_origin.file_id
+    if isinstance(value, MacroEpochID):
+        return value.event_origin.file_id
+    return None
+
+
+def _collect_record_file_refs(value: Any, out: set[FileID]) -> None:
+    """Collect every FileID owned by a file-scoped ID reachable from *value*."""
+    seen: set[int] = set()
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, _FILE_BEARING_ID_TYPES):
+            fid = _bound_id_file(cur)
+            if fid is not None:
+                out.add(fid)
+            continue
+        if cur is None or isinstance(
+            cur, (str, int, float, bool, bytes, complex, Decimal, Enum, GuardID)
+        ):
+            continue
+        if isinstance(cur, Mapping):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+            continue
+        if isinstance(cur, (tuple, list, set, frozenset)):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur)
+            continue
+        if is_dataclass(cur) and not isinstance(cur, type):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            for f in fields(cur):
+                stack.append(getattr(cur, f.name))
+
+
+def _excluded_file_closure(
+    excluded: set[FileID],
+    *,
+    nodes: Any,
+    entities: Any,
+    references: Any,
+    operations: Any,
+    layouts: Any,
+    storage: Any,
+    names: Any,
+    exports: Any,
+    constant_values: Any,
+    expr_guarded_types: Any,
+    expr_guarded_shapes: Any,
+    expr_guarded_constants: Any,
+    invalid_subdomains: Any,
+) -> set[FileID]:
+    """Expand *excluded* over files whose records reference an excluded file.
+
+    A refused file's records are not bound into the sealed program; any file
+    that depends on one of those records (USE association, derived type, call
+    target, shared header, ...) cannot be converted either and joins the
+    excluded set.
+    """
+    if not excluded:
+        return excluded
+    deps: dict[FileID, set[FileID]] = {}
+
+    def record_deps(owner: FileID, payload: Any) -> None:
+        refs: set[FileID] = set()
+        _collect_record_file_refs(payload, refs)
+        refs.discard(owner)
+        if refs:
+            deps.setdefault(owner, set()).update(refs)
+
+    for node in nodes:
+        record_deps(node.node_id.origin.file_id, node.records)
+    for ent in entities:
+        record_deps(ent.entity_id.scope.file_id, ent.declarations)
+    for rid, bref in references:
+        record_deps(rid.owner.file_id, bref)
+    for pid, plan in operations:
+        owner_file = _bound_id_file(pid)
+        if owner_file is not None:
+            record_deps(owner_file, plan)
+    for layout in layouts:
+        record_deps(layout.type_id.defining_entity.scope.file_id, layout)
+    for splan in storage:
+        record_deps(splan.storage_id.owner.file_id, splan)
+    for np in names:
+        record_deps(np.entity.scope.file_id, np)
+    for pid, exp in exports:
+        record_deps(exp.owner.file_id, (pid, exp))
+    for eid, gv in constant_values:
+        record_deps(eid.scope.file_id, gv)
+    for nid, gv in expr_guarded_types:
+        record_deps(nid.origin.file_id, gv)
+    for nid, gv in expr_guarded_shapes:
+        record_deps(nid.origin.file_id, gv)
+    for nid, gv in expr_guarded_constants:
+        record_deps(nid.origin.file_id, gv)
+    for rec in invalid_subdomains:
+        record_deps(rec.scope_id.file_id, rec)
+
+    blocked = set(excluded)
+    changed = True
+    while changed:
+        changed = False
+        for owner, refs in deps.items():
+            if owner not in blocked and not refs.isdisjoint(blocked):
+                blocked.add(owner)
+                changed = True
+    return blocked
+
+
+def _filter_excluded_files(
+    blocked: set[FileID],
+    *,
+    nodes: Any,
+    root_node_ids: Any,
+    entities: Any,
+    references: Any,
+    operations: Any,
+    layouts: Any,
+    storage: Any,
+    names: Any,
+    exports: Any,
+    file_paths: Any,
+    arm_directives: Any,
+    end_directives: Any,
+    conditional_groups: Any,
+    file_macro_directives: Any,
+    macro_operand_origins: Any,
+    constant_values: Any,
+    expr_guarded_types: Any,
+    expr_guarded_shapes: Any,
+    expr_guarded_constants: Any,
+    invalid_subdomains: Any,
+    external_file_ids: Any,
+    file_compile_options: Any,
+) -> tuple[Any, ...]:
+    """Drop every record owned by a refused file from the sealed collections."""
+    return (
+        tuple(n for n in nodes if n.node_id.origin.file_id not in blocked),
+        tuple(rid for rid in root_node_ids if rid.origin.file_id not in blocked),
+        tuple(e for e in entities if e.entity_id.scope.file_id not in blocked),
+        tuple(item for item in references if item[0].owner.file_id not in blocked),
+        tuple(
+            item for item in operations
+            if _bound_id_file(item[0]) not in blocked
+        ),
+        tuple(layout for layout in layouts if layout.type_id.defining_entity.scope.file_id not in blocked),
+        tuple(splan for splan in storage if splan.storage_id.owner.file_id not in blocked),
+        tuple(np for np in names if np.entity.scope.file_id not in blocked),
+        tuple(item for item in exports if item[1].owner.file_id not in blocked),
+        tuple(item for item in file_paths if item[0] not in blocked),
+        tuple(item for item in arm_directives if item[0].conditional_origin.file_id not in blocked),
+        tuple(item for item in end_directives if item[0].file_id not in blocked),
+        tuple(item for item in conditional_groups if item[0].file_id not in blocked),
+        tuple(item for item in file_macro_directives if item[0] not in blocked),
+        tuple(origin for origin in macro_operand_origins if origin.file_id not in blocked),
+        tuple(item for item in constant_values if item[0].scope.file_id not in blocked),
+        tuple(item for item in expr_guarded_types if item[0].origin.file_id not in blocked),
+        tuple(item for item in expr_guarded_shapes if item[0].origin.file_id not in blocked),
+        tuple(item for item in expr_guarded_constants if item[0].origin.file_id not in blocked),
+        tuple(rec for rec in invalid_subdomains if rec.scope_id.file_id not in blocked),
+        tuple(fid for fid in external_file_ids if fid not in blocked),
+        tuple(item for item in file_compile_options if item[0] not in blocked),
+    )
+
+
+def validate_and_seal(
+    builder: Any,
+    *,
+    fortran_compiler: str = "gfortran",
+    excluded_files: frozenset[FileID] | set[FileID] | None = None,
+) -> BoundProgram:
+    """Verify recursive immutability of semantic artifacts, seal *builder*, and return BoundProgram.
+
+    ``excluded_files`` names refused source files whose records must not enter
+    the sealed program; the exclusion is closed over cross-file record
+    references so no surviving record points at a dropped record.
+    """
     verified_ids: set[int] = set()
     compilation_id = _verify_sealed_immutable(builder.compilation_id, verified_ids)
     nodes = _verify_sealed_immutable(builder.bound_nodes(), verified_ids, trust_source_nodes=True)
@@ -1242,6 +1467,71 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         if hasattr(builder, "all_file_compile_options")
         else ()
     )
+    if excluded_files:
+        blocked = _excluded_file_closure(
+            set(excluded_files),
+            nodes=nodes,
+            entities=entities,
+            references=references,
+            operations=operations,
+            layouts=layouts,
+            storage=storage,
+            names=names,
+            exports=exports,
+            constant_values=constant_values,
+            expr_guarded_types=expr_guarded_types,
+            expr_guarded_shapes=expr_guarded_shapes,
+            expr_guarded_constants=expr_guarded_constants,
+            invalid_subdomains=invalid_subdomains,
+        )
+        (
+            nodes,
+            root_node_ids,
+            entities,
+            references,
+            operations,
+            layouts,
+            storage,
+            names,
+            exports,
+            file_paths,
+            arm_directives,
+            end_directives,
+            conditional_groups,
+            file_macro_directives,
+            macro_operand_origins,
+            constant_values,
+            expr_guarded_types,
+            expr_guarded_shapes,
+            expr_guarded_constants,
+            invalid_subdomains,
+            external_file_ids,
+            file_compile_options,
+        ) = _filter_excluded_files(
+            blocked,
+            nodes=nodes,
+            root_node_ids=root_node_ids,
+            entities=entities,
+            references=references,
+            operations=operations,
+            layouts=layouts,
+            storage=storage,
+            names=names,
+            exports=exports,
+            file_paths=file_paths,
+            arm_directives=arm_directives,
+            end_directives=end_directives,
+            conditional_groups=conditional_groups,
+            file_macro_directives=file_macro_directives,
+            macro_operand_origins=macro_operand_origins,
+            constant_values=constant_values,
+            expr_guarded_types=expr_guarded_types,
+            expr_guarded_shapes=expr_guarded_shapes,
+            expr_guarded_constants=expr_guarded_constants,
+            invalid_subdomains=invalid_subdomains,
+            external_file_ids=external_file_ids,
+            file_compile_options=file_compile_options,
+        )
     builder.seal()
     sealed_program = BoundProgram(
         compilation_id=compilation_id,

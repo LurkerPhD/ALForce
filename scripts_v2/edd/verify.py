@@ -316,7 +316,9 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
     bl_i8 = blacklist.get('i8', set())
     bl_common = blacklist.get('common', set())
     relevant = [r for r in results
-                if not (r.fc == 'gfortran' and test in bl_gfortran)
+                if not (r.status == runner.SKIP
+                        and getattr(r, 'detail', '') == runner.NOT_APPLICABLE_DETAIL)
+                and not (r.fc == 'gfortran' and test in bl_gfortran)
                 and not (r.fc == 'ifort' and test in bl_ifort)
                 and not (not r.int8 and test in bl_i4)
                 and not (r.int8 and test in bl_i8)

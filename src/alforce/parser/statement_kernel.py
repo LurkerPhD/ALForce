@@ -4411,11 +4411,15 @@ class StatementKernel:
                     phase=AssociateConstructPhase.WAIT_TARGET, current_assoc_name=obs.value))
             raise ValueError(f"unexpected token in ASSOCIATE header: {obs}")
         if frame.phase is AssociateConstructPhase.WAIT_TARGET:
+            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">", "=>"):
+                return ReadTokenEffect(consume=True)
+            if item.last_token is not None and item.last_token.kind is TokenKind.OPERATOR and item.last_token.value in (">", "=>"):
+                return ContinueProductionEffect(frame.evolve(phase=AssociateConstructPhase.AFTER_TARGET))
             if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-                    and obs.value == frame.current_assoc_name and item.last_token != obs):
+                    and obs.value == frame.current_assoc_name):
                 return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value in ("=", ">"):
-                return ReadTokenEffect(consume=True)
+            raise ValueError(f"unexpected token in ASSOCIATE binding: {obs}")
+        if frame.phase is AssociateConstructPhase.AFTER_TARGET:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
                 sel = cast(SyntaxBuildValue, item.last_return.value)
                 return ContinueProductionEffect(frame.evolve(

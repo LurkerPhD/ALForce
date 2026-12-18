@@ -1388,6 +1388,7 @@ def _solve_call_expr(
         "FGETC",
         "FPUTC",
         "FTELL",
+        "ISATTY",
         "UNLINK",
         "FSEEK",
         "SLEEP",

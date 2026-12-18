@@ -1546,6 +1546,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "FGETC":       "f2c::fortran_fgetc",
     "FPUTC":       "f2c::fortran_fputc",
     "FTELL":       "f2c::fortran_ftell",
+    "ISATTY":      "f2c::fortran_isatty",
     "UNLINK":      "f2c::unlink",
     "ABORT":       "f2c::abort",
     "MCLOCK":      "f2c::mclock",
@@ -2331,7 +2332,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "C_LOC", "C_FUNLOC", "C_ASSOCIATED", "C_SIZEOF",
     "SIZEOF", "STORAGE_SIZE", "TRANSFER", "LOC", "MALLOC", "MVBITS",
     "ALLOCATED", "ASSOCIATED", "NULL",
-    "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SYSTEM",
+    "FGETC", "FPUTC", "FTELL", "ISATTY", "UNLINK", "FSEEK", "SYSTEM",
 })
 
 INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({

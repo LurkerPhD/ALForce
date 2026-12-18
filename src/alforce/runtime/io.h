@@ -948,6 +948,19 @@ inline f2c_i8 fortran_ftell(f2c_i4 unit) {
     return offset;
 }
 
+// ISATTY(UNIT) — GNU/ifort extension: true iff UNIT is connected to a
+// terminal device.  Mirrors libgfortran's isatty_l4: an unconnected unit
+// returns false without error.  Templated on UNIT's integer kind so default
+// INTEGER under -i8 binds without narrowing.
+template <typename T>
+inline f2c_l4 fortran_isatty(T unit) {
+    FILE* fp = units().get_fp(static_cast<int>(unit));
+    if (fp == nullptr) {
+        return f2c_l4(0);
+    }
+    return f2c_l4(::isatty(fileno(fp)) != 0 ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
 // UNLINK(FILE [, STATUS]) — remove FILE.  STATUS is 0 on success and the
 // nonzero errno the removal failed with otherwise, which is what gfortran's
 // `_gfortran_unlink_i4_sub` reports.  It is templated for the same reason

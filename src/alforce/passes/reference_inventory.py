@@ -20,6 +20,7 @@ from alforce.hir.semantic_builder import (
     source_substring_parts,
 )
 from alforce.hir.semantic_values import EntityID, NodeID, ReferenceID, ScopeID
+from alforce.intrinsics import INTRINSIC_FUNCTION_NAMES
 from alforce.hir.source_model import (
     SourceActual,
     SourceChild,
@@ -485,22 +486,32 @@ def _collect_refs_recursive(
                 scope_id, fn_name.lower(), builder.node_guard(node_id)
             ) is not None
         )
+        node_guard = builder.node_guard(node_id)
+        res_fn = (
+            builder.resolve_name_in_scope(scope_id, fn_name.lower(), node_guard)
+            if fn_name and not is_intrinsic_decl and not is_type_name
+            else None
+        )
         has_visible_decl = not is_intrinsic_decl and not is_type_name and (
             (scope_id, fn_name.lower()) in decls_by_key
-            or bool(
-                builder.resolve_name_in_scope(
-                    scope_id, fn_name.lower(), builder.node_guard(node_id)
-                ).cases
-            )
+            or bool(res_fn is not None and res_fn.cases)
         )
         if fn_name and not is_user_call and fn_name.lower() not in local_vars and has_visible_decl:
+            ref_guard = node_guard
+            if (
+                res_fn is not None
+                and fn_name.upper() in INTRINSIC_FUNCTION_NAMES
+                and res_fn.unresolved_guard != builder.guard_arena().false()
+            ):
+                arena = builder.guard_arena()
+                ref_guard = arena.and_(node_guard, arena.not_(res_fn.unresolved_guard))
             ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
             rec = CollectedRefRecord(
                 reference_id=ref_id,
                 scope_id=scope_id,
                 node_id=node_id,
                 name=fn_name.lower(),
-                guard=builder.node_guard(node_id),
+                guard=ref_guard,
                 origin=node.origin,
                 is_write=is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target"),
             )

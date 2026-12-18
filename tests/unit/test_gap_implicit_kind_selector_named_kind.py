@@ -33,7 +33,7 @@ def test_implicit_rule_named_kind_selector_parses(tmp_path):
     )
     parsed = parse_source_file(src)
     assert parsed["status"] == "ok", parsed.get("errors")
-    declarations = parsed["units"][0]["body"]
+    declarations = parsed["units"][0]["contains"][0]["body"]
     implicit = [d for d in declarations if d.get("var_type") == "IMPLICIT"]
     assert len(implicit) == 1
     rules = implicit[0]["implicit_rules"]

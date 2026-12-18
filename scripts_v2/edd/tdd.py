@@ -149,13 +149,15 @@ def commit_src_with_output(root: Path, entry: todo_v2.Entry, author: str,
         files_changed = [f for f in files_changed if f in src_dirty]
         undeclared = [f for f in src_dirty if f not in files_changed]
         if undeclared:
-            log.action(f"src/ changes not declared "
-                       f"in report (left uncommitted): {undeclared[:10]}",
-                       action=Action.WARN)
+            return (
+                False,
+                'undeclared dirty src/ files present (verified tree differs from '
+                f'declared commit set): {undeclared[:10]}',
+            )
         if not files_changed:
             return (
                 False,
-                f'no declared src/ files dirty to commit (undeclared: {undeclared[:10]})',
+                'no declared src/ files dirty to commit',
             )
         src_dirty = files_changed
     msg = f"fix: {entry.id} — {entry.fail_type}"

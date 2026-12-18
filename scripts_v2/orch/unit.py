@@ -708,6 +708,46 @@ class ReconcileCrashInput:
     max_git_commits: int = 500
 
 
+def _proc_start_epoch(pid: int) -> float | None:
+    """Return process start timestamp in UNIX epoch seconds on Linux, else None."""
+    try:
+        stat_txt = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        rparen = stat_txt.rfind(')')
+        if rparen < 0:
+            return None
+        fields = stat_txt[rparen + 2:].split()
+        starttime_ticks = int(fields[19])
+        clk_tck = os.sysconf('SC_CLK_TCK')
+        btime: float | None = None
+        for line in Path('/proc/stat').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('btime '):
+                btime = float(line.split()[1])
+                break
+        if btime is None or clk_tck <= 0:
+            return None
+        return btime + (starttime_ticks / float(clk_tck))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _pgid_matches_unit_start(pgid: int, started: str, agent_started: str) -> bool:
+    """Return False if ``pgid``'s live process started outside the recorded unit window."""
+    ref_ts = (agent_started or '').strip() or (started or '').strip()
+    if not ref_ts:
+        return True
+    try:
+        import datetime as _dt
+        ref_epoch = _dt.datetime.strptime(ref_ts, '%Y-%m-%d %H:%M:%S').timestamp()
+    except ValueError:
+        return True
+    proc_epoch = _proc_start_epoch(pgid)
+    if proc_epoch is None:
+        return True
+    if agent_started and agent_started.strip():
+        return (ref_epoch - 15.0) <= proc_epoch <= (ref_epoch + 120.0)
+    return proc_epoch >= (ref_epoch - 15.0)
+
+
 def reconcile_crash(
     repo_root: str | Path,
     db_path: str | Path | None = None,
@@ -758,7 +798,7 @@ def reconcile_crash(
         # 1. Orphan process groups & stale RUNNING rows
         rows = store.conn.execute(
             'SELECT id, unit_key, workflow_id, run_id, corpus, stage, status, '
-            'agent_pgid, started FROM units '
+            'agent_pgid, agent_started, started FROM units '
             'WHERE status = "running" OR agent_pgid IS NOT NULL '
             'ORDER BY id ASC'
         ).fetchall()
@@ -768,11 +808,12 @@ def reconcile_crash(
             wf_id = str(row['workflow_id'] or '')
             run_id = str(row['run_id'] or '')
             started = str(row['started'] or '')
+            agent_started = str(row['agent_started'] or '')
             if ukey in active or (wf_id and wf_id in active_wfs):
                 continue
             pgid = row['agent_pgid']
             if pgid is not None and int(pgid) > 0:
-                if pgid_is_alive(int(pgid)):
+                if pgid_is_alive(int(pgid)) and _pgid_matches_unit_start(int(pgid), started, agent_started):
                     if not dry_run:
                         kill_process_group(int(pgid), grace_s=grace_s)
                     killed_pgids.append(int(pgid))

@@ -168,7 +168,7 @@ async def run_worker(
         eff_db = db_path if db_path is not None else store_mod.db_path_for_repo(eff_root)
         if eff_db.is_file():
             try:
-                live_wf_ids = await list_running_workflows(client, task_queue=task_queue)
+                live_wf_ids = await list_running_workflows(client, task_queue=None)
             except Exception as exc:
                 import sys
                 print(

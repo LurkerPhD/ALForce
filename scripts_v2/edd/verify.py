@@ -8,7 +8,6 @@ FAIL/DIFF/TIMEOUT → non-zero exit), never through ad-hoc scripts.
 
 import inspect
 import re
-import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -63,8 +62,8 @@ def summarize_results(results) -> dict[str, int]:
     }
 
 
-def _parse_pytest_counts(output: str, ok: bool) -> dict[str, int]:
-    """Extract test counts from pytest's summary line, with 1-case fallback."""
+def _parse_pytest_counts(output: str, ok: bool) -> dict:
+    """Extract test counts from pytest's summary line, distinguishing failures and errors."""
     clean = _ANSI_RE.sub('', output or '')
     for line in reversed(clean.splitlines()):
         matches = _PYTEST_STAT_RE.findall(line)
@@ -74,7 +73,9 @@ def _parse_pytest_counts(output: str, ok: bool) -> dict[str, int]:
         for num_s, kind in matches:
             counts[kind] = counts.get(kind, 0) + int(num_s)
         n_pass = counts.get('passed', 0) + counts.get('xpassed', 0)
-        n_fail = counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0)
+        n_failed = counts.get('failed', 0)
+        n_error = counts.get('error', 0) + counts.get('errors', 0)
+        n_fail = n_failed + n_error
         n_skip = counts.get('skipped', 0) + counts.get('xfailed', 0)
         n_total = n_pass + n_fail + n_skip
         if n_total > 0:
@@ -82,15 +83,21 @@ def _parse_pytest_counts(output: str, ok: bool) -> dict[str, int]:
                 'n_total': n_total,
                 'n_pass': n_pass,
                 'n_fail': n_fail,
+                'n_failed': n_failed,
+                'n_error': n_error,
                 'n_skip': n_skip,
                 'n_cases': n_total,
+                'parsed': True,
             }
     return {
         'n_total': 1,
         'n_pass': 1 if ok else 0,
         'n_fail': 0 if ok else 1,
+        'n_failed': 0,
+        'n_error': 0 if ok else 1,
         'n_skip': 0,
         'n_cases': 1,
+        'parsed': False,
     }
 
 
@@ -148,25 +155,28 @@ def _fortran_build_failure_diagnosis() -> None:
                    action=Action.FAIL)
 
 
+CANONICAL_BUILD_CONFIGS = frozenset({
+    'i4_gfortran', 'i8_gfortran', 'i4_ifort', 'i8_ifort',
+})
+
+
 def expected_build_configs() -> set[str]:
-    """Return expected ``{i4|i8}_{gfortran|ifort}`` config names from available compilers."""
-    env_path = (runner.intel_env() or {}).get('PATH')
-    fcs = [c for c in ('ifort', 'gfortran') if shutil.which(c, path=env_path)]
-    if not fcs:
-        fcs = ['gfortran']
-    return {
-        f'{w}_{runner.compiler_short(fc)}'
-        for fc in fcs
-        for w in ('i4', 'i8')
-    }
+    """Return all four canonical build configurations required by repository policy."""
+    return set(CANONICAL_BUILD_CONFIGS)
 
 
-def verify_test_fails(test_name: str, fc: str | None = None,
-                      int8: int | None = None) -> bool:
+def verify_test_fails(
+    test_name: str,
+    fc: str | None = None,
+    int8: int | None = None,
+    failed_configs: list[tuple[str, bool]] | None = None,
+) -> bool:
     """True if alforce FAILs on *test_name* (the gap test reproduces the bug).
 
-    Rejects FORTRAN_BUILD_FAIL, infrastructure failures (``__infra__:*``), and
-    passes/empty results so only real target failures qualify.
+    Rejects FORTRAN_BUILD_FAIL, infrastructure failures (``__infra__:*``),
+    NOT_FOUND, and passes/empty results so only real target failures qualify.
+    When *failed_configs* is provided, appends unique ``(fc, int8)`` pairs
+    for each failing target result.
     """
     log.action(f"run {test_name} ...", action=Action.INFO)
     results = _run_all([test_name], fc=fc, int8=int8)
@@ -186,20 +196,28 @@ def verify_test_fails(test_name: str, fc: str | None = None,
                    action=Action.FAIL)
         _fortran_build_failure_diagnosis()
         return False
-    bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.CONVERT_FAIL,
+    bad = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
            runner.CPP_BUILD_FAIL, runner.DIFF, runner.TIMEOUT}
-    failed = any(r.status in bad for r in target_results)
+    failing = [r for r in target_results if r.status in bad]
+    if failed_configs is not None:
+        seen = set(failed_configs)
+        for r in failing:
+            pair = (str(getattr(r, 'fc', '')), bool(getattr(r, 'int8', False)))
+            if pair[0] and pair not in seen:
+                seen.add(pair)
+                failed_configs.append(pair)
+    failed = bool(failing)
     if failed:
         log.action(f"alforce FAILs on {test_name} (expected)",
                    action=Action.OK)
     else:
-        log.action(f"alforce PASSES on {test_name} — invalid test case",
+        log.action(f"alforce PASSES or NOT_FOUND on {test_name} — invalid test case",
                    action=Action.FAIL)
     return failed
 
 
 def verify_unit_test_fails(test_file: Path) -> bool:
-    """True if ``pytest <test_file>`` executed tests and at least one assertion FAILED."""
+    """True if ``pytest <test_file>`` executed tests with assertion failures and zero errors."""
     log.action(f"pytest {test_file.name} ...", action=Action.INFO)
     vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
                          '-q', '-p', 'no:cacheprovider', '--no-cov'],
@@ -210,14 +228,17 @@ def verify_unit_test_fails(test_file: Path) -> bool:
     _record_stats(counts)
     for line in vout.splitlines()[-12:]:
         log.raw(f"      | {line}")
-    if vr.returncode == 1 and counts.get('n_fail', 0) > 0:
+    if (vr.returncode == 1
+            and counts.get('parsed')
+            and int(counts.get('n_failed', 0)) > 0
+            and int(counts.get('n_error', 0)) == 0):
         log.action(f"unit test {test_file.name} FAILs (expected)",
                    action=Action.OK)
         return True
     if vr.returncode != 0:
         log.action(
-            f"unit test {test_file.name} exited {vr.returncode} without a test failure "
-            f"(collection/import/usage error — invalid repro)",
+            f"unit test {test_file.name} exited {vr.returncode} without an assertion failure "
+            f"(collection/fixture/usage error — invalid repro)",
             action=Action.FAIL,
         )
         return False
@@ -355,7 +376,11 @@ def run_full_regression(jobs: int | None = None, todo_path: Path | None = None,
     results = _run_all(None, jobs=jobs, **run_kw)
     _record_stats(summarize_results(results))
     if stopped_early:
-        sync_todo_v2_incremental(results, todo_path=todo_path)
+        inc_sig = inspect.signature(sync_todo_v2_incremental)
+        if 'keep_open_ids' in inc_sig.parameters and keep_open_ids is not None:
+            sync_todo_v2_incremental(results, todo_path=todo_path, keep_open_ids=keep_open_ids)
+        else:
+            sync_todo_v2_incremental(results, todo_path=todo_path)
     else:
         sig = inspect.signature(sync_todo_v2_from_results)
         sync_kw: dict = {'todo_path': todo_path}
@@ -399,7 +424,8 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None,
                action=Action.INFO)
 
 
-def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
+def sync_todo_v2_incremental(results, todo_path: Path | None = None,
+                             keep_open_ids: set[str] | None = None) -> None:
     """Merge a partial run's results into the todo table (per-config progress).
 
     Called after every ``test.py run`` (single config or partial set).  A
@@ -414,7 +440,9 @@ def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
     bl_common = (runner.load_blacklist() or {}).get('common', set())
     with store.get_store(todo_path).tx():
         entries = todo_v2.parse(todo_path)
-        entries = todo_v2.apply_incremental_results(entries, results, known, bl_common)
+        entries = todo_v2.apply_incremental_results(
+            entries, results, known, bl_common, keep_open_ids=keep_open_ids,
+        )
         todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.action(f"Incremental todo sync — {n_open} open entries",

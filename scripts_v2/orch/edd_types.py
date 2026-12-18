@@ -204,6 +204,7 @@ class F2cCheckFatalInput:
     corpus: str = ''
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    dry_run: bool = False
 
 
 @dataclass
@@ -428,6 +429,7 @@ class StemApplyPassInput:
     stem: str = ''
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    dry_run: bool = False
 
 
 @dataclass
@@ -493,6 +495,7 @@ class EddSummaryInput:
     corpus: str = ''
     mode: str = 'debug'
     strategy: str = 'overwrite'
+    dry_run: bool = False
 
 
 @dataclass

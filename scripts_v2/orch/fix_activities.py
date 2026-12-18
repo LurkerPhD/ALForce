@@ -33,6 +33,8 @@ Resolves conflicts C1, C2, C3, and C9 from ``docs/ignore/ctx-migration-table.md`
 
 from __future__ import annotations
 
+import inspect
+
 import json
 import shutil
 import subprocess
@@ -962,10 +964,14 @@ def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
         for fmt in sorted(inp.et_tests):
             for tn, cp in sorted(inp.et_tests[fmt].items()):
                 log.action(f'    Verifying {tn} ({fmt}) ...', action=Action.INFO)
+                failed_cfgs: list[tuple[str, bool]] = []
                 if fmt == 'unit':
                     fails = verify_mod.verify_unit_test_fails(root / cp)
                 else:
-                    fails = verify_mod.verify_test_fails(tn)
+                    if 'failed_configs' in inspect.signature(verify_mod.verify_test_fails).parameters:
+                        fails = verify_mod.verify_test_fails(tn, failed_configs=failed_cfgs)
+                    else:
+                        fails = verify_mod.verify_test_fails(tn)
                 if not gverify(
                     fails,
                     f'{fmt} test {tn} does not FAIL — invalid test case',
@@ -975,15 +981,24 @@ def u_et_verify_fails(inp: EtVerifyFailsInput) -> EtVerifyResult:
                     ok = False
                     reason = f'{fmt} test {tn} does not FAIL'
                     break
-                if fmt in ('e2e_single', 'e2e_multi') and not gverify(
-                    verify_mod.verify_test_passes_fortran(tn),
-                    f'Fortran binary not found for {tn}',
-                    root,
-                    ok_msg=f'Fortran binary found for {tn}',
-                ):
-                    ok = False
-                    reason = f'Fortran binary not found for {tn}'
-                    break
+                if fmt in ('e2e_single', 'e2e_multi'):
+                    pt_sig = inspect.signature(verify_mod.verify_test_passes_fortran).parameters
+                    if failed_cfgs and 'fc' in pt_sig and 'int8' in pt_sig:
+                        fortran_ok = any(
+                            verify_mod.verify_test_passes_fortran(tn, fc=fc, int8=4 if not i8 else 8)
+                            for fc, i8 in failed_cfgs
+                        )
+                    else:
+                        fortran_ok = verify_mod.verify_test_passes_fortran(tn)
+                    if not gverify(
+                        fortran_ok,
+                        f'Fortran binary not found for {tn}',
+                        root,
+                        ok_msg=f'Fortran binary found for {tn}',
+                    ):
+                        ok = False
+                        reason = f'Fortran binary not found for {tn}'
+                        break
             if not ok:
                 break
 

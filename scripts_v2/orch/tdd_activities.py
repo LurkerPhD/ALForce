@@ -891,10 +891,20 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
     needs_commit = not inp.dry_run and not inp.verify_only and not inp.need_help_src_fixed
 
     with store_mod.Store(dpath) as s:
+        entry = _get_entry(s, inp.entry_id)
         existing = s.units.get_completed(unit_key)
         if existing is not None:
             data = dict(existing.get('result') or {})
-            if data.get('marked_done') and (not needs_commit or data.get('committed')):
+            prev_hash = str(data.get('src_worktree_hash', ''))
+            hash_matches = (
+                (prev_hash == inp.src_worktree_hash)
+                if inp.src_worktree_hash
+                else (not prev_hash)
+            )
+            if (data.get('marked_done')
+                    and (not needs_commit or data.get('committed'))
+                    and entry.status == 'done'
+                    and hash_matches):
                 data['skipped'] = True
                 return TddCommitResult(
                     **{k: v for k, v in data.items() if k in TddCommitResult.__dataclass_fields__}
@@ -922,6 +932,45 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
             committed = False
             commit_sha = ''
             commit_err = ''
+            if inp.verify_only and not inp.dry_run and (root / '.git').exists():
+                gs = git_status_all(root)
+                by_type = gs.get('by_type', {})
+                dirty_src = (
+                    by_type.get('modified', {}).get('src', {}).get('all', [])
+                    + by_type.get('deleted', {}).get('src', {}).get('all', [])
+                    + by_type.get('untracked', {}).get('src', {}).get('all', [])
+                )
+                if dirty_src:
+                    res = TddCommitResult(
+                        committed=False,
+                        marked_done=False,
+                        git_commit='',
+                        report_removed=False,
+                        reason=f'verify_only requires clean src/ worktree: {dirty_src[:10]}',
+                        skipped=False,
+                    )
+                    res_fail = {**asdict(res), 'src_worktree_hash': inp.src_worktree_hash}
+                    with s.tx():
+                        _reopen_entry(s, inp.entry_id)
+                        s.units.finish(
+                            unit_key,
+                            exec_id=exec_id,
+                            status=UnitStatus.COMPLETED.value,
+                            result=res_fail,
+                            git_commit='',
+                            corpus=eff_corpus,
+                            stage=eff_stage,
+                            parent_workflow_id=inp.parent_workflow_id,
+                        )
+                    events.emit_unit_finish(
+                        sink,
+                        unit_key,
+                        status='completed',
+                        git_commit='',
+                        result=res_fail,
+                    )
+                    return res
+
             drift_reason = ''
             if needs_commit and inp.src_worktree_hash and (root / '.git').exists():
                 cur_src_wh = worktree_hash(root, 'src')
@@ -940,13 +989,14 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                     reason=drift_reason,
                     skipped=False,
                 )
+                res_fail = {**asdict(res), 'src_worktree_hash': inp.src_worktree_hash}
                 with s.tx():
                     _reopen_entry(s, inp.entry_id)
                     s.units.finish(
                         unit_key,
                         exec_id=exec_id,
                         status=UnitStatus.COMPLETED.value,
-                        result=asdict(res),
+                        result=res_fail,
                         git_commit='',
                         corpus=eff_corpus,
                         stage=eff_stage,
@@ -957,7 +1007,7 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                     unit_key,
                     status='completed',
                     git_commit='',
-                    result=asdict(res),
+                    result=res_fail,
                 )
                 return res
             if needs_commit:
@@ -1026,6 +1076,9 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                 skipped=False,
             )
 
+            res_payload = asdict(res)
+            res_payload['src_worktree_hash'] = inp.src_worktree_hash
+
             # Single atomic transaction: todo=done + units=completed
             with s.tx():
                 if s.todo.get(inp.entry_id) is not None:
@@ -1034,7 +1087,7 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                     unit_key,
                     exec_id=exec_id,
                     status=UnitStatus.COMPLETED.value,
-                    result=asdict(res),
+                    result=res_payload,
                     git_commit=commit_sha,
                     corpus=eff_corpus,
                     stage=eff_stage,
@@ -1047,12 +1100,13 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                 report_mod.remove_report(root, inp.entry_id)
                 res.report_removed = True
 
+            res_payload['report_removed'] = res.report_removed
             events.emit_unit_finish(
                 sink,
                 unit_key,
                 status='completed',
                 git_commit=commit_sha,
-                result=asdict(res),
+                result=res_payload,
             )
             return res
         except Exception as exc:

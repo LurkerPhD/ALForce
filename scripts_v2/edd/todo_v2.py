@@ -314,7 +314,8 @@ def sync_with_results(entries: list[Entry], results: list,
 
 def apply_incremental_results(entries: list[Entry], results: list,
                               known_tests: dict[str, str],
-                              blacklist_tests: set[str]) -> list[Entry]:
+                              blacklist_tests: set[str],
+                              keep_open_ids: set[str] | None = None) -> list[Entry]:
     """Merge a partial run's results into the table (per-config progress).
 
     Unlike :func:`sync_with_results` (full-table rebuild used by
@@ -340,6 +341,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
       - blacklisted tests with no real result become ``skip``; newly
         discovered tests are appended (blacklisted -> skip, else open).
     """
+    keep_open = set(keep_open_ids or ())
     now = log.now_str()
     managed = [e for e in entries if e.kind in MANAGED_KINDS]
     others = [e for e in entries if e.kind not in MANAGED_KINDS]
@@ -416,5 +418,9 @@ def apply_incremental_results(entries: list[Entry], results: list,
             status='skip' if t in blacklist_tests else 'pending',
             kind=kind, stem='', test='', fail_type='OTHER', configs=[],
             log_path='', created=now, retries=0, body='')
+
+    for t, e in by_id.items():
+        if t in keep_open and e.status == 'done':
+            e.status = 'open'
 
     return list(by_id.values()) + others

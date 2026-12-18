@@ -34,22 +34,21 @@ status queues and manual reopening), see [`MANUAL.md`](MANUAL.md).
 3. **Verify** (both required before committing):
    - The Fortran reference builds and passes cleanly on all 4 configs
      (`gfortran`/`ifort` × `i4`/`i8`, empty stderr).
-   - Run ONLY the repaired case and confirm it **still FAILs on current `src/`
-     for the intended reason** (`F2C_FAIL` / C++ `BUILD_FAIL` / output `DIFF`):
+   - Run ONLY the repaired case with `--no-sync` and confirm it **still FAILs on current `src/`
+     for the intended reason** (`F2C_FAIL` / C++ `BUILD_FAIL` / output `DIFF`) without mutating the todo queue:
      ```bash
-     python3 scripts_v2/test.py run <entry_id>
+     python3 scripts_v2/test.py run --no-sync <entry_id>
      ```
      If the repaired test unexpectedly PASSes, STOP and report (do NOT commit a
      weakened test).
-4. **Commit** — stage and commit ONLY the repaired test file(s):
+4. **Commit** — commit ONLY the repaired test file(s) with explicit pathspec (never disturbing unrelated staged changes):
    ```bash
    git add -- <repaired test paths>
-   git commit -m "test: <entry_id> — test-infra fix"
+   git commit --only -m "test: <entry_id> — test-infra fix" -- <repaired test paths>
    ```
    - English commit message only (subject and body).
    - Include NO `src/` files and NO `.mod` build artifacts.
-   - Use `git commit --only -- <repaired test paths>` if other unrelated files
-     are already staged; **never unstage someone else's staged changes**.
+   - **Never unstage or include someone else's staged changes**.
 5. **Orchestration boundary** — when running inside automated `TddWorkflow`,
    **do NOT modify the todo table or `.alforce/state.db`**, and do NOT invoke
    `tdd_loop.py --reopen`; orchestration owns queue transitions and cleans up

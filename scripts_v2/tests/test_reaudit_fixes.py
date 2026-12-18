@@ -542,3 +542,37 @@ def test_h06_repo_root_agent_config_and_malformed_prompt_cfg_fail_fast(tmp_path:
             build_log='l', baseline=False, verify_attempt=1,
         )
 
+
+def test_convert_project_configs_dir_resolves_against_repo_root(tmp_path: Path, monkeypatch) -> None:
+    import importlib.util
+
+    cp_path = Path(__file__).resolve().parents[2] / '.github' / 'skills' / 'convert' / 'scripts' / 'convert_project.py'
+    spec = importlib.util.spec_from_file_location('convert_project_reaudit', cp_path)
+    assert spec and spec.loader
+    cp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp_mod)
+
+    repo = tmp_path / 'repo'
+    (repo / 'configs').mkdir(parents=True)
+    (repo / 'benchmark' / '012-DEMO').mkdir(parents=True)
+    proto = repo / 'benchmark' / '012-DEMO' / 'protocol.json'
+    proto.write_text(json.dumps({'version': 1, 'units': []}), encoding='utf-8')
+    cfg_file = repo / 'configs' / 'f2c_demo.json'
+    cfg_file.write_text(json.dumps({
+        'name': 'demo',
+        'protocol': 'benchmark/012-DEMO/protocol.json',
+        'target_dir': 'build_demo',
+        'include_dirs': ['benchmark/012-DEMO/inc'],
+    }), encoding='utf-8')
+
+    seen: list[tuple[str, Path]] = []
+    from scripts_v2 import build_plan as bp_mod
+    monkeypatch.setattr(bp_mod, 'resolve', lambda c, pdir: (seen.append((c['protocol'], pdir)) or c))
+
+    cfg, pdir = cp_mod.load_project_config(cfg_file)
+    assert pdir == repo.resolve()
+    assert cfg['protocol'] == str(proto.resolve())
+    assert cfg['include_dirs'] == [str((repo / 'benchmark' / '012-DEMO' / 'inc').resolve())]
+    assert seen == [(str(proto.resolve()), repo.resolve())]
+
+

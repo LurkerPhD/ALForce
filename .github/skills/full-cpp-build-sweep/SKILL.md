@@ -24,7 +24,7 @@ user-invocable: true
 不含任何自动修复）：
 
 ```bash
-python3 scripts_v2/full_cpp_sweep.py --all-pass \
+python3 scripts_v2/full_cpp_sweep.py -c configs/f2c_nastran95.json --all-pass \
     --build-dir build_nastran/sweep -m release
 ```
 
@@ -42,9 +42,7 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
 - **Temporal 编排模式**（`edd_activities.py:762-787`）：仅在内存中覆写 `PASS` 视图做全量探测，不覆盖磁盘状态文件。
 - 构建成功且未启用 `--benchmark` 直接退出 `0`；启用 `--benchmark` 时须全部 benchmark PASS 才退出 `0`。
 
-> ⚠️ `--all-pass` 会**永久覆盖** f2c_state.json 的真实状态（改前自动
-> 备份到 `f2c_state.sweep_backup.json`）。排查完应恢复备份，或删除
-> 让 edd_loop 用 `--reset` 重新生成。
+> ⚠️ `--all-pass` 会**覆盖** `f2c_state.json`（改前自动备份到 `f2c_state.sweep_backup.json`）。排查完请通过 `edd_loop.py` / `alforce_cli.py` 恢复或从备份还原状态文件，**不要直接删除状态文件再强行 `--reset` 清洗全语料**（`--reset` 属于重置全部进度的高危动作，详见 `edd-loop`）。
 
 ## 要点
 
@@ -52,8 +50,7 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
   `文件:行:列` 直接指到生成代码，反向定位 Fortran 源和 src/ 逻辑。
 - **不改生成代码**：`.cpp` 是临时产物，永久修复在 `src/`（lexer、
   parser、passes、lowering、runtime headers）。
-- **f2c_state.json 用完恢复**：`cp <target>/f2c_state.sweep_backup.json
-  <target>/f2c_state.json`，或删除让 edd_loop 用 `--reset` 重建。
+- **f2c_state.json 用完恢复**：还原 `<target>/f2c_state.sweep_backup.json` 到 `<target>/f2c_state.json`（并通过 `edd-loop` 恢复）；禁止将其与全量 `--reset` 等同。
 - **默认模式把构建错误与 benchmark 错误分开**：未启用 `--benchmark` 时本脚本只解决“编译不过”；启用 `--benchmark` 时也会对 `DIFF/TIMEOUT/CRASHED` 触发提取修复。
 - 一次构建可能暴露几十个错误（同类根因），优先按**根因分组**解决，
   避免逐个打补丁（见 AGENTS.md §5 根因原则）。

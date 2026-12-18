@@ -46,8 +46,8 @@ Start at the top; move down only when a cheaper format cannot express the failur
 
 ```bash
 # e2e formats: 4-config Fortran baseline (with -J /tmp/f2c_mod_$$ if using modules; see markers-and-baseline.md)
-# any format: alforce suite entry MUST fail on current src/
-python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
+# any format: alforce suite entry MUST fail on current src/ (use full exit status; do not pipe to grep as verification)
+python3 scripts_v2/test.py run --no-sync --filter <name>
 
 # unit tests (must also pass `ruff check`)
 pytest tests/unit/test_<name>.py -q && ruff check tests/unit/test_<name>.py

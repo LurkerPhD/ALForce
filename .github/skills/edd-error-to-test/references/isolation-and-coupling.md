@@ -26,8 +26,8 @@ python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
 
 - **MODULE 生产者自动补闭包**：若目标 stem 定义了 MODULE，脚本会自动将其传递消费闭包一起设 `PASS`。
 - **判别**：
-  - **实验 A（`isolate_stem_check.py`）FAIL**：目标 stem（或其 MODULE 闭包）自身已能复现失败 → 围绕它提取最小案例。
-  - **实验 A PASS**：目标 stem 单独无害；用下方实验 B 核对是否属跨 stem 耦合或背景消退。
+  - **实验 A（`isolate_stem_check.py`）FAIL**：目标 stem（或其 MODULE 闭包）自身已能复现失败 → 先按闭包记录实际参与的 PASS 集合，再围绕它提取最小案例。
+  - **实验 A PASS**：目标 stem 单独无害；用下方实验 B/C 核对是否属跨 stem 耦合或背景回归。
 
 ## 控制 Stem 的 `.cpp`/`.f` 切换 — 标准方法（禁止修改真实 `f2c_state.json`）
 
@@ -61,14 +61,16 @@ PYTHONPATH=ALCorpora python3 -m alcorpora.verify.cli build_nastran \
 rm -f /tmp/f2c_state.debug.json && rm -rf build_nastran/debug_cpp
 ```
 
-## 步骤 6 对照实验 A/B（多文件测试仍 PASS 时）
+## 步骤 6 对照实验 A/B/C（多文件测试仍 PASS 时）
 
-当单文件与直观多文件测试均 PASS 时，做明确分开的 A/B 对照：
+当单文件与直观多文件测试均 PASS 时，必须做三组对照并记录闭包后的实际参与 stem 集合：
 
 - **实验 A（仅目标 stem + MODULE 闭包 `PASS`，其余 `TODO`）**：使用上方 `isolate_stem_check.py`。
-- **实验 B（先验所有 `PASS` + 目标 stem 同为 `PASS`）**：在 `/tmp/f2c_state_coupled.json` 保留所有原 `PASS` 并把目标 stem 置 `PASS`，用 `generic_builder.py` + `alcorpora.verify.cli` 复测：
-  - **A FAIL**：仅目标 stem 闭包已复现失败 → 提取该 stem（或闭包）案例。
-  - **A PASS 且 B FAIL**：说明属于与先验 `PASS` 集合并存时的**跨文件耦合/符号/布局冲突**（注意：仅凭这一次对照不能直接断言是哪一种单一机制，需配合 `nm` / COMMON 布局 / 对副本二分逐步剔除先验 `PASS` stem 找出真正耦合对象后再建多文件案例）。
+- **实验 B（先验所有 `PASS` + 目标 stem 同为 `PASS`）**：在 `/tmp/f2c_state_coupled.json` 保留所有原 `PASS` 并把目标 stem 置 `PASS`，用 `generic_builder.py` + `alcorpora.verify.cli` 复测。
+- **实验 C（仅先验所有 `PASS`，不含目标 stem）**：同一基线保留所有原 `PASS` 但保持目标 stem 为 `TODO`，核对背景集合单独是否已失败（防止将已存在的背景回归误归因为目标耦合）。
+  - **A FAIL**：仅目标 stem（或记录在案的闭包）已复现失败 → 提取该 stem/闭包案例。
+  - **A PASS、C PASS 且 B FAIL**：仅能先报告“目标与先验集合并存时的**组合相关性**”，必须继续在副本上二分/缩减先验 `PASS` 集合定位具体耦合 stem 与最小证据后，才能命名特定耦合机制并建立多文件案例。
+  - **C FAIL**：说明先验背景集合本身已退化，按已有回归问题交回实测证据，不归因给当前目标 stem。
   - **A PASS 且 B PASS**：当前已无法复现 → 绝不强行编造无效测试；按 `configs/config.json` 交回实测证据与状态（或 `NOISE_SUSPECTED` 证据）并停止。
 
 ## 安装缺失工具

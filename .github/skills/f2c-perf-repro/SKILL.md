@@ -27,7 +27,7 @@ the perf analogue of the correctness rule "no change without a failing test".
 
 ## When to Use
 
-- A benchmark (NASTRAN, MYSTRAN) shows C++/Fortran above target (default 1.1x)
+- A benchmark (NASTRAN, MYSTRAN) in a project where a `1.1x` C++/Fortran target is explicitly authorized shows a ratio above `1.1x`
 - A function-level perf attribution shows a C++-only hot function or a same-source
   kernel with C++ > Fortran instructions
 - A runtime/codegen change is claimed to be a perf win or loss

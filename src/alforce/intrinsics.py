@@ -1510,6 +1510,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "GETENV":      "f2c::getenv",
     "GET_ENVIRONMENT_VARIABLE": "f2c::get_environment_variable",
     "GET_COMMAND_ARGUMENT": "f2c::get_command_argument",
+    "EXECUTE_COMMAND_LINE": "f2c::execute_command_line",
     "RANDOM_NUMBER": "f2c::random_number",
     # RANDOM_INIT(REPEATABLE, IMAGE_DISTINCT) — F2018 16.9.156.  Both dummies
     # are default LOGICAL scalars, so the runtime takes them as values like

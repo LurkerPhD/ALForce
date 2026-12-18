@@ -910,6 +910,39 @@ def _lower_bound_stmt_body(
                             )
                         )
                     ]
+                elif fn_name == "EXECUTE_COMMAND_LINE":
+                    bound_ecl = _bind_call_args(
+                        actual_pairs, ("command", "wait", "exitstat", "cmdstat", "cmdmsg")
+                    )
+                    cmd_nid = bound_ecl["command"]
+                    cmd_expr = lower_bound_expr(
+                        program,
+                        cmd_nid,
+                        int_width,
+                        real_width,
+                        local_vars=active_state.local_vars or None,
+                        optional_bindings=active_state.optional_bindings,
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                    )
+                    stmts = [
+                        CppExprStmt(
+                            expr_obj=CppFunctionCall(
+                                name=runtime_name(fn_name, int_width, real_width),
+                                args=[
+                                    cmd_expr,
+                                    _scalar_ptr_arg(
+                                        bound_ecl.get("wait"),
+                                        is_out=False,
+                                        null_cpp_type=f"const {default_logical_type_name(4)}",
+                                    ),
+                                    _scalar_ptr_arg(bound_ecl.get("exitstat")),
+                                    _scalar_ptr_arg(bound_ecl.get("cmdstat")),
+                                    _char_slot_arg(bound_ecl.get("cmdmsg")),
+                                ],
+                                is_intrinsic=True,
+                            )
+                        )
+                    ]
                 elif fn_name == "SYSTEM_CLOCK" and any(kw is not None for kw, _ in actual_pairs):
                     bound_sc = _bind_call_args(actual_pairs, ("count", "count_rate", "count_max"))
                     int_t = default_int_type_name(int_width)

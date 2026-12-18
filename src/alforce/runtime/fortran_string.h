@@ -5763,6 +5763,56 @@ inline void system(const Cmd& cmd, StatusT& status) {
     status = static_cast<StatusT>(detail::exec_system_cmd(_sptr(cmd), _slen(cmd)));
 }
 
+// ── EXECUTE_COMMAND_LINE — Fortran 2008 intrinsic subroutine ─────
+// F2018 16.9.73: CALL EXECUTE_COMMAND_LINE(COMMAND [, WAIT, EXITSTAT, CMDSTAT, CMDMSG]).
+// Always decodes WEXITSTATUS/WTERMSIG on POSIX (both gfortran and ifort report
+// the command exit code in EXITSTAT, unlike legacy SYSTEM which differs by ABI).
+template<typename Cmd, typename W = f2c_l4, typename E = f2c_i4, typename C = f2c_i4>
+inline void execute_command_line(const Cmd& command,
+                                 const W* wait = nullptr,
+                                 E* exitstat = nullptr,
+                                 C* cmdstat = nullptr,
+                                 char_out_slot cmdmsg = absent_char_out()) {
+    std::string cmd_str = _char_in_str(command);
+    while (!cmd_str.empty() && cmd_str.back() == ' ') {
+        cmd_str.pop_back();
+    }
+    units().flush_all_unf_bufs();
+    std::fflush(nullptr);
+    const bool sync = (wait == nullptr) || static_cast<bool>(*wait);
+    f2c_i4 cstat = 0;
+    const char* errmsg = nullptr;
+    if (!sync) {
+        // Per F2018 16.9.73, CMDSTAT = -2 reports that asynchronous execution
+        // is not supported; execute synchronously as fallback.
+        cstat = -2;
+        errmsg = "Asynchronous execution not supported";
+    }
+    const int rc = std::system(cmd_str.c_str());
+    if (rc == -1) {
+        cstat = 3;
+        errmsg = "Command execution failed";
+    } else if (exitstat != nullptr) {
+#if defined(__unix__) || defined(__APPLE__)
+        if (WIFEXITED(rc)) {
+            *exitstat = static_cast<E>(WEXITSTATUS(rc));
+        } else if (WIFSIGNALED(rc)) {
+            *exitstat = static_cast<E>(128 + WTERMSIG(rc));
+        } else {
+            *exitstat = static_cast<E>(rc);
+        }
+#else
+        *exitstat = static_cast<E>(rc);
+#endif
+    }
+    if (cmdstat != nullptr) {
+        *cmdstat = static_cast<C>(cstat);
+    }
+    if (cmdmsg.present && cmdmsg.data && cmdmsg.len > 0 && errmsg != nullptr) {
+        f2c::fstring_view(cmdmsg.data, cmdmsg.len) = errmsg;
+    }
+}
+
 // ── Free concatenation operators ────────────────────────────────
 // fstring<N> // fstring_view (fixed-length CHARACTER*n concatenated with an
 // assumed-length CHARACTER*(*) dummy).  Uses M directly — never the implicit

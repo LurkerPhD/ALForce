@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -13,11 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest  # noqa: E402
 from edd import lock as lock_mod  # noqa: E402
+from edd import report as report_mod  # noqa: E402
 from edd import runner as runner_mod  # noqa: E402
 from edd import tdd as tdd_mod  # noqa: E402
 from edd import todo_v2, verify as verify_mod  # noqa: E402
 from edd.store import Store  # noqa: E402
-from orch import edd_activities, tdd_activities, unit as unit_mod, worker as worker_mod  # noqa: E402
+from orch import edd_activities, fix_activities, tdd_activities, unit as unit_mod, worker as worker_mod  # noqa: E402
 from temporalio import activity  # noqa: E402
 from orch.edd_types import (  # noqa: E402
     ACT_CONVERT_CANDIDATES,
@@ -50,7 +52,8 @@ from orch.edd_types import (  # noqa: E402
 from orch.edd_workflow import EddWorkflow  # noqa: E402
 from orch.fix_activities import u_et_verify_fails  # noqa: E402
 from orch.fix_types import EtVerifyFailsInput  # noqa: E402
-from orch.tdd_types import TddCommitInput  # noqa: E402
+from orch.tdd_types import TddCommitInput, TddGitGuardInput, TddRepairInput  # noqa: E402
+from util import agent_runner as agent_runner_mod  # noqa: E402
 from temporalio.testing import WorkflowEnvironment  # noqa: E402
 from temporalio.worker import Worker  # noqa: E402
 
@@ -403,3 +406,139 @@ def test_s09_early_stop_keeps_target_open_and_no_sync_leaves_db_untouched(
 
     assert test_cli._cmd_run_locked(Args()) == 0
     assert sync_calls == []
+
+
+def test_h01_multifile_cleanup_and_repair_preserve_preexisting_files(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repo = tmp_path / 'h01_repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 't@example.com'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+    tracked = repo / 'tests' / 'e2e_single' / 'existing.f'
+    tracked.parent.mkdir(parents=True)
+    tracked.write_text('      program existing\n      end\n', encoding='utf-8')
+    (repo / '.github' / 'skills' / 'repair-test-case').mkdir(parents=True)
+    (repo / '.github' / 'skills' / 'repair-test-case' / 'SKILL.md').write_text('repair skill\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'base'], check=True)
+
+    # Pre-existing untracked sibling file inside multi-file dir gap_x must survive new.f cleanup.
+    multi_dir = repo / 'tests' / 'e2e_multi' / 'gap_x'
+    multi_dir.mkdir(parents=True)
+    old_f = multi_dir / 'old.f'
+    new_f = multi_dir / 'new.f'
+    old_f.write_text('preexisting sibling\n', encoding='utf-8')
+    new_f.write_text('new bad test\n', encoding='utf-8')
+    fix_activities._cleanup_et_tests(
+        repo,
+        {'e2e_multi': {'gap_x': 'tests/e2e_multi/gap_x'}},
+        preexisting_untracked={'tests/e2e_multi/gap_x/old.f'},
+    )
+    assert old_f.exists()
+    assert not new_f.exists()
+
+    # Pre-existing tracked edit in tests/ must survive u_tdd_repair_test rollback & check_git_guard.
+    tracked.write_text('      program modified_by_other\n      end\n', encoding='utf-8')
+    (repo / 'src').mkdir(exist_ok=True)
+    (repo / 'src' / 'a.py').write_text('dirty src\n', encoding='utf-8')
+    db_path = repo / '.alforce' / 'state.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_h01', status='open', kind='e2e_single', fail_type='DIFF'),
+        ])
+    monkeypatch.setattr(tdd_activities.agent_mod, 'run', lambda *a, **k: 0)
+    tdd_activities.u_tdd_repair_test(TddRepairInput(
+        repo_root=str(repo),
+        entry_id='gap_h01',
+        attempt=1,
+        preexisting_dirty_tests=['tests/e2e_single/existing.f'],
+        db_path=str(db_path),
+    ))
+    assert 'modified_by_other' in tracked.read_text(encoding='utf-8')
+
+    guard_res = tdd_activities.u_tdd_git_guard(TddGitGuardInput(
+        repo_root=str(repo),
+        entry_id='gap_h01',
+        attempt=1,
+        head_before=subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip(),
+        src_worktree_hash='h',
+        preexisting_dirty_tests=['tests/e2e_single/existing.f'],
+        db_path=str(db_path),
+    ))
+    assert guard_res.passed is True
+
+
+def test_h02_repair_defers_src_commit_when_repair_fails_or_before_gates(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repo = tmp_path / 'h02_repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 't@example.com'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+    src_f = repo / 'src' / 'a.py'
+    src_f.parent.mkdir(parents=True)
+    src_f.write_text('v0\n', encoding='utf-8')
+    (repo / '.github' / 'skills' / 'repair-test-case').mkdir(parents=True)
+    (repo / '.github' / 'skills' / 'repair-test-case' / 'SKILL.md').write_text('repair skill\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'base'], check=True)
+    head0 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+
+    db_path = repo / '.alforce' / 'state.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_h02', status='open', kind='e2e_single', fail_type='DIFF'),
+        ])
+    src_f.write_text('v1\n', encoding='utf-8')
+    monkeypatch.setattr(tdd_activities.agent_mod, 'run', lambda *a, **k: 1)
+    rep_res = tdd_activities.u_tdd_repair_test(TddRepairInput(
+        repo_root=str(repo),
+        entry_id='gap_h02',
+        attempt=1,
+        need_help_src_fixed=True,
+        report={'files_changed': ['src/a.py'], 'root_cause': 'rc'},
+        db_path=str(db_path),
+    ))
+    assert rep_res.outcome == 'agent_failed'
+    assert rep_res.src_committed is False
+    head1 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    assert head1 == head0
+
+
+def test_h05_no_test_prefix_alias_in_report_cleanup_and_validation(tmp_path: Path) -> None:
+    rdir = tmp_path / 'tdd_log'
+    rdir.mkdir()
+    sibling = rdir / 'gap_x_report.json'
+    sibling.write_text(json.dumps({
+        'schema_version': 1, 'id': 'gap_x', 'conclusion': 'fixed',
+        'root_cause': 'rc', 'files_changed': ['src/a.py'],
+        'verification': [{'command': 'c', 'result': 'pass'}],
+    }), encoding='utf-8')
+    assert report_mod.report_path(tmp_path, 'test_gap_x') == rdir / 'test_gap_x_report.json'
+    report_mod.remove_report(tmp_path, 'test_gap_x')
+    assert sibling.exists()
+    errs = report_mod.validate_report(json.loads(sibling.read_text(encoding='utf-8')), 'test_gap_x')
+    assert any('does not match' in e for e in errs)
+
+
+def test_h06_repo_root_agent_config_and_malformed_prompt_cfg_fail_fast(tmp_path: Path) -> None:
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    (ws / 'config.json').write_text(json.dumps({
+        'agent': [{'name': 'ws-agent', 'args': ['echo', '{prompt}']}],
+    }), encoding='utf-8')
+    prof = agent_runner_mod.load_agent_config('ws-agent', repo_root=ws)
+    assert prof['name'] == 'ws-agent'
+
+    bad_ws = tmp_path / 'bad_ws'
+    bad_ws.mkdir()
+    (bad_ws / 'config.json').write_text('{bad json', encoding='utf-8')
+    with pytest.raises(RuntimeError, match='Failed to load config'):
+        fix_activities._build_et_prompt(
+            bad_ws, stem='a', subdir='b', fail_summary='s', src_file='f',
+            build_log='l', baseline=False, verify_attempt=1,
+        )
+

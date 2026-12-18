@@ -184,19 +184,37 @@ def _cleanup_untracked_tests(
     paths: set[str] | list[str],
     *,
     store: store_mod.Store | None = None,
+    preserve: set[str] | frozenset[str] = frozenset(),
 ) -> None:
-    """Remove invalid untracked test files/dirs under *root*/tests and prune dangling todo rows."""
+    """Remove invalid untracked test files/dirs under *root*/tests without deleting *preserve*."""
     tests_dir = root / 'tests'
+    preserve_norm = {p.rstrip('/') for p in preserve if p}
     for rel in sorted(set(paths), reverse=True):
         sub = rel[len('tests/'):] if rel.startswith('tests/') else rel
         p = tests_dir / sub
         try:
             if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p)
-                log.raw(f'    cleaned: {sub}/')
-            elif p.exists():
-                p.unlink(missing_ok=True)
-                log.raw(f'    cleaned: {sub}')
+                for child in sorted(p.rglob('*'), reverse=True):
+                    child_rel = f"tests/{child.relative_to(tests_dir).as_posix()}"
+                    if child.is_dir() and not child.is_symlink():
+                        try:
+                            child.rmdir()
+                            log.raw(f'    cleaned empty dir: {child_rel}/')
+                        except OSError:
+                            pass
+                    elif child.exists() or child.is_symlink():
+                        if child_rel in preserve_norm:
+                            continue
+                        child.unlink(missing_ok=True)
+                        log.raw(f'    cleaned: {child_rel}')
+                if not any(p.iterdir()):
+                    p.rmdir()
+                    log.raw(f'    cleaned: {sub}/')
+            elif p.exists() or p.is_symlink():
+                p_rel = f"tests/{p.relative_to(tests_dir).as_posix()}"
+                if p_rel not in preserve_norm:
+                    p.unlink(missing_ok=True)
+                    log.raw(f'    cleaned: {sub}')
         except OSError as exc:
             log.action(f'Could not remove {sub}: {exc}', action=Action.WARN)
         if store is not None and not p.exists():
@@ -238,7 +256,7 @@ def _cleanup_et_tests(
         rel for rel in paths
         if not any(t == rel or t.startswith(f'{rel}/') for t in tracked)
     }
-    _cleanup_untracked_tests(root, safe_paths, store=store)
+    _cleanup_untracked_tests(root, safe_paths, store=store, preserve=pre | tracked)
     if store is not None:
         for mapping in et_tests.values():
             for tn, cpath in mapping.items():
@@ -307,13 +325,15 @@ def _build_et_prompt(
         if cfg_file.is_file():
             try:
                 cfg = json.loads(cfg_file.read_text(encoding='utf-8'))
-                lines = cfg.get('prompt', {}).get(key)
-                if lines:
-                    seq = lines if isinstance(lines, list) else [lines]
-                    prompt_text = '\n'.join(seq).format(**kwargs)
-                    break
-            except Exception:
-                continue
+            except (json.JSONDecodeError, OSError) as exc:
+                raise RuntimeError(f'Failed to load config from {cfg_file}: {exc}') from exc
+            if not isinstance(cfg, dict):
+                raise RuntimeError(f'Failed to load config from {cfg_file}: root must be a JSON object')
+            lines = (cfg.get('prompt') or {}).get(key)
+            if lines:
+                seq = lines if isinstance(lines, list) else [lines]
+                prompt_text = '\n'.join(seq).format(**kwargs)
+                break
     if not prompt_text:
         prompt_text = fix_mod.et_task_prompt(
             stem=stem,

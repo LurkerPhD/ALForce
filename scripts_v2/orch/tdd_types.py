@@ -112,6 +112,7 @@ class TddFixResult:
     need_help_src_fixed: bool = False
     src_worktree_hash: str = ''
     tests_worktree_hash: str = ''
+    preexisting_dirty_tests: list[str] = field(default_factory=list)
     reason: str = ''
     skipped: bool = False
 
@@ -125,6 +126,7 @@ class TddRepairInput:
     attempt: int
     need_help_src_fixed: bool = False
     report: dict[str, Any] | None = None
+    preexisting_dirty_tests: list[str] = field(default_factory=list)
     db_path: str = ''
     agent: str = ''
     dry_run: bool = False
@@ -142,6 +144,7 @@ class TddRepairResult:
     git_commit: str = ''
     src_worktree_hash: str = ''
     tests_worktree_hash: str = ''
+    head_after: str = ''
     reason: str = ''
     skipped: bool = False
 
@@ -158,6 +161,7 @@ class TddGitGuardInput:
     verify_only: bool = False
     need_help_src_fixed: bool = False
     report: dict[str, Any] | None = None
+    preexisting_dirty_tests: list[str] = field(default_factory=list)
     db_path: str = ''
     parent_workflow_id: str = ''
     corpus: str = ''

@@ -261,6 +261,13 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         entry = _get_entry(s, inp.entry_id)
         head_before = inp.head_before or _safe_git_head(root)
         tests_before = tdd_mod.tests_snapshot(root) if (root / '.git').exists() else {}
+        pre_dirty_tests: list[str] = []
+        if (root / '.git').exists():
+            gs_pre = git_status_all(root)
+            pre_dirty_tests = sorted(
+                gs_pre['by_type']['modified']['tests']['all']
+                + gs_pre['by_type']['deleted']['tests']['all']
+            )
 
         log_path = root / 'tdd_log' / f'tdd_{log.file_ts()}_{entry.id}.log'
         hb_bridge = _make_hb_bridge(handle)
@@ -383,6 +390,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                 need_help_src_fixed=need_help_src_fixed,
                 src_worktree_hash=src_wh,
                 tests_worktree_hash=tests_wh,
+                preexisting_dirty_tests=pre_dirty_tests,
                 reason='need_help',
             ))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
@@ -411,6 +419,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
             need_help_src_fixed=False,
             src_worktree_hash=src_wh,
             tests_worktree_hash=tests_wh,
+            preexisting_dirty_tests=pre_dirty_tests,
         ))
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
@@ -440,9 +449,9 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
 def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
     """Conditional repair-test-case agent on ``need_help`` (C4).
 
-    If ``need_help_src_fixed`` is True, commits ``src/`` with
-    ``ALForce-Unit: <unit_key>`` trailer first, restores any dirty ``tests/``,
-    then dispatches ``repair-test-case``.
+    Validates declared ``src/`` changes (leaving them uncommitted until
+    targeted + full regression gates pass), restores only newly weakened
+    ``tests/`` files, then dispatches ``repair-test-case``.
     """
     root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:repair:{inp.entry_id}:{inp.attempt}'
@@ -455,9 +464,8 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
 
         src_committed = False
         commit_sha = ''
+        src_before_repair: str | None = None
         if inp.need_help_src_fixed and not inp.dry_run:
-            me = git_config_user_name(root)
-            aname = _safe_agent_name(inp.agent)
             declared_src = [
                 f for f in ((inp.report or {}).get('files_changed') or [])
                 if isinstance(f, str) and f.startswith('src/')
@@ -471,35 +479,36 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 ))
                 events.emit_unit_finish(sink, unit_key, status='completed', result=out)
                 return out
-            src_committed, commit_err = tdd_mod.commit_src_with_output(
-                root,
-                entry,
-                f'{me}/{aname}',
-                files_changed=declared_src,
-                unit_key=unit_key,
-            )
-            if src_committed:
-                commit_sha = _safe_git_head(root)
-            else:
-                _reopen_entry(s, entry.id)
-                out = asdict(TddRepairResult(
-                    outcome='retry',
-                    src_committed=False,
-                    reason=(
-                        'git commit src/ failed before repair-test-case '
-                        f'(pre-commit rejected): {commit_err[:1500]}'
-                    ),
-                ))
-                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
-                return out
+            if (root / '.git').exists():
+                gs_src = git_status_all(root)
+                by_type = gs_src.get('by_type', {})
+                src_dirty = set(
+                    by_type.get('modified', {}).get('src', {}).get('all', [])
+                    + by_type.get('deleted', {}).get('src', {}).get('all', [])
+                    + by_type.get('untracked', {}).get('src', {}).get('all', [])
+                )
+                if not any(f in src_dirty for f in declared_src):
+                    _reopen_entry(s, entry.id)
+                    out = asdict(TddRepairResult(
+                        outcome='retry',
+                        src_committed=False,
+                        reason='declared src/ files_changed are not dirty in worktree',
+                    ))
+                    events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                    return out
+                src_before_repair = worktree_hash(root, 'src')
 
-        # Roll back any uncommitted tests/ edits left by the fixer
+        # Roll back only tests/ modifications/deletions newly introduced by the fixer.
         if (root / '.git').exists():
             gs = git_status_all(root)
-            dirty_tests = (
-                gs['by_type']['modified']['tests']['all']
-                + gs['by_type']['deleted']['tests']['all']
-            )
+            pre_tests = set(inp.preexisting_dirty_tests or ())
+            dirty_tests = [
+                p for p in (
+                    gs['by_type']['modified']['tests']['all']
+                    + gs['by_type']['deleted']['tests']['all']
+                )
+                if p not in pre_tests
+            ]
             if dirty_tests:
                 git_checkout(root, dirty_tests)
 
@@ -585,11 +594,20 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
                 git_commit=commit_sha,
             )
 
-        if src_committed and not inp.dry_run:
-            report_mod.remove_report(root, entry.id)
+        if src_before_repair is not None and (root / '.git').exists():
+            if worktree_hash(root, 'src') != src_before_repair:
+                _reopen_entry(s, entry.id)
+                out = asdict(TddRepairResult(
+                    outcome='retry',
+                    src_committed=False,
+                    reason='repair agent modified src/ during need_help repair',
+                ))
+                events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+                return out
 
         src_wh = worktree_hash(root, 'src') if (root / '.git').exists() else ''
         tests_wh = worktree_hash(root, 'tests') if (root / '.git').exists() else ''
+        head_after = _safe_git_head(root) if (root / '.git').exists() else ''
         outcome = 'next' if inp.need_help_src_fixed else 'retry'
         out = asdict(TddRepairResult(
             outcome=outcome,
@@ -597,6 +615,7 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
             git_commit=commit_sha,
             src_worktree_hash=src_wh,
             tests_worktree_hash=tests_wh,
+            head_after=head_after,
         ))
         events.emit_unit_finish(sink, unit_key, status='completed', git_commit=commit_sha, result=out)
         return out
@@ -645,6 +664,7 @@ def u_tdd_git_guard(inp: TddGitGuardInput) -> TddGitGuardResult:
         ctx.verify_only = bool(inp.verify_only)
         ctx.need_help_src_fixed = bool(inp.need_help_src_fixed)
         ctx.report = inp.report
+        ctx.preexisting_dirty_tests = set(inp.preexisting_dirty_tests or ())
 
         sig = tdd_mods.check_git_guard(ctx)
         if sig == NEXT:
@@ -1097,7 +1117,7 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
             # Delete consumed report file (durable record lives in tdd_log/)
             rpath = report_mod.report_path(root, inp.entry_id)
             if rpath.exists() and not inp.dry_run:
-                report_mod.remove_report(root, inp.entry_id)
+                report_mod.remove_report(root, inp.entry_id, consumed_path=rpath)
                 res.report_removed = True
 
             res_payload['report_removed'] = res.report_removed

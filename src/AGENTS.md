@@ -11,9 +11,9 @@ dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[em
 
 | Layer | May | Must NOT |
 |---|---|---|
-| `src/passes/` | analyze AST/HIR, populate `ctx.*`, orchestrate lowering | emit C++ syntax strings, build CppIR nodes directly |
-| `src/lowering/` | translate HIR→CppIR node by node | do analysis (call graphs, type inference), optimize CppIR |
-| `src/cpp_ir/` | represent and emit C++ semantics | contain Fortran knowledge, reference HIR nodes |
+| `src/alforce/passes/` | analyze AST/HIR, populate `ctx.*`, orchestrate lowering | emit C++ syntax strings, build CppIR nodes directly |
+| `src/alforce/lowering/` | translate HIR→CppIR node by node | do analysis (call graphs, type inference), optimize CppIR |
+| `src/alforce/cpp_ir/` | represent and emit C++ semantics | contain Fortran knowledge, reference HIR nodes |
 
 Imports go one way only: `passes` → `lowering` → `cpp_ir`/`abi`. Never the reverse.
 
@@ -29,7 +29,7 @@ output that is hard to locate. Per-invariant rationale and what enforces it:
 1. **Single source of truth.** After the AST→HIR bridge the raw AST is destroyed;
    never restore it. Never re-derive from HIR what the symbol table answers.
 2. **ABI consistency.** Never change parameter passing, name mangling or type
-   mapping outside `src/abi/` + `src/type_mapping.py`.
+   mapping outside `src/alforce/abi/` + `src/alforce/type_mapping.py`.
 3. **Memory-layout consistency.** Never change COMMON layout or EQUIVALENCE
    anchor math without a gap test proving gfortran/ifort parity.
 4. **Name resolution.** Every symbol maps to exactly one valid C++ identifier.
@@ -45,7 +45,7 @@ output that is hard to locate. Per-invariant rationale and what enforces it:
    default for an unresolved reference.
 
 **Phase 1 gate:** `PassPipeline.purge_ast_after_n_passes = 8`. Only
-`src/passes/ast_to_hir.py` may read `input_data`; any Phase 2+ reader gets `None`
+`src/alforce/passes/ast_to_hir.py` may read `input_data`; any Phase 2+ reader gets `None`
 and must fail. A regressed pass must fail loudly, never silently read stale data.
 
 ## Where the rest is documented
@@ -82,17 +82,17 @@ Full flag reference: [`../docs/reference/scripts.md`](../docs/reference/scripts.
 
 ## Rules for any modification
 
-1. **One Pass per file.** A file under `src/passes/` contains exactly one Pass
+1. **One Pass per file.** A file under `src/alforce/passes/` contains exactly one Pass
    class, and its single responsibility is stated in `pipeline_def.py`.
 2. **`requires` / `produces` are complete.** Declare every ctx field the pass
    reads and writes — including in-place mutation (`ctx.X[k] = v`,
    `ctx.X.attr = v`). Enforced by `tests/unit/test_pass_dependencies.py`.
 3. **No string-concatenated runtime names.** Every Fortran→C++ mapping lives in
-   `src/intrinsics.py` (`FORTRAN_INTRINSIC_TO_C`). Never hardcode `f2c::xxx`.
+   `src/alforce/intrinsics.py` (`FORTRAN_INTRINSIC_TO_C`). Never hardcode `f2c::xxx`.
 4. **CppIR nodes, not raw strings.** Lowering emits typed nodes; C++ syntax
-   decisions live in `src/cpp_ir/emitter.py` only.
+   decisions live in `src/alforce/cpp_ir/emitter.py` only.
 5. **The emitter is stateless.** Every `emit_*` is a pure function.
-6. **Validation is fatal.** `src/cpp_ir/validation.py` failures stop the
+6. **Validation is fatal.** `src/alforce/cpp_ir/validation.py` failures stop the
    pipeline; they are not warnings.
 7. **No circular layer imports.** Enforced by
    `tests/unit/test_layer_imports.py` and `pyproject.toml [tool.importlinter]`.
@@ -100,7 +100,7 @@ Full flag reference: [`../docs/reference/scripts.md`](../docs/reference/scripts.
    and the HIR are the only semantic authorities. Do not build name→attribute
    sidecars that re-derive what the symbol table already answers
    (`is_procedure`, `used_as_function`, `used_as_variable`). When several passes
-   need one fact, put its single traversal in `src/hir/` and have every consumer
+   need one fact, put its single traversal in `src/alforce/hir/` and have every consumer
    import it — never re-implement the walk. Rationale and worked examples:
    [`../docs/architecture/ir-layers.md`](../docs/architecture/ir-layers.md) §4.
 9. **The runtime namespace is `f2c`.** `namespace f2c { void cexp(...); }` — no

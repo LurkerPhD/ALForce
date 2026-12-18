@@ -70,6 +70,9 @@ _BASE_MAP: Dict[str, str] = {
     "REAL":             "f2c_r{w}",  # {w} = effective width (4 or 8)
     "REAL*4":           "f2c_r4",
     "REAL*8":           "f2c_r8",
+    # gfortran x86_64 extended precision (80-bit x87, 16-byte storage).
+    # Maps to f2c_r16 (long double in runtime/common.h).
+    "REAL*10":          "f2c_r16",
     "REAL*16":          "f2c_r16",
     "DOUBLE PRECISION": "f2c_r8",
     "DOUBLEPRECISION":  "f2c_r8",
@@ -81,6 +84,9 @@ _BASE_MAP: Dict[str, str] = {
     "COMPLEX":          "f2c_c{w}",
     "COMPLEX*8":        "f2c_c8",
     "COMPLEX*16":       "f2c_c16",
+    # Two 80-bit x87 extended-precision components (32-byte storage on x86_64).
+    # Maps to f2c_c32 (pair of f2c_r16 / long double in runtime/common.h).
+    "COMPLEX*20":       "f2c_c32",
     "COMPLEX*32":       "f2c_c32",
     "DOUBLE COMPLEX":   "f2c_c16",
     "LOGICAL":          "f2c_l{w}",  # {w} = effective width (4 or 8)
@@ -104,6 +110,7 @@ _SIZE_MAP: Dict[str, int] = {
     "REAL":             4,       # 4 or 8 depending on -r8
     "REAL*4":           4,
     "REAL*8":           8,
+    "REAL*10":          16,
     "REAL*16":          16,
     "DOUBLE PRECISION": 8,
     "DOUBLEPRECISION":  8,
@@ -112,6 +119,7 @@ _SIZE_MAP: Dict[str, int] = {
     "COMPLEX":          8,       # 8 or 16 depending on -r8
     "COMPLEX*8":        8,
     "COMPLEX*16":       16,
+    "COMPLEX*20":       32,
     "COMPLEX*32":       32,
     "LOGICAL":          4,
     "LOGICAL*1":        1,
@@ -1759,10 +1767,16 @@ def poly_guard_cpp_type(spec: str, int_width: int = 4,
     if category == "integer":
         return CppFundamentalType(f"f2c_i{kind}", kind)
     if category == "real":
-        return CppFundamentalType(f"f2c_r{kind}", kind)
+        return CppFundamentalType(
+            fortran_scalar_cpp_name(f"REAL*{kind}"),
+            fortran_scalar_size(f"REAL*{kind}"),
+        )
     if category == "logical":
         return CppFundamentalType(f"f2c_l{kind}", kind)
-    return CppFundamentalType(f"f2c_c{kind * 2}", kind * 2)
+    return CppFundamentalType(
+        fortran_scalar_cpp_name(f"COMPLEX*{kind * 2}"),
+        fortran_scalar_size(f"COMPLEX*{kind * 2}"),
+    )
 
 
 def _normalise_type_spec(spec: str) -> str:
@@ -1792,10 +1806,16 @@ def _poly_intrinsic_tag(category: str, kind: int) -> Optional[Tuple[str, int]]:
     if category == "character":
         return (f"f2c::poly_tag_scalar<{storage}, f2c::{enumerator}, "
                 f"{kind}>()", kind)
-    if kind not in (1, 2, 4, 8, 16):
+    if kind not in (1, 2, 4, 8, 10, 16):
         return None
-    width = kind * 2 if category == "complex" else kind
-    return (f"f2c::poly_tag_scalar<{storage.format(w=width)}, "
+    if category in ("real", "complex"):
+        key = f"REAL*{kind}" if category == "real" else f"COMPLEX*{kind * 2}"
+        cpp_name = _BASE_MAP.get(key)
+        if cpp_name is None:
+            return None
+        return (f"f2c::poly_tag_scalar<{cpp_name}, f2c::{enumerator}, "
+                f"{kind}>()", kind)
+    return (f"f2c::poly_tag_scalar<{storage.format(w=kind)}, "
             f"f2c::{enumerator}, {kind}>()", kind)
 
 

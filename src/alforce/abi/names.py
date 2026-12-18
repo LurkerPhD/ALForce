@@ -69,11 +69,11 @@ def real_cast_type_name(width: int) -> str:
 
     ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_r8>``.  The
     kind-suffixed ABI real type names (``f2c_r<width>`` — ``f2c_r4`` /
-    ``f2c_r8`` in the runtime) are owned here; lowering builds the cast
-    call name from this single authority (Invariant 6c — never re-spell the
-    f2c_r width naming in lowering).
+    ``f2c_r8`` / ``f2c_r16`` in the runtime) are owned here; lowering builds
+    the cast call name from this single authority (Invariant 6c — never
+    re-spell the f2c_r width naming in lowering).
     """
-    return f"static_cast<f2c_r{width}>"
+    return f"static_cast<{default_real_type_name(width)}>"
 
 
 def complex_ctor_name(component_width: int) -> str:
@@ -100,7 +100,10 @@ def complex_ctor_name(component_width: int) -> str:
     the caller's own flags is what keeps the constructor and the type it is
     given from disagreeing.
     """
-    return f"f2c_c{component_width * 2}"
+    # gfortran x86_64 extended precision (kind=10) has 32-byte COMPLEX storage
+    # and maps to f2c_c32 (pair of long double) in runtime/common.h.
+    storage_component_width = 16 if component_width == 10 else component_width
+    return f"f2c_c{storage_component_width * 2}"
 
 
 def default_int_type_name(int_width: int) -> str:
@@ -118,7 +121,10 @@ def default_int_type_name(int_width: int) -> str:
 
 def default_real_type_name(real_width: int) -> str:
     """Explicit C++ name for a bare Fortran REAL at *real_width*."""
-    return f"f2c_r{real_width}"
+    # gfortran x86_64 extended precision (kind=10) has 16-byte storage and
+    # maps to f2c_r16 (long double) in runtime/common.h.
+    storage_width = 16 if real_width == 10 else real_width
+    return f"f2c_r{storage_width}"
 
 
 def default_logical_type_name(int_width: int) -> str:

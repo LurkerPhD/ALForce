@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -324,6 +325,36 @@ def check_source(source: str, rel_path: str) -> list[str]:
     return errors
 
 
+_MD_LINK_RE = re.compile(r'(?<!!)\[[^\]]+\]\(([^)]+)\)')
+
+
+def _check_skill_markdown_links(repo_root: Path, md_path: Path) -> list[str]:
+    """Return errors for broken relative links in a skill markdown file."""
+    errors: list[str] = []
+    rel = md_path.relative_to(repo_root).as_posix()
+    in_fence = False
+    for lineno, line in enumerate(md_path.read_text(encoding='utf-8').splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith('```'):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for match in _MD_LINK_RE.finditer(line):
+            raw = match.group(1).strip().strip('<>')
+            if not raw or raw.startswith(('http://', 'https://', 'mailto:', 'file://', '#')):
+                continue
+            target_part = raw.split('#', 1)[0].strip()
+            if not target_part:
+                continue
+            resolved = (md_path.parent / target_part).resolve()
+            if not resolved.exists():
+                errors.append(
+                    f'{rel}:{lineno}: broken-skill-link: target {raw!r} does not exist'
+                )
+    return errors
+
+
 def check_resources(repo_root: Path) -> list[str]:
     """Validate skill frontmatter uniqueness, repair-test-case contract, and configs/config.json."""
     errors: list[str] = []
@@ -363,6 +394,8 @@ def check_resources(repo_root: Path) -> list[str]:
                 errors.append(
                     f'{rel}:1: repair-test-case-contract: automated SKILL.md must not reference todo_v2.yml'
                 )
+        for md_file in sorted(skills_dir.rglob('*.md')):
+            errors.extend(_check_skill_markdown_links(repo_root, md_file))
 
     cfg_path = repo_root / 'configs' / 'config.json'
     if cfg_path.is_file():

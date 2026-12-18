@@ -227,7 +227,7 @@ def test_h08_check_resources_catches_duplicate_skills_todo_yml_and_bad_config(tm
     for p in (s1, s2, rep):
         p.parent.mkdir(parents=True, exist_ok=True)
     s1.write_text('---\nname: dup-name\n---\n', encoding='utf-8')
-    s2.write_text('---\nname: dup-name\n---\n', encoding='utf-8')
+    s2.write_text('---\nname: dup-name\n---\n[broken](references/missing.md)\n', encoding='utf-8')
     rep.write_text('---\nname: repair-test-case\n---\nRead todo_v2.yml\n', encoding='utf-8')
 
     cfg = tmp_path / 'configs' / 'config.json'
@@ -236,6 +236,7 @@ def test_h08_check_resources_catches_duplicate_skills_todo_yml_and_bad_config(tm
 
     errs = gate.check_resources(tmp_path)
     assert any('duplicate-skill-name' in e for e in errs)
+    assert any('broken-skill-link' in e for e in errs)
     assert any('repair-test-case-contract' in e for e in errs)
     assert any('agent must be a non-empty list' in e for e in errs)
     assert any('missing prompt.tdd' in e for e in errs)

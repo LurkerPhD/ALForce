@@ -740,7 +740,7 @@ def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:
         paths.append(emit_pass)
     lowering_dir = src_root / "lowering"
     if lowering_dir.is_dir():
-        paths.extend(sorted(lowering_dir.glob("bound_*.py")))
+        paths.extend(sorted(lowering_dir.glob("*.py")))
     cpp_ir_dir = src_root / "cpp_ir"
     if cpp_ir_dir.is_dir():
         paths.extend(sorted(cpp_ir_dir.glob("*.py")))

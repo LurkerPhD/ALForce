@@ -1471,6 +1471,9 @@ def test_bound_validation_scans_emit_pass_and_cpp_ir_and_rejects_mutable_state(
     real_discovered = iter_post_seal_consumer_paths(REPO_ROOT / "src" / "alforce")
     assert REPO_ROOT / "src" / "alforce" / "passes" / "emit_pass.py" in real_discovered
     assert REPO_ROOT / "src" / "alforce" / "cpp_ir" / "transform.py" in real_discovered
+    assert REPO_ROOT / "src" / "alforce" / "lowering" / "_stmt_constructs.py" in real_discovered
+    assert REPO_ROOT / "src" / "alforce" / "lowering" / "_call_slot.py" in real_discovered
+    assert REPO_ROOT / "src" / "alforce" / "lowering" / "_expr_call.py" in real_discovered
 
     scalar_path = REPO_ROOT / "tests" / "e2e_single" / "branch_rebuild_scalar.f90"
     ctx, res, _ = _run_bound_pipeline(scalar_path)

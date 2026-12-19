@@ -301,7 +301,7 @@ class DeclarationCollectPass(Pass):
     description = "Collect explicit declarations from M2 PROGRAM units"
     input_type = dict
     output_type = dict
-    requires = {"semantic_builder", "scopes_collected"}
+    requires = {"semantic_builder", "scopes_collected", "source_file_flag_ids"}
     produces = {"declarations_collected"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -330,7 +330,7 @@ class DeclarationCollectPass(Pass):
             if cached is not None:
                 return cached
             ff = flags_for_file(ctx, file_flag_ids.get(fid, ""), file_path_map.get(fid, ""))
-            comp = (ff.compiler or getattr(ctx, "compiler", "gfortran") or "gfortran").lower()
+            comp = (ff.compiler or getattr(ctx, "fortran_compiler", "gfortran") or "gfortran").lower()
             if "ifort" in comp or "ifx" in comp:
                 active: dict[str, str | None] = {"F2C_COMPILER_IFORT": "1", "__INTEL_COMPILER": "1"}
             else:

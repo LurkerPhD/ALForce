@@ -1166,7 +1166,13 @@ class ScopeCollectPass(Pass):
     description = "Merge source guard domains and collect program/module/procedure/block scopes"
     input_type = dict
     output_type = dict
-    requires = {"source_programs", "source_file_paths", "source_validated"}
+    requires = {
+        "source_programs",
+        "source_file_paths",
+        "source_validated",
+        "external_module_file_ids",
+        "source_file_flag_ids",
+    }
     produces = {"guard_domain", "semantic_builder", "scopes_collected", "mixed_build"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:

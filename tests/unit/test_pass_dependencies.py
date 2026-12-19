@@ -69,6 +69,28 @@ def _ctx_reads(cls: ast.ClassDef) -> dict:
                 and node.value.attr == "_ctx":
             if not node.attr.startswith("_"):
                 reads[node.attr] = reads.get(node.attr, 0) + 1
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and not node.args[1].value.startswith("_")
+        ):
+            target = node.args[0]
+            is_ctx_target = (
+                (isinstance(target, ast.Name) and target.id in ("ctx", "ctx_pass"))
+                or (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                    and target.attr == "_ctx"
+                )
+            )
+            if is_ctx_target:
+                attr_name = node.args[1].value
+                reads[attr_name] = reads.get(attr_name, 0) + 1
     return reads
 
 

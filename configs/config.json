@@ -205,6 +205,21 @@
   },
   "agent": [
     {
+      "name": "agy",
+      "args": [
+        "agy",
+        "--dangerously-skip-permissions",
+        "--model",
+        "gemini-helium",
+        "--effort",
+        "medium",
+        "-p",
+        "{prompt}",
+        "--output-format",
+        "stream-json"
+      ]
+    },
+    {
       "name": "claude",
       "args": [
         "claude",
@@ -214,17 +229,6 @@
         "--output-format",
         "stream-json",
         "--verbose"
-      ]
-    },
-    {
-      "name": "agy",
-      "args": [
-        "agy",
-        "--dangerously-skip-permissions",
-        "-p",
-        "{prompt}",
-        "--output-format",
-        "stream-json"
       ]
     },
     {

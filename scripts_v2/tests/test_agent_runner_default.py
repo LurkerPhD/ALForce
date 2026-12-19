@@ -15,11 +15,11 @@ from agent_runner import list_agent_names, load_agent_config  # noqa: E402
 
 
 def test_default_agent_is_the_first_configured_profile() -> None:
-    """The default is whatever leads config.json's agent array (now claude)."""
+    """The default is whatever leads config.json's agent array (now agy)."""
     profile = load_agent_config()
-    assert profile["name"] == "claude"
-    assert profile["args"][0] == "claude"
-    assert list_agent_names()[0] == "claude"
+    assert profile["name"] == "agy"
+    assert profile["args"][0] == "agy"
+    assert list_agent_names()[0] == "agy"
 
 
 def test_missing_or_invalid_config_raises_runtime_error(tmp_path: Path) -> None:

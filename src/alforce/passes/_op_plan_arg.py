@@ -210,6 +210,7 @@ def _actual_is_descriptor(
         or (is_data_ptr_actual and actual_tag in ("Identifier", "MemberAccess"))
         or actual_is_ptr_func
         or (actual_is_poly and case_rank > 0 and actual_tag == "Identifier")
+        or (actual_is_poly and dummy_is_poly and role is not None and role.dummy and actual_tag == "Identifier")
         or (
             is_passed_object
             and (

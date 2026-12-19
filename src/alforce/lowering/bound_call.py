@@ -7,17 +7,19 @@ plans; this module only materializes those decisions.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 from dataclasses import replace
 
 from alforce.cpp_ir.expressions import (
     CppConstCast,
     CppExpression,
     CppIndirectCall,
+    CppPreprocessorArgChoice,
     CppReinterpretCast,
     CppStaticCast,
     CppUnaryOp,
 )
-from alforce.cpp_ir.nodes import CppLambda, CppParam, CppReturn, CppStatement
+from alforce.cpp_ir.nodes import CppLambda, CppParam, CppPreprocessorChoice, CppReturn, CppStatement
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, GuardID, Proof
 from alforce.hir.semantic_plans import NoTypeExpr, StatementFunctionPlan
@@ -154,6 +156,50 @@ def _called_via_object_node(
     return p_nid
 
 
+def _build_abi_param_types_str(
+    variant: object,
+    plan: object,
+    domain: GuardID,
+    arena: GuardArena,
+    program: BoundProgram,
+    int_width: int,
+    real_width: int,
+    emit_type_fn: Any,
+    flag_count: int,
+) -> str:
+    """Build the C++ parameter-type list string for a Fortran ABI function pointer."""
+    from alforce.abi.names import (
+        alloc_char_dummy_len_type_tail_macro_name,
+        alloc_char_res_types_macro_name,
+    )
+    from alforce.hir.semantic_plans import CallPlan, CallVariant, PassingKind, ResultKind, ResultProtocol
+    from alforce.type_mapping import f2c_len_type_name
+
+    assert isinstance(plan, CallPlan) and isinstance(variant, CallVariant)
+    p_types: list[str] = []
+    if isinstance(variant.result, ResultProtocol):
+        if variant.result.kind is ResultKind.CHARACTER_BUFFER:
+            p_types.extend(["void*", f2c_len_type_name()])
+        elif variant.result.kind is ResultKind.ARRAY_BUFFER:
+            p_types.append("void*")
+        elif variant.result.kind is ResultKind.DESCRIPTOR:
+            p_types.append(alloc_char_res_types_macro_name())
+    slot_plans = [_first_live_arg_plan(grp, domain, arena) for grp in plan.argument_slots]
+    for c0 in slot_plans:
+        if c0.representation is PassingKind.BY_VALUE:
+            p_types.append(emit_type_fn(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
+        else:
+            p_types.append("void*")
+    p_types.extend("bool" for _ in range(flag_count))
+    result = ", ".join(p_types)
+    for c0 in slot_plans:
+        if c0.dummy_is_deferred_alloc_char:
+            result += " " + alloc_char_dummy_len_type_tail_macro_name()
+        elif c0.hidden_char_len_needed:
+            result += ", " + f2c_len_type_name()
+    return result
+
+
 def _build_dynamic_binding_fn_ptr(
     program: BoundProgram,
     arena: GuardArena,
@@ -166,13 +212,12 @@ def _build_dynamic_binding_fn_ptr(
     optional: OptionalBindings | None,
     non_ptr_shadows: frozenset[str],
     flag_count: int,
-    len_count: int,
 ) -> CppExpression:
     """Build ``reinterpret_cast<Ret(*)(...)>(poly_binding_addr(obj, "name"))`` for DYNAMIC dispatch."""
     from alforce.cpp_ir.emitter import emit_type
     from alforce.cpp_ir.expressions import CppFunctionCall, CppLiteral
     from alforce.hir.semantic_builder import source_scalar_str, source_single_field
-    from alforce.hir.semantic_plans import CallPlan, CallVariant, PassingKind, ResultKind, ResultProtocol
+    from alforce.hir.semantic_plans import CallPlan, CallVariant, ResultKind, ResultProtocol
     from alforce.hir.semantic_values import (
         DerivedTypeExpr,
         EntityID,
@@ -188,7 +233,6 @@ def _build_dynamic_binding_fn_ptr(
     from alforce.lowering.bound_array import decl_cpp_type
     from alforce.lowering.bound_expr import lower_bound_expr
     from alforce.lowering.bound_guards import guarded_case_value
-    from alforce.type_mapping import f2c_len_type_name
 
     assert isinstance(plan, CallPlan) and isinstance(variant, CallVariant)
     assert isinstance(domain, GuardID) and isinstance(plan.plan_id.owner, OperationID)
@@ -230,28 +274,9 @@ def _build_dynamic_binding_fn_ptr(
         args=[obj_expr, CppLiteral(value=f'"{bname}"')],
         is_intrinsic=True,
     )
-    p_types: list[str] = []
-    if isinstance(variant.result, ResultProtocol):
-        if variant.result.kind is ResultKind.CHARACTER_BUFFER:
-            p_types.extend(["void*", f2c_len_type_name()])
-        elif variant.result.kind is ResultKind.ARRAY_BUFFER:
-            p_types.append("void*")
-        elif variant.result.kind is ResultKind.DESCRIPTOR:
-            from alforce.abi.names import alloc_char_res_types_macro_name
-
-            p_types.append(alloc_char_res_types_macro_name())
-    for grp in plan.argument_slots:
-        c0 = _first_live_arg_plan(grp, domain, arena)
-        if c0.representation is PassingKind.BY_VALUE:
-            p_types.append(emit_type(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
-        elif c0.dummy_is_deferred_alloc_char:
-            from alforce.abi.names import alloc_char_dummy_types_macro_name
-
-            p_types.append(alloc_char_dummy_types_macro_name())
-        else:
-            p_types.append("void*")
-    p_types.extend("bool" for _ in range(flag_count))
-    p_types.extend(f2c_len_type_name() for _ in range(len_count))
+    p_types_str = _build_abi_param_types_str(
+        variant, plan, domain, arena, program, int_width, real_width, emit_type, flag_count,
+    )
     ret_str = "void"
     if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
         from alforce.lowering.bound_guards import guarded_comp_type_or_none as _gct_dyn
@@ -294,7 +319,7 @@ def _build_dynamic_binding_fn_ptr(
                 res_cpp_t = decl_cpp_type(res_te, _NoShape_res(), syn_role, int_width, real_width, program=program)
         ret_str = emit_type(res_cpp_t)
     return CppReinterpretCast(
-        target_type=f"{ret_str}(*)({', '.join(p_types)})",
+        target_type=f"{ret_str}(*)({p_types_str})",
         inner=fn_ptr,
     )
 
@@ -314,7 +339,12 @@ def _can_use_intent_out_abi_call(
     from alforce.lowering.bound_final import allocatable_intent_out_final_stmts
 
     for idx, d in slot_deallocs.items():
-        if idx >= len(call_args) or d.optional_guard_ptr is not None or d.is_poly:
+        if (
+            idx >= len(call_args)
+            or d.optional_guard_ptr is not None
+            or d.is_poly
+            or d.alloc_char_adapter is not None
+        ):
             return False
         if not isinstance(d.actual_type, NoTypeExpr):
             if allocatable_intent_out_final_stmts(
@@ -338,27 +368,45 @@ def _emit_dealloc_for_slot(
     int_width: int,
     real_width: int,
 ) -> list[CppStatement]:
-    """Emit finalization + deallocation statements for one ``_IntentOutDealloc`` slot."""
+    """Emit finalization, deallocation, and deferred adapter binding for one slot."""
     from alforce.cpp_ir.expressions import CppMethodCall, CppVariableRef
     from alforce.cpp_ir.nodes import CppExprStmt, CppIf
     from alforce.lowering.bound_final import emit_allocatable_intent_out_dealloc
 
-    if isinstance(d.actual_type, NoTypeExpr):
-        stmt = CppExprStmt(expr_obj=CppMethodCall(target=d.target, method="deallocate", args=[]))
+    stmts: list[CppStatement] = []
+    if d.do_dealloc:
+        if isinstance(d.actual_type, NoTypeExpr):
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=d.target, method="deallocate", args=[])))
+        else:
+            stmts.extend(
+                emit_allocatable_intent_out_dealloc(
+                    program,
+                    d.target,
+                    d.actual_type,
+                    d.rank,
+                    is_poly=d.is_poly,
+                    optional_guard_ptr=None if d.alloc_char_adapter is not None else d.optional_guard_ptr,
+                    guard=domain,
+                    int_width=int_width,
+                    real_width=real_width,
+                )
+            )
+    if d.alloc_char_adapter is not None:
+        stmts.append(
+            CppExprStmt(
+                expr_obj=CppMethodCall(
+                    target=CppVariableRef(name=d.alloc_char_adapter),
+                    method="bind_readonly" if d.alloc_char_read_only else "bind",
+                    args=[d.target],
+                )
+            )
+        )
         if d.optional_guard_ptr:
-            return [CppIf(cond_obj=CppVariableRef(name=d.optional_guard_ptr), then_body=[stmt])]
-        return [stmt]
-    return emit_allocatable_intent_out_dealloc(
-        program,
-        d.target,
-        d.actual_type,
-        d.rank,
-        is_poly=d.is_poly,
-        optional_guard_ptr=d.optional_guard_ptr,
-        guard=domain,
-        int_width=int_width,
-        real_width=real_width,
-    )
+            return [CppIf(cond_obj=CppVariableRef(name=d.optional_guard_ptr), then_body=stmts)]
+        return stmts
+    if d.optional_guard_ptr and isinstance(d.actual_type, NoTypeExpr):
+        return [CppIf(cond_obj=CppVariableRef(name=d.optional_guard_ptr), then_body=stmts)]
+    return stmts
 
 
 def _hoist_non_trivial_arg_for_intent_out(
@@ -369,7 +417,8 @@ def _hoist_non_trivial_arg_for_intent_out(
     real_width: int,
 ) -> CppExpression:
     """Hoist a non-trivial argument expression before caller-side INTENT(OUT) deallocation."""
-    from alforce.abi.names import alloc_char_dummy_arg_macro_name
+    from alforce.abi.names import (alloc_char_dummy_arg_macro_name,
+                                   alloc_char_dummy_ptr_arg_macro_name)
     from alforce.cpp_ir.cpp_types import CppFundamentalType
     from alforce.cpp_ir.expressions import (
         CppF2CArg,
@@ -386,7 +435,7 @@ def _hoist_non_trivial_arg_for_intent_out(
     if (
         isinstance(arg_expr, CppFunctionCall)
         and arg_expr.is_intrinsic
-        and arg_expr.name == alloc_char_dummy_arg_macro_name()
+        and arg_expr.name in (alloc_char_dummy_arg_macro_name(), alloc_char_dummy_ptr_arg_macro_name())
     ):
         # This ABI macro expands to one call argument per ABI slot (two for
         # gfortran).  Its operand is already a hoisted adapter variable, so the
@@ -409,6 +458,56 @@ def _hoist_non_trivial_arg_for_intent_out(
     val_name = f"_f2c_io_val_{idx}"
     before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=arg_expr))
     return CppVariableRef(name=val_name)
+
+
+def _arg_choice_decl_stmt(choice: CppPreprocessorArgChoice, name: str) -> CppPreprocessorChoice:
+    from alforce.cpp_ir.cpp_types import CppFundamentalType
+    from alforce.cpp_ir.expressions import _arg_choice_partial
+    from alforce.cpp_ir.nodes import CppPreprocessorArm, CppVarDecl
+
+    arms: list[CppPreprocessorArm] = []
+    for arm in choice.arms:
+        if arm.expr is None:
+            arm_body: list[CppStatement] = []
+        elif isinstance(arm.expr, CppPreprocessorArgChoice) and _arg_choice_partial(arm.expr):
+            arm_body = [_arg_choice_decl_stmt(arm.expr, name)]
+        else:
+            arm_body = [CppVarDecl(name=name, type=CppFundamentalType("auto", 0), init_expr=arm.expr)]
+        arms.append(CppPreprocessorArm(directive=arm.directive, body=arm_body))
+    return CppPreprocessorChoice(arms=arms, end_directive=choice.end_directive)
+
+
+def _arg_choice_ref_expr(choice: CppPreprocessorArgChoice, name: str) -> CppPreprocessorArgChoice:
+    from alforce.cpp_ir.expressions import (
+        CppPreprocessorArgArm,
+        CppVariableRef,
+        _arg_choice_partial,
+    )
+
+    arms: list[CppPreprocessorArgArm] = []
+    for arm in choice.arms:
+        if arm.expr is None:
+            arm_expr: CppExpression | None = None
+        elif isinstance(arm.expr, CppPreprocessorArgChoice) and _arg_choice_partial(arm.expr):
+            arm_expr = _arg_choice_ref_expr(arm.expr, name)
+        else:
+            arm_expr = CppVariableRef(name=name)
+        arms.append(CppPreprocessorArgArm(directive=arm.directive, expr=arm_expr))
+    return CppPreprocessorArgChoice(arms=arms, end_directive=choice.end_directive)
+
+
+def _hoist_length_arg(
+    expr: CppExpression,
+    name: str,
+) -> tuple[CppStatement, CppExpression]:
+    """Hoist a length argument into *name*, preserving any partial preprocessor guard."""
+    from alforce.cpp_ir.cpp_types import CppFundamentalType
+    from alforce.cpp_ir.expressions import CppVariableRef, _arg_choice_partial
+    from alforce.cpp_ir.nodes import CppVarDecl
+
+    if isinstance(expr, CppPreprocessorArgChoice) and _arg_choice_partial(expr):
+        return _arg_choice_decl_stmt(expr, name), _arg_choice_ref_expr(expr, name)
+    return CppVarDecl(name=name, type=CppFundamentalType("auto", 0), init_expr=expr), CppVariableRef(name=name)
 
 
 def _apply_intent_out_deallocs(
@@ -456,18 +555,19 @@ def _apply_intent_out_deallocs(
                     )
                     ref_var = CppVariableRef(name=ref_name)
                     slot_deallocs[idx] = replace(d, target=ref_var)
-                    if isinstance(new_args[arg_pos], CppF2CArg):
-                        new_args[arg_pos] = CppF2CArg(inner=ref_var, int_width=int_width, real_width=real_width)
-                    elif isinstance(new_args[arg_pos], CppConstCast):
-                        new_args[arg_pos] = CppConstCast(
-                            target_type="void*",
-                            inner=CppStaticCast(
-                                target_type="const void*",
-                                inner=CppUnaryOp(op="&", operand=ref_var),
-                            ),
-                        )
-                    else:
-                        new_args[arg_pos] = ref_var
+                    if d.alloc_char_adapter is None:
+                        if isinstance(new_args[arg_pos], CppF2CArg):
+                            new_args[arg_pos] = CppF2CArg(inner=ref_var, int_width=int_width, real_width=real_width)
+                        elif isinstance(new_args[arg_pos], CppConstCast):
+                            new_args[arg_pos] = CppConstCast(
+                                target_type="void*",
+                                inner=CppStaticCast(
+                                    target_type="const void*",
+                                    inner=CppUnaryOp(op="&", operand=ref_var),
+                                ),
+                            )
+                        else:
+                            new_args[arg_pos] = ref_var
             else:
                 new_args[arg_pos] = _hoist_non_trivial_arg_for_intent_out(
                     idx, new_args[arg_pos], before, int_width, real_width
@@ -482,8 +582,9 @@ def _apply_intent_out_deallocs(
             slot_i = length_slot_indices[k] if k < len(length_slot_indices) else -1
             if slot_i not in slot_deallocs and not isinstance(new_args[arg_i], (CppLiteral, CppVariableRef)):
                 l_name = f"_f2c_io_len_{k}"
-                before.append(CppVarDecl(name=l_name, type=CppFundamentalType("auto", 0), init_expr=new_args[arg_i]))
-                new_args[arg_i] = CppVariableRef(name=l_name)
+                decl_stmt, ref_expr = _hoist_length_arg(new_args[arg_i], l_name)
+                before.append(decl_stmt)
+                new_args[arg_i] = ref_expr
         expr = replace(expr, args=new_args)
 
     for idx in sorted(slot_deallocs):
@@ -583,8 +684,6 @@ def _call_parts(
                         for slot_gv in _op.formal_slots
                     )
                     break
-    from alforce.type_mapping import f2c_len_type_name as _ftn_cp
-    f2c_len_type_name = _ftn_cp
     before: list[CppStatement] = []
     after: list[CppStatement] = []
     args: list[CppExpression] = []
@@ -645,7 +744,11 @@ def _call_parts(
             if present is not None:
                 declarations.append(CppVarDecl(name=flag_name, type=CppFundamentalType("bool", 1), init_expr=present))
             if length is not None:
-                declarations.append(CppVarDecl(name=len_name, type=CppFundamentalType("auto", 0), init_expr=length))
+                len_decl, len_ref = _hoist_length_arg(length, len_name)
+                declarations.append(len_decl)
+                length_cases.append((guard, len_ref))
+            else:
+                length_cases.append((guard, None))
             pre_cases.append((guard, declarations))
             post_cases.append((guard, post))
             if dealloc is not None:
@@ -654,7 +757,6 @@ def _call_parts(
             else:
                 dealloc_cases.append((guard, []))
             flag_cases.append((guard, CppVariableRef(name=flag_name) if present is not None else None))
-            length_cases.append((guard, CppVariableRef(name=len_name) if length is not None else None))
         before.extend(guarded_statements(program, arena, domain, pre_cases))
         after.extend(guarded_statements(program, arena, domain, post_cases))
         if has_guarded_dealloc:
@@ -715,7 +817,7 @@ def _call_parts(
                             CppIndirectCall(
                                 callee=_build_dynamic_binding_fn_ptr(
                                     program, arena, plan, variant, cg, int_width, real_width,
-                                    local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
+                                    local_vars, optional, non_ptr_shadows, len(flags),
                                 ),
                                 args=[*args, *flags, *lengths],
                             ),
@@ -727,7 +829,7 @@ def _call_parts(
                     return before, _finish_intent_out(_dyn_ge), after
             dyn_fn_expr = _build_dynamic_binding_fn_ptr(
                 program, arena, plan, variant, domain, int_width, real_width,
-                local_vars, optional, non_ptr_shadows, len(flags), len(lengths),
+                local_vars, optional, non_ptr_shadows, len(flags),
             )
             expr = CppIndirectCall(
                 callee=dyn_fn_expr,
@@ -857,28 +959,9 @@ def _call_parts(
                         kp_expr = CppVariableRef(name=local_vars[kp_name])
                     else:
                         kp_expr = CppVariableRef(name=kp_name, module_name=kp_np.module_name)
-                p_types_pp: list[str] = []
-                if isinstance(variant.result, ResultProtocol):
-                    if variant.result.kind is ResultKind.CHARACTER_BUFFER:
-                        p_types_pp.extend(["void*", f2c_len_type_name()])
-                    elif variant.result.kind is ResultKind.ARRAY_BUFFER:
-                        p_types_pp.append("void*")
-                    elif variant.result.kind is ResultKind.DESCRIPTOR:
-                        from alforce.abi.names import alloc_char_res_types_macro_name
-
-                        p_types_pp.append(alloc_char_res_types_macro_name())
-                for grp in plan.argument_slots:
-                    c0 = _first_live_arg_plan(grp, domain, arena)
-                    if c0.representation is PassingKind.BY_VALUE:
-                        p_types_pp.append(_et_pp(_cpp_type(c0.dummy_type, int_width, real_width, program=program)))
-                    elif c0.dummy_is_deferred_alloc_char:
-                        from alforce.abi.names import alloc_char_dummy_types_macro_name
-
-                        p_types_pp.append(alloc_char_dummy_types_macro_name())
-                    else:
-                        p_types_pp.append("void*")
-                p_types_pp.extend("bool" for _ in flags)
-                p_types_pp.extend(f2c_len_type_name() for _ in lengths)
+                p_types_pp_str = _build_abi_param_types_str(
+                    variant, plan, domain, arena, program, int_width, real_width, _et_pp, len(flags),
+                )
                 ret_pp = "void"
                 if isinstance(variant.result, ResultProtocol) and variant.result.kind is ResultKind.VALUE and variant.result.type.cases:
                     from alforce.hir.semantic_plans import NoShape as _NoShape_pp, ShapeSpec as _ShapeSpec_pp
@@ -924,7 +1007,7 @@ def _call_parts(
                         ret_pp = _et_pp(_cpp_type(res_te_pp, int_width, real_width, program=program))
                 expr = CppIndirectCall(
                     callee=CppReinterpretCast(
-                        target_type=f"{ret_pp}(*)({', '.join(p_types_pp)})",
+                        target_type=f"{ret_pp}(*)({p_types_pp_str})",
                         inner=kp_expr,
                     ),
                     args=[*args, *flags, *lengths],

@@ -707,7 +707,7 @@ def _lower_elemental_loop_call(
         from alforce.lowering.bound_call import _build_dynamic_binding_fn_ptr
         dyn_fn_expr = _build_dynamic_binding_fn_ptr(
             program, arena, plan, variant, domain, int_width, real_width,
-            local_vars, optional, non_ptr_shadows, len(flag_exprs), len(len_exprs),
+            local_vars, optional, non_ptr_shadows, len(flag_exprs),
         )
         setup.append(
             CppVarDecl(

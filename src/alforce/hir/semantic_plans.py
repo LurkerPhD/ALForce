@@ -48,16 +48,18 @@ def is_deferred_alloc_char_dummy(
 ) -> bool:
     """The single authority for the deferred-length ALLOCATABLE CHARACTER dummy ABI.
 
-    A scalar, non-OPTIONAL, non-POINTER, non-VALUE, non-BIND(C) deferred-length
-    ALLOCATABLE CHARACTER dummy travels as an explicit ``(pstr, plen)`` pair.
-    An OPTIONAL dummy keeps the regular ``void*`` + hidden-length slot because
-    its presence is carried by the pointer slot itself.  The caller's
-    ``ArgumentPlan`` and the callee's parameter list must agree exactly on this
-    predicate, and so must the hidden-character-length decision derived from it.
+    A scalar, non-POINTER, non-VALUE, non-BIND(C) deferred-length ALLOCATABLE
+    CHARACTER dummy (including OPTIONAL) travels as a ``void*`` data slot plus
+    a trailing hidden ``f2c_len_t*`` length-pointer slot on gfortran (with
+    ``pstr == nullptr`` and ``plen`` pointing to ``0`` when absent), and as a
+    single rank-0 descriptor pointer (``nullptr`` when absent) on ifort.
+    The caller's ``ArgumentPlan`` and the callee's parameter list must agree
+    exactly on this predicate, and so must the hidden-character-length decision
+    derived from it.
     """
+    del optional
     return (
         not bind_c
-        and not optional
         and not by_value
         and rank == 0
         and allocatable

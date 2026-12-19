@@ -237,6 +237,44 @@ def _length(
     return CppStaticCast(target_type=f2c_len_type_name(), inner=CppFunctionCall(name=get_length, args=[expr]))
 
 
+def _wrap_gfortran_len_arg(expr: CppExpression) -> CppExpression:
+    """Emit *expr* as a trailing ABI argument only on gfortran targets."""
+    from alforce.cpp_ir.expressions import CppPreprocessorArgArm, CppPreprocessorArgChoice
+
+    return CppPreprocessorArgChoice(
+        arms=[
+            CppPreprocessorArgArm(directive="#ifndef F2C_ABI_IFORT", expr=expr),
+            CppPreprocessorArgArm(directive="#else", expr=None),
+        ]
+    )
+
+
+def _emit_zero_len_var(before: list[CppStatement], slot: str, f2c_len_type: str) -> CppExpression:
+    """Declare a zero-initialized ``f2c_len_t`` slot on gfortran and return its address."""
+    from alforce.cpp_ir.cpp_types import CppNamedType
+    from alforce.cpp_ir.expressions import CppLiteral, CppVariableRef
+    from alforce.cpp_ir.nodes import CppPreprocessorArm, CppPreprocessorChoice, CppVarDecl
+
+    zero_name = slot + "_zero_len"
+    before.append(
+        CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive="#ifndef F2C_ABI_IFORT",
+                    body=[
+                        CppVarDecl(
+                            name=zero_name,
+                            type=CppNamedType(name=f2c_len_type),
+                            init_expr=CppLiteral(value="0"),
+                        )
+                    ],
+                )
+            ]
+        )
+    )
+    return CppUnaryOp(op="&", operand=CppVariableRef(name=zero_name))
+
+
 def _absent_by_value_expr(dummy_cpp: CppType) -> CppExpression:
     from alforce.cpp_ir.cpp_types import CppStringType
     from alforce.cpp_ir.emitter import emit_type
@@ -328,13 +366,16 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
 
 @dataclass(frozen=True, slots=True)
 class _IntentOutDealloc:
-    """Caller-side deallocation metadata for an ALLOCATABLE, INTENT(OUT) argument."""
+    """Caller-side post-evaluation deallocation/adapter-binding metadata for a call slot."""
 
     target: CppExpression
     actual_type: TypeExpr | NoTypeExpr
     rank: int
     is_poly: bool
     optional_guard_ptr: str | None = None
+    alloc_char_adapter: str | None = None
+    do_dealloc: bool = True
+    alloc_char_read_only: bool = False
 
 
 def _slot_parts(
@@ -391,6 +432,18 @@ def _slot_parts(
     eff_dummy_t = arg.dummy_type if not isinstance(arg.dummy_type, NoTypeExpr) else arg.actual_type
     dummy_type = _cpp_type(eff_dummy_t, int_width, real_width, program=program)
     if isinstance(binding.actual, AbsentActual):
+        if arg.dummy_is_deferred_alloc_char and not target_is_bind_c:
+            from alforce.abi.names import abi_len_type_name
+
+            zero_ptr = _emit_zero_len_var(before, slot, abi_len_type_name())
+            return (
+                before,
+                CppLiteral(value="nullptr"),
+                CppLiteral(value="false") if arg.hidden_presence_needed else None,
+                _wrap_gfortran_len_arg(zero_ptr),
+                after,
+                None,
+            )
         empty = (
             _absent_by_value_expr(dummy_type)
             if arg.representation is PassingKind.BY_VALUE
@@ -547,6 +600,7 @@ def _slot_parts(
         condition = CppVariableRef(name=ptr_name or value_flag or "")
         if not ptr_name and not value_flag:
             raise ValueError("optional forwarding has no sealed ABI slot")
+        opt_alloc_char_handled = False
         if arg.representation is PassingKind.BY_VALUE:
             value = (CppPtrDeref(ptr_name=ptr_name, target_type=emit_type(dummy_type))
                      if ptr_name else _cast_by_value_expr(dummy_type, expr, arg.actual_type))
@@ -635,29 +689,81 @@ def _slot_parts(
                 ]))
             actual_value = CppVariableRef(name=fwd_name)
         else:
-            if ptr_name:
-                value = CppVariableRef(name=ptr_name)
-                if (
-                    not target_is_bind_c
-                    and optional is not None
-                    and isinstance(source, EntityID)
-                    and source in optional.optional_const_ptrs
-                ):
-                    value = CppConstCast(
-                        target_type="void*",
-                        inner=CppStaticCast(target_type="const void*", inner=value),
+            opt_alloc_char_handled = False
+            opt_alloc_char_obj: str | None = None
+            if arg.dummy_is_deferred_alloc_char and not target_is_bind_c and ptr_name:
+                from alforce.abi.names import (
+                    abi_len_type_name,
+                    alloc_char_dummy_arg_type_name,
+                    alloc_char_dummy_ptr_arg_macro_name,
+                )
+
+                obj_name = slot + "_alloc_char"
+                opt_alloc_char_obj = obj_name
+                # Default-construct the adapter here without touching ``expr``.
+                # Both INTENT(OUT) deallocation and ``bind(expr)`` (which clears
+                # ``expr.data_``/``expr.len_`` on gfortran) are deferred until
+                # after all actual argument expressions have been evaluated.
+                before.append(
+                    CppVarDecl(
+                        name=obj_name,
+                        type=CppNamedType(name=alloc_char_dummy_arg_type_name()),
                     )
+                )
+                obj_ref = CppVariableRef(name=obj_name)
+                actual_value = CppConditional(
+                    condition=condition,
+                    when_true=CppFunctionCall(
+                        name=alloc_char_dummy_ptr_arg_macro_name(),
+                        args=[obj_ref],
+                        is_intrinsic=True,
+                    ),
+                    when_false=CppLiteral(value="nullptr"),
+                )
+                zero_ptr = _emit_zero_len_var(before, slot, abi_len_type_name())
+                length = _wrap_gfortran_len_arg(
+                    CppConditional(
+                        condition=condition,
+                        when_true=CppMethodCall(target=obj_ref, method="abi_plen", args=[]),
+                        when_false=zero_ptr,
+                    )
+                )
+                opt_alloc_char_handled = True
             else:
-                value = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
-            actual_value = CppConditional(condition=condition, when_true=value,
-                                          when_false=CppLiteral(value="nullptr"))
+                if ptr_name:
+                    value = CppVariableRef(name=ptr_name)
+                    if (
+                        not target_is_bind_c
+                        and optional is not None
+                        and isinstance(source, EntityID)
+                        and source in optional.optional_const_ptrs
+                    ):
+                        value = CppConstCast(
+                            target_type="void*",
+                            inner=CppStaticCast(target_type="const void*", inner=value),
+                        )
+                else:
+                    value = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
+                actual_value = CppConditional(condition=condition, when_true=value,
+                                              when_false=CppLiteral(value="nullptr"))
         if arg.hidden_presence_needed:
             flag = condition
-        if length is not None:
+        if not opt_alloc_char_handled and length is not None:
             length = CppConditional(condition=condition, when_true=length,
                                     when_false=CppLiteral(value="0"))  # type: ignore[arg-type]
         opt_dealloc = (
             _IntentOutDealloc(
+                target=expr,
+                actual_type=eff_dealloc_type,
+                rank=eff_dealloc_rank,
+                is_poly=False,
+                optional_guard_ptr=ptr_name,
+                alloc_char_adapter=opt_alloc_char_obj,
+                do_dealloc=needs_intent_out_dealloc,
+                alloc_char_read_only=arg.dummy_intent is IntentMode.IN,
+            )
+            if opt_alloc_char_handled and ptr_name
+            else _IntentOutDealloc(
                 target=expr,
                 actual_type=eff_dealloc_type,
                 rank=eff_dealloc_rank,
@@ -1443,9 +1549,10 @@ def _slot_parts(
             length = _length(expr, arg)
     out_arg: CppExpression
     alloc_char_abi = arg.dummy_is_deferred_alloc_char and not target_is_bind_c
+    alloc_char_obj_name: str | None = None
     if alloc_char_abi:
-        from alforce.abi.names import (alloc_char_dummy_arg_macro_name,
-                                       alloc_char_dummy_arg_type_name)
+        from alforce.abi.names import (alloc_char_dummy_arg_type_name,
+                                       alloc_char_dummy_ptr_arg_macro_name)
         if is_char_component_access_expr(expr):
             # A deferred-length component access is the ``char_component_ref``
             # ADAPTER — a prvalue whose destructor commits mutations back to
@@ -1463,42 +1570,26 @@ def _slot_parts(
                 )
             )
             expr = CppVariableRef(name=_comp_ref_name)
-        if needs_intent_out_dealloc:
-            if isinstance(eff_dealloc_type, NoTypeExpr):
-                before.append(CppExprStmt(expr_obj=CppMethodCall(target=expr, method="deallocate", args=[])))
-            else:
-                from alforce.lowering.bound_final import emit_allocatable_intent_out_dealloc
-
-                before.extend(
-                    emit_allocatable_intent_out_dealloc(
-                        program,
-                        expr,
-                        eff_dealloc_type,
-                        eff_dealloc_rank,
-                        is_poly=False,
-                        optional_guard_ptr=None,
-                        guard=active_guard,
-                        int_width=int_width,
-                        real_width=real_width,
-                    )
-                )
         obj_name = slot + "_alloc_char"
+        alloc_char_obj_name = obj_name
+        # Default-construct the adapter without touching ``expr``; both
+        # INTENT(OUT) deallocation and ``bind(expr)`` (which clears
+        # ``expr.data_``/``expr.len_`` on gfortran) are deferred until after all
+        # actual argument expressions have been evaluated.
         before.append(
             CppVarDecl(
                 name=obj_name,
                 type=CppNamedType(name=alloc_char_dummy_arg_type_name()),
-                init_expr=CppFunctionCall(
-                    name=alloc_char_dummy_arg_type_name(),
-                    args=[expr],
-                ),
             )
         )
         out_arg = CppFunctionCall(
-            name=alloc_char_dummy_arg_macro_name(),
+            name=alloc_char_dummy_ptr_arg_macro_name(),
             args=[CppVariableRef(name=obj_name)],
             is_intrinsic=True,
         )
-        length = None
+        length = _wrap_gfortran_len_arg(
+            CppMethodCall(target=CppVariableRef(name=obj_name), method="abi_plen", args=[])
+        )
     elif target_is_bind_c:
         if arg.representation is PassingKind.BY_VALUE:
             out_arg = expr
@@ -2108,7 +2199,17 @@ def _slot_parts(
         if arg.hidden_presence_needed:
             flag = _opt_pres_ref
     dealloc_info: _IntentOutDealloc | None = None
-    if needs_intent_out_dealloc and not alloc_char_abi:
+    if alloc_char_abi:
+        dealloc_info = _IntentOutDealloc(
+            target=expr,
+            actual_type=eff_dealloc_type,
+            rank=eff_dealloc_rank,
+            is_poly=False,
+            alloc_char_adapter=alloc_char_obj_name,
+            do_dealloc=needs_intent_out_dealloc,
+            alloc_char_read_only=arg.dummy_intent is IntentMode.IN,
+        )
+    elif needs_intent_out_dealloc:
         if poly_ar_target is not None:
             dealloc_info = _IntentOutDealloc(
                 target=CppVariableRef(name=poly_ar_target),

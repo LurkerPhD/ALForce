@@ -22,7 +22,8 @@ from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpressi
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
                                     CppStaticCast, CppTemplateInstantiation, CppUnaryOp, CppVariableRef)
 from alforce.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel, CppParam,
-                              CppPreprocDirective, CppPreprocessorChoice, CppReturn, CppStatement, CppVarDecl)
+                              CppPreprocDirective, CppPreprocessorChoice, CppPreprocessorParamArm,
+                              CppReturn, CppStatement, CppVarDecl)
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (is_assignment_shaped_data_stmt, source_field, source_scalar_bool,
@@ -823,7 +824,6 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             c_abi = None if slot_is_desc_shape else (bind_c_interop_element_type(first_type) if is_bind_c else None)
             deferred_alloc_char_dummy = (
                 not is_bind_c
-                and not slot.optional
                 and not is_entry_null
                 and slot.representation is not PassingKind.BY_VALUE
                 and slot_role is not None
@@ -836,7 +836,6 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                 cpp_name=name,
                 type=CppFundamentalType('void', 0),
                 is_void_ptr=True,
-                alloc_char_dummy_len_name=hidden_len_param_name(name) if deferred_alloc_char_dummy else None,
                 is_bind_c_byaddr=is_bind_c,
                 bind_c_abi_type=c_abi,
                 is_const=bind_c_const_pointee(
@@ -890,6 +889,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                         length_name = hidden_len_param_name(name)
                         bind_name = f"_f2c_bind_{name}"
                         intent_out = slot.intent is IntentMode.OUT
+                        intent_in = slot.intent is IntentMode.IN
                         alloc_char_bind_cases.append(
                             (
                                 guard,
@@ -909,6 +909,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                                     is_intrinsic=True,
                                                 ),
                                                 CppLiteral(value="true" if intent_out else "false"),
+                                                CppLiteral(value="true" if intent_in else "false"),
                                             ],
                                         ),
                                     ),
@@ -1561,10 +1562,29 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             length_cases: list[tuple[GuardID, CppParam | None]] = []
             for formal_case in slot_group.cases:
                 slot = formal_case.value
-                if _slot_is_deferred_alloc_char_dummy(program, arena, slot, formal_case.guard):
-                    continue
                 name = program.name_for(slot.dummy_entity, formal_case.guard, arena).emitted_name
                 length_name = hidden_len_param_name(name)
+                if _slot_is_deferred_alloc_char_dummy(program, arena, slot, formal_case.guard):
+                    from alforce.abi.names import abi_len_type_name
+
+                    len_ptr_param = CppParam(
+                        name=length_name,
+                        cpp_name=length_name,
+                        guard_arms=[
+                            CppPreprocessorParamArm(
+                                directive="#ifndef F2C_ABI_IFORT",
+                                param=CppParam(
+                                    name=length_name,
+                                    cpp_name=length_name,
+                                    type=CppPointerType(pointee_type=CppNamedType(name=abi_len_type_name())),
+                                    is_void_ptr=False,
+                                ),
+                            ),
+                            CppPreprocessorParamArm(directive="#else", param=None),
+                        ],
+                    )
+                    length_cases.append((formal_case.guard, len_ptr_param))
+                    continue
                 for type_case in slot.type.cases:
                     guard = arena.and_(formal_case.guard, type_case.guard)
                     if arena.satisfiable(guard) is Proof.NO:

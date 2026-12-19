@@ -1099,6 +1099,21 @@ def alloc_char_dummy_arg_macro_name() -> str:
     return "F2C_ABI_ALLOC_CHAR_DUMMY_ARG"
 
 
+def alloc_char_dummy_ptr_arg_macro_name() -> str:
+    """Return the ABI macro extracting the data/descriptor pointer slot from a dummy adapter."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_PTR_ARG"
+
+
+def alloc_char_dummy_len_type_tail_macro_name() -> str:
+    """Return the ABI macro appending a trailing hidden length-pointer type on gfortran."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_LEN_TYPE_TAIL"
+
+
+def abi_len_type_name() -> str:
+    """Return the C++ ABI hidden character-length type (``std::size_t``)."""
+    return "f2c::f2c_len_t"
+
+
 def alloc_char_dummy_arg_type_name() -> str:
     """Return the C++ RAII adapter type passing a deferred-length ALLOCATABLE CHARACTER actual."""
     return "f2c::alloc_char_dummy_arg"

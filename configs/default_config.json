@@ -269,6 +269,21 @@
         "--sandbox",
         "workspace-write"
       ]
+    },
+    {
+      "name": "codex-astra-6.3-medium",
+      "args": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.3-astra",
+        "--config",
+        "model_reasoning_effort=\"medium\"",
+        "{prompt}",
+        "--json",
+        "--sandbox",
+        "workspace-write"
+      ]
     }
   ],
   "agent_roles": {

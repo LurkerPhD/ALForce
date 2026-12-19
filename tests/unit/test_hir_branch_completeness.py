@@ -232,14 +232,7 @@ end subroutine s
                 continue
             for body_item in fld.items:
                 for nid in iter_source_nested_stmt_ids(body_item, node_map.get):
-                    nd = node_map[nid]
-                    visited.append(nd)
-                    if nd.syntax_class is SourceSyntaxClass.WHERECONSTRUCT:
-                        for wf in nd.fields:
-                            if wf.field_key == ("elsewhere_body",):
-                                for ew_item in wf.items:
-                                    for ewnid in iter_source_nested_stmt_ids(ew_item, node_map.get):
-                                        visited.append(node_map[ewnid])
+                    visited.append(node_map[nid])
     assigns = [n for n in visited if n.syntax_class is SourceSyntaxClass.ASSIGNMENT]
     # 3 in IF/ELSEIF/ELSE + 2 in SELECT CASE + 2 in WHERE/ELSEWHERE = 7
     assert len(assigns) == 7

@@ -805,7 +805,10 @@ def _lower_bound_stmt_body(
                             right=CppLiteral(value="nullptr"),
                         ),
                         when_true=addr,
-                        when_false=CppLiteral(value=f"static_cast<decltype({addr.render()})>(nullptr)"),
+                        when_false=CppStaticCast(
+                            target_type=f"decltype({addr.render()})",
+                            inner=CppLiteral(value="nullptr"),
+                        ),
                     )
 
                 if fn_name == "DATE_AND_TIME":

@@ -1320,6 +1320,9 @@ class CppForallIndex:
     start: str = "1"
     end: str = "1"
     step: str = "1"
+    start_expr: Optional[CppExpression] = None
+    end_expr: Optional[CppExpression] = None
+    step_expr: Optional[CppExpression] = None
 
 
 # ═══════════════════════════════════════════════════════════════════

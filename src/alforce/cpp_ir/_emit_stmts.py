@@ -614,7 +614,10 @@ def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int) -> None:
     lines.append(ind + "{")
     for idx in stmt.indices:
         _it = default_int_type_name(stmt.int_width)
-        lines.append(ind + f"    for ({_it} {idx.var} = {idx.start}; {idx.var} <= {idx.end}; {idx.var} += {idx.step}) {{")
+        s_str = idx.start_expr.render() if idx.start_expr is not None else idx.start
+        e_str = idx.end_expr.render() if idx.end_expr is not None else idx.end
+        st_str = idx.step_expr.render() if idx.step_expr is not None else idx.step
+        lines.append(ind + f"    for ({_it} {idx.var} = {s_str}; {idx.var} <= {e_str}; {idx.var} += {st_str}) {{")
     if stmt.mask_var:
         lines.append(ind + f"        if ({stmt.mask_var}) {{")
     for s in stmt.body:

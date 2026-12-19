@@ -1977,7 +1977,13 @@ def lower_array_or_elemental_call(
                 aname = f"_f2c_ea{idx}"
                 rendered = arg_e.render()
                 setup_stmts.append(f"auto {aname} = ({rendered}).to_arr();")
-                call_args.append(CppLiteral(value=f"{aname}.flat_elem({elem_idx_var})"))
+                call_args.append(
+                    CppMethodCall(
+                        target=CppVariableRef(name=aname),
+                        method="flat_elem",
+                        args=[CppVariableRef(name=elem_idx_var)],
+                    )
+                )
             else:
                 call_args.append(arg_e)
         if fn_name in VALUE_KIND_INTRINSICS and call_args:

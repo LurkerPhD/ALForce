@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
+from decimal import Decimal
 import re
+from typing import Any
 
 from alforce.abi.names import (
     default_int_type_name,
@@ -22,6 +24,7 @@ from alforce.cpp_ir.cpp_types import (
 from alforce.cpp_ir.expressions import (
     CppArrayRef,
     CppBinaryOp,
+    CppConditional,
     CppExpression,
     CppF2CAbiCall,
     CppF2CArg,
@@ -31,6 +34,7 @@ from alforce.cpp_ir.expressions import (
     CppLiteral,
     CppMemberAccess,
     CppMethodCall,
+    CppParenExpr,
     CppSliceRef,
     CppStaticCast,
     CppSubstringRef,
@@ -86,6 +90,7 @@ from alforce.hir.semantic_plans import (
 from alforce.hir.semantic_values import (
     DerivedTypeExpr,
     EntityID,
+    GuardedValue,
     GuardID,
     IntentMode,
     IntrinsicCategory,
@@ -161,68 +166,167 @@ def _lower_body_fields(
 
 
 
-def _step_sign_class(step_s: str | None) -> str:
-    if step_s is None:
-        return "pos"
-    s = str(step_s).strip()
-    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-        s = s[1:-1].strip()
-    if not s:
-        return "runtime"
-    compact = re.sub(r"\s+", "", s)
-    if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact):
-        return "neg" if compact.startswith("-") else "pos"
-    if compact.startswith("-(") and compact.endswith(")"):
-        inner = compact[2:-1]
-        if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", inner):
-            return "neg"
-    return "runtime"
-
-
-def _is_compile_time_constant_str(rendered: str | None) -> bool:
-    if rendered is None:
-        return False
-    s = str(rendered).strip()
-    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-        s = s[1:-1].strip()
-    compact = re.sub(r"\s+", "", s)
-    return bool(re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact))
-
-
-def _literal_int_value(rendered: str | None) -> int | None:
-    if rendered is None:
+def _single_active_value_in_domain(
+    gv: GuardedValue[Any] | None,
+    domain_g: GuardID,
+    arena: GuardArena,
+) -> Any | None:
+    """Return the unique active value of *gv* under *domain_g*, or None if missing/multi-valued."""
+    if gv is None or not gv.cases:
         return None
-    s = str(rendered).strip()
-    changed = True
-    while changed:
-        changed = False
-        while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-            s = s[1:-1].strip()
-            changed = True
-        m_cast = re.match(r"^(?:f2c_i[1248]|static_cast<[^>]+>)\((.+)\)$", s)
-        if m_cast:
-            s = m_cast.group(1).strip()
-            changed = True
-    compact = re.sub(r"\s+", "", s)
-    compact = re.sub(r"(?:ULL|ull|LL|ll|UL|ul|LU|lu|[ULul])$", "", compact)
-    return int(compact) if re.match(r"^[+-]?\d+$", compact) else None
+    if arena.satisfiable(arena.and_(domain_g, gv.missing)) is not Proof.NO:
+        return None
+    active = [
+        c.value
+        for c in gv.cases
+        if arena.satisfiable(arena.and_(domain_g, c.guard)) is not Proof.NO
+    ]
+    if not active:
+        return None
+    first = active[0]
+    return first if all(v == first for v in active[1:]) else None
 
 
-def _do_end_can_reach_model(end_s: str | None, step_s: str | None, int_width: int) -> bool:
-    cls = _step_sign_class(step_s)
-    if cls == "runtime":
+def _const_numeric_from_hir(
+    program: BoundProgram,
+    fld: object,
+    domain_g: GuardID,
+    arena: GuardArena,
+) -> int | float | Decimal | None:
+    """Return HIR-folded numeric constant for *fld* when unambiguous in *domain_g*."""
+    if not isinstance(fld, SourceChild):
+        return None
+    val = _single_active_value_in_domain(program.expr_guarded_constant(fld.node_id), domain_g, arena)
+    if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+        return val
+    bnode = program.node(fld.node_id)
+    sp = bnode.node_id.structural_path
+    tag = str(sp[1]) if len(sp) > 1 else ""
+    if tag == "Identifier" and isinstance(bnode.records, tuple):
+        ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+        if ref_id is not None:
+            eid = _single_active_value_in_domain(program.reference(ref_id).targets, domain_g, arena)
+            if isinstance(eid, EntityID):
+                cv = _single_active_value_in_domain(program.constant_value(eid), domain_g, arena)
+                if isinstance(cv, (int, float, Decimal)) and not isinstance(cv, bool):
+                    return cv
+    return None
+
+
+def _const_numeric_from_cpp_expr(expr: CppExpression | None) -> int | float | None:
+    """Extract numeric literal value by traversing structured CppExpression AST."""
+    if expr is None:
+        return None
+    if isinstance(expr, CppParenExpr):
+        return _const_numeric_from_cpp_expr(expr.inner)
+    if isinstance(expr, CppStaticCast):
+        return _const_numeric_from_cpp_expr(expr.inner)
+    if isinstance(expr, CppUnaryOp):
+        inner_v = _const_numeric_from_cpp_expr(expr.operand)
+        if inner_v is None:
+            return None
+        if expr.op == "-":
+            return -inner_v
+        if expr.op == "+":
+            return inner_v
+        return None
+    if isinstance(expr, CppLiteral):
+        raw = str(expr.value).strip()
+        if expr.lit_type == "INTEGER" or (expr.lit_type in ("", "OTHER") and raw.lstrip("+-").rstrip("uUlL").isdigit()):
+            cleaned = raw.rstrip("uUlL")
+            try:
+                return int(cleaned)
+            except ValueError:
+                return None
+        if expr.lit_type == "REAL" or expr.lit_type in ("", "OTHER"):
+            cleaned_f = raw.rstrip("fFlL")
+            try:
+                return float(cleaned_f)
+            except ValueError:
+                return None
+    return None
+
+
+def _const_numeric_for_loop_expr(
+    program: BoundProgram,
+    fld: object,
+    domain_g: GuardID,
+    arena: GuardArena,
+    cpp_expr: CppExpression | None,
+) -> int | float | Decimal | None:
+    hir_v = _const_numeric_from_hir(program, fld, domain_g, arena)
+    if hir_v is not None:
+        return hir_v
+    return _const_numeric_from_cpp_expr(cpp_expr)
+
+
+def _step_sign_class_hir(
+    program: BoundProgram,
+    step_fld: object,
+    domain_g: GuardID,
+    arena: GuardArena,
+    step_expr: CppExpression | None,
+) -> str:
+    if step_expr is None and not isinstance(step_fld, (SourceChild, SourceChoice)):
+        return "pos"
+    val = _const_numeric_for_loop_expr(program, step_fld, domain_g, arena, step_expr)
+    if val is None:
+        return "runtime"
+    return "neg" if val < 0 else "pos"
+
+
+def _cpp_expr_has_numeric_limit(expr: CppExpression | None) -> bool:
+    """Return True if *expr* contains a numeric_limits / max / min boundary call."""
+    if expr is None:
         return False
-    if end_s and ("numeric_limits" in end_s or "::max()" in end_s or "::min()" in end_s):
+    stack: list[object] = [expr]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, CppFunctionCall):
+            if "numeric_limits" in cur.name or cur.name.endswith(("::max", "::min")):
+                return True
+        elif isinstance(cur, (CppLiteral, CppVariableRef)):
+            sval = cur.value if isinstance(cur, CppLiteral) else cur.name
+            if "numeric_limits" in sval or "::max()" in sval or "::min()" in sval:
+                return True
+        if is_dataclass(cur):
+            for f in fields(cur):
+                v = getattr(cur, f.name)
+                if isinstance(v, (list, tuple)):
+                    stack.extend(v)
+                elif is_dataclass(v):
+                    stack.append(v)
+    return False
+
+
+def _do_end_can_reach_model_hir(
+    program: BoundProgram,
+    end_fld: object,
+    step_fld: object,
+    step_cls: str,
+    domain_g: GuardID,
+    arena: GuardArena,
+    end_expr: CppExpression | None,
+    step_expr: CppExpression | None,
+    int_width: int,
+) -> bool:
+    if step_cls == "runtime":
+        return False
+    if _cpp_expr_has_numeric_limit(end_expr):
         return True
-    mag = _literal_int_value(step_s)
-    if mag is None:
-        mag = 1
-    mag = abs(mag) or 1
+    mag_raw = _const_numeric_for_loop_expr(program, step_fld, domain_g, arena, step_expr)
+    mag = abs(int(mag_raw)) if isinstance(mag_raw, (int, Decimal)) else 1
+    mag = mag or 1
     tmax = 2 ** (8 * int_width - 1) - 1
     tmin = -tmax - 1
-    value = _literal_int_value(end_s)
-    if value is not None:
-        return (value > tmax - mag) if cls == "pos" else (value < tmin + mag)
+    end_val = _const_numeric_for_loop_expr(program, end_fld, domain_g, arena, end_expr)
+    if isinstance(end_val, (int, Decimal)):
+        val_i = int(end_val)
+        return (val_i > tmax - mag) if step_cls == "pos" else (val_i < tmin + mag)
     return False
 
 
@@ -714,42 +818,50 @@ def _lower_do_loop_impl(
             body = [CppIf(cond_obj=mask_cpp, then_body=body)]
 
         for ctrl_cpp, is_local_index, s_v, e_v, st_v in reversed(ctrl_specs):
-            s_expr = (
+            s_expr_node: CppExpression = (
                 lower_bound_expr(
                     program, s_v.node_id, int_width, real_width,
                     local_vars=state.local_vars or None,
                     optional_bindings=state.optional_bindings,
                     non_ptr_shadows=state.non_ptr_shadows,
-                ).render()
+                )
                 if isinstance(s_v, SourceChild)
-                else "1"
+                else CppLiteral(value="1", lit_type="INTEGER")
             )
-            e_expr = (
+            s_expr = s_expr_node.render()
+            e_expr_node: CppExpression = (
                 lower_bound_expr(
                     program, e_v.node_id, int_width, real_width,
                     local_vars=state.local_vars or None,
                     optional_bindings=state.optional_bindings,
                     non_ptr_shadows=state.non_ptr_shadows,
-                ).render()
+                )
                 if isinstance(e_v, SourceChild)
-                else "1"
+                else CppLiteral(value="1", lit_type="INTEGER")
             )
-            st_expr = (
+            st_expr_node: CppExpression | None = (
                 lower_bound_expr(
                     program, st_v.node_id, int_width, real_width,
                     local_vars=state.local_vars or None,
                     optional_bindings=state.optional_bindings,
                     non_ptr_shadows=state.non_ptr_shadows,
-                ).render()
+                )
                 if isinstance(st_v, SourceChild)
                 else None
             )
-            st_unit: int | None = 1 if st_expr is None else None
+            st_expr = st_expr_node.render() if st_expr_node is not None else None
+            st_unit: int | None = 1 if st_expr_node is None else None
             if isinstance(st_v, SourceChild):
-                st_c = expr_const_in_domain(program, st_v.node_id, do_domain_g, arena)
+                st_c = _const_numeric_from_hir(program, st_v, do_domain_g, arena)
                 if isinstance(st_c, int) and not isinstance(st_c, bool) and st_c in (1, -1):
                     st_unit = st_c
-            st_cls = _step_sign_class(st_expr)
+            st_cls = _step_sign_class_hir(
+                program,
+                st_v if isinstance(st_v, SourceChild) else None,
+                do_domain_g,
+                arena,
+                st_expr_node,
+            )
             init_decl = (
                 f"{default_int_type_name(int_width)} {ctrl_cpp} = {s_expr}"
                 if is_local_index
@@ -757,15 +869,24 @@ def _lower_do_loop_impl(
             )
             if st_cls == "pos":
                 incr_dc = f"++{ctrl_cpp}" if st_unit == 1 else f"{ctrl_cpp} += {st_expr}"
-                cond_dc: CppExpression = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=CppLiteral(value=e_expr))
+                cond_dc: CppExpression = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=e_expr_node)
                 body = [CppFor(init=init_decl, cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
             elif st_cls == "neg":
                 incr_dc = f"--{ctrl_cpp}" if st_unit == -1 else f"{ctrl_cpp} += ({st_expr})"
-                cond_dc = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=CppLiteral(value=e_expr))
+                cond_dc = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=e_expr_node)
                 body = [CppFor(init=init_decl, cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
             else:
-                st_val = st_expr or "1"
-                cond_dc = CppLiteral(value=f"(({st_val}) > 0 ? {ctrl_cpp} <= ({e_expr}) : {ctrl_cpp} >= ({e_expr}))")
+                st_val_node: CppExpression = st_expr_node if st_expr_node is not None else CppLiteral(value="1", lit_type="INTEGER")
+                st_val = st_val_node.render()
+                cond_dc = CppConditional(
+                    condition=CppBinaryOp(
+                        left=st_val_node,
+                        op=" > ",
+                        right=CppLiteral(value="0", lit_type="INTEGER"),
+                    ),
+                    when_true=CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=e_expr_node),
+                    when_false=CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=e_expr_node),
+                )
                 body = [CppFor(init=init_decl, cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body, iter_var=ctrl_cpp)]
         return _wrap_construct_name_for(body, cname)
 
@@ -823,15 +944,16 @@ def _lower_do_loop_impl(
     start_fld = source_single_field(syntax, "start")
     end_fld = source_single_field(syntax, "end")
     step_fld = source_single_field(syntax, "step")
-    start_s = (
+    start_expr_node: CppExpression = (
         lower_bound_field_expr(
             program, arena, start_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
-        ).render()
+        )
         if isinstance(start_fld, (SourceChild, SourceChoice))
-        else "1"
+        else CppLiteral(value="1", lit_type="INTEGER")
     )
+    start_s = start_expr_node.render()
     end_expr = (
         lower_bound_field_expr(
             program, arena, end_fld, do_domain_g, int_width, real_width,
@@ -839,20 +961,20 @@ def _lower_do_loop_impl(
             non_ptr_shadows=state.non_ptr_shadows,
         )
         if isinstance(end_fld, (SourceChild, SourceChoice))
-        else CppLiteral(value="1")
+        else CppLiteral(value="1", lit_type="INTEGER")
     )
-    end_s = end_expr.render()
-    step_s = (
+    step_expr_node: CppExpression | None = (
         lower_bound_field_expr(
             program, arena, step_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
-        ).render()
+        )
         if isinstance(step_fld, (SourceChild, SourceChoice))
         else None
     )
+    step_s = step_expr_node.render() if step_expr_node is not None else None
 
-    step_cls = _step_sign_class(step_s)
+    step_cls = _step_sign_class_hir(program, step_fld, do_domain_g, arena, step_expr_node)
     is_real_var = (
         isinstance(loop_type_expr, IntrinsicTypeExpr)
         and loop_type_expr.category is IntrinsicCategory.REAL
@@ -866,18 +988,35 @@ def _lower_do_loop_impl(
     if (
         step_cls == "runtime"
         or is_real_var
-        or _do_end_can_reach_model(end_s, step_s, loop_var_size)
+        or _do_end_can_reach_model_hir(
+            program, end_fld, step_fld, step_cls, do_domain_g, arena, end_expr, step_expr_node, loop_var_size
+        )
     ):
         state.do_trip_counter += 1
         uniq = state.do_trip_counter
         step_n = f"_do_step_{uniq}"
         trip_n = f"_do_trip_{uniq}"
         it_n = f"_do_it_{uniq}"
-        step_val_s = step_s if step_s is not None else "1"
+        step_rhs: CppExpression = (
+            step_expr_node
+            if step_expr_node is not None
+            else CppLiteral(value="1", lit_type="INTEGER")
+        )
         if is_real_var:
             int_t = default_int_type_name(eff_int_w)
             count_t = CppFundamentalType(name=int_t, size=eff_int_w)
-            trip_src = f"static_cast<{int_t}>((({end_s}) - ({start_s}) + {step_n}) / {step_n})"
+            trip_expr: CppExpression = CppStaticCast(
+                target_type=int_t,
+                inner=CppBinaryOp(
+                    left=CppBinaryOp(
+                        left=CppBinaryOp(left=end_expr, op=" - ", right=start_expr_node),
+                        op=" + ",
+                        right=CppVariableRef(name=step_n),
+                    ),
+                    op=" / ",
+                    right=CppVariableRef(name=step_n),
+                ),
+            )
             pre: list[CppStatement] = [
                 CppVarDecl(name=it_n, type=count_t),
                 CppVarDecl(name=step_n, type=loop_cpp_type),
@@ -885,7 +1024,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=step_n),
                         op=" = ",
-                        right=CppLiteral(value=f"({step_val_s})"),
+                        right=step_rhs,
                     )
                 ),
                 CppVarDecl(name=trip_n, type=count_t),
@@ -893,7 +1032,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=trip_n),
                         op=" = ",
-                        right=CppLiteral(value=trip_src),
+                        right=trip_expr,
                     )
                 ),
                 CppIf(
@@ -918,9 +1057,13 @@ def _lower_do_loop_impl(
             from alforce.cpp_ir.emitter import emit_type
             count_t = CppFundamentalType(name="std::uint64_t", size=8)
             var_c_t = emit_type(loop_cpp_type) if isinstance(loop_cpp_type, CppFundamentalType) else default_int_type_name(eff_int_w)
-            trip_src = (
-                f"{do_trip_fn_name()}(static_cast<{var_c_t}>({start_s}), "
-                f"static_cast<{var_c_t}>({end_s}), {step_n})"
+            trip_expr = CppFunctionCall(
+                name=do_trip_fn_name(),
+                args=[
+                    CppStaticCast(target_type=var_c_t, inner=start_expr_node),
+                    CppStaticCast(target_type=var_c_t, inner=end_expr),
+                    CppVariableRef(name=step_n),
+                ],
             )
             pre = [
                 CppVarDecl(name=it_n, type=count_t),
@@ -929,7 +1072,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=step_n),
                         op=" = ",
-                        right=CppLiteral(value=f"({step_val_s})"),
+                        right=step_rhs,
                     )
                 ),
                 CppVarDecl(name=trip_n, type=count_t),
@@ -937,7 +1080,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=trip_n),
                         op=" = ",
-                        right=CppLiteral(value=trip_src),
+                        right=trip_expr,
                     )
                 ),
             ]
@@ -959,8 +1102,9 @@ def _lower_do_loop_impl(
     incr = f"{var_cpp} += {step_s}" if step_s is not None else f"++{var_cpp}"
     pre_fast: list[CppStatement] = []
     bound_ref: CppExpression = end_expr
-    if not _is_compile_time_constant_str(end_s) and not _is_loop_invariant_end(
-        program, arena, end_fld, end_expr, body, var_cpp
+    if (
+        _const_numeric_for_loop_expr(program, end_fld, do_domain_g, arena, end_expr) is None
+        and not _is_loop_invariant_end(program, arena, end_fld, end_expr, body, var_cpp)
     ):
         state.do_trip_counter += 1
         end_n = f"_do_end_{state.do_trip_counter}"
@@ -1750,22 +1894,32 @@ def _lower_forall_construct(
         if not parts or not isinstance(parts[0], SourceScalarValue) or not isinstance(parts[0].value, str):
             continue
         vname = parts[0].value.strip().lower()
-        start_s = (
-            lower_bound_expr(program, parts[1].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
+        start_node = (
+            lower_bound_expr(program, parts[1].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
             if len(parts) > 1 and isinstance(parts[1], SourceChild)
-            else "1"
+            else CppLiteral(value="1", lit_type="INTEGER")
         )
-        end_s = (
-            lower_bound_expr(program, parts[2].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
+        end_node = (
+            lower_bound_expr(program, parts[2].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
             if len(parts) > 2 and isinstance(parts[2], SourceChild)
-            else "1"
+            else CppLiteral(value="1", lit_type="INTEGER")
         )
-        step_s = (
-            lower_bound_expr(program, parts[3].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
+        step_node = (
+            lower_bound_expr(program, parts[3].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
             if len(parts) > 3 and isinstance(parts[3], SourceChild)
-            else "1"
+            else CppLiteral(value="1", lit_type="INTEGER")
         )
-        indices.append(CppForallIndex(var=vname, start=start_s, end=end_s, step=step_s))
+        indices.append(
+            CppForallIndex(
+                var=vname,
+                start=start_node.render(),
+                end=end_node.render(),
+                step=step_node.render(),
+                start_expr=start_node,
+                end_expr=end_node,
+                step_expr=step_node,
+            )
+        )
         fa_lvars[vname] = vname
 
     fa_state = _dc_replace_fa(state, local_vars=fa_lvars)

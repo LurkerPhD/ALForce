@@ -6,9 +6,10 @@ must check it (unlike v1, where tdd_loop ignored it).
 """
 
 
+import inspect
 import json
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from agent_runner import (  # noqa: F401
     AgentCallFailed,
@@ -67,6 +68,7 @@ def _agent_stall_timeouts() -> tuple[Optional[float], Optional[float]]:
 
 
 def run(prompt: str, label: str, root, agent: Optional[str] = None,
+        role: Optional[str] = None,
         continue_session: bool = False, log_path: Optional[Path] = None,
         timeout: Optional[float] = None,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
@@ -119,9 +121,15 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
         from orch import telemetry as _telemetry
         if _telemetry.is_tracing_enabled():
             unit_key = getattr(sink, 'unit_key', '') if sink is not None else ''
+            eff_agent_name = agent or ''
+            if not eff_agent_name:
+                try:
+                    eff_agent_name = agent_name(role=role, repo_root=root)
+                except Exception:
+                    eff_agent_name = ''
             otel_cm = _telemetry.OtelAgentTracer(
                 label=label,
-                agent=agent or '',
+                agent=eff_agent_name,
                 unit_key=unit_key,
             )
     except Exception:
@@ -129,9 +137,12 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
 
     def _invoke(extra_kwargs: dict) -> int:
         try:
+            call_kwargs = dict(extra_kwargs)
+            if role is not None and 'role' in inspect.signature(run_agent).parameters:
+                call_kwargs['role'] = role
             return run_agent(prompt, agent=agent, cwd=root,
                              continue_session=continue_session, log_path=log_path,
-                             timeout=timeout, **extra_kwargs)
+                             timeout=timeout, **call_kwargs)
         except AgentCallFailed:
             if log_path and log_path.is_file():
                 log.action(f'{label}: agent output in {log_path}', action=Action.FAIL)
@@ -164,5 +175,6 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
     return rc
 
 
-def agent_name(agent: Optional[str] = None) -> str:
-    return load_agent_config(agent)["name"]
+def agent_name(agent: Optional[str] = None, *, role: Optional[str] = None,
+               repo_root: Optional[Union[str, Path]] = None) -> str:
+    return load_agent_config(agent, repo_root=repo_root, role=role)["name"]

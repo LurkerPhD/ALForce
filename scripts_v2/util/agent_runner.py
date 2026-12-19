@@ -32,7 +32,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 try:
     from .stream_parsers import (
@@ -71,6 +71,8 @@ class HeartbeatInfo:
     state: str = 'waiting_model'
 
 
+AGENT_ROLES = ("default", "error_to_test", "tdd", "repair_test_case")
+
 _ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -99,24 +101,7 @@ def _resolve_config_path(config_path: Optional[str] = None,
     return _resolve_root_config(_ROOT)
 
 
-def load_agent_config(name: Optional[str] = None,
-                      config_path: Optional[str] = None,
-                      repo_root: Optional[Union[str, Path]] = None) -> dict:
-    """Load an agent profile from config.json's `agent` array.
-
-    Args:
-        name: profile name to select. None -> first profile.
-        config_path: config.json path (default: project root config.json).
-        repo_root: optional workspace root whose config.json overrides default.
-
-    Returns:
-        The matching profile dict {"name": str, "args": list}.
-
-    Raises:
-        RuntimeError: if the config file is missing/unreadable, contains
-            invalid JSON, or defines no usable agent profiles.
-    """
-    path = _resolve_config_path(config_path, repo_root=repo_root)
+def _read_config_agents(path: Path) -> tuple[dict, list[dict]]:
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError) as exc:
@@ -128,10 +113,51 @@ def load_agent_config(name: Optional[str] = None,
         agents = [agents]
     if not isinstance(agents, list) or not agents:
         raise RuntimeError(f'Failed to load agent config from {path}: empty agent profile list')
-    if name is not None:
-        for profile in agents:
-            if isinstance(profile, dict) and profile.get('name') == name:
-                return profile
+    return cfg, agents
+
+
+def load_agent_config(name: Optional[str] = None,
+                      config_path: Optional[str] = None,
+                      repo_root: Optional[Union[str, Path]] = None,
+                      role: Optional[str] = None) -> dict:
+    """Load an agent profile from config's `agent` catalog via `agent_roles` or explicit name.
+
+    Args:
+        name: explicit profile name override. When None, selects via
+            `agent_roles[role]` (falling back to `agent_roles["default"]`,
+            then the first entry in `agent` when `agent_roles` is absent).
+        config_path: explicit config JSON path (default: resolved repo config).
+        repo_root: optional workspace root whose config overrides default.
+        role: workflow role key (`default`, `error_to_test`, `tdd`, `repair_test_case`).
+
+    Returns:
+        The matching profile dict {"name": str, "args": list}.
+
+    Raises:
+        RuntimeError: if the config file is missing/unreadable, contains
+            invalid JSON, defines no usable agent profiles, or binds the
+            requested role to an unknown profile name.
+    """
+    path = _resolve_config_path(config_path, repo_root=repo_root)
+    cfg, agents = _read_config_agents(path)
+    by_name: dict[str, dict] = {}
+    for profile in agents:
+        if isinstance(profile, dict) and profile.get('name') and profile.get('args'):
+            by_name.setdefault(str(profile['name']), profile)
+    if name is not None and name in by_name:
+        return by_name[name]
+    if name is None:
+        roles = cfg.get('agent_roles')
+        if isinstance(roles, dict):
+            target = roles.get(role) if (role and role in roles) else roles.get('default')
+            if target is not None:
+                if not isinstance(target, str) or target not in by_name:
+                    role_label = role if (role and role in roles) else 'default'
+                    raise RuntimeError(
+                        f'Failed to load agent config from {path}: '
+                        f'agent_roles[{role_label!r}] references unknown profile {target!r}'
+                    )
+                return by_name[target]
     first = agents[0]
     if not isinstance(first, dict) or not first.get('name') or not first.get('args'):
         raise RuntimeError(f'Failed to load agent config from {path}: invalid agent profile entry')
@@ -151,15 +177,7 @@ def list_agent_names(config_path: Optional[str] = None,
             invalid JSON, or defines no named agent profiles.
     """
     path = _resolve_config_path(config_path, repo_root=repo_root)
-    try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f'Failed to load agent config from {path}: {exc}') from exc
-    if not isinstance(cfg, dict):
-        raise RuntimeError(f'Failed to load agent config from {path}: root must be a JSON object')
-    agents = cfg.get('agent') or []
-    if isinstance(agents, dict):  # tolerate old single-object form
-        agents = [agents]
+    _, agents = _read_config_agents(path)
     names = [a.get('name') for a in agents if isinstance(a, dict) and a.get('name')]
     if not names:
         raise RuntimeError(f'Failed to load agent config from {path}: no named agent profiles')
@@ -614,6 +632,7 @@ def run_agent(
     prompt: str,
     *,
     agent: Optional[str] = None,
+    role: Optional[str] = None,
     args: Optional[list] = None,
     env: Optional[dict] = None,
     cwd: Optional[str] = None,
@@ -643,10 +662,13 @@ def run_agent(
             or (cwd_p / 'configs' / 'default_config.json').is_file()
         ):
             eff_root = cwd_p
-    if eff_root is not None and 'repo_root' in inspect.signature(load_agent_config).parameters:
-        profile = load_agent_config(agent, repo_root=eff_root)
-    else:
-        profile = load_agent_config(agent)
+    load_sig = inspect.signature(load_agent_config).parameters
+    load_kwargs: dict[str, Any] = {}
+    if eff_root is not None and 'repo_root' in load_sig:
+        load_kwargs['repo_root'] = eff_root
+    if role is not None and 'role' in load_sig:
+        load_kwargs['role'] = role
+    profile = load_agent_config(agent, **load_kwargs)
     if agent is not None and profile['name'] != agent:
         raise AgentCallFailed(f'preflight: unknown agent profile {agent!r}')
     if args is None:
@@ -660,6 +682,8 @@ def run_agent(
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('w', encoding='utf-8', buffering=1) as out:
             print(f'[agent_runner] log: {path}', file=sys.stderr, flush=True)
+            if role:
+                out.write(f'# role: {role}\n')
             out.write(f'# profile: {profile["name"]}\n')
             _run_probe(probe, effective_env, cwd, out)
             out.write(f'# task start: {time.strftime("%Y-%m-%d %H:%M:%S")}\n')
@@ -696,14 +720,12 @@ def run_agent(
 
 
 if __name__ == "__main__":
-    # 命令行直接调用: python3 agent_runner.py <prompt> [--agent opencode1]
+    # Direct CLI invocation: python3 agent_runner.py <prompt> (uses agent_roles in config)
     import argparse
     ap = argparse.ArgumentParser(description="通用 Agent 接口")
     ap.add_argument("prompt", help="发送给 agent 的提示文本")
-    ap.add_argument("--agent", default=None,
-                    help="agent profile 名称（默认: config.json 第一个 profile）")
     args = ap.parse_args()
     try:
-        sys.exit(run_agent(args.prompt, agent=args.agent))
+        sys.exit(run_agent(args.prompt))
     except AgentCallFailed as exc:
         sys.exit(str(exc))

@@ -305,7 +305,6 @@ def test_main_maps_verdicts_to_exit_codes(tmp_path, monkeypatch, verdict, rc):
     monkeypatch.setattr(sys, 'argv', ['full_cpp_sweep.py', '-c', 'x.json'])
     monkeypatch.setattr(sweep.config, 'load_config',
                         lambda p: {'target_dir': str(tmp_path)})
-    monkeypatch.setattr(sweep, 'list_agent_names', lambda: ['a'])
     monkeypatch.setattr(sweep.log, 'install_tee', lambda p: None)
     monkeypatch.setattr(sweep.log, 'reset_ts', lambda: None)
     monkeypatch.setattr(sweep, 'EddContext', lambda cfg, args: object())
@@ -326,7 +325,6 @@ def test_the_cli_still_passes_its_own_iteration_budget(tmp_path, monkeypatch):
                          '--max-iterations', '7'])
     monkeypatch.setattr(sweep.config, 'load_config',
                         lambda p: {'target_dir': str(tmp_path)})
-    monkeypatch.setattr(sweep, 'list_agent_names', lambda: ['a'])
     monkeypatch.setattr(sweep.log, 'install_tee', lambda p: None)
     monkeypatch.setattr(sweep.log, 'reset_ts', lambda: None)
     monkeypatch.setattr(sweep, 'EddContext', lambda cfg, args: object())

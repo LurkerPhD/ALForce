@@ -6,6 +6,7 @@ ordering of these names — reorder/replace to change the flow.
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from git_utils import git_config_user_name, git_head
@@ -208,11 +209,17 @@ def agent_tdd_task(ctx) -> str:
     log_path = ctx.root / 'tdd_log' \
         / f"tdd_{log.file_ts()}_{ctx.entry.id}.log"
     try:
+        run_kwargs = (
+            {'role': 'tdd'}
+            if 'role' in inspect.signature(agent_mod.run).parameters
+            else {}
+        )
         rc = agent_mod.run(build_task(ctx.entry, ctx.root),
                            f'tdd fix {ctx.entry.id}', ctx.root,
-                           agent=ctx.args.agent,
+                           agent=getattr(ctx.args, 'agent', None),
                            continue_session=False,
-                           log_path=log_path)
+                           log_path=log_path,
+                           **run_kwargs)
     except agent_mod.AgentCallFailed as exc:
         return _agent_failed(ctx, exc)
     if rc != 0:
@@ -328,7 +335,7 @@ def check_report_contract(ctx) -> str:
                        "to preserve the fix", action=Action.OK)
             ctx.report = rep
             me = git_config_user_name(ctx.root)
-            agent_name = agent_mod.agent_name(ctx.args.agent)
+            agent_name = agent_mod.agent_name(getattr(ctx.args, 'agent', None), role='tdd')
             committed = _commit_src(ctx.root, ctx.entry,
                                     f"{me}/{agent_name}",
                                     files_changed=rep.get('files_changed'))
@@ -367,12 +374,18 @@ def check_report_contract(ctx) -> str:
             f"===== repair-test-case SKILL.md =====\n{skill_doc}"
         )
         try:
+            repair_kwargs = (
+                {'role': 'repair_test_case'}
+                if 'role' in inspect.signature(agent_mod.run).parameters
+                else {}
+            )
             rc = agent_mod.run(prompt, f'repair test case {ctx.entry.id}',
-                               ctx.root, agent=ctx.args.agent,
+                               ctx.root, agent=getattr(ctx.args, 'agent', None),
                                continue_session=False,
                                log_path=ctx.root / 'tdd_log' / (
                                    f"tdd_{log.file_ts()}_"
-                                   f"repair_{ctx.entry.id}.log"))
+                                   f"repair_{ctx.entry.id}.log"),
+                               **repair_kwargs)
         except agent_mod.AgentCallFailed as exc:
             return _agent_failed(ctx, exc)
         if rc != 0:
@@ -619,7 +632,7 @@ def commit_src(ctx) -> str:
     external harness may own the commit), so this only warns and
     continues."""
     me = git_config_user_name(ctx.root)
-    agent_name = agent_mod.agent_name(ctx.args.agent)
+    agent_name = agent_mod.agent_name(getattr(ctx.args, 'agent', None), role='tdd')
     committed = _commit_src(ctx.root, ctx.entry, f"{me}/{agent_name}",
                             files_changed=ctx.report.get('files_changed')
                             if ctx.report else None)

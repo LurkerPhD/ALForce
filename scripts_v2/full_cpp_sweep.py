@@ -29,7 +29,7 @@ nothing (SWEEP_NO_PROGRESS), and both are handed on to the per-stem phase.
 
 Usage:
   python3 scripts_v2/full_cpp_sweep.py [-c CONFIG] [--all-pass]
-      [--build-dir DIR] [--benchmark] [--max-iterations N] [--agent P]
+      [--build-dir DIR] [--benchmark] [--max-iterations N]
       [-j N] [-m debug|release]
 
 --all-pass temporarily sets every stem to PASS in f2c_state.json (the
@@ -51,8 +51,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
-
-from agent_runner import list_agent_names  # noqa: E402
 
 import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
 from alcorpora.verify import reference as bench, counts as count, log  # noqa: E402
@@ -462,12 +460,10 @@ def main() -> int:
                     help='Max build→fix rounds (default 50; CLI only — the '
                          'embedded BUILD_FAIL phase runs unbudgeted and is '
                          'ended by progress instead)')
-    agent_choices = list_agent_names()
-    ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
-                    help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                     help='Build mode')
     args = ap.parse_args()
+    args.agent = None
 
     cfg = config.load_config(Path(args.config))
     # All logical cores, always (see runner._resolve_jobs).

@@ -50,7 +50,7 @@ user-invocable: true
    - **一语料一分支铁律**：每个语料必须使用独立分支（如 `fix/<corpus>`）；严禁把新语料继续叠在上一语料的分支上。上一个语料通关并按仓库规则合入 `master`（并删除旧分支）后，再从 `master` 切出新分支推进下一个语料；
    - **主干准线性增长铁律**：所有有价值的改动最终都必须合回 `master`，`master` 保持准线性：单提交的功能直接生长在 `master` 上（快进 / cherry-pick）；多提交的功能分支先 `rebase` 到最新 `master`，再 `git merge --no-ff` 合回 `master`。重构分支与语料分支一律从最新 `master` 切出，合入后删除；严禁让有价值的改动长期滞留在未合并的分支上；
    - **停止语义铁律**：除非用户明确说「强行停止」或「强行终止」，否则用户说「停止 / 停下主流程」一律指**干净停止**（调用 `stop_workflow` / `alforce_cli.py stop` 等待当前活跃单元自然收尾），禁止擅自 `abort_workflow` 强停；
-   - **默认代理引擎铁律**：所有 `alforce_cli.py run edd` / `run fix` / `run tdd` / `run bisect` **必须使用默认 `--agent claude`**；除非用户当场明确要求，否则**绝对不允许自动传 `--agent agy`**；
+   - **代理路由铁律（配置驱动）**：CLI 已移除 `--agent` 参数；所有工作流从 `configs/config.json`（不存在时回退 `configs/default_config.json`）的 `agent_roles` 读取各角色（`default` / `error_to_test` / `tdd` / `repair_test_case`）绑定至 `agent[]` 方案；严禁私自改写配置来切换模型或绕过用户指定的配置；
    - 严禁触碰 `.pi/` 或回退不属于本任务的既有改动。
 5. **汇报规范**：
    - 所有结论必须有实测日志、调用栈、单测或命令输出支撑；未验证项明确标出。
@@ -69,9 +69,9 @@ user-invocable: true
   - `python3 scripts_v2/alforce_cli.py status` — 查看活跃 unit、最近工具调用、语料进度与 `todo` 队列
   - `python3 scripts_v2/alforce_cli.py db check` — 校验 SQLite 完整性、外键与 schema 版本
   - `python3 scripts_v2/alforce_cli.py supervise --discover` — 从 `state.db`（历史语料兜底 `progress_graph.json`）输出监工页数据源
-  - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --agent claude --keep-going`
-  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> [--supervisor-hint "<定向定位提示>"] --agent claude`
-  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> [--supervisor-hint "<定向定位提示>"] --agent claude`
+  - `python3 scripts_v2/alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp|resume|reset --fix --keep-going`
+  - `python3 scripts_v2/alforce_cli.py run fix --config configs/f2c_<name>.json --corpus <name> --key <key> --stem <stem> --fail-status <STATUS> --fail-details "<证据>" --log-path <log> [--supervisor-hint "<定向定位提示>"]`
+  - `python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> [--supervisor-hint "<定向定位提示>"]`
   - 说明：标准派发不带 `--wait`（拿到输出的 `workflow_id` / `run_id` 即返回），避免将 CLI 客户端长连接挂在某个 LLM 宿主进程树下；后台由 `monitor --daemon` 自动巡检所有运行中工作流
   - `python3 scripts_v2/alforce_cli.py stop [<wf_id>|--all]` / `abort [<wf_id>|--all]`（默认干净停止用 `stop` / `stop_workflow`；仅当用户明确要求强行停止/强行终止，或确认卡死需应急止损时才用 `abort` / `abort_workflow`）
 
@@ -93,7 +93,7 @@ user-invocable: true
 
 ### B. `todo` 队列遗留 `open > 0` 或既有测试被新提交打坏
 1. 若 `status` 显示 `Todo: open > 0` 或 `pending > 0`（例如上轮提交引入了回归）：
-   - 先干净停止/等待当前语料周期收尾，使用 `python3 scripts_v2/alforce_cli.py run tdd --entry <id> --agent claude` 逐一清空条目（标准不带 `--wait`，由后台完成并在下次恢复前复核），确认 **`Todo: open == 0 且 pending == 0`** 后再续跑语料。
+   - 先干净停止/等待当前语料周期收尾，使用 `python3 scripts_v2/alforce_cli.py run tdd --entry <id>` 逐一清空条目（标准不带 `--wait`，由后台完成并在下次恢复前复核），确认 **`Todo: open == 0 且 pending == 0`** 后再续跑语料。
 
 ### C. 编排 / 守门 / 可观测性缺陷（Harness Bug）
 - 若发现如下基础设施漏洞：
@@ -117,7 +117,7 @@ user-invocable: true
 - **收到告警后的必做审计流程**：
   1. **调用 `get_agent_trace` 审计完整工具轨迹**：重点检查它是否先阅读抛出报错的源码/日志并做小步白盒探针，还是在未读源码前反复拉起大文件黑盒 `ddmin`、报错死循环、或查错了无辜文件。
   2. **若定位思路合理且正在收敛**（例如已转向核实非确定性 `PYTHONHASHSEED` / 边界条件、正做针对性验证）：通过 `ack_alert` 记录审计结论并继续观察，不打断当前执行。
-  3. **若确认方法明显不合理或低效空转**：先整理审计到的明确线索（真凶文件、精确诊断、对应 `src/alforce/` 抛出位置、需避开的误区），调用 `stop_workflow`（或 `alforce_cli.py stop`，等当前安全边界退出）停掉当前跑偏子流程（禁止把 `abort_workflow` 用于常规方法纠偏；`abort` 仅保留给用户明确强停或第 3A 节确认进程卡死的应急止损），再携带 `--supervisor-hint "<定向定位提示>"` 重新拉起（如 `run fix ... --fix-round <N+1> --supervisor-hint "..."` 或 `run tdd --entry <id> --supervisor-hint "..."`）。仍必须严守第 1 节红线：绝不亲自改 `src/`、绝不手写 `tests/gap_*`、保持默认 `--agent claude`。
+  3. **若确认方法明显不合理或低效空转**：先整理审计到的明确线索（真凶文件、精确诊断、对应 `src/alforce/` 抛出位置、需避开的误区），调用 `stop_workflow`（或 `alforce_cli.py stop`，等当前安全边界退出）停掉当前跑偏子流程（禁止把 `abort_workflow` 用于常规方法纠偏；`abort` 仅保留给用户明确强停或第 3A 节确认进程卡死的应急止损），再携带 `--supervisor-hint "<定向定位提示>"` 重新拉起（如 `run fix ... --fix-round <N+1> --supervisor-hint "..."` 或 `run tdd --entry <id> --supervisor-hint "..."`）。仍必须严守第 1 节红线：绝不亲自改 `src/`、绝不手写 `tests/gap_*`，引擎由 `configs/config.json` / `configs/default_config.json` 的 `agent_roles` 决定。
 
 ---
 

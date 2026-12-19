@@ -1,7 +1,7 @@
 ---
 name: edd-loop
 description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls alforce externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: edd-loop, edd loop, incremental replacement, outer loop, edd_loop.'
-argument-hint: '<resume|reset|retry|allcpp|stop> -c CONFIG [--fix] [--agent PROFILE] [-i] [--keep-going] [-m debug|release] [--runtime-mode bisect|stem]'
+argument-hint: '<resume|reset|retry|allcpp|stop> -c CONFIG [--fix] [-i] [--keep-going] [-m debug|release] [--runtime-mode bisect|stem]'
 user-invocable: true
 ---
 
@@ -55,11 +55,11 @@ Every corpus config is protocol-driven (`protocol` captured by [`onboard-project
 ## Usage
 
 ```bash
-# Start or resume edd loop (via unified CLI; always use default --agent claude unless instructed otherwise)
-python3 scripts_v2/alforce_cli.py run edd -c configs/f2c_nastran95.json --action resume --fix --agent claude --keep-going
+# Start or resume edd loop (via unified CLI; agent comes from configs/config.json -> configs/default_config.json agent_roles)
+python3 scripts_v2/alforce_cli.py run edd -c configs/f2c_nastran95.json --action resume --fix --keep-going
 
 # Or direct edd_loop.py positional action (scripts_v2/edd_loop.py:142-185)
-python3 scripts_v2/edd_loop.py resume -c configs/f2c_nastran95.json --fix --agent claude --keep-going
+python3 scripts_v2/edd_loop.py resume -c configs/f2c_nastran95.json --fix --keep-going
 
 # Graceful stop at next unit boundary (Temporal signal, exit 76)
 python3 scripts_v2/edd_loop.py stop -c configs/f2c_nastran95.json
@@ -74,7 +74,6 @@ python3 scripts_v2/alforce_cli.py watch
 | `-c`, `--config PATH` | Project JSON config (default: `f2c_nastran95.json`; pass `configs/f2c_<name>.json` from repo root) |
 | `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
 | `--fix` | Auto-fix single-stem failures (`et_agent` → verify → `tdd_loop` → reconvert) |
-| `--agent` | Agent profile from `configs/config.json["agent"]` (`claude`, `agy`, `codex`; default: `claude`) |
 | `--keep-going` | Continue after stem failures |
 | `-m`, `--mode` | Build mode: `debug` or `release` |
 | `--runtime-mode` | Phase 3 runtime verification strategy: `bisect` (default) or `stem` |

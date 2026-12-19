@@ -34,7 +34,6 @@ python3 scripts_v2/full_cpp_sweep.py -c configs/f2c_nastran95.json --all-pass \
 | `--build-dir DIR` | 独立构建目录（默认 `<target>/curr`）；推荐独立目录避免污染正常构建 |
 | `--benchmark` | 构建成功后也跑 benchmark；非 PASS（DIFF/TIMEOUT/CRASHED）同样进入 fix 流程（默认只修编译错误） |
 | `--max-iterations N` | 构建→修复最大轮数（默认 50） |
-| `--agent P` | agent profile（默认 `configs/config.json` 首项，如 `claude`） |
 | `-m debug\|release` | 构建模式（默认 `debug`；并发全核由 `runner._resolve_jobs` 自动决定，无 `-j` 参数） |
 
 循环语义（两种运行方式）：

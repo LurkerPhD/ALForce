@@ -1,7 +1,7 @@
 ---
 name: alforce-tdd
 description: 'Inner loop: iterative TDD cycle for alforce itself. Picks open test cases from .alforce/state.db, invokes agent (configs/config.json) to fix src/, runs full 4-config regression, and commits verified src/ fixes via orchestration. Trigger words: alforce tdd, inner loop, fix alforce, tdd_loop.py, regression test.'
-argument-hint: '[--entry ENTRY_ID] [--agent PROFILE] — Iterative TDD repair loop for alforce'
+argument-hint: '[--entry ENTRY_ID] — Iterative TDD repair loop for alforce'
 user-invocable: true
 ---
 
@@ -18,20 +18,20 @@ user-invocable: true
 
 ## Automated Workflow & Delivery Contract
 
-Run via Temporal orchestration (default `--agent claude`):
+Run via Temporal orchestration (agent selected by `agent_roles` in `configs/config.json` or `configs/default_config.json`):
 
 ```bash
 # Preferred unified CLI entry (starts TddWorkflow on Temporal)
-python3 scripts_v2/alforce_cli.py run tdd --agent claude
+python3 scripts_v2/alforce_cli.py run tdd
 
 # Single open entry
-python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent claude
+python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id>
 
 # Legacy wrapper forwarding to the same Temporal TddWorkflow
-python3 scripts_v2/tdd_loop.py --agent claude
+python3 scripts_v2/tdd_loop.py
 ```
 
-Configured agent profiles live in [`configs/default_config.json`](../../../configs/default_config.json) (gitignored local override: `configs/config.json`) (`claude`, `agy`, `codex`).
+Configured agent profiles and `agent_roles` bindings live in [`configs/default_config.json`](../../../configs/default_config.json) (gitignored local override: `configs/config.json`) (`claude`, `agy`, `codex`).
 
 When an automated `tdd_agent_fix` task runs (`prompt.tdd` in `configs/config.json`):
 

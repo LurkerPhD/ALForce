@@ -242,5 +242,11 @@
         "workspace-write"
       ]
     }
-  ]
+  ],
+  "agent_roles": {
+    "default": "claude",
+    "error_to_test": "claude",
+    "tdd": "claude",
+    "repair_test_case": "claude"
+  }
 }

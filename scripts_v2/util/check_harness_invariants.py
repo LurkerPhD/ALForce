@@ -413,6 +413,7 @@ def check_resources(repo_root: Path) -> list[str]:
                 errors.append(f'{rel_cfg}:1: config-json: root must be a JSON object')
             else:
                 agents = cfg.get('agent')
+                profile_names: set[str] = set()
                 if not isinstance(agents, list) or not agents:
                     errors.append(f'{rel_cfg}:1: config-json: agent must be a non-empty list')
                 else:
@@ -425,6 +426,21 @@ def check_resources(repo_root: Path) -> list[str]:
                             or not item['args']
                         ):
                             errors.append(f'{rel_cfg}:1: config-json: invalid agent profile at index {i}')
+                        else:
+                            profile_names.add(item['name'])
+                roles = cfg.get('agent_roles')
+                if not isinstance(roles, dict):
+                    errors.append(f'{rel_cfg}:1: config-json: agent_roles must be a JSON object')
+                else:
+                    for req_role in ('default', 'error_to_test', 'tdd', 'repair_test_case'):
+                        val = roles.get(req_role)
+                        if not isinstance(val, str) or not val.strip():
+                            errors.append(f'{rel_cfg}:1: config-json: missing agent_roles.{req_role}')
+                    for rname, pname in roles.items():
+                        if isinstance(pname, str) and pname.strip() and profile_names and pname not in profile_names:
+                            errors.append(
+                                f'{rel_cfg}:1: config-json: agent_roles.{rname} references unknown profile {pname!r}'
+                            )
                 prompt = cfg.get('prompt')
                 if not isinstance(prompt, dict):
                     errors.append(f'{rel_cfg}:1: config-json: prompt must be a JSON object')

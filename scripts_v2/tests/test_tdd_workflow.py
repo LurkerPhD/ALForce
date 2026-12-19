@@ -345,15 +345,19 @@ def test_worker_and_cli_wiring():
     ap = build_parser()
     for argv in (
         ['run', 'tdd', '--entry', 'gap_1', '--max-iterations', '5', '--wait'],
-        ['resume', 'tdd', '--agent', 'claude', '--dry-run'],
+        ['resume', 'tdd', '--dry-run'],
     ):
         ns = ap.parse_args(argv)
         assert _resolve_workflow_name(ns) == 'TddWorkflow'
         inp = _build_tdd_input(ns)
         assert isinstance(inp, TddWorkflowInput)
+        assert inp.agent == ''
         if '--entry' in argv:
             assert inp.focus_entry_id == 'gap_1'
             assert inp.max_iterations == 5
+
+    with pytest.raises(SystemExit):
+        ap.parse_args(['run', 'edd', '--agent', 'claude'])
 
 
 # ── 3. Synthetic Git-Repo E2E (Real 7 Activities) ────────────────────────

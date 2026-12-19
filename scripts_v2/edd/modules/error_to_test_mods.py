@@ -4,6 +4,8 @@ the flow (FIX_FLOW factory) is a composition of these module names.
 """
 
 
+import inspect
+
 from git_utils import (git_config_user_name, git_head, git_is_ancestor,
                        git_log_authors, git_reset_mixed)
 
@@ -151,10 +153,16 @@ def et_agent(ctx) -> str:
     log_path = PROJECT_ROOT / 'edd_log' \
         / f"edd_{log.file_ts()}_{ctx.stem}.log"
     try:
+        run_kwargs = (
+            {'role': 'error_to_test'}
+            if 'role' in inspect.signature(agent_mod.run).parameters
+            else {}
+        )
         rc = agent_mod.run(prompt, f'error-to-test for {ctx.key}',
-                           PROJECT_ROOT, agent=ctx.args.agent,
+                           PROJECT_ROOT, agent=getattr(ctx.args, 'agent', None),
                            continue_session=False,
-                           log_path=log_path)
+                           log_path=log_path,
+                           **run_kwargs)
     except agent_mod.AgentCallFailed as exc:
         log.action(f"agent call failed for {ctx.key} — stopping the whole flow: {exc}",
                    action=Action.FAIL)
@@ -369,8 +377,9 @@ def et_commit(ctx) -> str:
     first_fmt = sorted(ctx.et_tests)[0]
     first_test = sorted(ctx.et_tests[first_fmt])[0]
     msg = gap_commit_message(first_test)
+    aname = agent_mod.agent_name(getattr(ctx.args, 'agent', None), role='error_to_test')
     rc, out = git_commit(root, commit_paths, msg,
-                         author=f"{me}/{agent_mod.agent_name(ctx.args.agent)}")
+                         author=f"{me}/{aname}")
     if rc == 0:
         log.action(f"git commit gap test: {msg}", action=Action.COMMIT)
     else:

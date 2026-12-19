@@ -82,7 +82,7 @@ def _build_tdd_input(args: argparse.Namespace) -> TddWorkflowInput:
     return TddWorkflowInput(
         repo_root=repo_root,
         db_path=db_path,
-        agent=getattr(args, 'agent', '') or '',
+        agent='',
         max_iterations=int(max_iter),
         focus_entry_id=getattr(args, 'entry', None),
         dry_run=bool(getattr(args, 'dry_run', False)),
@@ -128,7 +128,7 @@ def _build_fix_input(args: argparse.Namespace) -> FixWorkflowInput:
         fail_status=getattr(args, 'fail_status', '') or '',
         fail_details=getattr(args, 'fail_details', '') or '',
         log_path=getattr(args, 'log_path', '') or '',
-        agent=getattr(args, 'agent', '') or '',
+        agent='',
         mode=getattr(args, 'mode', 'debug'),
         strategy=getattr(args, 'strategy', 'overwrite'),
         max_verify_retries=int(getattr(args, 'max_verify_retries', 3)),
@@ -173,7 +173,7 @@ def _build_edd_input(
         corpus=corpus,
         action=action,
         mode=getattr(args, 'mode', 'debug'),
-        agent=getattr(args, 'agent', '') or '',
+        agent='',
         strategy=getattr(args, 'strategy', 'overwrite'),
         fix=bool(getattr(args, 'fix', False)),
         keep_going=bool(getattr(args, 'keep_going', False)),
@@ -224,7 +224,7 @@ def _build_wf_config(args: argparse.Namespace) -> WorkflowConfig:
         corpus=_resolve_cli_corpus(getattr(args, 'corpus', '') or '', ''),
         mode=getattr(args, 'mode', 'debug'),
         strategy=getattr(args, 'strategy', 'overwrite'),
-        agent=getattr(args, 'agent', '') or '',
+        agent='',
         dry_run=bool(getattr(args, 'dry_run', False)),
         fix=bool(getattr(args, 'fix', False)),
         keep_going=bool(getattr(args, 'keep_going', False)),
@@ -907,8 +907,6 @@ def _add_workflow_run_args(parser: argparse.ArgumentParser) -> None:
                         help='Build mode (default: debug)')
     parser.add_argument('--strategy', default='overwrite',
                         help='Build strategy (default: overwrite)')
-    parser.add_argument('--agent', default='',
-                        help='Agent profile name')
     parser.add_argument('--dry-run', action='store_true',
                         help='Dry-run mode')
     parser.add_argument('--fix', action='store_true',

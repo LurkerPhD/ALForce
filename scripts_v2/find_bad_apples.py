@@ -11,7 +11,7 @@ then each layer is bisected depth-first.
 Usage:
   python3 scripts_v2/find_bad_apples.py [-c f2c_nastran95.json]
       [--batches N] [--resume]
-      [--fix] [--agent PROFILE] [-j N] [-m debug|release]
+      [--fix] [-j N] [-m debug|release]
 """
 
 
@@ -27,7 +27,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from edd import config, runner  # noqa: E402
 from edd.mod import PAUSE_EXIT_CODE  # noqa: E402
-from agent_runner import list_agent_names  # noqa: E402
 
 
 def run_bisect_workflow(args: argparse.Namespace) -> int:
@@ -104,9 +103,6 @@ def main() -> None:
     ap.add_argument('--fix', action='store_true',
                     help='Auto-fix isolated bad apples by running the same '
                          'error-to-test → tdd → reconvert flow as edd_loop')
-    agent_choices = list_agent_names()
-    ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
-                    help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
                     default='release')
     ap.add_argument('--temporal', action='store_true', default=True,

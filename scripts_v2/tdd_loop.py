@@ -9,7 +9,7 @@ attempts.  Committing is independent of marking done: a failed/skipped
 commit leaves the entry done (the external harness may own the commit).
 
 Usage:
-  python3 scripts_v2/tdd_loop.py [--agent PROFILE] [--max-iterations N]
+  python3 scripts_v2/tdd_loop.py [--max-iterations N]
                                  [-j N]
                                  [--entry ID] [--commit ID] [--reopen ID]
 """
@@ -49,7 +49,7 @@ def run_tdd_workflow(args: argparse.Namespace) -> int:
     wf_input = TddWorkflowInput(
         repo_root=str(Path(getattr(args, 'repo_root', None) or PROJECT_ROOT).resolve()),
         db_path=str(Path(args.db).resolve()) if getattr(args, 'db', None) else '',
-        agent=args.agent or '',
+        agent='',
         max_iterations=int(args.max_iterations),
         focus_entry_id=getattr(args, 'entry', None),
         dry_run=bool(getattr(args, 'dry_run', False)),
@@ -88,8 +88,6 @@ def run_tdd_workflow(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='ALForce TDD 修复循环 (v2)')
-    ap.add_argument('--agent', default=None,
-                    help='agent profile 名称(默认: config.json 第一个 profile)')
     ap.add_argument('--max-iterations', type=int, default=100,
                     help='全局循环上限(防死循环, 默认 100; 只限制处理的条目数,'
                          '不限制单条目尝试次数)')

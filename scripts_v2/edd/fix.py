@@ -73,8 +73,6 @@ def _run_tdd(ctx) -> int:
     the fix must not be scoped to the new case alone). Returns exit code."""
     loop_cmd = [sys.executable, '-u',
                 str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
-    if ctx.args.agent:
-        loop_cmd += ['--agent', ctx.args.agent]
     control = getattr(ctx, 'pause', None)
     if control is not None:
         loop_cmd += ['--pause-request', str(control.request_path.resolve())]

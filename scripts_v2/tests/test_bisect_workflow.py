@@ -953,7 +953,6 @@ def test_find_bad_apples_main_defaults_to_temporal(tmp_path, monkeypatch, rc):
         seen.append(args.config)
         return rc
 
-    monkeypatch.setattr(find_bad_apples, 'list_agent_names', lambda: ['claude'])
     monkeypatch.setattr(find_bad_apples, 'run_bisect_workflow', _fake_run)
     monkeypatch.setattr(sys, 'argv', ['find_bad_apples.py', '-c', str(cfg)])
     with pytest.raises(SystemExit) as exc:

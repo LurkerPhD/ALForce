@@ -13,7 +13,8 @@ for _p in (str(_SCRIPTS_V2), str(_UTIL)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from agent_runner import list_agent_names, load_agent_config  # noqa: E402
+import json  # noqa: E402
+from agent_runner import AGENT_ROLES, list_agent_names, load_agent_config  # noqa: E402
 from edd.config import root_config_path  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -21,12 +22,54 @@ _DEFAULT_CONFIG = _REPO_ROOT / "configs" / "default_config.json"
 
 
 def test_default_agent_is_the_first_configured_profile() -> None:
-    """The default in configs/default_config.json is claude."""
+    """All roles in configs/default_config.json resolve to claude."""
     cfg = str(_DEFAULT_CONFIG)
     profile = load_agent_config(config_path=cfg)
     assert profile["name"] == "claude"
     assert profile["args"][0] == "claude"
     assert list_agent_names(config_path=cfg)[0] == "claude"
+    for role in AGENT_ROLES:
+        assert load_agent_config(config_path=cfg, role=role)["name"] == "claude"
+
+
+def test_agent_roles_route_per_role_fallback_and_reject_unknown(tmp_path: Path) -> None:
+    """agent_roles selects per-role profiles, falls back to default, and rejects unknown targets."""
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps({
+            "agent": [
+                {"name": "claude", "args": ["claude"]},
+                {"name": "agy", "args": ["agy"]},
+                {"name": "codex", "args": ["codex"]},
+            ],
+            "agent_roles": {
+                "default": "claude",
+                "error_to_test": "agy",
+                "tdd": "claude",
+                "repair_test_case": "codex",
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert load_agent_config(config_path=str(cfg), role="error_to_test")["name"] == "agy"
+    assert load_agent_config(config_path=str(cfg), role="tdd")["name"] == "claude"
+    assert load_agent_config(config_path=str(cfg), role="repair_test_case")["name"] == "codex"
+    assert load_agent_config(config_path=str(cfg), role="unspecified_role")["name"] == "claude"
+    assert load_agent_config(config_path=str(cfg))["name"] == "claude"
+
+    bad = tmp_path / "bad_role.json"
+    bad.write_text(
+        json.dumps({
+            "agent": [{"name": "claude", "args": ["claude"]}],
+            "agent_roles": {
+                "default": "claude",
+                "error_to_test": "missing_profile",
+            },
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="unknown profile"):
+        load_agent_config(config_path=str(bad), role="error_to_test")
 
 
 def test_config_override_priority_root_then_configs_then_default(tmp_path: Path) -> None:

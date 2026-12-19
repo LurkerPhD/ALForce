@@ -30,8 +30,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from agent_runner import list_agent_names  # noqa: E402
-
 from edd import config, lock, runner  # noqa: E402
 from alcorpora.verify import log  # noqa: E402
 from alcorpora.verify.log import Action  # noqa: E402
@@ -93,7 +91,7 @@ def run_edd_workflow(args: argparse.Namespace) -> int:
         max_fix_attempts=config.fix_attempt_budget(),
         action=args.start,
         mode=args.mode,
-        agent=args.agent or '',
+        agent='',
         strategy=args.strategy,
         fix=bool(args.fix),
         keep_going=bool(args.keep_going),
@@ -162,9 +160,6 @@ def main() -> None:
                     help='Auto-fix single-stem failures on FAIL/DIFF/TIMEOUT '
                          '(baseline is status-confirmation only; full-C++ '
                          'build repair runs via full_cpp_sweep.py)')
-    agent_choices = list_agent_names()
-    ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
-                    help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--incremental', '-i', action='store_true',
                     help='Incremental build (preserve .o files)')
     ap.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],

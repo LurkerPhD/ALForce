@@ -333,7 +333,6 @@ def test_edd_loop_main_refuses_second_instance_but_allows_stop(tmp_path, monkeyp
         monkeypatch.setattr(edd_loop.config, 'resolve_corpus_config_path', Path)
         monkeypatch.setattr(edd_loop.config, 'load_config',
                             lambda p, **kw: {'target_dir': target_dir})
-        monkeypatch.setattr(edd_loop, 'list_agent_names', lambda: ['claude'])
 
         # `edd_loop.py resume` must exit 1 because the target lock is held.
         monkeypatch.setattr(sys, 'argv', ['edd_loop.py', 'resume'])

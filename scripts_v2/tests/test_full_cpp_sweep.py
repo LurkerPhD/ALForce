@@ -313,7 +313,6 @@ def test_main_success_first_build(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep.config, 'load_config',
                         lambda p: {'target_dir': str(tmp_path),
                                    'jobs': 2})
-    monkeypatch.setattr(sweep, 'list_agent_names', lambda: ['a'])
     monkeypatch.setattr(sweep.log, 'install_tee', lambda p: None)
     monkeypatch.setattr(sweep.log, 'reset_ts', lambda: None)
 
@@ -356,7 +355,6 @@ def test_main_success_first_build(tmp_path, monkeypatch):
 def test_main_fix_loop_until_build_passes(tmp_path, monkeypatch):
     """Build fails twice (fixed by sweep), succeeds on round 3."""
     monkeypatch.setattr(sys, 'argv', ['full_cpp_sweep.py', '-c', 'x.json'])
-    monkeypatch.setattr(sweep, 'list_agent_names', lambda: ['a'])
     monkeypatch.setattr(sweep.config, 'load_config',
                         lambda p: {'target_dir': str(tmp_path), 'jobs': 2})
     monkeypatch.setattr(sweep.log, 'install_tee', lambda p: None)

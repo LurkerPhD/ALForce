@@ -154,9 +154,16 @@ def _make_hb_bridge(handle: UnitHandle):
     return _on_hb
 
 
-def _safe_agent_name(agent: str) -> str:
+def _safe_agent_name(agent: str, *, role: str | None = None, repo_root: Path | None = None) -> str:
     try:
-        return agent_mod.agent_name(agent or None)
+        fn = agent_mod.agent_name
+        params = inspect.signature(fn).parameters
+        kwargs: dict[str, Any] = {}
+        if role is not None and 'role' in params:
+            kwargs['role'] = role
+        if repo_root is not None and 'repo_root' in params:
+            kwargs['repo_root'] = repo_root
+        return fn(agent or None, **kwargs)
     except Exception:
         return agent or 'agent'
 
@@ -291,17 +298,22 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                 prompt = f'## Supervisor 干预与定位提示\n{hint}\n\n{prompt}'
             with events.use_sink(sink):
                 try:
+                    run_kwargs: dict[str, Any] = {
+                        'agent': inp.agent or None,
+                        'continue_session': False,
+                        'log_path': log_path,
+                        'timeout': inp.agent_timeout if inp.agent_timeout > 0 else None,
+                        'on_heartbeat': hb_bridge,
+                        'heartbeat_interval': inp.heartbeat_interval,
+                        'event_sink': sink,
+                    }
+                    if 'role' in inspect.signature(agent_mod.run).parameters:
+                        run_kwargs['role'] = 'tdd'
                     rc = agent_mod.run(
                         prompt,
                         f'tdd fix {entry.id}',
                         root,
-                        agent=inp.agent or None,
-                        continue_session=False,
-                        log_path=log_path,
-                        timeout=inp.agent_timeout if inp.agent_timeout > 0 else None,
-                        on_heartbeat=hb_bridge,
-                        heartbeat_interval=inp.heartbeat_interval,
-                        event_sink=sink,
+                        **run_kwargs,
                     )
                 except agent_mod.AgentCallFailed as exc:
                     _reopen_entry(s, entry.id)
@@ -567,17 +579,22 @@ def u_tdd_repair_test(inp: TddRepairInput) -> TddRepairResult:
         else:
             with events.use_sink(sink):
                 try:
+                    repair_kwargs: dict[str, Any] = {
+                        'agent': inp.agent or None,
+                        'continue_session': False,
+                        'log_path': root / 'tdd_log' / f'tdd_{log.file_ts()}_repair_{entry.id}.log',
+                        'timeout': inp.agent_timeout if inp.agent_timeout > 0 else None,
+                        'on_heartbeat': hb_bridge,
+                        'heartbeat_interval': inp.heartbeat_interval,
+                        'event_sink': sink,
+                    }
+                    if 'role' in inspect.signature(agent_mod.run).parameters:
+                        repair_kwargs['role'] = 'repair_test_case'
                     rc = agent_mod.run(
                         prompt,
                         f'repair test case {entry.id}',
                         root,
-                        agent=inp.agent or None,
-                        continue_session=False,
-                        log_path=root / 'tdd_log' / f'tdd_{log.file_ts()}_repair_{entry.id}.log',
-                        timeout=inp.agent_timeout if inp.agent_timeout > 0 else None,
-                        on_heartbeat=hb_bridge,
-                        heartbeat_interval=inp.heartbeat_interval,
-                        event_sink=sink,
+                        **repair_kwargs,
                     )
                 except agent_mod.AgentCallFailed as exc:
                     _reopen_entry(s, entry.id)
@@ -1068,7 +1085,7 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
                 return res
             if needs_commit:
                 me = git_config_user_name(root)
-                aname = _safe_agent_name(inp.agent)
+                aname = _safe_agent_name(inp.agent, role='tdd', repo_root=root)
                 files_changed = (inp.report or {}).get('files_changed')
                 committed, commit_err = tdd_mod.commit_src_with_output(
                     root,

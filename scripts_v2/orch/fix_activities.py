@@ -167,9 +167,16 @@ def _make_hb_bridge(handle: UnitHandle):
     return _on_hb
 
 
-def _safe_agent_name(agent: str) -> str:
+def _safe_agent_name(agent: str, *, role: str | None = None, repo_root: Path | None = None) -> str:
     try:
-        return agent_mod.agent_name(agent or None)
+        fn = agent_mod.agent_name
+        params = inspect.signature(fn).parameters
+        kwargs: dict[str, Any] = {}
+        if role is not None and 'role' in params:
+            kwargs['role'] = role
+        if repo_root is not None and 'repo_root' in params:
+            kwargs['repo_root'] = repo_root
+        return fn(agent or None, **kwargs)
     except Exception:
         return agent or 'agent'
 
@@ -559,17 +566,22 @@ def u_et_agent(inp: EtAgentInput) -> EtAgentResult:
         else:
             with events.use_sink(sink):
                 try:
+                    run_kwargs: dict[str, Any] = {
+                        'agent': inp.agent or None,
+                        'continue_session': False,
+                        'log_path': log_file,
+                        'timeout': inp.agent_timeout if inp.agent_timeout > 0 else None,
+                        'on_heartbeat': hb_bridge,
+                        'heartbeat_interval': inp.heartbeat_interval,
+                        'event_sink': sink,
+                    }
+                    if 'role' in inspect.signature(agent_mod.run).parameters:
+                        run_kwargs['role'] = 'error_to_test'
                     rc = agent_mod.run(
                         prompt,
                         f'error-to-test for {inp.key}',
                         root,
-                        agent=inp.agent or None,
-                        continue_session=False,
-                        log_path=log_file,
-                        timeout=inp.agent_timeout if inp.agent_timeout > 0 else None,
-                        on_heartbeat=hb_bridge,
-                        heartbeat_interval=inp.heartbeat_interval,
-                        event_sink=sink,
+                        **run_kwargs,
                     )
                 except agent_mod.AgentCallFailed as exc:
                     log.action(f'agent call failed for {inp.key}: {exc}', action=Action.FAIL)
@@ -1188,7 +1200,7 @@ def u_et_commit_gap(inp: EtCommitGapInput) -> EtCommitGapResult:
             commit_sha = ''
             if not inp.dry_run:
                 me = git_config_user_name(root)
-                aname = _safe_agent_name(inp.agent)
+                aname = _safe_agent_name(inp.agent, role='error_to_test', repo_root=root)
                 author = f'{me}/{aname}' if me else aname
                 rc, out_msg = git_commit(root, commit_paths, msg, author=author)
                 if rc != 0:

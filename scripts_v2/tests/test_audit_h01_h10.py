@@ -235,13 +235,23 @@ def test_h08_check_resources_catches_duplicate_skills_todo_yml_and_bad_config(tm
     cfg.parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text(json.dumps({'agent': [], 'prompt': {}}), encoding='utf-8')
     def_cfg = tmp_path / 'configs' / 'default_config.json'
-    def_cfg.write_text(json.dumps({'agent': [{'name': 'a', 'args': ['a']}], 'prompt': {}}), encoding='utf-8')
+    def_cfg.write_text(
+        json.dumps({
+            'agent': [{'name': 'a', 'args': ['a']}],
+            'agent_roles': {'default': 'a', 'error_to_test': 'missing_p'},
+            'prompt': {},
+        }),
+        encoding='utf-8',
+    )
 
     errs = gate.check_resources(tmp_path)
     assert any('duplicate-skill-name' in e for e in errs)
     assert any('broken-skill-link' in e for e in errs)
     assert any('repair-test-case-contract' in e for e in errs)
     assert any('configs/config.json' in e and 'agent must be a non-empty list' in e for e in errs)
+    assert any('configs/config.json' in e and 'agent_roles must be a JSON object' in e for e in errs)
     assert any('configs/config.json' in e and 'missing prompt.tdd' in e for e in errs)
+    assert any('configs/default_config.json' in e and 'missing agent_roles.tdd' in e for e in errs)
+    assert any('configs/default_config.json' in e and 'unknown profile' in e for e in errs)
     assert any('configs/default_config.json' in e and 'missing prompt.tdd' in e for e in errs)
 

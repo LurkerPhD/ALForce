@@ -2328,6 +2328,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
             input_ids=(ref.reference_id, eid),
         )
+        is_type_guard_ref = bool(ref.reference_id.field_path and ref.reference_id.field_path[0] == "guard")
         access_plan_id = PlanID(
             OperationID(ref.node_id, OperationKind.EXPRESSION, 0),
             PlanFamily.ACCESS,
@@ -2337,13 +2338,14 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             source_domain=ref.guard,
             targets=target_gv,
             association_path=assoc_path,
-            access_plan_id=access_plan_id if ref.node_id else NoPlan(PlanFamily.ACCESS),
+            access_plan_id=access_plan_id if (ref.node_id and not is_type_guard_ref) else NoPlan(PlanFamily.ACCESS),
             value_type=val_type_gv,
             object_type=val_type_gv,
         )
         builder.add_reference(ref.reference_id, bref)
         resolved_refs[ref.reference_id] = bref
-        builder.associate_node_record(ref.node_id, access_plan_id)
+        if not is_type_guard_ref:
+            builder.associate_node_record(ref.node_id, access_plan_id)
         first_type = ref_type_cases[0].value if ref_type_cases else None
         ref_src = builder.source_node(ref.node_id)
         ref_st = ref_src.node_id.structural_path

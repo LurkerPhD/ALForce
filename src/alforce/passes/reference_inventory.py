@@ -84,6 +84,8 @@ def _collect_refs_recursive(
         branch_local = local_vars | {assoc_name} if assoc_name else local_vars
 
         from alforce.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+        seen_guards: set[str] = set()
+        sel_node_guard = builder.node_guard(node_id)
         sel_stack: list[object] = [
             b_item
             for fld_name in reversed(SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"])
@@ -107,6 +109,40 @@ def _collect_refs_recursive(
                 for e in reversed(item.entries):
                     if e.key == "body":
                         sel_stack.append(e.value)
+                    elif e.key == "guard" and isinstance(e.value, SourceMappingValue):
+                        g_entries = {ge.key: ge.value for ge in e.value.entries}
+                        kv = g_entries.get("kind")
+                        sv = g_entries.get("spec")
+                        g_kind = str(kv.value).strip().lower() if isinstance(kv, SourceScalarValue) else ""
+                        g_spec = (
+                            str(sv.value).strip().lower()
+                            if isinstance(sv, SourceScalarValue) and sv.value
+                            else ""
+                        )
+                        if g_kind in ("type_is", "class_is") and g_spec and g_spec not in seen_guards:
+                            res_guard = builder.resolve_name_in_scope(scope_id, g_spec, sel_node_guard)
+                            if any(
+                                builder.derived_type_for_entity(rc.entity_id) is not None
+                                for rc in res_guard.cases
+                            ):
+                                seen_guards.add(g_spec)
+                                guard_ref_id = ReferenceID(
+                                    owner=scope_id,
+                                    node_id=node_id,
+                                    field_path=("guard", g_spec),
+                                )
+                                builder.add_ref_record(
+                                    CollectedRefRecord(
+                                        reference_id=guard_ref_id,
+                                        scope_id=scope_id,
+                                        node_id=node_id,
+                                        name=g_spec,
+                                        guard=sel_node_guard,
+                                        origin=node.origin,
+                                        is_write=False,
+                                    )
+                                )
+                                builder.associate_node_record(node_id, guard_ref_id)
         return
 
     if tag == "DoLoop":

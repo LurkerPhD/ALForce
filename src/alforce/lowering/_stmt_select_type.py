@@ -511,25 +511,45 @@ def _lower_select_type_stmt(
             else:
                 from alforce.hir.bound_program import MissingBoundRecord as _MBR_st
                 best_ly = None
-                best_rank_ly = (2, 10**9)
-                for ly in program.layouts:
-                    emit_tname = program.single_name_for(ly.type_id.defining_entity).emitted_name.lower()
-                    try:
-                        td_src = program.node(ly.type_id.defining_entity.declaration_node).syntax.source
-                        raw_tname = source_scalar_str(td_src, "name").strip().lower()
-                    except _MBR_st:
-                        raw_tname = emit_tname
-                    if raw_tname == g_spec:
-                        name_tier = 0
-                    elif emit_tname == g_spec:
-                        name_tier = 1
-                    else:
-                        continue
-                    dist = scope_rank_st.get(ly.type_id.defining_entity.scope, 10**6)
-                    rank_ly = (name_tier, dist)
-                    if rank_ly < best_rank_ly:
-                        best_rank_ly = rank_ly
-                        best_ly = ly
+                try:
+                    st_records = program.node(syntax.node_id).records
+                except _MBR_st:
+                    st_records = ()
+                if isinstance(st_records, tuple):
+                    guard_rid = next(
+                        (
+                            r for r in st_records
+                            if isinstance(r, ReferenceID) and r.field_path == ("guard", g_spec)
+                        ),
+                        None,
+                    )
+                    if guard_rid is not None:
+                        guard_bref = program.reference(guard_rid)
+                        target_eids = {tc.value for tc in guard_bref.targets.cases}
+                        best_ly = next(
+                            (ly for ly in program.layouts if ly.type_id.defining_entity in target_eids),
+                            None,
+                        )
+                if best_ly is None:
+                    best_rank_ly = (2, 10**9)
+                    for ly in program.layouts:
+                        emit_tname = program.single_name_for(ly.type_id.defining_entity).emitted_name.lower()
+                        try:
+                            td_src = program.node(ly.type_id.defining_entity.declaration_node).syntax.source
+                            raw_tname = source_scalar_str(td_src, "name").strip().lower()
+                        except _MBR_st:
+                            raw_tname = emit_tname
+                        if raw_tname == g_spec:
+                            name_tier = 0
+                        elif emit_tname == g_spec:
+                            name_tier = 1
+                        else:
+                            continue
+                        dist = scope_rank_st.get(ly.type_id.defining_entity.scope, 10**6)
+                        rank_ly = (name_tier, dist)
+                        if rank_ly < best_rank_ly:
+                            best_rank_ly = rank_ly
+                            best_ly = ly
                 if best_ly is not None:
                     br_cpp = type_expr_to_cpp(
                         DerivedTypeExpr(type_id=best_ly.type_id, polymorphic=False, parameters=()),

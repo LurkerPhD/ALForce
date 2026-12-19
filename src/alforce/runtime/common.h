@@ -219,12 +219,16 @@ struct f2c_l4 {
     friend f2c_l4 operator!=(bool a, f2c_l4 b) { return f2c_l4(a != static_cast<bool>(b) ? F2C_LOGICAL_TRUE_4 : 0); }
 };
 
-// The global LOGICAL literals emitted into generated code.  Named by WIDTH
+// The LOGICAL literals emitted into generated code.  Named by WIDTH
 // (F2C_TRUE4 / F2C_TRUE8) because a 4-byte LOGICAL and an 8-byte LOGICAL are
 // different types on the ABI — passing the 4-byte one where the callee reads
 // 8 bytes is the same width bug f2c_arg widening exists to prevent.
-inline constexpr f2c_l4 F2C_TRUE4  = F2C_LOGICAL_TRUE_4;
-inline constexpr f2c_l4 F2C_FALSE4 = 0;
+// Defined as macros expanding to prvalue constructor calls rather than
+// namespace-scope ``inline constexpr`` variables so references inside OpenMP
+// ``default(none)`` regions do not require unlisted variables in data-sharing
+// clauses (g++ rejects ``F2C_TRUE4`` / ``F2C_FALSE4`` when they are variables).
+#define F2C_TRUE4  (f2c_l4(F2C_LOGICAL_TRUE_4))
+#define F2C_FALSE4 (f2c_l4(0))
 
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
@@ -294,8 +298,10 @@ struct f2c_l8 {
     friend f2c_l8 operator!=(f2c_l4 a, f2c_l8 b) { return f2c_l8((a.val != 0) != (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
 };
 
-inline constexpr f2c_l8 F2C_TRUE8  = F2C_LOGICAL_TRUE_8;
-inline constexpr f2c_l8 F2C_FALSE8 = 0;
+// Macros rather than namespace-scope variables for the same OpenMP
+// ``default(none)`` reason as F2C_TRUE4 / F2C_FALSE4 above.
+#define F2C_TRUE8  (f2c_l8(F2C_LOGICAL_TRUE_8))
+#define F2C_FALSE8 (f2c_l8(0))
 
 // OpenMP reductions for the LOGICAL wrapper types.  f2c_l4/f2c_l8 are class
 // types, so OpenMP's built-in ``||``/``&&`` reduction identifiers are not

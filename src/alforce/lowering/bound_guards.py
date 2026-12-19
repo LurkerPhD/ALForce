@@ -108,7 +108,8 @@ def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID
     origin, arms = _split(program, arena, domain, cases, visited)
     result = [CppPreprocessorArm(directive,
               guarded_statements(program, arena, branch, cases, visited | {origin})
-              if arena.satisfiable(branch) is not Proof.NO else []) for directive, branch in arms]
+              if arena.satisfiable(branch) is not Proof.NO else [],
+              condition=branch.expression_key) for directive, branch in arms]
     if all(not arm.body for arm in result):
         return []
     return [CppPreprocessorChoice(arms=result, end_directive=program.end_directive(origin))]

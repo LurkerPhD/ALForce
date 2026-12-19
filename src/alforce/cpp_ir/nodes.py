@@ -403,10 +403,14 @@ class CppCompound(CppStatement):
     stmts: List[CppStatement] = field(default_factory=list)
 
 
+CppGuardExpr = Tuple[Any, ...]
+
+
 @dataclass
 class CppPreprocessorArm:
     directive: str = ""
     body: List[CppStatement] = field(default_factory=list)
+    condition: Optional[CppGuardExpr] = None
 
 
 @dataclass

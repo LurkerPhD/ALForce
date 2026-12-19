@@ -933,13 +933,3 @@ class ExportPlan:
     definitions: tuple[PlanID, ...]
     header_dependencies: tuple[FileID, ...]
     source_event_slice: tuple[MacroEpochID, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ConstructTokenHeader:
-    """Recovered header/branch token metadata for WHERE / FORALL / DO CONCURRENT."""
-
-    where_elsewhere_headers: tuple[tuple[int, tuple[str, ...]], ...] = ()
-    forall_controls: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = ()
-    do_concurrent_controls: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = ()
-    do_concurrent_mask: tuple[str, ...] = ()

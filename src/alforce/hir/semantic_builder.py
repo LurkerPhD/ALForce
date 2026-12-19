@@ -2370,16 +2370,7 @@ class SemanticBuilder:
     _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
     _external_file_ids: set[FileID] = field(default_factory=set)
     _file_compile_options: dict[FileID, FileCompileOptions] = field(default_factory=dict)
-    _construct_headers: dict[NodeID, Any] = field(default_factory=dict)
     _io_text_events_by_file: dict[FileID, tuple[list[int], list[tuple[int, int, tuple[Any, ...]]]]] | None = None
-
-    def set_construct_header(self, node_id: NodeID, header: Any) -> None:
-        self._require_open_write()
-        self._construct_headers[node_id] = header
-
-    def construct_headers(self) -> tuple[tuple[NodeID, Any], ...]:
-        self._require_open_read()
-        return tuple(self._construct_headers.items())
 
     def set_external_file_ids(self, file_ids: frozenset[FileID] | set[FileID]) -> None:
         self._external_file_ids = set(file_ids)

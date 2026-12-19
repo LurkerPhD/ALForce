@@ -73,7 +73,6 @@ def test_seal_sets_immutable_verified_and_manual_mutable_still_rejected(tmp_path
         expr_guarded_constants=bp.expr_guarded_constants,
         external_file_ids=bp.external_file_ids,
         file_compile_options=bp.file_compile_options,
-        construct_headers=bp.construct_headers,
         invalid_subdomains=bp.invalid_subdomains,
     )
     object.__setattr__(bad, "nodes", ["mutable"])

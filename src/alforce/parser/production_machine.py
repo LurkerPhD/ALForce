@@ -1358,6 +1358,8 @@ class DoConstructPhase(Enum):
     CONCURRENT_START = "concurrent_start"
     CONCURRENT_END = "concurrent_end"
     CONCURRENT_STEP = "concurrent_step"
+    CONCURRENT_MASK = "concurrent_mask"
+    CONCURRENT_TAIL = "concurrent_tail"
     WAIT_START = "wait_start"
     WAIT_END = "wait_end"
     WAIT_STEP = "wait_step"
@@ -1382,6 +1384,11 @@ class DoConstructFrame(_EvolvableFrame):
     while_cond: SyntaxBuildValue | None = None
     body: tuple[SyntaxBuildValue, ...] = ()
     paren_depth: int = 0
+    concurrent_controls: tuple[tuple[str, SyntaxBuildValue, SyntaxBuildValue, SyntaxBuildValue | None], ...] = ()
+    concurrent_mask: SyntaxBuildValue | None = None
+    cur_conc_var: str = ""
+    cur_conc_start: SyntaxBuildValue | None = None
+    cur_conc_end: SyntaxBuildValue | None = None
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_DO_CONSTRUCT:
@@ -1392,13 +1399,20 @@ class DoConstructFrame(_EvolvableFrame):
             raise ValueError("do-construct stmt_label must be non-negative")
         if type(self.end_label) is not int or self.end_label < 0:
             raise ValueError("do-construct end_label must be non-negative")
-        if type(self.construct_name) is not str or type(self.var_name) is not str:
+        if type(self.construct_name) is not str or type(self.var_name) is not str or type(self.cur_conc_var) is not str:
             raise TypeError("do-construct names must be concrete strings")
         if type(self.is_do_while) is not bool:
             raise TypeError("do-construct while flag must be concrete")
-        for val in (self.start_expr, self.end_expr, self.step_expr, self.while_cond):
+        for val in (self.start_expr, self.end_expr, self.step_expr, self.while_cond,
+                    self.concurrent_mask, self.cur_conc_start, self.cur_conc_end):
             if val is not None and type(val) not in _SYNTAX_VALUE_TYPES:
                 raise TypeError("do-construct expression must retain typed syntax")
+        if type(self.concurrent_controls) is not tuple or any(
+                type(cv) is not str or type(cs) not in _SYNTAX_VALUE_TYPES
+                or type(ce) not in _SYNTAX_VALUE_TYPES
+                or (cst is not None and type(cst) not in _SYNTAX_VALUE_TYPES)
+                for cv, cs, ce, cst in self.concurrent_controls):
+            raise TypeError("do-construct concurrent_controls must retain typed syntax")
         if type(self.body) is not tuple or any(
                 type(v) not in _SYNTAX_VALUE_TYPES for v in self.body):
             raise TypeError("do-construct body must retain typed syntax")
@@ -1509,6 +1523,9 @@ class WhereConstructFrame(_EvolvableFrame):
     body: tuple[SyntaxBuildValue, ...] = ()
     elsewhere_body: tuple[SyntaxBuildValue, ...] = ()
     in_elsewhere: bool = False
+    elsewhere_mask: SyntaxBuildValue | None = None
+    cur_elsewhere_body: tuple[SyntaxBuildValue, ...] = ()
+    has_masked_elsewhere: bool = False
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_WHERE_CONSTRUCT:
@@ -1517,11 +1534,12 @@ class WhereConstructFrame(_EvolvableFrame):
             raise TypeError("where-construct phase must be registered")
         if type(self.stmt_label) is not int or type(self.construct_name) is not str:
             raise TypeError("where-construct metadata must be scalar")
-        if type(self.in_elsewhere) is not bool:
+        if type(self.in_elsewhere) is not bool or type(self.has_masked_elsewhere) is not bool:
             raise TypeError("where-construct branch flag must be concrete")
-        if self.mask_expr is not None and type(self.mask_expr) not in _SYNTAX_VALUE_TYPES:
-            raise TypeError("where-construct mask must retain typed syntax")
-        for seq in (self.body, self.elsewhere_body):
+        for expr_v in (self.mask_expr, self.elsewhere_mask):
+            if expr_v is not None and type(expr_v) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("where-construct mask must retain typed syntax")
+        for seq in (self.body, self.elsewhere_body, self.cur_elsewhere_body):
             if type(seq) is not tuple or any(type(v) not in _SYNTAX_VALUE_TYPES for v in seq):
                 raise TypeError("where-construct body must retain typed syntax")
 

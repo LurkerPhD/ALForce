@@ -1423,6 +1423,94 @@ def _try_consume_fast_io_specs(
     return updated, cur, False
 
 
+def _advance_past_double_colon_in_parens(cursor: Any) -> Any | None:
+    """If ``::`` appears at paren-depth 0 before matching ``)``, return cursor after ``::``."""
+    cur = cursor
+    depth = 0
+    while True:
+        tok = cur.peek()
+        if tok is None or isinstance(tok, CanonicalTokenChoice) or tok.kind in (TokenKind.EOL, TokenKind.EOF):
+            return None
+        if tok.kind is TokenKind.DELIMITER and tok.value == "(":
+            depth += 1
+        elif tok.kind is TokenKind.DELIMITER and tok.value == ")":
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0 and tok.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and tok.value == "::":
+            _, after_dc = cur.advance()
+            return after_dc
+        elif depth == 0 and tok.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and tok.value == ":":
+            _, nxt_c = cur.advance()
+            nxt = nxt_c.peek()
+            if (nxt is not None and not isinstance(nxt, CanonicalTokenChoice)
+                    and nxt.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and nxt.value == ":"):
+                _, after_dc = nxt_c.advance()
+                return after_dc
+        _, cur = cur.advance()
+
+
+def _finish_do_node(
+    frame: DoConstructFrame,
+    *,
+    body: tuple[SyntaxBuildValue, ...] | None = None,
+) -> SyntaxNode:
+    """Build the authoritative DOLOOP SyntaxNode from a completed DoConstructFrame."""
+    conc_seq = SyntaxSequence(tuple(
+        SyntaxSequence((
+            SyntaxScalar(v),
+            s,
+            e,
+            SyntaxAbsent() if st is None else st,
+        ))
+        for v, s, e, st in frame.concurrent_controls
+    ))
+    return _node_stmt(
+        SourceSyntaxClass.DOLOOP,
+        (
+            SyntaxField("var_name", SyntaxScalar(frame.var_name)),
+            SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
+            SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
+            SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
+            SyntaxField("body", SyntaxSequence(frame.body if body is None else body)),
+            SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
+            SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
+            SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
+            SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
+            SyntaxField("concurrent_controls", conc_seq),
+            SyntaxField(
+                "concurrent_mask",
+                SyntaxAbsent() if frame.concurrent_mask is None else frame.concurrent_mask,
+            ),
+        ),
+        label=frame.end_label,
+    )
+
+
+def _flush_where_elsewhere(frame: WhereConstructFrame) -> WhereConstructFrame:
+    """Commit any open ELSEWHERE branch statements before closing or opening the next branch."""
+    if not frame.in_elsewhere:
+        return frame
+    if frame.elsewhere_mask is not None or frame.has_masked_elsewhere:
+        mask_node: SyntaxBuildValue = (
+            SyntaxAbsent() if frame.elsewhere_mask is None else frame.elsewhere_mask
+        )
+        entry: tuple[SyntaxBuildValue, ...] = (
+            SyntaxSequence((mask_node, SyntaxSequence(frame.cur_elsewhere_body))),
+        )
+        return frame.evolve(
+            elsewhere_body=(*frame.elsewhere_body, *entry),
+            elsewhere_mask=None,
+            cur_elsewhere_body=(),
+            has_masked_elsewhere=True,
+        )
+    return frame.evolve(
+        elsewhere_body=(*frame.elsewhere_body, *frame.cur_elsewhere_body),
+        elsewhere_mask=None,
+        cur_elsewhere_body=(),
+    )
+
+
 @dataclass(slots=True)
 class StatementKernel:
     """Step registered statement, construct, and expression frames iteratively."""
@@ -3167,32 +3255,48 @@ class StatementKernel:
                 raise ValueError("unclosed DO CONCURRENT at EOF")
             if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "CONCURRENT":
                 return ReadTokenEffect(consume=True)
-            if obs.kind is TokenKind.DELIMITER and obs.value == "(":
+            if (obs.kind is TokenKind.DELIMITER and obs.value == "("
+                    and not frame.concurrent_controls and frame.concurrent_mask is None):
+                _, cur = item.cursor.advance()
+                after_dc = _advance_past_double_colon_in_parens(cur)
+                return ContinueProductionEffect(
+                    frame,
+                    cursor=after_dc if after_dc is not None else cur,
+                )
+            if obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
-            if not frame.var_name and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            if obs.kind is TokenKind.DELIMITER and obs.value == ",":
+                return ReadTokenEffect(consume=True)
+            if obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.CONCURRENT_TAIL))
+            if obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 _, nxt_c = item.cursor.advance()
                 nxt_t = nxt_c.peek()
                 if (nxt_t is not None and not isinstance(nxt_t, CanonicalTokenChoice)
                         and nxt_t.kind is TokenKind.OPERATOR and nxt_t.value == "="):
                     return ContinueProductionEffect(frame.evolve(
-                        phase=DoConstructPhase.CONCURRENT_START, var_name=obs.value))
-            if item.last_token is not None and (
-                    item.last_token.kind is TokenKind.EOL
-                    or (item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ";")):
-                return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.BODY_LOOP))
-            if obs.kind is TokenKind.DELIMITER and obs.value == ";":
-                return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.BODY_LOOP))
-            return ReadTokenEffect(consume=True)
+                        phase=DoConstructPhase.CONCURRENT_START,
+                        cur_conc_var=obs.value,
+                        var_name=frame.var_name or obs.value,
+                    ))
+            if frame.concurrent_controls:
+                return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.CONCURRENT_MASK))
+            raise ValueError(f"unexpected token in DO CONCURRENT header: {obs}")
 
         if frame.phase is DoConstructPhase.CONCURRENT_START:
-            if obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and obs.value == frame.var_name:
+            if (obs is not None and obs.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                    and obs.value == frame.cur_conc_var
+                    and item.last_token != obs
+                    and not (item.last_token is not None and item.last_token.kind is TokenKind.OPERATOR and item.last_token.value == "=")):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.OPERATOR and obs.value == "=":
                 return ReadTokenEffect(consume=True)
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                start_v = cast(SyntaxBuildValue, item.last_return.value)
                 return ContinueProductionEffect(frame.evolve(
                     phase=DoConstructPhase.CONCURRENT_END,
-                    start_expr=cast(SyntaxBuildValue, item.last_return.value),
+                    cur_conc_start=start_v,
+                    start_expr=frame.start_expr if frame.start_expr is not None else start_v,
                 ))
             if obs is None:
                 raise ValueError("unexpected EOF in DO CONCURRENT start")
@@ -3206,9 +3310,20 @@ class StatementKernel:
                 end_v = cast(SyntaxBuildValue, item.last_return.value)
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
                     return ContinueProductionEffect(frame.evolve(
-                        phase=DoConstructPhase.CONCURRENT_STEP, end_expr=end_v))
+                        phase=DoConstructPhase.CONCURRENT_STEP,
+                        cur_conc_end=end_v,
+                        end_expr=frame.end_expr if frame.end_expr is not None else end_v,
+                    ))
+                assert frame.cur_conc_start is not None
+                ctrl_no_step = (frame.cur_conc_var, frame.cur_conc_start, end_v, None)
                 return ContinueProductionEffect(frame.evolve(
-                    phase=DoConstructPhase.CONCURRENT_HEADER, end_expr=end_v))
+                    phase=DoConstructPhase.CONCURRENT_HEADER,
+                    concurrent_controls=(*frame.concurrent_controls, ctrl_no_step),
+                    end_expr=frame.end_expr if frame.end_expr is not None else end_v,
+                    cur_conc_var="",
+                    cur_conc_start=None,
+                    cur_conc_end=None,
+                ))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
                 return ReadTokenEffect(consume=True)
             if obs is None:
@@ -3220,9 +3335,16 @@ class StatementKernel:
 
         if frame.phase is DoConstructPhase.CONCURRENT_STEP:
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                step_v = cast(SyntaxBuildValue, item.last_return.value)
+                assert frame.cur_conc_start is not None and frame.cur_conc_end is not None
+                ctrl_step = (frame.cur_conc_var, frame.cur_conc_start, frame.cur_conc_end, step_v)
                 return ContinueProductionEffect(frame.evolve(
                     phase=DoConstructPhase.CONCURRENT_HEADER,
-                    step_expr=cast(SyntaxBuildValue, item.last_return.value),
+                    concurrent_controls=(*frame.concurrent_controls, ctrl_step),
+                    step_expr=frame.step_expr if frame.step_expr is not None else step_v,
+                    cur_conc_var="",
+                    cur_conc_start=None,
+                    cur_conc_end=None,
                 ))
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
                 return ReadTokenEffect(consume=True)
@@ -3232,6 +3354,28 @@ class StatementKernel:
                 machine, item, frame, obs, CallSiteID.DO_CONTROL_EXPR,
                 stop_at_logical=False, min_precedence=0,
             )
+
+        if frame.phase is DoConstructPhase.CONCURRENT_MASK:
+            if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
+                return ContinueProductionEffect(frame.evolve(
+                    phase=DoConstructPhase.CONCURRENT_HEADER,
+                    concurrent_mask=cast(SyntaxBuildValue, item.last_return.value),
+                ))
+            if obs is None:
+                raise ValueError("unexpected EOF in DO CONCURRENT mask")
+            return _call_expression(
+                machine, item, frame, obs, CallSiteID.DO_CONTROL_EXPR,
+                stop_at_logical=False, min_precedence=0,
+            )
+
+        if frame.phase is DoConstructPhase.CONCURRENT_TAIL:
+            if item.last_token is not None and (
+                    item.last_token.kind is TokenKind.EOL
+                    or (item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == ";")):
+                return ContinueProductionEffect(frame.evolve(phase=DoConstructPhase.BODY_LOOP))
+            if obs is None or obs.kind is TokenKind.EOF:
+                raise ValueError("unclosed DO CONCURRENT at EOF")
+            return ReadTokenEffect(consume=True)
 
         if frame.phase is DoConstructPhase.WAIT_WHILE_COND:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "WHILE":
@@ -3386,21 +3530,7 @@ class StatementKernel:
                                         or (t3.kind is TokenKind.DELIMITER and t3.value == ";"))))):
                                 do_end_p = _consume_trailing_eols_pos(inp, pos + 2)
                         if do_end_p >= 0:
-                            return _stmt_result(_node_stmt(
-                                SourceSyntaxClass.DOLOOP,
-                                (
-                                    SyntaxField("var_name", SyntaxScalar(frame.var_name)),
-                                    SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
-                                    SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
-                                    SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
-                                    SyntaxField("body", SyntaxSequence(frame.body)),
-                                    SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
-                                    SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
-                                    SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
-                                    SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
-                                ),
-                                label=frame.end_label,
-                            ), cursor=cur.at_position(do_end_p))
+                            return _stmt_result(_finish_do_node(frame), cursor=cur.at_position(do_end_p))
                     assert isinstance(nxt, ReadToken)
                     ident = machine.child_identity(
                         item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.DO_BODY_STMT, nxt, cursor=cur)
@@ -3429,21 +3559,7 @@ class StatementKernel:
                                 or (t3.kind is TokenKind.DELIMITER and t3.value == ";"))))):
                         do_end_p = _consume_trailing_eols_pos(inp, pos + 2)
                 if do_end_p >= 0:
-                    return _stmt_result(_node_stmt(
-                        SourceSyntaxClass.DOLOOP,
-                        (
-                            SyntaxField("var_name", SyntaxScalar(frame.var_name)),
-                            SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
-                            SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
-                            SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
-                            SyntaxField("body", SyntaxSequence(frame.body)),
-                            SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
-                            SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
-                            SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
-                            SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
-                        ),
-                        label=frame.end_label,
-                    ), cursor=cur.at_position(do_end_p))
+                    return _stmt_result(_finish_do_node(frame), cursor=cur.at_position(do_end_p))
             ident = machine.child_identity(
                 item, ProductionID.PARSE_SIMPLE_STATEMENT, CallSiteID.DO_BODY_STMT, obs)
             child = SimpleStatementFrame(ident, SimpleStatementPhase.ENTER, consume_eol=True)
@@ -3465,21 +3581,7 @@ class StatementKernel:
                 new_body = (*frame.body, *added)
                 if (res.kind is StatementResultKind.ONE_STATEMENT
                         and frame.end_label > 0 and _stmt_has_label(res.value, frame.end_label)):
-                    return _stmt_result(_node_stmt(
-                        SourceSyntaxClass.DOLOOP,
-                        (
-                            SyntaxField("var_name", SyntaxScalar(frame.var_name)),
-                            SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
-                            SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
-                            SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
-                            SyntaxField("body", SyntaxSequence(new_body)),
-                            SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
-                            SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
-                            SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
-                            SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
-                        ),
-                        label=frame.end_label,
-                    ))
+                    return _stmt_result(_finish_do_node(frame, body=new_body))
                 return ContinueProductionEffect(frame.evolve(
                     phase=DoConstructPhase.BODY_LOOP, body=new_body))
             if res.kind is StatementResultKind.BOUNDARY:
@@ -3492,21 +3594,7 @@ class StatementKernel:
 
         if frame.phase is DoConstructPhase.RETURN:
             if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
-                return _stmt_result(_node_stmt(
-                    SourceSyntaxClass.DOLOOP,
-                    (
-                        SyntaxField("var_name", SyntaxScalar(frame.var_name)),
-                        SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
-                        SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
-                        SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
-                        SyntaxField("body", SyntaxSequence(frame.body)),
-                        SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
-                        SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
-                        SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
-                        SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
-                    ),
-                    label=frame.end_label,
-                ))
+                return _stmt_result(_finish_do_node(frame))
             if obs is not None and obs.kind is TokenKind.KEYWORD:
                 wu = obs.value.upper()
                 if wu in ("ENDDO", "END") or (
@@ -3519,21 +3607,7 @@ class StatementKernel:
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
-            return _stmt_result(_node_stmt(
-                SourceSyntaxClass.DOLOOP,
-                (
-                    SyntaxField("var_name", SyntaxScalar(frame.var_name)),
-                    SyntaxField("start", SyntaxAbsent() if frame.start_expr is None else frame.start_expr),
-                    SyntaxField("end", SyntaxAbsent() if frame.end_expr is None else frame.end_expr),
-                    SyntaxField("step", SyntaxAbsent() if frame.step_expr is None else frame.step_expr),
-                    SyntaxField("body", SyntaxSequence(frame.body)),
-                    SyntaxField("stmt_label", SyntaxScalar(frame.stmt_label)),
-                    SyntaxField("is_do_while", SyntaxScalar(frame.is_do_while)),
-                    SyntaxField("while_condition", SyntaxAbsent() if frame.while_cond is None else frame.while_cond),
-                    SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
-                ),
-                label=frame.end_label,
-            ))
+            return _stmt_result(_finish_do_node(frame))
 
         raise NotImplementedError(f"do-construct phase {frame.phase.value}")
 
@@ -4124,7 +4198,7 @@ class StatementKernel:
                 if frame.in_elsewhere:
                     return ContinueProductionEffect(frame.evolve(
                         phase=WhereConstructPhase.BODY_LOOP,
-                        elsewhere_body=(*frame.elsewhere_body, *added),
+                        cur_elsewhere_body=(*frame.cur_elsewhere_body, *added),
                     ))
                 return ContinueProductionEffect(frame.evolve(
                     phase=WhereConstructPhase.BODY_LOOP,
@@ -4133,25 +4207,49 @@ class StatementKernel:
             if res.kind is StatementResultKind.BOUNDARY:
                 b = cast(SyntaxBoundary, res.value)
                 if b.kind in (BoundaryKind.ELSE_WHERE, BoundaryKind.ELSE):
-                    return ContinueProductionEffect(frame.evolve(
-                        phase=WhereConstructPhase.ELSEWHERE_HEADER, in_elsewhere=True))
+                    flushed = _flush_where_elsewhere(frame)
+                    return ContinueProductionEffect(flushed.evolve(
+                        phase=WhereConstructPhase.ELSEWHERE_HEADER,
+                        in_elsewhere=True,
+                        elsewhere_mask=None,
+                        cur_elsewhere_body=(),
+                    ))
                 if b.kind is BoundaryKind.CONSTRUCT_END:
                     return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.RETURN))
                 raise ValueError(f"unexpected boundary {b.kind.value} inside WHERE")
             return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.BODY_LOOP))
         if frame.phase is WhereConstructPhase.ELSEWHERE_HEADER:
+            if item.last_token is not None and item.last_token.kind is TokenKind.EOL:
+                return ContinueProductionEffect(frame.evolve(phase=WhereConstructPhase.BODY_LOOP))
+            if (item.last_return is not None
+                    and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY
+                    and frame.elsewhere_mask is None):
+                return ContinueProductionEffect(frame.evolve(
+                    elsewhere_mask=cast(SyntaxBuildValue, item.last_return.value),
+                    has_masked_elsewhere=True,
+                ))
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("ELSEWHERE", "ELSE", "WHERE"):
                 return ReadTokenEffect(consume=True)
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
+            if (obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "("
+                    and frame.elsewhere_mask is None
+                    and item.last_token is not None
+                    and item.last_token.kind is TokenKind.KEYWORD
+                    and item.last_token.value.upper() in ("ELSEWHERE", "WHERE")):
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
-                if item.last_token is not None and item.last_token.kind is TokenKind.DELIMITER and item.last_token.value == "(":
+                if (frame.elsewhere_mask is None
+                        and item.last_token is not None
+                        and item.last_token.kind is TokenKind.DELIMITER
+                        and item.last_token.value == "("):
                     return _call_expression(
                         machine, item, frame, obs, CallSiteID.WHERE_MASK,
                         stop_at_logical=False, min_precedence=0,
                     )
-                if item.last_return is not None or (
-                        obs.kind is TokenKind.DELIMITER and obs.value == ")"):
+                if obs.kind is TokenKind.DELIMITER and obs.value == ")":
+                    return ReadTokenEffect(consume=True)
+                if (obs.kind is TokenKind.IDENTIFIER
+                        and frame.construct_name
+                        and obs.value.lower() == frame.construct_name.lower()):
                     return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.EOL:
                 return ReadTokenEffect(consume=True)
@@ -4170,14 +4268,17 @@ class StatementKernel:
     def _finish_where(frame: WhereConstructFrame) -> ProductionEffect:
         if frame.mask_expr is None:
             raise ValueError("WHERE construct missing mask")
+        flushed = _flush_where_elsewhere(frame)
+        if flushed.mask_expr is None:
+            raise ValueError("WHERE construct missing mask")
         return _stmt_result(_node_stmt(
             SourceSyntaxClass.WHERECONSTRUCT,
             (
-                SyntaxField("mask_expr", frame.mask_expr),
-                SyntaxField("body", SyntaxSequence(frame.body)),
-                SyntaxField("elsewhere_body", SyntaxSequence(frame.elsewhere_body)),
+                SyntaxField("mask_expr", flushed.mask_expr),
+                SyntaxField("body", SyntaxSequence(flushed.body)),
+                SyntaxField("elsewhere_body", SyntaxSequence(flushed.elsewhere_body)),
             ),
-            label=frame.stmt_label,
+            label=flushed.stmt_label,
         ))
 
     def _step_block_construct(
@@ -5459,16 +5560,16 @@ class StatementKernel:
             if obs is not None and obs.kind is TokenKind.KEYWORD and obs.value.upper() == "FORALL":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == "(":
-                return ContinueProductionEffect(frame.evolve(phase=ForallConstructPhase.HEADER_VAR))
+                _, cur = item.cursor.advance()
+                after_dc = _advance_past_double_colon_in_parens(cur)
+                return ContinueProductionEffect(
+                    frame.evolve(phase=ForallConstructPhase.HEADER_VAR),
+                    cursor=after_dc if after_dc is not None else cur,
+                )
             raise ValueError(f"expected '(' after FORALL, got {obs}")
 
         if frame.phase is ForallConstructPhase.HEADER_VAR:
-            if (obs is not None and obs.kind is TokenKind.DELIMITER
-                    and (obs.value == "," or (
-                        obs.value == "(" and (
-                            item.last_token is None
-                            or item.last_token.kind is not TokenKind.DELIMITER
-                            or item.last_token.value != "(")))):
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ",":
                 return ReadTokenEffect(consume=True)
             if obs is not None and obs.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and obs.value == "%":
                 return ReadTokenEffect(consume=True)
@@ -5481,6 +5582,7 @@ class StatementKernel:
                         and nxt_t.kind is TokenKind.OPERATOR and nxt_t.value == "="):
                     return ContinueProductionEffect(frame.evolve(
                         phase=ForallConstructPhase.HEADER_START, cur_var=obs.value))
+            if frame.indices and obs is not None and obs.kind not in (TokenKind.EOL, TokenKind.EOF):
                 return ContinueProductionEffect(frame.evolve(phase=ForallConstructPhase.HEADER_MASK))
             raise ValueError(f"unexpected token in FORALL header: {obs}")
 
@@ -5501,8 +5603,6 @@ class StatementKernel:
             )
 
         if frame.phase is ForallConstructPhase.HEADER_END:
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
-                return ReadTokenEffect(consume=True)
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
                 end_v = cast(SyntaxBuildValue, item.last_return.value)
                 if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
@@ -5514,6 +5614,8 @@ class StatementKernel:
                     indices=(*frame.indices, idx),
                     cur_var="", cur_start=None, cur_end=None, cur_step=None,
                 ))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ReadTokenEffect(consume=True)
             if obs is None:
                 raise ValueError("unexpected EOF in FORALL end")
             return _call_expression(
@@ -5522,8 +5624,6 @@ class StatementKernel:
             )
 
         if frame.phase is ForallConstructPhase.HEADER_STEP:
-            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
-                return ReadTokenEffect(consume=True)
             if item.last_return is not None and item.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY:
                 step_v = cast(SyntaxBuildValue, item.last_return.value)
                 idx2 = (frame.cur_var, (SyntaxAbsent() if frame.cur_start is None else frame.cur_start), (SyntaxAbsent() if frame.cur_end is None else frame.cur_end), step_v)
@@ -5532,6 +5632,8 @@ class StatementKernel:
                     indices=(*frame.indices, idx2),
                     cur_var="", cur_start=None, cur_end=None, cur_step=None,
                 ))
+            if obs is not None and obs.kind is TokenKind.DELIMITER and obs.value == ":":
+                return ReadTokenEffect(consume=True)
             if obs is None:
                 raise ValueError("unexpected EOF in FORALL step")
             return _call_expression(

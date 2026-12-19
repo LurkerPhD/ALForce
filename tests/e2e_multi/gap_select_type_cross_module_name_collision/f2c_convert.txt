@@ -1,0 +1,22 @@
+# gap_select_type_cross_module_name_collision — two distinct modules define
+# derived types with the same names (`base_param`, `rat_param`). Each output
+# module USEs only its own module and runs `select type (param)` with
+# `type is (rat_param)`.
+#
+# After commit b83194895 globally disambiguates same-named derived types
+# across modules (`rat_param_mod_a`, `rat_param_mod_b`),
+# `_lower_select_type_stmt` in `src/alforce/lowering/_stmt_select_type.py`
+# scans `program.layouts` without checking USE-import visibility. Both
+# candidates tie on `(name_tier=0, dist=10**6)`, so at least one output
+# module emits the wrong module's mangled type name (not declared in its
+# included headers).
+#
+# Source: 028-tblite baseline mixed build (s-dftd3/src/dftd3/output.cpp vs
+#         dftd4/src/dftd4/damping/rational.h).
+# Fortran: PASS (prints PASS on all 4 configs)
+# alforce: FAIL (BUILD_FAIL — undeclared rat_param_mod_a or rat_param_mod_b)
+mod_a.f90
+mod_b.f90
+mod_a_out.f90
+mod_b_out.f90
+main.f90

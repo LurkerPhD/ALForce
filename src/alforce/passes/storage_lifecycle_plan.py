@@ -11,7 +11,6 @@ from alforce.hir.semantic_builder import (
     CollectedDerivedTypeRecord,
     CollectedEquivalenceItem,
     SemanticBuilder,
-    StageToken,
     make_guarded_value,
 )
 from alforce.hir.semantic_plans import (
@@ -1597,9 +1596,7 @@ class StorageLifecyclePlanPass(Pass):
         if dc.has_errors:
             return PassResult.failure(dc, partial_output=input_data)
 
-        builder.freeze_domain("layouts", stage_name="storage-lifecycle-plan", completed_pass=self.name)
-        builder.freeze_domain("storage", stage_name="storage-lifecycle-plan", completed_pass=self.name)
-        ctx.storage_lifecycle_ready = StageToken(
+        ctx.storage_lifecycle_ready = builder.issue_stage_token(
             "storage-lifecycle-plan", self.name, ("layouts", "storage")
         )
         return PassResult.success(input_data, diagnostics=dc)

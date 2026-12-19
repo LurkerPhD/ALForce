@@ -1078,5 +1078,7 @@ class ReferenceInventoryPass(Pass):
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

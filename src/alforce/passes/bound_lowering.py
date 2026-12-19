@@ -218,6 +218,12 @@ class BoundLoweringPass(Pass):
         ctx._common_blocks = unique_cbs
         ctx._cpp_units = units
         ctx.cpp_program = units
+        valid_paths = frozenset(tu.source_path for tu in units if tu.source_path)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
-        return PassResult.success(input_data, diagnostics=dc)
+            return PassResult.failure(
+                dc,
+                partial_output=input_data,
+                published_outputs=self.produces if units else frozenset(),
+                valid_files=valid_paths,
+            )
+        return PassResult.success(input_data, diagnostics=dc, valid_files=valid_paths)

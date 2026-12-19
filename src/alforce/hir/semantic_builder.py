@@ -2463,6 +2463,26 @@ class SemanticBuilder:
         self._stage_tokens.append(token)
         return token
 
+    def issue_stage_token(
+        self,
+        stage_name: str,
+        completed_pass: str,
+        domains: tuple[str, ...] = (),
+    ) -> StageToken:
+        """Freeze *domains* (if not yet frozen) and record a readiness StageToken."""
+        self._require_open_read()
+        for dom in domains:
+            if self._domain_states[dom] is not DomainState.FROZEN:
+                self._require_open_write(dom)
+                self._domain_states[dom] = DomainState.FROZEN
+        frozen = tuple(
+            name for name in SEMANTIC_DOMAINS
+            if self._domain_states[name] is DomainState.FROZEN
+        )
+        token = StageToken(stage_name, completed_pass, frozen)
+        self._stage_tokens.append(token)
+        return token
+
     def guard_arena(self) -> GuardArena:
         self._require_open_read()
         return self._arena

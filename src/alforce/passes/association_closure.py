@@ -17,7 +17,6 @@ from alforce.hir.semantic_builder import (
     CollectedInterfaceRecord,
     CollectedUnitRecord,
     SemanticBuilder,
-    StageToken,
     source_scalar_str,
     source_single_field,
 )
@@ -762,7 +761,9 @@ class AssociationClosurePass(Pass):
             use_ambiguous=use_ambiguous,
             module_deps={k: tuple(dict.fromkeys(v)) for k, v in module_deps.items()},
         )
-        ctx.associations_closed = StageToken("association-closure", self.name, ())
+        ctx.associations_closed = builder.issue_stage_token("association-closure", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

@@ -12,7 +12,6 @@ from alforce.hir.semantic_builder import (
     CollectedDeclArm,
     CollectedCallRecord,
     SemanticBuilder,
-    StageToken,
     is_assignment_shaped_data_stmt,
     source_array_subscripts,
     source_decl_dimension_arms,
@@ -1457,7 +1456,9 @@ class ImplicitEntityPass(Pass):
                             dummy_entity.scope, dummy_name, dummy_entity, sf.guard
                         )
 
-        ctx.implicit_entities_collected = StageToken("implicit-entity", self.name, ())
+        ctx.implicit_entities_collected = builder.issue_stage_token("implicit-entity", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

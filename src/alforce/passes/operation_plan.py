@@ -11,7 +11,6 @@ from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
     CollectedInterfaceProcedure,
     SemanticBuilder,
-    StageToken,
     interface_type_str_to_expr,
     make_guarded_value,
     source_actual_nodes,
@@ -162,10 +161,13 @@ class OperationPlanPass(Pass):
         ctx.operation_plan_index = state.op_index
         ctx.call_plan_store = state.call_plans
         ctx.write_plan_index = state.write_index
-        builder.freeze_domain("operations", stage_name="operation-plan", completed_pass=self.name)
-        ctx.planned_program = StageToken("operation-plan", self.name, ("operations",))
+        ctx.planned_program = builder.issue_stage_token(
+            "operation-plan", self.name, ("operations",)
+        )
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)
 
 

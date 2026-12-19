@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from alforce.hir.guards import GuardArena
-from alforce.hir.semantic_builder import SemanticBuilder, StageToken
+from alforce.hir.semantic_builder import SemanticBuilder
 from alforce.passes._solve_decls import solve_declarations_and_refs
 from alforce.passes._solve_state import SemanticSolveState, _split_iface_ret_spec
 from alforce.passes._solve_stmts import solve_statements_and_finalize
@@ -37,7 +37,6 @@ class SemanticSolvePass(Pass):
         if builder.unsupported_constructs():
             for err in builder.unsupported_constructs():
                 dc.error("E_UNSUP", str(err))
-            ctx.solved_program = StageToken("semantic-solve", self.name, ())
             return PassResult.failure(dc, partial_output=input_data)
         for ub in builder.unbound_references():
             dc.error("E_UNBOUND", str(ub))
@@ -54,11 +53,11 @@ class SemanticSolvePass(Pass):
         solve_declarations_and_refs(state)
         solve_statements_and_finalize(state)
 
-        for domain_name in ("entities", "references", "types", "values"):
-            builder.freeze_domain(domain_name, stage_name="semantic-solve", completed_pass=self.name)
-        ctx.solved_program = StageToken(
+        ctx.solved_program = builder.issue_stage_token(
             "semantic-solve", self.name, ("entities", "references", "types", "values")
         )
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

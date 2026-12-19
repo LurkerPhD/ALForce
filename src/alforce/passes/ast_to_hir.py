@@ -380,6 +380,12 @@ class FortranASTToHIRPass(Pass):
                 "N003",
                 f"Decoded {len(decoded_programs)} authoritative SourceProgram(s)",
             )
+        valid_paths = frozenset(source_file_paths.values())
         if self._dc.has_errors:
-            return PassResult.failure(self._dc, partial_output=input_data)
-        return PassResult.success(input_data, diagnostics=self._dc)
+            return PassResult.failure(
+                self._dc,
+                partial_output=input_data,
+                published_outputs=self.produces if decoded_programs else frozenset(),
+                valid_files=valid_paths,
+            )
+        return PassResult.success(input_data, diagnostics=self._dc, valid_files=valid_paths)

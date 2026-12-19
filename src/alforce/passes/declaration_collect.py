@@ -27,7 +27,6 @@ from alforce.hir.semantic_builder import (
     CollectedStmtFuncRecord,
     SemanticBuilder,
     SourceDimSpec,
-    StageToken,
     is_assignment_shaped_data_stmt,
     normalize_derived_type_spelling,
     source_char_len_selector_arms,
@@ -2168,7 +2167,9 @@ class DeclarationCollectPass(Pass):
                     )
                 )
 
-        ctx.declarations_collected = StageToken("declaration-collect", self.name, ())
+        ctx.declarations_collected = builder.issue_stage_token("declaration-collect", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

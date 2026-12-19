@@ -168,8 +168,8 @@ if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
     echo "[pre-commit] C++ runtime -Werror gate OK."
 fi
 
-# ── harness invariant gate (scripts_v2/, configs/config.json, .github/skills/) ──
-if echo "$staged" | grep -qE '^(scripts_v2/|configs/config\.json$|\.github/skills/)'; then
+# ── harness invariant gate (scripts_v2/, configs/(default_)?config.json, .github/skills/) ──
+if echo "$staged" | grep -qE '^(scripts_v2/|configs/(default_)?config\.json$|\.github/skills/)'; then
     if [ -f scripts_v2/util/check_harness_invariants.py ]; then
         echo "[pre-commit] harness resources/code changed — running check_harness_invariants.py..."
         if ! python3 scripts_v2/util/check_harness_invariants.py; then
@@ -181,7 +181,7 @@ if echo "$staged" | grep -qE '^(scripts_v2/|configs/config\.json$|\.github/skill
 fi
 
 # ── scripts_v2 test suite (scripts_v2/ or runtime skill/config dependencies — H08) ──
-if echo "$staged" | grep -qE '^(scripts_v2/|configs/config\.json$|\.github/skills/convert/scripts/|\.github/skills/repair-test-case/)'; then
+if echo "$staged" | grep -qE '^(scripts_v2/|configs/(default_)?config\.json$|\.github/skills/convert/scripts/|\.github/skills/repair-test-case/)'; then
     # One collection, not two.  This used to run test_flow_e2e.py on its own
     # FIRST and then the whole directory — but the directory collects that
     # file too (verified: 10 cases), so the second run was the same work

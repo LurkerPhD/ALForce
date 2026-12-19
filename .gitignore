@@ -160,3 +160,6 @@ tdd_audit/
 
 # ── ALForce orchestration & domain store (runtime state, never committed) ──
 .alforce/
+
+# Local runtime override for harness config (copied from configs/default_config.json)
+configs/config.json

@@ -31,7 +31,7 @@ python3 scripts_v2/alforce_cli.py run tdd --entry <entry_id> --agent claude
 python3 scripts_v2/tdd_loop.py --agent claude
 ```
 
-Configured agent profiles live in [`configs/config.json`](../../../configs/config.json) (`claude`, `agy`, `codex`).
+Configured agent profiles live in [`configs/default_config.json`](../../../configs/default_config.json) (gitignored local override: `configs/config.json`) (`claude`, `agy`, `codex`).
 
 When an automated `tdd_agent_fix` task runs (`prompt.tdd` in `configs/config.json`):
 

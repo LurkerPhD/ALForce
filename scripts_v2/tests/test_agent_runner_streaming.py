@@ -193,17 +193,18 @@ def test_edd_agent_run_announces_log_path_before_invocation(
 
 
 def test_config_json_enables_streaming_json_for_all_three_backends() -> None:
-    """configs/config.json configures streaming JSON flags for claude, agy, and codex."""
-    claude = ar.load_agent_config("claude")
+    """configs/default_config.json configures streaming JSON flags for claude, agy, and codex."""
+    default_cfg = str(Path(__file__).resolve().parents[2] / "configs" / "default_config.json")
+    claude = ar.load_agent_config("claude", config_path=default_cfg)
     assert "--output-format" in claude["args"]
     assert "stream-json" in claude["args"]
     assert "--verbose" in claude["args"]
 
-    agy = ar.load_agent_config("agy")
+    agy = ar.load_agent_config("agy", config_path=default_cfg)
     assert "--output-format" in agy["args"]
     assert "stream-json" in agy["args"]
 
-    codex = ar.load_agent_config("codex")
+    codex = ar.load_agent_config("codex", config_path=default_cfg)
     assert "--json" in codex["args"]
 
 

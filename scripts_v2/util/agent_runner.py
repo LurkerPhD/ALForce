@@ -72,7 +72,22 @@ class HeartbeatInfo:
 
 
 _ROOT = Path(__file__).resolve().parents[2]
-_CONFIG_PATH = _ROOT / 'config.json' if (_ROOT / 'config.json').is_file() else _ROOT / 'configs' / 'config.json'
+
+
+def _resolve_root_config(base: Path) -> Path:
+    """Locate config with priority: config.json > configs/config.json > configs/default_config.json."""
+    for rel in (
+        Path('config.json'),
+        Path('configs') / 'config.json',
+        Path('configs') / 'default_config.json',
+    ):
+        cand = base / rel
+        if cand.is_file():
+            return cand
+    return base / 'configs' / 'default_config.json'
+
+
+_CONFIG_PATH = _resolve_root_config(_ROOT)
 
 
 def _resolve_config_path(config_path: Optional[str] = None,
@@ -80,12 +95,8 @@ def _resolve_config_path(config_path: Optional[str] = None,
     if config_path:
         return Path(config_path)
     if repo_root is not None:
-        base = Path(repo_root)
-        cand = base / 'config.json'
-        if cand.is_file():
-            return cand
-        return base / 'configs' / 'config.json'
-    return _CONFIG_PATH
+        return _resolve_root_config(Path(repo_root))
+    return _resolve_root_config(_ROOT)
 
 
 def load_agent_config(name: Optional[str] = None,
@@ -127,17 +138,19 @@ def load_agent_config(name: Optional[str] = None,
     return first
 
 
-def list_agent_names(config_path: Optional[str] = None) -> list[str]:
-    """Return the names of all agent profiles in config.json's ``agent`` array.
+def list_agent_names(config_path: Optional[str] = None,
+                     repo_root: Optional[Union[str, Path]] = None) -> list[str]:
+    """Return the names of all agent profiles in the active config's ``agent`` array.
 
     Args:
-        config_path: config.json path (default: project root config.json).
+        config_path: explicit config JSON path (default: resolved repo config).
+        repo_root: optional workspace root whose config overrides default.
 
     Raises:
         RuntimeError: if the config file is missing/unreadable, contains
             invalid JSON, or defines no named agent profiles.
     """
-    path = Path(config_path) if config_path else _CONFIG_PATH
+    path = _resolve_config_path(config_path, repo_root=repo_root)
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError) as exc:
@@ -624,7 +637,11 @@ def run_agent(
     eff_root: Optional[Union[str, Path]] = repo_root
     if eff_root is None and cwd is not None:
         cwd_p = Path(cwd)
-        if (cwd_p / 'config.json').is_file() or (cwd_p / 'configs' / 'config.json').is_file():
+        if (
+            (cwd_p / 'config.json').is_file()
+            or (cwd_p / 'configs' / 'config.json').is_file()
+            or (cwd_p / 'configs' / 'default_config.json').is_file()
+        ):
             eff_root = cwd_p
     if eff_root is not None and 'repo_root' in inspect.signature(load_agent_config).parameters:
         profile = load_agent_config(agent, repo_root=eff_root)

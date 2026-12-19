@@ -77,11 +77,16 @@ def fix_attempt_budget(override: int | None = None) -> int:
 
 
 def root_config_path(root: Path = PROJECT_ROOT) -> Path:
-    """Locate ``config.json`` at *root* or ``<root>/configs/config.json``."""
-    direct = root / 'config.json'
-    if direct.is_file():
-        return direct
-    return root / 'configs' / 'config.json'
+    """Locate ``config.json`` at *root* or ``<root>/configs/``, falling back to ``default_config.json``."""
+    for rel in (
+        Path('config.json'),
+        Path('configs') / 'config.json',
+        Path('configs') / 'default_config.json',
+    ):
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return root / 'configs' / 'default_config.json'
 
 
 def resolve_corpus_config_path(config_arg: str | Path, root: Path = PROJECT_ROOT) -> Path:

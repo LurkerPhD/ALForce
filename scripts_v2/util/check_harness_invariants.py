@@ -397,8 +397,12 @@ def check_resources(repo_root: Path) -> list[str]:
         for md_file in sorted(skills_dir.rglob('*.md')):
             errors.extend(_check_skill_markdown_links(repo_root, md_file))
 
-    cfg_path = repo_root / 'configs' / 'config.json'
-    if cfg_path.is_file():
+    for cfg_path in (
+        repo_root / 'configs' / 'default_config.json',
+        repo_root / 'configs' / 'config.json',
+    ):
+        if not cfg_path.is_file():
+            continue
         rel_cfg = cfg_path.relative_to(repo_root).as_posix()
         try:
             cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
@@ -449,7 +453,11 @@ def check_repo(scripts_v2_dir: Path | None = None) -> list[str]:
         rel = path.relative_to(base).as_posix()
         errors.extend(check_source(path.read_text(encoding='utf-8'), rel))
     repo_root = base.parent
-    if (repo_root / '.github' / 'skills').is_dir() or (repo_root / 'configs' / 'config.json').is_file():
+    if (
+        (repo_root / '.github' / 'skills').is_dir()
+        or (repo_root / 'configs' / 'default_config.json').is_file()
+        or (repo_root / 'configs' / 'config.json').is_file()
+    ):
         errors.extend(check_resources(repo_root))
     return errors
 

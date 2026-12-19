@@ -217,7 +217,7 @@ def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
         "and C++")
 
 
-def test_emit_uses_legacy_file_ids_only_for_paths_without_an_explicit_mapping():
+def test_emit_ignores_legacy_hir_units_and_uses_source_flag_ids_by_path():
     from types import SimpleNamespace
 
     from alforce.compile_commands import FileCompileFlags
@@ -225,6 +225,7 @@ def test_emit_uses_legacy_file_ids_only_for_paths_without_an_explicit_mapping():
     from alforce.passes.emit_pass import EmitPass
 
     ctx = PassContext(
+        fortran_compiler="gfortran",
         file_flags={
             "authoritative": FileCompileFlags(compiler="gfortran"),
             "legacy": FileCompileFlags(compiler="ifort"),
@@ -247,5 +248,6 @@ def test_emit_uses_legacy_file_ids_only_for_paths_without_an_explicit_mapping():
     assert result.ok and result.output is payload
     assert set(ctx._emitted) == {"mapped.f90", "fallback.f90"}
     assert "#define F2C_COMPILER_GFORTRAN" in ctx._emitted["mapped.f90"]["cpp"]
-    assert "#define F2C_COMPILER_IFORT" in ctx._emitted["fallback.f90"]["cpp"]
+    assert "#define F2C_COMPILER_GFORTRAN" in ctx._emitted["fallback.f90"]["cpp"]
+    assert "#define F2C_COMPILER_IFORT" not in ctx._emitted["fallback.f90"]["cpp"]
     assert ctx.source_flag_ids_by_path == {"mapped.f90": "authoritative"}

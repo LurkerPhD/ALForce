@@ -5940,6 +5940,12 @@ inline std::string operator+(const fortran_char& a, const fstring_dyn& d) {
     return result;
 }
 
+inline std::string operator+(const fstring_dyn& a, const fstring_dyn& b) {
+    std::string result(a.data(), a.len());
+    result.append(b.data(), b.len());
+    return result;
+}
+
 // ── Free comparison operators: const char* <cmp> fstring<N> ─────
 template<size_t N>
 inline bool operator==(const char* s, const fstring<N>& fs) { return fs == s; }

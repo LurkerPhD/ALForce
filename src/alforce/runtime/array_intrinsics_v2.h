@@ -30,7 +30,10 @@ inline arr<typename _abs_result<T>::type, N> abs(const arr<T, N>& a) {
     }
     return r;
 }
-template<typename V, std::enable_if_t<_is_ew_expr<std::decay_t<V>>::value, int> = 0>
+template<typename V,
+         std::enable_if_t<(_is_ew_expr<std::decay_t<V>>::value
+                           || _has_to_arr<std::decay_t<V>>::value)
+                          && !_is_arr_type<std::decay_t<V>>::value, int> = 0>
 inline auto abs(const V& e) { return abs(e.to_arr()); }
 
 // ── MASKL / MASKR ────────────────────────────────────────────────

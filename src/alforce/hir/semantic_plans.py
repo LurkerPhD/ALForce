@@ -836,7 +836,41 @@ class IOLabelControl:
     label: EntityID
 
 
-IOControlValue = IOReferenceControl | IOLiteralControl | IOLabelControl
+@dataclass(frozen=True, slots=True)
+class IOStarControl:
+    """List-directed or standard `*` unit/format specifier."""
+
+
+@dataclass(frozen=True, slots=True)
+class IODefaultControl:
+    """Absent/unspecified unit or format control."""
+
+
+@dataclass(frozen=True, slots=True)
+class IOIntegerControl:
+    value: int
+
+
+@dataclass(frozen=True, slots=True)
+class IOExpressionControl:
+    expression: NodeID
+
+
+@dataclass(frozen=True, slots=True)
+class IOFormatStringControl:
+    text: str
+
+
+IOControlValue = (
+    IOReferenceControl
+    | IOLiteralControl
+    | IOLabelControl
+    | IOStarControl
+    | IODefaultControl
+    | IOIntegerControl
+    | IOExpressionControl
+    | IOFormatStringControl
+)
 
 
 @dataclass(frozen=True, slots=True)

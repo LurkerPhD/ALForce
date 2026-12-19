@@ -17,10 +17,15 @@ from alforce.hir.semantic_plans import (
     ExpressionFormat,
     ExternalContract,
     IntrinsicCallPlan,
+    IODefaultControl,
+    IOExpressionControl,
+    IOFormatStringControl,
+    IOIntegerControl,
     IOLabelControl,
     IOLiteralControl,
     IOPlan,
     IOReferenceControl,
+    IOStarControl,
     LabelFormat,
     LifecycleCall,
     LifecyclePlan,
@@ -452,13 +457,31 @@ def validate_bound_program(
         elif isinstance(plan, IntrinsicCallPlan):
             values = (plan.variant,)
         elif isinstance(plan, IOPlan):
+            stmt_nid = plan.plan_id.owner.node_id if isinstance(plan.plan_id.owner, OperationID) else None
             for ctrl_gv in plan.controls:
                 for ctrl_c in ctrl_gv.cases:
                     cval = ctrl_c.value.value
                     if isinstance(cval, IOReferenceControl):
                         program.reference(cval.reference)
                     elif isinstance(cval, IOLiteralControl):
+                        if stmt_nid is not None and cval.literal == stmt_nid:
+                            raise BoundValidationError(
+                                f"IOPlan {plan.plan_id} uses statement node {stmt_nid} as placeholder IOLiteralControl"
+                            )
                         program.node(cval.literal)
+                    elif isinstance(cval, IOExpressionControl):
+                        if stmt_nid is not None and cval.expression == stmt_nid:
+                            raise BoundValidationError(
+                                f"IOPlan {plan.plan_id} uses statement node {stmt_nid} as placeholder IOExpressionControl"
+                            )
+                        program.node(cval.expression)
+                    elif isinstance(cval, IOFormatStringControl):
+                        if not cval.text:
+                            raise BoundValidationError(
+                                f"IOPlan {plan.plan_id} has empty IOFormatStringControl text"
+                            )
+                    elif isinstance(cval, (IOStarControl, IODefaultControl, IOIntegerControl)):
+                        pass
                     elif isinstance(cval, IOLabelControl):
                         if cval.label.kind is EntityKind.SYNTHETIC:
                             program.node(cval.label.declaration_node)

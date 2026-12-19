@@ -65,7 +65,16 @@ from alforce.hir.semantic_builder import (
 )
 from alforce.hir.semantic_plans import (
     DtioItemPlan,
+    IOControlKind,
+    IOControlValue,
+    IODefaultControl,
+    IOExpressionControl,
+    IOFormatStringControl,
+    IOIntegerControl,
+    IOLabelControl,
     IOPlan,
+    IOReferenceControl,
+    IOStarControl,
     ShapeSpec,
 )
 from alforce.hir.semantic_values import (
@@ -442,7 +451,38 @@ def _lower_io_statement(
             return raw_sv
         return _resolve_io_var_name(fld_name, raw_sv)
 
+    def _io_plan_control(kind: IOControlKind) -> IOControlValue | None:
+        if io_plan is None:
+            return None
+        for ctrl_gv in io_plan.controls:
+            cval = guarded_case_value_or_none(ctrl_gv, bnode.source_guard, program.guard_arena())
+            if cval is not None and cval.kind is kind:
+                return cval.value
+        return None
+
     def _io_unit_str(default_unit: str) -> str:
+        uval = _io_plan_control(IOControlKind.UNIT)
+        if uval is not None:
+            if isinstance(uval, (IOStarControl, IODefaultControl)):
+                return default_unit
+            if isinstance(uval, IOIntegerControl):
+                return str(uval.value)
+            if isinstance(uval, IOExpressionControl):
+                return lower_bound_expr(
+                    program, uval.expression, int_width, real_width,
+                    local_vars=active_state.local_vars or None,
+                    optional_bindings=active_state.optional_bindings,
+                    non_ptr_shadows=active_state.non_ptr_shadows,
+                ).render()
+            if isinstance(uval, IOReferenceControl):
+                bref_u = program.reference(uval.reference)
+                if bref_u.targets.cases:
+                    eid_u = guarded_case_value(bref_u.targets, bnode.source_guard, program.guard_arena())
+                    np_u = program.single_name_for(eid_u)
+                    low_u = np_u.emitted_name.strip().lower()
+                    if low_u in active_state.local_vars:
+                        return active_state.local_vars[low_u]
+                    return module_var_ref_expr(program, eid_u, np_u).render()
         uf = source_single_field(syntax, "unit")
         if isinstance(uf, SourceChild):
             return lower_bound_expr(
@@ -707,15 +747,24 @@ def _lower_io_statement(
             if isinstance(io_plan, IOPlan) and io_plan.resolved_nml_group
             else source_scalar_str(syntax, "nml_group").strip().lower()
         )
-        fmt_expr_f = source_single_field(syntax, "fmt_expr")
+        fmt_val = _io_plan_control(IOControlKind.FORMAT)
         fmt_expr_c: CppExpression | None = None
         fmt_expr_is_char = True
         fmt_expr_is_array = False
         raw_fmt = source_scalar_str(syntax, "fmt", "").strip()
-        if io_plan is not None and io_plan.resolved_format_text:
+        fmt_node_id: NodeID | None = None
+        if isinstance(fmt_val, IOExpressionControl):
+            fmt_node_id = fmt_val.expression
+        elif fmt_val is None:
+            fmt_expr_f = source_single_field(syntax, "fmt_expr")
+            if isinstance(fmt_expr_f, SourceChild):
+                fmt_node_id = fmt_expr_f.node_id
+        if isinstance(fmt_val, IOLabelControl) and io_plan is not None and io_plan.resolved_format_text:
             cpp_fmt = _fortran_fmt_to_cpp(io_plan.resolved_format_text, from_format_stmt=True)
-        elif not nml_group and isinstance(fmt_expr_f, SourceChild):
-            fn_syn = program.node(fmt_expr_f.node_id).syntax.source
+        elif fmt_val is None and io_plan is not None and io_plan.resolved_format_text:
+            cpp_fmt = _fortran_fmt_to_cpp(io_plan.resolved_format_text, from_format_stmt=True)
+        elif not nml_group and fmt_node_id is not None:
+            fn_syn = program.node(fmt_node_id).syntax.source
             fn_sp = fn_syn.node_id.structural_path
             fn_tag = str(fn_sp[1]) if len(fn_sp) > 1 else ""
             if (
@@ -761,26 +810,30 @@ def _lower_io_statement(
                     cpp_fmt = "*"
                 else:
                     fmt_expr_c = lower_bound_expr(
-                        program, fmt_expr_f.node_id, int_width, real_width,
+                        program, fmt_node_id, int_width, real_width,
                         local_vars=active_state.local_vars or None,
                         optional_bindings=active_state.optional_bindings,
                         non_ptr_shadows=active_state.non_ptr_shadows,
                     )
-                    ft = expr_type_in_domain(program, fmt_expr_f.node_id)
+                    ft = expr_type_in_domain(program, fmt_node_id)
                     fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
-                    fmt_expr_is_array = expr_rank_in_domain(program, fmt_expr_f.node_id) > 0
+                    fmt_expr_is_array = expr_rank_in_domain(program, fmt_node_id) > 0
                     cpp_fmt = _fortran_fmt_to_cpp(raw_fmt) if raw_fmt else "*"
             else:
                 fmt_expr_c = lower_bound_expr(
-                    program, fmt_expr_f.node_id, int_width, real_width,
+                    program, fmt_node_id, int_width, real_width,
                     local_vars=active_state.local_vars or None,
                     optional_bindings=active_state.optional_bindings,
                     non_ptr_shadows=active_state.non_ptr_shadows,
                 )
-                ft = expr_type_in_domain(program, fmt_expr_f.node_id)
+                ft = expr_type_in_domain(program, fmt_node_id)
                 fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
-                fmt_expr_is_array = expr_rank_in_domain(program, fmt_expr_f.node_id) > 0
+                fmt_expr_is_array = expr_rank_in_domain(program, fmt_node_id) > 0
                 cpp_fmt = _fortran_fmt_to_cpp(raw_fmt) if raw_fmt else "*"
+        elif isinstance(fmt_val, IOFormatStringControl):
+            cpp_fmt = _fortran_fmt_to_cpp(fmt_val.text)
+        elif isinstance(fmt_val, (IOStarControl, IODefaultControl)):
+            cpp_fmt = "*"
         elif raw_fmt == "*":
             cpp_fmt = "*"
         elif raw_fmt:
@@ -795,11 +848,17 @@ def _lower_io_statement(
         is_std_unit = False
         ifile_f = source_single_field(syntax, "internal_file")
         if not isinstance(ifile_f, SourceChild):
-            uf_cand = source_single_field(syntax, "unit")
-            if isinstance(uf_cand, SourceChild):
-                ut_cand = expr_type_in_domain(program, uf_cand.node_id)
+            uval_if = _io_plan_control(IOControlKind.UNIT)
+            if isinstance(uval_if, IOExpressionControl):
+                ut_cand = expr_type_in_domain(program, uval_if.expression)
                 if isinstance(ut_cand, IntrinsicTypeExpr) and ut_cand.category is IntrinsicCategory.CHARACTER:
-                    ifile_f = uf_cand
+                    ifile_f = SourceChild(uval_if.expression)
+            else:
+                uf_cand = source_single_field(syntax, "unit")
+                if isinstance(uf_cand, SourceChild):
+                    ut_cand = expr_type_in_domain(program, uf_cand.node_id)
+                    if isinstance(ut_cand, IntrinsicTypeExpr) and ut_cand.category is IntrinsicCategory.CHARACTER:
+                        ifile_f = uf_cand
         if isinstance(ifile_f, SourceChild):
             ifile_e = lower_bound_expr(
                 program, ifile_f.node_id, int_width, real_width,
@@ -865,7 +924,7 @@ def _lower_io_statement(
             io_type in ("WRITE", "READ")
             and not nml_group
             and fmt_expr_c is None
-            and not isinstance(fmt_expr_f, SourceChild)
+            and fmt_node_id is None
             and (io_plan is None or not io_plan.resolved_format_text)
             and raw_fmt == ""
             and not is_std_unit

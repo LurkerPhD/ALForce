@@ -823,6 +823,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             for e in s.todo.list_all()
             if e.status == 'open'
         }
+        ignored_open = set(inp.ignored_open_ids)
         def _rejects_fix(cfg_results) -> bool:
             # A finished configuration already decides the gate when the
             # focused entry still fails in it, or a test that was not open
@@ -835,6 +836,8 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
                     continue
                 if r.test == inp.entry_id:
                     return True
+                if r.test in ignored_open:
+                    continue
                 prev = before_open.get(r.test)
                 if prev is None or r.config not in prev[0]:
                     return True
@@ -864,7 +867,6 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
 
         newly_broken: list[str] = []
         pending: list[str] = []
-        ignored_open = set(inp.ignored_open_ids)
         for e in s.todo.list_all():
             if e.status == 'pending':
                 pending.append(e.id)

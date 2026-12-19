@@ -19,6 +19,7 @@ from scripts_v2.orch.tdd_types import (
     ACT_TDD_TARGETED_VERIFY,
     TddCommitResult,
     TddFixResult,
+    TddFullRegInput,
     TddGitGuardResult,
     TddRepairInput,
     TddSelectInput,
@@ -192,3 +193,52 @@ def test_u_tdd_repair_test_rejects_out_of_scope_edits_and_commits(
     )
     assert res_ok.outcome == 'retry'
     assert res_ok.reason == ''
+
+
+def test_u_tdd_fullreg_rejects_fix_skips_ignored_open(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    repo = tmp_path / 'repo'
+    _init_repo(repo)
+    db_path = repo / '.alforce' / 'state.db'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_focus', status='open', kind='e2e_single', fail_type='OTHER'),
+            todo_v2.Entry(id='gap_sibling', status='open', kind='e2e_single', fail_type='OTHER'),
+        ])
+
+    abort_flags: list[bool] = []
+
+    @contextmanager
+    def _fake_capture_stats():
+        yield {'n_total': 2, 'n_pass': 1, 'n_fail': 1, 'n_skip': 0, 'n_cases': 2}
+
+    def _fake_run_full_regression(*, stop_after_config=None, keep_open_ids=None, passed_ids=None, **_kw):
+        assert stop_after_config is not None
+        assert keep_open_ids == {'gap_focus'}
+        cfg_results = [
+            types.SimpleNamespace(test='gap_focus', status='PASS', config='i4_ifort'),
+            types.SimpleNamespace(test='gap_sibling', status='CPP_BUILD_FAIL', config='i4_ifort'),
+        ]
+        abort = bool(stop_after_config(cfg_results))
+        abort_flags.append(abort)
+        if not abort and passed_ids is not None:
+            passed_ids.add('gap_focus')
+        return not abort
+
+    monkeypatch.setattr(tdd_activities.verify, 'capture_stats', _fake_capture_stats)
+    monkeypatch.setattr(tdd_activities.verify, 'run_full_regression', _fake_run_full_regression)
+
+    res = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        repo_root=str(repo),
+        entry_id='gap_focus',
+        entry_kind='e2e_single',
+        src_worktree_hash='s1',
+        tests_worktree_hash='t1',
+        db_path=str(db_path),
+        ignored_open_ids=['gap_sibling'],
+    ))
+
+    assert abort_flags == [False]
+    assert res.passed is True
+    assert res.outcome == 'next'

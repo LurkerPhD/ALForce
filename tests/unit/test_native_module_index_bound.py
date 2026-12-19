@@ -207,7 +207,7 @@ def test_native_module_pass_keeps_discovering_after_unavailable_files(tmp_path, 
         return parse_module(path, includes, compiler)
 
     monkeypatch.setattr(Path, "read_text", read_if_available)
-    monkeypatch.setattr(step3_parse, "parse_file_to_source_program", parse_if_available)
+    ctx.external_module_loader = parse_if_available
 
     result = FortranASTToHIRPass().run(ctx, {"files": [entry]})
 

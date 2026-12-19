@@ -31,7 +31,9 @@ from alforce.steps import step2_preproc
     ],
 )
 def test_include_parser_classifies_directives(line, expected):
-    assert step2_preproc._parse_include_line(line) == expected
+    from alforce.parser import source_parse
+
+    assert source_parse._parse_include_line(line) == expected
 
 
 def test_include_resolution_honors_form_and_directory_order(tmp_path):
@@ -43,13 +45,15 @@ def test_include_resolution_honors_form_and_directory_order(tmp_path):
         (directory / "header.inc").write_text("integer :: n\n", encoding="utf-8")
     include_dirs = [str(search)]
 
-    assert step2_preproc._resolve_include_line("include 'header.inc'", str(local), include_dirs) == str(
+    from alforce.parser.source_parse import resolve_include_line
+
+    assert resolve_include_line("include 'header.inc'", str(local), include_dirs) == str(
         local / "header.inc"
     )
-    assert step2_preproc._resolve_include_line("#include <header.inc>", str(local), include_dirs) == str(
+    assert resolve_include_line("#include <header.inc>", str(local), include_dirs) == str(
         search / "header.inc"
     )
-    assert step2_preproc._resolve_include_line("call p()", str(local), include_dirs) is None
+    assert resolve_include_line("call p()", str(local), include_dirs) is None
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Type
 
 from alforce.compile_commands import FileCompileFlags
 from alforce.diagnostics import DiagnosticCollector
@@ -89,6 +89,19 @@ class PassContext:
     mod_out_dir: Optional[str] = None
     preloaded_f2cmod_paths: Tuple[str, ...] = ()
     session_has_program_override: Optional[bool] = None
+    external_module_loader: Optional[Callable[[str, List[str], str], Any]] = None
+    external_module_manifest: Dict[str, str] = field(default_factory=dict)
+    allow_heuristic_module_scan: bool = True
+    module_scan_excluded_dirs: FrozenSet[str] = field(
+        default_factory=lambda: frozenset({
+            "e2e_single",
+            "e2e_multi",
+            "codegen_check",
+            "codegen_check_multi",
+            "tests",
+        })
+    )
+    _pending_f2cmods: List[Tuple[str, Any]] = field(default_factory=list, repr=False)
 
     # ── Branch-aware M2 bound pipeline artifacts ──
     source_program: Any = None

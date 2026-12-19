@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
 from alforce.hir.bound_program import validate_and_seal
+from alforce.hir.f2cmod import write_f2cmod
 from alforce.hir.semantic_builder import SemanticBuilder
 from alforce.passes.infrastructure import (
     DiagnosticCollector,
@@ -50,8 +54,17 @@ class SemanticSealPass(Pass):
                 builder,
                 fortran_compiler=str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran"),
             )
+            if ctx.mod_out_dir and ctx._pending_f2cmods:
+                mod_out = Path(ctx.mod_out_dir)
+                mod_out.mkdir(parents=True, exist_ok=True)
+                for mname, art in ctx._pending_f2cmods:
+                    write_f2cmod(
+                        mod_out / f"{mname}.f2cmod",
+                        replace(art, artifact_stage="semantic_verified"),
+                    )
             return PassResult.success(input_data, diagnostics=dc)
         finally:
+            ctx._pending_f2cmods.clear()
             from alforce.passes.declaration_collect import _EVENT_INDEX_CACHE, _LINE_TOKENS_CACHE
             from alforce.passes.scope_collect import _LOGICAL_EVENT_INDEX_CACHE
 

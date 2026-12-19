@@ -203,8 +203,11 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx.tree_roots = [str(r) for r in (tree_roots or [])]
     ctx.mod_dirs = tuple(str(d) for d in (mod_dirs or ()) if d)
     ctx.mod_out_dir = mod_out_dir
+    from alforce.parser.source_parse import parse_file_to_source_program
+
     ctx.preloaded_f2cmod_paths = tuple(str(p) for p in (preloaded_f2cmod_paths or ()) if p)
     ctx.session_has_program_override = session_has_program_override
+    ctx.external_module_loader = parse_file_to_source_program
     # Native modules supply interfaces but do not own generated output paths.
     ctx.generated_output_dirs = assign_dirs(map(Path, source_paths), ctx.tree_roots)
     if live_source_programs:

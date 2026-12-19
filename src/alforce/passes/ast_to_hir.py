@@ -14,10 +14,12 @@ from alforce.compile_commands import FileCompileFlags
 from alforce.diagnostics import DiagnosticCollector
 from alforce.hir.f2cmod import (
     build_f2cmod_artifact,
+    is_f2cmod_fresh,
     read_f2cmod,
     read_f2cmod_index,
-    write_f2cmod,
 )
+from alforce.parser.parser import ParseError
+from alforce.parser.source_parse import parse_file_to_source_program
 from alforce.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 
 
@@ -62,16 +64,10 @@ class FortranASTToHIRPass(Pass):
             "ieee_features",
             "omp_lib",
         })
-        _TEST_ROOT_BASENAMES = frozenset({
-            "e2e_single",
-            "e2e_multi",
-            "codegen_check",
-            "codegen_check_multi",
-            "tests",
-        })
         _MOD_DEF_RE = re.compile(r"^\s*module\s+([a-zA-Z_]\w*)\b", re.IGNORECASE | re.MULTILINE)
         _FORTRAN_EXTS = frozenset({".f", ".for", ".ftn", ".f90", ".f95", ".f03", ".f08", ".F", ".F90", ".F95", ".F03", ".F08"})
         _SKIP_DIRS = frozenset({"CMakeFiles", "__pycache__", ".git", ".venv", "build", "modules", "ref", "cpp"})
+        excluded_dir_names = ctx.module_scan_excluded_dirs
 
         defined_mods: set[str] = set()
         used_mods: set[str] = set()
@@ -112,6 +108,9 @@ class FortranASTToHIRPass(Pass):
                 art = read_f2cmod(f2cmod_path)
             except (OSError, ValueError) as exc:
                 self._dc.note("N004", f"Skipped .f2cmod {f2cmod_path}: {exc}")
+                return False
+            if not is_f2cmod_fresh(art):
+                self._dc.note("N004", f"Skipped stale .f2cmod {f2cmod_path}: source changed on disk")
                 return False
             art_abs = (
                 os.path.abspath(art.source_path)
@@ -169,24 +168,31 @@ class FortranASTToHIRPass(Pass):
                     return direct
             return None
 
-        mod_index: dict[str, str] | None = None
+        mod_candidates: dict[str, list[str]] | None = None
+        manifest_map = {
+            str(k).strip().lower(): os.path.abspath(str(v))
+            for k, v in (ctx.external_module_manifest or {}).items()
+            if k and v
+        }
 
-        def _ensure_source_mod_index() -> dict[str, str]:
-            nonlocal mod_index
-            if mod_index is not None:
-                return mod_index
-            mod_index = {}
+        def _ensure_source_mod_index() -> dict[str, list[str]]:
+            nonlocal mod_candidates
+            if mod_candidates is not None:
+                return mod_candidates
+            mod_candidates = {}
+            if not ctx.allow_heuristic_module_scan:
+                return mod_candidates
             tier1_dirs = sorted({
                 os.path.dirname(p)
                 for p in converted_abs
                 if os.path.isdir(os.path.dirname(p))
-                and os.path.basename(os.path.dirname(p)) not in _TEST_ROOT_BASENAMES
+                and os.path.basename(os.path.dirname(p)) not in excluded_dir_names
             })
             if not tier1_dirs:
-                return mod_index
+                return mod_candidates
 
             def _scan_roots(roots: Sequence[str]) -> None:
-                assert mod_index is not None
+                assert mod_candidates is not None
                 for root_dir in roots:
                     for dirpath, dirnames, filenames in os.walk(root_dir):
                         dirnames[:] = sorted(
@@ -205,11 +211,13 @@ class FortranASTToHIRPass(Pass):
                                 continue
                             for m in _MOD_DEF_RE.finditer(text):
                                 mname = m.group(1).lower()
-                                if mname != "procedure" and mname not in mod_index:
-                                    mod_index[mname] = fpath
+                                if mname != "procedure":
+                                    bucket = mod_candidates.setdefault(mname, [])
+                                    if fpath not in bucket:
+                                        bucket.append(fpath)
 
             _scan_roots(tier1_dirs)
-            if any(m not in mod_index for m in unresolved):
+            if any(m not in mod_candidates and m not in manifest_map for m in unresolved):
                 home_dir = os.path.expanduser("~")
                 tmp_dir = os.path.abspath(tempfile.gettempdir())
                 tier2_dirs: list[str] = []
@@ -218,17 +226,18 @@ class FortranASTToHIRPass(Pass):
                     if (
                         parent
                         and parent not in ("/", tmp_dir, home_dir)
-                        and os.path.basename(parent) not in _TEST_ROOT_BASENAMES
+                        and os.path.basename(parent) not in excluded_dir_names
                         and not os.path.exists(os.path.join(parent, ".git"))
                         and os.path.isdir(parent)
                     ):
                         tier2_dirs.append(parent)
                 if tier2_dirs:
                     _scan_roots(sorted(set(tier2_dirs)))
-            return mod_index
+            return mod_candidates
 
         queue: deque[str] = deque(unresolved)
         parsed_files: set[str] = set()
+        loader = ctx.external_module_loader or parse_file_to_source_program
 
         while queue:
             mname = queue.popleft()
@@ -243,15 +252,21 @@ class FortranASTToHIRPass(Pass):
                             queue.append(new_u)
                 continue
 
-            fpath = _ensure_source_mod_index().get(mname)
+            fpath = manifest_map.get(mname, "")
+            if not fpath:
+                cands = _ensure_source_mod_index().get(mname, [])
+                if len(cands) > 1:
+                    self._dc.warning(
+                        "W_MOD_AMBIG",
+                        f"Multiple candidate files define module '{mname}': {', '.join(cands)}",
+                    )
+                fpath = cands[0] if cands else ""
             if not fpath or fpath in parsed_files or os.path.abspath(fpath) in loaded_ext_abs:
                 continue
             parsed_files.add(fpath)
-            from alforce.parser.parser import ParseError
-            from alforce.steps.step3_parse import parse_file_to_source_program
 
             try:
-                ext_prog = parse_file_to_source_program(
+                ext_prog = loader(
                     fpath,
                     [os.path.dirname(fpath)],
                     ctx.fortran_compiler,
@@ -314,9 +329,8 @@ class FortranASTToHIRPass(Pass):
                 if fid_str:
                     file_flag_ids.setdefault(sf.file_id, fid_str)
 
+        ctx._pending_f2cmods = []
         if ctx.mod_out_dir and decoded_meta:
-            mod_out = Path(ctx.mod_out_dir)
-            mod_out.mkdir(parents=True, exist_ok=True)
             for program, source_path, fid_str in decoded_meta:
                 sha = ""
                 if source_path and os.path.isfile(source_path):
@@ -340,9 +354,10 @@ class FortranASTToHIRPass(Pass):
                     flags=flags_for_file(ctx, fid_str, source_path).as_dict(),
                     program=program,
                     header_rel_path=header_rel,
+                    artifact_stage="syntax_snapshot",
                 )
                 for mname in art.defines_modules:
-                    write_f2cmod(mod_out / f"{mname}.f2cmod", art)
+                    ctx._pending_f2cmods.append((mname, art))
 
         ext_f2cmod_headers: Dict[Any, str] = {}
         if decoded_programs:

@@ -24,6 +24,9 @@ from alforce.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from alforce.hir.source_program_builder import (
     build_source_program, source_program_to_data,
 )
+from alforce.parser.source_parse import (
+    parse_file_to_source_program as parse_file_to_source_program,
+)
 
 
 def ast_to_dict(node: Any) -> Any:
@@ -349,27 +352,6 @@ def _parse_file_pool_worker(
         include_checkpoint=False,
     )
     return res, progs_out.get(fid)
-
-
-def parse_file_to_source_program(
-    source_path: str,
-    include_dirs: list[str],
-    compiler: str,
-) -> Any | None:
-    """Preprocess and parse *source_path* directly into a validated SourceProgram."""
-    from alforce.steps.step2_preproc import _build_source_models
-
-    bundle, dag, is_free = _build_source_models(
-        source_path,
-        include_dirs,
-        fc=compiler,
-        fixed_format=None,
-        candidate_records=[],
-    )
-    if dag.diagnostics:
-        return None
-    syntax_program = parse_token_dag(dag, source_path=source_path, free_format=is_free)
-    return build_source_program(syntax_program, bundle, dag)
 
 
 _NON_CHOICE_RECORDS: frozenset[str] = frozenset((

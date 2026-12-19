@@ -23,6 +23,8 @@ WHITELIST = {
     "fno_automatic", "source_map", "work_dir", "output_dir", "tree_roots",
     "generated_output_dirs", "file_flags", "mod_dirs", "mod_out_dir",
     "preloaded_f2cmod_paths", "session_has_program_override",
+    "external_module_loader", "external_module_manifest",
+    "allow_heuristic_module_scan", "module_scan_excluded_dirs",
 }
 
 

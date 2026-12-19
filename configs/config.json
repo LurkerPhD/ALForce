@@ -205,6 +205,18 @@
   },
   "agent": [
     {
+      "name": "claude",
+      "args": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "--verbose"
+      ]
+    },
+    {
       "name": "agy",
       "args": [
         "agy",
@@ -217,18 +229,6 @@
         "{prompt}",
         "--output-format",
         "stream-json"
-      ]
-    },
-    {
-      "name": "claude",
-      "args": [
-        "claude",
-        "-p",
-        "{prompt}",
-        "--dangerously-skip-permissions",
-        "--output-format",
-        "stream-json",
-        "--verbose"
       ]
     },
     {

@@ -433,8 +433,6 @@ def _bind_call_args(
     return bound
 
 
-_LAST_MPA_CID: object = None
-_LAST_MPA_EIDS: frozenset[EntityID] = frozenset()
 _LOCAL_MPA_ENABLED: ContextVar[bool] = ContextVar("_LOCAL_MPA_ENABLED", default=True)
 
 
@@ -442,31 +440,29 @@ def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
     """Return module PARAMETER array EntityIDs never referenced from another file."""
     if not _LOCAL_MPA_ENABLED.get():
         return frozenset()
-    global _LAST_MPA_CID, _LAST_MPA_EIDS
-    if _LAST_MPA_CID == program.compilation_id:
-        return _LAST_MPA_EIDS
-    from alforce.hir.semantic_plans import ShapeSpec
-    from alforce.hir.semantic_values import ScopeKind
 
-    candidates: dict[EntityID, object] = {}
-    for ent in program.entities:
-        if ent.entity_id.scope.kind is not ScopeKind.MODULE or not ent.declarations:
-            continue
-        is_param = any(rc.value.parameter for decl in ent.declarations for rc in decl.role.cases)
-        is_arr = any(isinstance(sc.value, ShapeSpec) for decl in ent.declarations for sc in decl.shape.cases)
-        if is_param and is_arr:
-            candidates[ent.entity_id] = ent.entity_id.scope.owner_node.origin.file_id
-    if candidates:
-        for rid, ref in program.references:
-            r_file = rid.node_id.origin.file_id
-            for tc in ref.targets.cases:
-                owner_file = candidates.get(tc.value)
-                if owner_file is not None and r_file != owner_file:
-                    candidates.pop(tc.value, None)
-    result = frozenset(candidates.keys())
-    _LAST_MPA_CID = program.compilation_id
-    _LAST_MPA_EIDS = result
-    return result
+    def _compute() -> frozenset[EntityID]:
+        from alforce.hir.semantic_plans import ShapeSpec
+        from alforce.hir.semantic_values import ScopeKind
+
+        candidates: dict[EntityID, object] = {}
+        for ent in program.entities:
+            if ent.entity_id.scope.kind is not ScopeKind.MODULE or not ent.declarations:
+                continue
+            is_param = any(rc.value.parameter for decl in ent.declarations for rc in decl.role.cases)
+            is_arr = any(isinstance(sc.value, ShapeSpec) for decl in ent.declarations for sc in decl.shape.cases)
+            if is_param and is_arr:
+                candidates[ent.entity_id] = ent.entity_id.scope.owner_node.origin.file_id
+        if candidates:
+            for rid, ref in program.references:
+                r_file = rid.node_id.origin.file_id
+                for tc in ref.targets.cases:
+                    owner_file = candidates.get(tc.value)
+                    if owner_file is not None and r_file != owner_file:
+                        candidates.pop(tc.value, None)
+        return frozenset(candidates.keys())
+
+    return program.cached_analysis("local_mod_param_array_eids", _compute)
 
 
 def _coalesce_int_width_cases(

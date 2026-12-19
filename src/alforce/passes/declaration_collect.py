@@ -27,7 +27,6 @@ from alforce.hir.semantic_builder import (
     CollectedStmtFuncRecord,
     SemanticBuilder,
     SourceDimSpec,
-    StageToken,
     is_assignment_shaped_data_stmt,
     normalize_derived_type_spelling,
     source_char_len_selector_arms,
@@ -301,7 +300,7 @@ class DeclarationCollectPass(Pass):
     description = "Collect explicit declarations from M2 PROGRAM units"
     input_type = dict
     output_type = dict
-    requires = {"semantic_builder", "scopes_collected"}
+    requires = {"semantic_builder", "scopes_collected", "source_file_flag_ids"}
     produces = {"declarations_collected"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -330,7 +329,7 @@ class DeclarationCollectPass(Pass):
             if cached is not None:
                 return cached
             ff = flags_for_file(ctx, file_flag_ids.get(fid, ""), file_path_map.get(fid, ""))
-            comp = (ff.compiler or getattr(ctx, "compiler", "gfortran") or "gfortran").lower()
+            comp = (ff.compiler or getattr(ctx, "fortran_compiler", "gfortran") or "gfortran").lower()
             if "ifort" in comp or "ifx" in comp:
                 active: dict[str, str | None] = {"F2C_COMPILER_IFORT": "1", "__INTEL_COMPILER": "1"}
             else:
@@ -2168,7 +2167,9 @@ class DeclarationCollectPass(Pass):
                     )
                 )
 
-        ctx.declarations_collected = StageToken("declaration-collect", self.name, ())
+        ctx.declarations_collected = builder.issue_stage_token("declaration-collect", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

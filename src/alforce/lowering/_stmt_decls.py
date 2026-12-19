@@ -41,9 +41,10 @@ from alforce.hir.bound_program import BoundProgram, BoundReference, MissingBound
 from alforce.hir.semantic_values import ConfigDomainStatus, EntityKind
 from alforce.lowering.bound_guards import (
     expr_rank_in_domain,
-    guarded_case_value,
     guarded_case_value_or_none,
     guarded_comp_type_or_none,
+    uniform_guarded_value,
+    uniform_guarded_value_or_none,
 )
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -150,7 +151,7 @@ def _const_value_to_cpp(
             ly = next((tly for tly in program.layouts if tly.type_id == type_expr.type_id), None)
             if ly is not None:
                 for m_gv in ly.members:
-                    mc = guarded_case_value_or_none(m_gv)
+                    mc = uniform_guarded_value_or_none(m_gv)
                     if mc is not None and mc.type.cases:
                         mc_t = guarded_comp_type_or_none(mc.type, None, program.guard_arena())
                         if mc_t is not None:
@@ -251,15 +252,6 @@ def _make_cpp_var_decl(
     )
 
 
-_LAST_REF_IDX_CID: object = None
-_LAST_REF_IDX_VAL: tuple[
-    dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
-    dict[object, list[tuple[ReferenceID, BoundReference]]],
-    frozenset[EntityID],
-    dict[object, list[EntityID]],
-] | None = None
-
-
 def _program_ref_index(
     program: BoundProgram,
 ) -> tuple[
@@ -268,31 +260,33 @@ def _program_ref_index(
     frozenset[EntityID],
     dict[object, list[EntityID]],
 ]:
-    """Build single-entry cached reference/storage/entity indices for *program*."""
-    global _LAST_REF_IDX_CID, _LAST_REF_IDX_VAL
-    if _LAST_REF_IDX_CID == program.compilation_id and _LAST_REF_IDX_VAL is not None:
-        return _LAST_REF_IDX_VAL
-    refs_by_eid: dict[EntityID, list[tuple[ReferenceID, BoundReference]]] = {}
-    refs_by_file: dict[object, list[tuple[ReferenceID, BoundReference]]] = {}
-    for rid, ref in program.references:
-        refs_by_file.setdefault(rid.node_id.origin.file_id, []).append((rid, ref))
-        seen_t: set[EntityID] = set()
-        for tc in ref.targets.cases:
-            if tc.value not in seen_t:
-                seen_t.add(tc.value)
-                refs_by_eid.setdefault(tc.value, []).append((rid, ref))
-    shared_eids: set[EntityID] = set()
-    for sp_rec in program.storage:
-        if sp_rec.common_block_name or len(sp_rec.members) > 1:
-            for m in sp_rec.members:
-                shared_eids.add(m.entity)
-    entities_by_scope: dict[object, list[EntityID]] = {}
-    for ent in program.entities:
-        entities_by_scope.setdefault(ent.entity_id.scope, []).append(ent.entity_id)
-    val = (refs_by_eid, refs_by_file, frozenset(shared_eids), entities_by_scope)
-    _LAST_REF_IDX_CID = program.compilation_id
-    _LAST_REF_IDX_VAL = val
-    return val
+    """Build compilation-scoped reference/storage/entity indices for *program*."""
+    def _compute() -> tuple[
+        dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
+        dict[object, list[tuple[ReferenceID, BoundReference]]],
+        frozenset[EntityID],
+        dict[object, list[EntityID]],
+    ]:
+        refs_by_eid: dict[EntityID, list[tuple[ReferenceID, BoundReference]]] = {}
+        refs_by_file: dict[object, list[tuple[ReferenceID, BoundReference]]] = {}
+        for rid, ref in program.references:
+            refs_by_file.setdefault(rid.node_id.origin.file_id, []).append((rid, ref))
+            seen_t: set[EntityID] = set()
+            for tc in ref.targets.cases:
+                if tc.value not in seen_t:
+                    seen_t.add(tc.value)
+                    refs_by_eid.setdefault(tc.value, []).append((rid, ref))
+        shared_eids: set[EntityID] = set()
+        for sp_rec in program.storage:
+            if sp_rec.common_block_name or len(sp_rec.members) > 1:
+                for m in sp_rec.members:
+                    shared_eids.add(m.entity)
+        entities_by_scope: dict[object, list[EntityID]] = {}
+        for ent in program.entities:
+            entities_by_scope.setdefault(ent.entity_id.scope, []).append(ent.entity_id)
+        return (refs_by_eid, refs_by_file, frozenset(shared_eids), entities_by_scope)
+
+    return program.cached_analysis("program_ref_index", _compute)
 
 
 def _entity_used_as_whole_array(
@@ -583,7 +577,7 @@ def _lower_declaration(
         if eid in emitted_entities and eid not in state.emitted_guards:
             is_param_e = any(case.value.parameter for case in bdecl.role.cases)
             if not is_param_e and not state.is_module_scope and bdecl.initializer.cases:
-                st_b = guarded_case_value_or_none(bdecl.storage, var_bnode.source_guard)
+                st_b = guarded_case_value_or_none(bdecl.storage, var_bnode.source_guard, program.guard_arena())
                 from alforce.hir.semantic_values import StorageID, StorageKind as _SK
                 if isinstance(st_b, StorageID) and st_b.kind is _SK.EQUIVALENCE:
                     for ic in bdecl.initializer.cases:
@@ -908,7 +902,7 @@ def _lower_declaration(
                             dyn_lbs: list[str] = []
                             for dim in sc.value.dimensions:
                                 if dim.lower_value.cases:
-                                    lo_v = int(guarded_case_value(dim.lower_value))
+                                    lo_v = int(uniform_guarded_value(dim.lower_value))
                                     lo_s = str(lo_v)
                                 elif isinstance(dim.lower_expression, BoundExpression):
                                     lo_src = dim.lower_expression.source
@@ -923,15 +917,15 @@ def _lower_declaration(
                                 else:
                                     lo_s = "1"
                                 lo_is_one = (
-                                    (bool(dim.lower_value.cases) and int(guarded_case_value(dim.lower_value)) == 1)
+                                    (bool(dim.lower_value.cases) and int(uniform_guarded_value(dim.lower_value)) == 1)
                                     or (not dim.lower_value.cases and not isinstance(dim.lower_expression, BoundExpression))
                                 )
                                 if dim.lower_value.cases and dim.upper_value.cases:
-                                    hi_v = int(guarded_case_value(dim.upper_value))
+                                    hi_v = int(uniform_guarded_value(dim.upper_value))
                                     ext_s = str(min(2147483647, max(0, hi_v - int(lo_s) + 1)))
                                 else:
                                     if dim.upper_value.cases:
-                                        hi_s = str(int(guarded_case_value(dim.upper_value)))
+                                        hi_s = str(int(uniform_guarded_value(dim.upper_value)))
                                     elif isinstance(dim.upper_expression, BoundExpression):
                                         hi_src = dim.upper_expression.source
                                         hi_s = lower_bound_expr(
@@ -969,7 +963,7 @@ def _lower_declaration(
                                 use_init = CppInitializerList(elements=[])
                         elif is_decl_ptr or is_decl_alloc:
                             if is_decl_ptr and decl_role and decl_role.entity_kind is EntityKind.PROCEDURE:
-                                p_init_v = guarded_case_value_or_none(bdecl.initializer, ts_guard) if bdecl.initializer.cases else None
+                                p_init_v = guarded_case_value_or_none(bdecl.initializer, ts_guard, program.guard_arena()) if bdecl.initializer.cases else None
                                 if isinstance(p_init_v, Initializer) and p_init_v.source_nodes:
                                     use_init = lower_proc_target_expr(
                                         program, p_init_v.source_nodes[0], int_width, real_width,

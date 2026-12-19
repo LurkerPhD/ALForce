@@ -55,6 +55,7 @@ from alforce.lowering.bound_guards import (
 from alforce.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from alforce.lowering.bound_stmt import (
     BoundLoweringState,
+    abi_target_for_program,
     collect_unit_assign_labels,
     collect_unit_exit_labels,
     collect_unit_format_labels,
@@ -631,9 +632,10 @@ def _lower_bound_program_impl(
                 if p_plan is not None and not p_plan.module_name:
                     proc_abi_syms.add(p_plan.fixed_abi_name)
             tu_commons: dict[str, str] = {}
+            abi_t_cb = abi_target_for_program(program)
             for fid_u in tu_file_ids:
                 for splan in common_storage_by_file.get(fid_u, ()):
-                    sym = common_abi_symbol(splan.common_block_name)
+                    sym = splan.common_abi_name or common_abi_symbol(splan.common_block_name, target=abi_t_cb)
                     if sym not in proc_abi_syms:
                         tu_commons.setdefault(sym, splan.common_block_name)
             for sym, bname in sorted(tu_commons.items()):
@@ -942,7 +944,7 @@ def _lower_bound_program_impl(
                                 mb = m_ent.declarations[0]
                                 if any(c.value.parameter for c in mb.role.cases):
                                     continue
-                                init_v = guarded_case_value_or_none(mb.initializer, mb.guard)
+                                init_v = guarded_case_value_or_none(mb.initializer, mb.guard, program.guard_arena())
                                 if isinstance(init_v, Initializer) and init_v.source_nodes:
                                     m_rhs = lower_bound_expr(program, init_v.source_nodes[0], int_width, real_width)
                                     m_np = program.single_name_for(mem.entity)
@@ -1097,10 +1099,10 @@ def _lower_bound_program_impl(
                         sbdecl = sent.declarations[0]
                         if not sbdecl.type.cases:
                             continue
-                        s_role = guarded_case_value_or_none(sbdecl.role, sbdecl.guard)
-                        s_shape = guarded_case_value_or_none(sbdecl.shape, sbdecl.guard) or NoShape()
+                        s_role = guarded_case_value_or_none(sbdecl.role, sbdecl.guard, program.guard_arena())
+                        s_shape = guarded_case_value_or_none(sbdecl.shape, sbdecl.guard, program.guard_arena()) or NoShape()
                         s_cpp_t = decl_cpp_type(
-                            guarded_case_value(sbdecl.type, sbdecl.guard), s_shape, s_role, int_width, real_width, program=program
+                            guarded_case_value(sbdecl.type, sbdecl.guard, program.guard_arena()), s_shape, s_role, int_width, real_width, program=program
                         )
                         s_emitted = program.single_name_for(seid).emitted_name
                         h_name = f"_f2c_save_{proc_lname}_{s_emitted}"
@@ -1109,7 +1111,7 @@ def _lower_bound_program_impl(
                         # constructs explicit-shape CppArrayType globals with their (extents[, lbs])
                         # instead of `= {}` (empty 0-element array), while non-arrays still emit `= {}`.
                         s_init = ""
-                        s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard)
+                        s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard, program.guard_arena())
                         if isinstance(s_init_val, Initializer):
                             inodes = s_init_val.source_nodes
                             if inodes and not (s_role and (s_role.pointer or s_role.allocatable)):
@@ -1477,8 +1479,8 @@ def _lower_bound_program_impl(
             for m_gv in ly.members:
                 for mc in m_gv.cases:
                     mdecls = program.entity(mc.value.entity).declarations
-                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard) if mdecls else None
-                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard)
+                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard, program.guard_arena()) if mdecls else None
+                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard, program.guard_arena())
                     is_weak_ptr = bool(
                         mrole is not None
                         and (mrole.pointer or mrole.allocatable)
@@ -1710,13 +1712,14 @@ def _lower_bound_program_impl(
             extends_name = ""
             extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:
-                p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
+                p_tid = guarded_case_value(ly.parent_types[0], ly.guard, program.guard_arena())
                 extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
                 extends_zero_sized = _layout_zero_sized(p_tid)
             from alforce.hir.semantic_builder import source_field, source_scalar_bool
             from alforce.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
             dt_fortran_name = source_scalar_str(dt_syntax, "name", "").strip().lower()
+            abi_t_dt = abi_target_for_program(program)
             cpp_bindings: list[CppStructBinding] = []
             binding_eids_by_name: dict[str, str] = {}
             from alforce.hir.bound_program import MissingBoundRecord as _MBR_bu
@@ -1737,10 +1740,15 @@ def _lower_bound_program_impl(
 
             if ly.binding_specs:
                 for bsgv in ly.binding_specs:
-                    bspec = guarded_case_value_or_none(bsgv, ly.guard)
+                    bspec = guarded_case_value_or_none(bsgv, ly.guard, program.guard_arena())
                     if bspec is None:
                         continue
                     tmod = binding_eids_by_name.get(bspec.target, mod_name_str) if bspec.target else ""
+                    tabsym = (
+                        abi_t_dt.procedure_symbol(bspec.target, tmod)
+                        if (bspec.target and not bspec.deferred and not bspec.generics)
+                        else ""
+                    )
                     cpp_bindings.append(
                         CppStructBinding(
                             name=bspec.name,
@@ -1752,6 +1760,7 @@ def _lower_bound_program_impl(
                             deferred=bspec.deferred,
                             non_overridable=bspec.non_overridable,
                             target_module=tmod,
+                            target_abi_symbol=tabsym,
                         )
                     )
             else:
@@ -1777,6 +1786,12 @@ def _lower_bound_program_impl(
                         if gens:
                             btarget = source_scalar_str(bnode, "target").strip().lower()
                         tmod = binding_eids_by_name.get(btarget, mod_name_str) if btarget else ""
+                        b_def = source_scalar_bool(bnode, "deferred", False)
+                        tabsym = (
+                            abi_t_dt.procedure_symbol(btarget, tmod)
+                            if (btarget and not b_def and not gens)
+                            else ""
+                        )
                         cpp_bindings.append(
                             CppStructBinding(
                                 name=bname,
@@ -1785,9 +1800,10 @@ def _lower_bound_program_impl(
                                 pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
                                 generics=gens,
                                 iface=source_scalar_str(bnode, "iface").strip().lower(),
-                                deferred=source_scalar_bool(bnode, "deferred", False),
+                                deferred=b_def,
                                 non_overridable=source_scalar_bool(bnode, "non_overridable", False),
                                 target_module=tmod,
+                                target_abi_symbol=tabsym,
                             )
                         )
                     elif isinstance(item, SourceSequenceValue):
@@ -1817,6 +1833,7 @@ def _lower_bound_program_impl(
                                 deferred=False,
                                 non_overridable=False,
                                 target_module=b_mod_v,
+                                target_abi_symbol=abi_t_dt.procedure_symbol(b_name_k, b_mod_v),
                             )
                         )
 
@@ -1845,9 +1862,9 @@ def _lower_bound_program_impl(
                         if isinstance(op, ProcedurePlan) and op.procedure == feid:
                             f_elem = op.is_elemental
                             if op.formal_slots and op.formal_slots[0].cases:
-                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard).dummy_entity
+                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard, program.guard_arena()).dummy_entity
                                 fd_decls = program.entity(fd_eid).declarations
-                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard) if fd_decls else None
+                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard, program.guard_arena()) if fd_decls else None
                                 if isinstance(fd_shape, ShapeSpec):
                                     f_rank = len(fd_shape.dimensions)
                             break

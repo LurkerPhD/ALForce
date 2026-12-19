@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from alforce.abi.target import AbiTarget, DEFAULT_TARGET
 from alforce.hir.guards import GuardArena, Proof
-from alforce.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
+from alforce.hir.semantic_builder import SemanticBuilder, make_guarded_value
 from alforce.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, LinkageKind,
                                     NameKind, NamePlan, ProcedureActualInfo,
                                     ProcedureActualKind, ProcedurePlan, Visibility)
@@ -78,7 +78,7 @@ class NameExportPlanPass(Pass):
         seen_type_names_by_file: dict[object, set[str]] = {}
         occupied_by_scope: dict[object, set[str]] = {}
         for cbrec in builder.common_blocks():
-            cb_sym = abi.mangle(cbrec.block_name) if cbrec.block_name else "__BLNK__"
+            cb_sym = abi.common_symbol(cbrec.block_name)
             occupied_by_scope.setdefault(cbrec.scope_id.file_id, set()).add(cb_sym)
 
         stmt_dummy_eids = {
@@ -378,6 +378,7 @@ class NameExportPlanPass(Pass):
             builder.associate_node_record(unit.unit_node_id, exp_plan_id)
 
         builder.finalize_bound_nodes()
-        builder.freeze_domain("exports", stage_name="name-export-plan", completed_pass=self.name)
-        ctx.export_ready = StageToken("name-export-plan", self.name, ("exports",))
+        ctx.export_ready = builder.issue_stage_token(
+            "name-export-plan", self.name, ("exports",)
+        )
         return PassResult.success(input_data, diagnostics=dc)

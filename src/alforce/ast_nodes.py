@@ -840,6 +840,8 @@ class DoLoop(ASTNode):
     is_do_while: bool = False
     while_condition: Any = None
     construct_name: str = ""  # F90 construct name: "outer" in "outer: do i=1,5"
+    concurrent_controls: list = field(default_factory=list)
+    concurrent_mask: Any = None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.DO_LOOP

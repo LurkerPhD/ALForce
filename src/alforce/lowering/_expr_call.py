@@ -440,7 +440,7 @@ def _lower_func_call_expr(
             s_cpp_name = program.single_name_for(tid.defining_entity).emitted_name
             elems: list[CppExpression] = []
             if ly.parent_types and ly.parent_types[0].cases:
-                p_tid = guarded_case_value(ly.parent_types[0], bound_node.source_guard)
+                p_tid = guarded_case_value(ly.parent_types[0], bound_node.source_guard, program.guard_arena())
                 p_name = program.single_name_for(p_tid.defining_entity).emitted_name.lower()
                 if p_name in ctor_kw_map:
                     elems.append(ctor_kw_map[p_name][0])
@@ -454,7 +454,7 @@ def _lower_func_call_expr(
                 else:
                     elems.append(_build_struct_init(p_tid))
             ordered_comps = sorted(
-                (c for mgv in ly.members if (c := guarded_case_value_or_none(mgv, bound_node.source_guard)) is not None),
+                (c for mgv in ly.members if (c := guarded_case_value_or_none(mgv, bound_node.source_guard, program.guard_arena())) is not None),
                 key=lambda c: c.source_order,
             )
             for comp in ordered_comps:
@@ -474,7 +474,7 @@ def _lower_func_call_expr(
                 if val_e is None:
                     cdecls = program.entity(comp.entity).declarations
                     if cdecls:
-                        ival = guarded_case_value_or_none(cdecls[0].initializer, bound_node.source_guard)
+                        ival = guarded_case_value_or_none(cdecls[0].initializer, bound_node.source_guard, program.guard_arena())
                         if isinstance(ival, Initializer) and ival.source_nodes:
                             val_nid = ival.source_nodes[0]
                             val_t = expr_type_in_domain(program, val_nid)
@@ -485,7 +485,7 @@ def _lower_func_call_expr(
                             )
                     if val_e is None:
                         val_e = CppLiteral(value="{}")
-                comp_shape = guarded_case_value_or_none(comp.shape, bound_node.source_guard)
+                comp_shape = guarded_case_value_or_none(comp.shape, bound_node.source_guard, program.guard_arena())
                 comp_rank = len(comp_shape.dimensions) if isinstance(comp_shape, ShapeSpec) else 0
                 comp_decls = program.entity(comp.entity).declarations
                 comp_is_ap = bool(
@@ -532,7 +532,7 @@ def _lower_func_call_expr(
                 if isinstance(a_bn.records, tuple):
                     a_ref = next((r for r in a_bn.records if isinstance(r, ReferenceID)), None)
                     if a_ref is not None and program.reference(a_ref).targets.cases:
-                        a_eid = guarded_case_value_or_none(program.reference(a_ref).targets, bound_node.source_guard)
+                        a_eid = guarded_case_value_or_none(program.reference(a_ref).targets, bound_node.source_guard, program.guard_arena())
                         if a_eid is not None and a_eid.kind is EntityKind.PROCEDURE:
                             is_proc_assoc = True
                             break
@@ -563,7 +563,7 @@ def _lower_func_call_expr(
                   if isinstance(arg_node.records, tuple) else None)
         if ref_id is None:
             raise ValueError("PRESENT argument has no bound reference")
-        eid = guarded_case_value(program.reference(ref_id).targets, bound_node.source_guard)
+        eid = guarded_case_value(program.reference(ref_id).targets, bound_node.source_guard, program.guard_arena())
         if eid in optional_bindings.optional_value_flags:
             return CppVariableRef(name=optional_bindings.optional_value_flags[eid])
         if eid in optional_bindings.optional_ptr_names:
@@ -680,7 +680,7 @@ def _lower_func_call_expr(
             return False
         for r_p in bn_p.records:
             if isinstance(r_p, ReferenceID) and program.reference(r_p).targets.cases:
-                eid_p = guarded_case_value_or_none(program.reference(r_p).targets, bn_p.source_guard)
+                eid_p = guarded_case_value_or_none(program.reference(r_p).targets, bn_p.source_guard, program.guard_arena())
                 if eid_p is not None and eid_p.kind is EntityKind.PROCEDURE:
                     return True
                 if eid_p is not None and program.has_entity(eid_p):
@@ -766,12 +766,12 @@ def _lower_func_call_expr(
                 and program.reference(op_ref_id).targets.cases
             ):
                 op_eid_ic = guarded_case_value_or_none(
-                    program.reference(op_ref_id).targets, op_bn_ic.source_guard
+                    program.reference(op_ref_id).targets, op_bn_ic.source_guard, program.guard_arena()
                 )
                 if op_eid_ic is not None and program.has_entity(op_eid_ic) and program.entity(op_eid_ic).declarations:
                     op_decl_ic = program.entity(op_eid_ic).declarations[0]
-                    op_role_ic = guarded_case_value_or_none(op_decl_ic.role, op_bn_ic.source_guard)
-                    op_shape_ic = guarded_case_value_or_none(op_decl_ic.shape, op_bn_ic.source_guard)
+                    op_role_ic = guarded_case_value_or_none(op_decl_ic.role, op_bn_ic.source_guard, program.guard_arena())
+                    op_shape_ic = guarded_case_value_or_none(op_decl_ic.shape, op_bn_ic.source_guard, program.guard_arena())
                     if (
                         op_role_ic is not None
                         and op_role_ic.pointer
@@ -824,12 +824,12 @@ def _lower_func_call_expr(
                 if len(sp_l) > 1 and str(sp_l[1]) == "Identifier" and isinstance(bn_l.records, tuple):
                     ref_l = next((r for r in bn_l.records if isinstance(r, ReferenceID)), None)
                     if ref_l is not None and program.reference(ref_l).targets.cases:
-                        eid_l = guarded_case_value_or_none(program.reference(ref_l).targets, bn_l.source_guard)
+                        eid_l = guarded_case_value_or_none(program.reference(ref_l).targets, bn_l.source_guard, program.guard_arena())
                         if eid_l is not None and program.has_entity(eid_l) and program.entity(eid_l).declarations:
                             decl_l = program.entity(eid_l).declarations[0]
-                            role_l = guarded_case_value_or_none(decl_l.role, bn_l.source_guard)
+                            role_l = guarded_case_value_or_none(decl_l.role, bn_l.source_guard, program.guard_arena())
                             typ_l = guarded_comp_type_or_none(decl_l.type, bn_l.source_guard, program.guard_arena())
-                            shp_l = guarded_case_value_or_none(decl_l.shape, bn_l.source_guard)
+                            shp_l = guarded_case_value_or_none(decl_l.shape, bn_l.source_guard, program.guard_arena())
                             is_ch_l = isinstance(typ_l, IntrinsicTypeExpr) and typ_l.category is IntrinsicCategory.CHARACTER
                             is_poly_l = isinstance(typ_l, UnlimitedPolymorphicTypeExpr) or (
                                 isinstance(typ_l, DerivedTypeExpr) and typ_l.polymorphic
@@ -870,7 +870,7 @@ def _lower_func_call_expr(
                 if len(sp_c) > 1 and str(sp_c[1]) == "Identifier" and isinstance(bn_c.records, tuple):
                     ref_c = next((r for r in bn_c.records if isinstance(r, ReferenceID)), None)
                     if ref_c is not None and program.reference(ref_c).targets.cases:
-                        eid_c = guarded_case_value_or_none(program.reference(ref_c).targets, bn_c.source_guard)
+                        eid_c = guarded_case_value_or_none(program.reference(ref_c).targets, bn_c.source_guard, program.guard_arena())
                         if eid_c is not None and program.has_entity(eid_c):
                             from alforce.lowering.bound_array import cray_pointee_info
 
@@ -897,12 +897,12 @@ def _lower_func_call_expr(
             if len(sp_l) > 1 and str(sp_l[1]) == "Identifier" and isinstance(bn_l.records, tuple):
                 ref_l = next((r for r in bn_l.records if isinstance(r, ReferenceID)), None)
                 if ref_l is not None and program.reference(ref_l).targets.cases:
-                    eid_l = guarded_case_value_or_none(program.reference(ref_l).targets, bn_l.source_guard)
+                    eid_l = guarded_case_value_or_none(program.reference(ref_l).targets, bn_l.source_guard, program.guard_arena())
                     if eid_l is not None and program.has_entity(eid_l) and program.entity(eid_l).declarations:
                         decl_l = program.entity(eid_l).declarations[0]
-                        role_l = guarded_case_value_or_none(decl_l.role, bn_l.source_guard)
+                        role_l = guarded_case_value_or_none(decl_l.role, bn_l.source_guard, program.guard_arena())
                         typ_l = guarded_comp_type_or_none(decl_l.type, bn_l.source_guard, program.guard_arena())
-                        shp_l = guarded_case_value_or_none(decl_l.shape, bn_l.source_guard)
+                        shp_l = guarded_case_value_or_none(decl_l.shape, bn_l.source_guard, program.guard_arena())
                         is_ch_l = isinstance(typ_l, IntrinsicTypeExpr) and typ_l.category is IntrinsicCategory.CHARACTER
                         is_poly_l = isinstance(typ_l, UnlimitedPolymorphicTypeExpr) or (
                             isinstance(typ_l, DerivedTypeExpr) and typ_l.polymorphic
@@ -1141,7 +1141,7 @@ def _lower_func_call_expr(
                 if len(sp_m) > 1 and str(sp_m[1]) == "Identifier" and isinstance(bn_m.records, tuple):
                     ref_m = next((r for r in bn_m.records if isinstance(r, ReferenceID)), None)
                     if ref_m is not None:
-                        cand_eid = guarded_case_value_or_none(program.reference(ref_m).targets, bound_node.source_guard)
+                        cand_eid = guarded_case_value_or_none(program.reference(ref_m).targets, bound_node.source_guard, program.guard_arena())
                         if cand_eid is not None and (
                             cand_eid in optional_bindings.optional_ptr_names
                             or cand_eid in optional_bindings.optional_value_flags

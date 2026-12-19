@@ -23,6 +23,8 @@ from alforce.lowering.bound_guards import (
     expr_type_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
+    uniform_guarded_value,
+    uniform_guarded_value_or_none,
 )
 from alforce.cpp_ir.cpp_types import (
     CppArrayType,
@@ -267,10 +269,10 @@ def shape_to_cpp_array_type(elem_cpp: CppType, shape: ShapeSpec) -> CppArrayType
     extents: list[str] = []
     lower_bounds: list[str] = []
     for dim in shape.dimensions:
-        lb = guarded_case_value_or_none(dim.lower_value)
+        lb = uniform_guarded_value_or_none(dim.lower_value)
         if lb is None:
             lb = 1
-        ub = guarded_case_value_or_none(dim.upper_value)
+        ub = uniform_guarded_value_or_none(dim.upper_value)
         if ub is None:
             ub = 0
         ext = min(2147483647, max(0, ub - lb + 1))
@@ -486,7 +488,7 @@ def _entity_shape_for_node(program: BoundProgram, node_id: NodeID) -> ShapeSpec 
     bref = program.reference(ref_id)
     if not bref.targets.cases:
         return None
-    eid: EntityID = guarded_case_value(bref.targets, program.node(node_id).source_guard)
+    eid: EntityID = guarded_case_value(bref.targets, program.node(node_id).source_guard, program.guard_arena())
     decls = program.entity(eid).declarations
     if not decls:
         return None
@@ -544,8 +546,8 @@ def cray_pointee_view_expr(
     assert isinstance(mem_obj, StorageMember)
     ptr_np = program.single_name_for(ptr_eid)
     ptr_name = ptr_np.emitted_name
-    texpr = guarded_case_value(mem_obj.type, mem_obj.guard)
-    shape = guarded_case_value_or_none(mem_obj.shape, mem_obj.guard) or NoShape()
+    texpr = guarded_case_value(mem_obj.type, mem_obj.guard, program.guard_arena())
+    shape = guarded_case_value_or_none(mem_obj.shape, mem_obj.guard, program.guard_arena()) or NoShape()
     ptr_uptr = CppStaticCast(
         target_type="uintptr_t",
         inner=CppVariableRef(
@@ -562,8 +564,8 @@ def cray_pointee_view_expr(
         extents: list[CppExpression] = []
         lbs: list[CppExpression] = []
         for dim in shape.dimensions:
-            lo_val = guarded_case_value_or_none(dim.lower_value)
-            hi_val = guarded_case_value_or_none(dim.upper_value)
+            lo_val = uniform_guarded_value_or_none(dim.lower_value)
+            hi_val = uniform_guarded_value_or_none(dim.upper_value)
             if lo_val is not None:
                 lo = int(lo_val)
                 lo_expr: CppExpression = CppLiteral(value=str(lo), lit_type="INTEGER")
@@ -669,7 +671,7 @@ def lower_array_ref_or_call(
             )
             if ref_id is None:
                 raise ValueError(f"substring node missing ReferenceID: {node_id}")
-            eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard)
+            eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
             np = program.single_name_for(eid)
             safe_name = np.emitted_name
             from alforce.lowering.bound_expr import local_mod_param_array_eids
@@ -731,7 +733,7 @@ def lower_array_ref_or_call(
                 else None
             )
             if tgt_ref_id is not None:
-                eid = guarded_case_value(program.reference(tgt_ref_id).targets, tgt_bnode.source_guard)
+                eid = guarded_case_value(program.reference(tgt_ref_id).targets, tgt_bnode.source_guard, program.guard_arena())
                 np = program.single_name_for(eid)
                 safe_name = np.emitted_name
                 from alforce.lowering.bound_expr import local_mod_param_array_eids
@@ -832,7 +834,7 @@ def lower_array_ref_or_call(
         )
         if ref_id is None:
             raise ValueError(f"{tag} missing ReferenceID: {node_id}")
-        arr_eid = guarded_case_value(program.reference(ref_id).targets, program.node(node_id).source_guard)
+        arr_eid = guarded_case_value(program.reference(ref_id).targets, program.node(node_id).source_guard, program.guard_arena())
         np = program.single_name_for(arr_eid)
         safe_name = np.emitted_name
         from alforce.lowering.bound_expr import local_mod_param_array_eids
@@ -922,19 +924,19 @@ def lower_array_ref_or_call(
 
                 ptr_eid, mem_obj = info
                 assert isinstance(mem_obj, StorageMember)
-                shape_c = guarded_case_value_or_none(mem_obj.shape, mem_obj.guard)
+                shape_c = guarded_case_value_or_none(mem_obj.shape, mem_obj.guard, program.guard_arena())
                 if (
                     isinstance(shape_c, ShapeSpec)
                     and len(indices) == 1
                     and len(shape_c.dimensions) == 1
                     and shape_c.form.cases
-                    and guarded_case_value(shape_c.form) is ShapeForm.ASSUMED_SIZE
+                    and uniform_guarded_value(shape_c.form) is ShapeForm.ASSUMED_SIZE
                 ):
                     ptr_name = program.single_name_for(ptr_eid).emitted_name
                     elem_cpp = emit_type(
-                        type_expr_to_cpp(guarded_case_value(mem_obj.type, mem_obj.guard), int_width, real_width, program=program)
+                        type_expr_to_cpp(guarded_case_value(mem_obj.type, mem_obj.guard, program.guard_arena()), int_width, real_width, program=program)
                     )
-                    lo0_val = guarded_case_value_or_none(shape_c.dimensions[0].lower_value)
+                    lo0_val = uniform_guarded_value_or_none(shape_c.dimensions[0].lower_value)
                     lo0 = int(lo0_val) if lo0_val is not None else 1
                     idx_expr = (
                         indices[0]
@@ -976,9 +978,9 @@ def lower_array_ref_or_call(
         if shape is not None and dim_idx < len(shape.dimensions):
             dplan = shape.dimensions[dim_idx]
             val = (
-                guarded_case_value_or_none(dplan.lower_value)
+                uniform_guarded_value_or_none(dplan.lower_value)
                 if is_lower
-                else guarded_case_value_or_none(dplan.upper_value)
+                else uniform_guarded_value_or_none(dplan.upper_value)
             )
             if val is not None:
                 return CppLiteral(value=str(val), lit_type="INTEGER")
@@ -1062,8 +1064,8 @@ def lower_array_ref_or_call(
     if is_lhs and len(slices) == 1 and slices[0].kind == "range" and arr_eid is not None and program.has_entity(arr_eid):
         from alforce.hir.semantic_plans import ShapeSpec as _SS_pa
         _pa_decls = program.entity(arr_eid).declarations
-        _pa_shp = guarded_case_value_or_none(_pa_decls[0].shape, program.node(node_id).source_guard) if _pa_decls else None
-        _pa_role = guarded_case_value_or_none(_pa_decls[0].role, program.node(node_id).source_guard) if _pa_decls else None
+        _pa_shp = guarded_case_value_or_none(_pa_decls[0].shape, program.node(node_id).source_guard, program.guard_arena()) if _pa_decls else None
+        _pa_role = guarded_case_value_or_none(_pa_decls[0].role, program.node(node_id).source_guard, program.guard_arena()) if _pa_decls else None
         from alforce.lowering.bound_guards import guarded_comp_type_or_none as _gct_pa
         _pa_type = _gct_pa(_pa_decls[0].type, program.node(node_id).source_guard, program.guard_arena()) if _pa_decls else None
         _pa_is_poly = isinstance(_pa_type, DerivedTypeExpr) and _pa_type.polymorphic
@@ -1170,7 +1172,7 @@ def lower_implied_do(
             and (source_scalar_str(body_node, "name") or source_scalar_str(body_node, "base_name")).strip().lower()
             == var_name.lower()
         ):
-            target_eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard)
+            target_eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
             var_np = program.single_name_for(target_eid)
             var_safe = var_np.emitted_name
             s_c = cast_to_c_int_if_wide(program, start_id, start_e, int_width)
@@ -1524,7 +1526,7 @@ def lower_array_or_elemental_call(
         )
         if ab_ref_id is None:
             return None
-        ab_eid = guarded_case_value(program.reference(ab_ref_id).targets, ab_node.source_guard)
+        ab_eid = guarded_case_value(program.reference(ab_ref_id).targets, ab_node.source_guard, program.guard_arena())
         if ab_eid in optional_bindings.optional_value_flags:
             return CppVariableRef(name=optional_bindings.optional_value_flags[ab_eid])
         if ab_eid in optional_bindings.optional_ptr_names:
@@ -1636,7 +1638,7 @@ def lower_array_or_elemental_call(
         if isinstance(op_bnode.records, tuple):
             op_ref_id = next((r for r in op_bnode.records if isinstance(r, ReferenceID)), None)
             if op_ref_id is not None and program.reference(op_ref_id).targets.cases:
-                op_eid = guarded_case_value(program.reference(op_ref_id).targets, op_bnode.source_guard)
+                op_eid = guarded_case_value(program.reference(op_ref_id).targets, op_bnode.source_guard, program.guard_arena())
         op_plan: ProcedurePlan | None = None
         if op_eid is not None:
             for _, _op in program.operations:
@@ -1651,10 +1653,10 @@ def lower_array_or_elemental_call(
         is_char_buf_res = False
         if op_plan is not None:
             for di in range(min(2, len(op_plan.formal_slots))):
-                sc = guarded_case_value_or_none(op_plan.formal_slots[di], op_bnode.source_guard)
+                sc = guarded_case_value_or_none(op_plan.formal_slots[di], op_bnode.source_guard, program.guard_arena())
                 if sc is not None and sc.representation is PassingKind.BY_VALUE:
                     d_by_val[di] = True
-            rc_op = guarded_case_value_or_none(op_plan.result, op_bnode.source_guard)
+            rc_op = guarded_case_value_or_none(op_plan.result, op_bnode.source_guard, program.guard_arena())
             if isinstance(rc_op, ResultProtocol) and rc_op.kind is ResultKind.CHARACTER_BUFFER:
                 is_char_buf_res = True
         else:
@@ -1975,7 +1977,13 @@ def lower_array_or_elemental_call(
                 aname = f"_f2c_ea{idx}"
                 rendered = arg_e.render()
                 setup_stmts.append(f"auto {aname} = ({rendered}).to_arr();")
-                call_args.append(CppLiteral(value=f"{aname}.flat_elem({elem_idx_var})"))
+                call_args.append(
+                    CppMethodCall(
+                        target=CppVariableRef(name=aname),
+                        method="flat_elem",
+                        args=[CppVariableRef(name=elem_idx_var)],
+                    )
+                )
             else:
                 call_args.append(arg_e)
         if fn_name in VALUE_KIND_INTRINSICS and call_args:

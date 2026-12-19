@@ -38,7 +38,7 @@ from alforce.hir.source_model import (  # noqa: E402
 )
 
 _EXPECTED_EXPR_FIELDS = {
-    SourceSyntaxClass.DOLOOP: ("start", "end", "step", "while_condition"),
+    SourceSyntaxClass.DOLOOP: ("start", "end", "step", "while_condition", "concurrent_controls", "concurrent_mask"),
     SourceSyntaxClass.COMPUTEDGOTO: ("expression",),
     SourceSyntaxClass.SUBSTRINGREF: ("target", "start", "end"),
     SourceSyntaxClass.MEMBERACCESS: ("target", "member"),

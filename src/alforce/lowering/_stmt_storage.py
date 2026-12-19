@@ -10,6 +10,7 @@ from alforce.abi.names import (
     module_namespace_name,
     raw_byte_buffer_type_name,
 )
+from alforce.abi.target import AbiTarget, DEFAULT_TARGET
 from alforce.cpp_ir.cpp_types import (
     KIND_COMMON_REF,
     CppArrayType,
@@ -50,6 +51,8 @@ from alforce.hir.semantic_values import ConfigDomainStatus, EntityKind, InvalidS
 from alforce.lowering.bound_guards import (
     guarded_case_value,
     guarded_case_value_or_none,
+    uniform_guarded_value,
+    uniform_guarded_value_or_none,
 )
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -169,8 +172,9 @@ def _lower_data_designator_expr(
     program: BoundProgram,
     desig: DataTargetDesignator,
     name_overrides: Mapping[EntityID, str] | None = None,
-    guard: GuardID | None = None,
-    arena: GuardArena | None = None,
+    *,
+    guard: GuardID,
+    arena: GuardArena,
 ) -> CppExpression:
     base_eid = desig.base_entity
     if name_overrides and base_eid in name_overrides:
@@ -376,13 +380,18 @@ def lower_scope_data_initializations(
     ]
 
 
-def common_abi_symbol(block_name: str) -> str:
-    """Return the C ABI linker symbol for a named or blank COMMON block."""
-    from alforce.cpp_ir.emitter import emit_abi_func_name
+def abi_target_for_program(program: BoundProgram) -> AbiTarget:
+    """Return the session ``AbiTarget`` derived from ``program.compilation_id``."""
+    suffix = str(program.compilation_id.abi_axis_key[2])
+    if suffix == DEFAULT_TARGET.name_suffix:
+        return DEFAULT_TARGET
+    return AbiTarget(name_suffix=suffix)
 
-    if not block_name:
-        return "__BLNK__"
-    return emit_abi_func_name(block_name)
+
+def common_abi_symbol(block_name: str, *, target: AbiTarget | None = None) -> str:
+    """Return the C ABI linker symbol for a named or blank COMMON block."""
+    tgt = target or DEFAULT_TARGET
+    return tgt.common_symbol(block_name)
 
 
 def lower_storage_member_binding(
@@ -403,17 +412,34 @@ def lower_storage_member_binding(
     from alforce.type_mapping import ARR_TEMPLATE, arr_type_name, common_ref_type_name
 
     assert isinstance(mem, StorageMember)
+    eff_arena = arena if arena is not None else program.guard_arena()
     name = program.single_name_for(mem.entity).emitted_name
-    offset_v = guarded_case_value_or_none(mem.byte_offset, guard, arena)
+    offset_v = (
+        guarded_case_value_or_none(mem.byte_offset, guard, eff_arena)
+        if guard is not None
+        else uniform_guarded_value_or_none(mem.byte_offset)
+    )
     offset = int(offset_v) if offset_v is not None else 0
-    texpr = guarded_case_value(mem.type, guard, arena)
-    shape_v = guarded_case_value_or_none(mem.shape, guard, arena)
+    texpr = (
+        guarded_case_value(mem.type, guard, eff_arena)
+        if guard is not None
+        else uniform_guarded_value(mem.type)
+    )
+    shape_v = (
+        guarded_case_value_or_none(mem.shape, guard, eff_arena)
+        if guard is not None
+        else uniform_guarded_value_or_none(mem.shape)
+    )
     shape = shape_v if shape_v is not None else NoShape()
     ptr_expr = f"(({base_expr}) + {offset})" if offset else base_expr
 
     b_ent = program.entity(mem.entity)
     b_role = (
-        guarded_case_value_or_none(b_ent.declarations[0].role, guard, arena)
+        (
+            guarded_case_value_or_none(b_ent.declarations[0].role, guard, eff_arena)
+            if guard is not None
+            else uniform_guarded_value_or_none(b_ent.declarations[0].role)
+        )
         if b_ent.declarations
         else None
     )
@@ -437,8 +463,8 @@ def lower_storage_member_binding(
         extents: list[int] = []
         lbs: list[int] = []
         for dim in shape.dimensions:
-            lo_v = guarded_case_value_or_none(dim.lower_value)
-            hi_v = guarded_case_value_or_none(dim.upper_value)
+            lo_v = uniform_guarded_value_or_none(dim.lower_value)
+            hi_v = uniform_guarded_value_or_none(dim.upper_value)
             lo = int(lo_v) if lo_v is not None else 1
             hi = int(hi_v) if hi_v is not None else 1
             extents.append(max(0, hi - lo + 1))
@@ -565,32 +591,26 @@ def _collect_unit_only_modules(
     return only_mods
 
 
-_LAST_PREPROC_MODS_CID: object = None
-_LAST_PREPROC_MODS_VAL: set[str] | None = None
-
-
 def _modules_with_preproc_decls(program: BoundProgram) -> set[str]:
     """Return lowercase module names whose top-level body contains preprocessor directives."""
-    global _LAST_PREPROC_MODS_CID, _LAST_PREPROC_MODS_VAL
-    if _LAST_PREPROC_MODS_CID == program.compilation_id and _LAST_PREPROC_MODS_VAL is not None:
-        return _LAST_PREPROC_MODS_VAL
-    from alforce.hir.source_model import SourceNode
+    def _compute() -> set[str]:
+        from alforce.hir.source_model import SourceNode
 
-    preproc_mods: set[str] = set()
-    for rn in program.root_nodes():
-        syn = rn.syntax.source
-        if not isinstance(syn, SourceNode) or _source_node_tag(syn) != "Module":
-            continue
-        mname = source_scalar_str(syn, "name", "").strip().lower()
-        if not mname:
-            continue
-        for child in _iter_unit_body_children(program, syn):
-            if not isinstance(child, SourceNode) or _source_node_tag(child) == "PreprocDirective":
-                preproc_mods.add(mname)
-                break
-    _LAST_PREPROC_MODS_CID = program.compilation_id
-    _LAST_PREPROC_MODS_VAL = preproc_mods
-    return preproc_mods
+        preproc_mods: set[str] = set()
+        for rn in program.root_nodes():
+            syn = rn.syntax.source
+            if not isinstance(syn, SourceNode) or _source_node_tag(syn) != "Module":
+                continue
+            mname = source_scalar_str(syn, "name", "").strip().lower()
+            if not mname:
+                continue
+            for child in _iter_unit_body_children(program, syn):
+                if not isinstance(child, SourceNode) or _source_node_tag(child) == "PreprocDirective":
+                    preproc_mods.add(mname)
+                    break
+        return preproc_mods
+
+    return program.cached_analysis("modules_with_preproc_decls", _compute)
 
 
 def emit_use_module_var_aliases(
@@ -960,8 +980,8 @@ def _lower_alias_arr_view(
     extents: list[int] = []
     lbs: list[int] = []
     for dim in shape.dimensions:
-        lo_v = guarded_case_value_or_none(dim.lower_value)
-        hi_v = guarded_case_value_or_none(dim.upper_value)
+        lo_v = uniform_guarded_value_or_none(dim.lower_value)
+        hi_v = uniform_guarded_value_or_none(dim.upper_value)
         lo = int(lo_v) if lo_v is not None else 1
         hi = int(hi_v) if hi_v is not None else 1
         extents.append(max(0, hi - lo + 1))
@@ -1018,8 +1038,8 @@ def _lower_uncond_arr_view(
     extents: list[int] = []
     lbs: list[int] = []
     for dim in shape.dimensions:
-        lo_v = guarded_case_value_or_none(dim.lower_value)
-        hi_v = guarded_case_value_or_none(dim.upper_value)
+        lo_v = uniform_guarded_value_or_none(dim.lower_value)
+        hi_v = uniform_guarded_value_or_none(dim.upper_value)
         lo = int(lo_v) if lo_v is not None else 1
         hi = int(hi_v) if hi_v is not None else 1
         extents.append(max(0, hi - lo + 1))
@@ -1071,12 +1091,13 @@ def lower_scope_storage_bindings(
     eq_idx = 0
     unit_pfx = state.unit_name.lower() if state is not None and state.unit_name else ""
     used_equiv_names: set[str] = set()
+    abi_t = abi_target_for_program(program)
     for splan in program.storage_for_scope(scope_id):
         skind = splan.storage_id.kind
         if only_common and skind is not StorageKind.COMMON:
             continue
         if skind is StorageKind.COMMON:
-            sym = common_abi_symbol(splan.common_block_name)
+            sym = splan.common_abi_name or common_abi_symbol(splan.common_block_name, target=abi_t)
             all_uncond = iife_capture != "" and all(
                 mem.entity not in emitted
                 and len(mem.byte_offset.cases) == 1
@@ -1128,8 +1149,8 @@ def lower_scope_storage_bindings(
                             extents_c: list[str] = []
                             lbs_c: list[str] = []
                             for dim in shape.dimensions:
-                                lo_v = guarded_case_value_or_none(dim.lower_value)
-                                hi_v = guarded_case_value_or_none(dim.upper_value)
+                                lo_v = uniform_guarded_value_or_none(dim.lower_value)
+                                hi_v = uniform_guarded_value_or_none(dim.upper_value)
                                 lo = int(lo_v) if lo_v is not None else 1
                                 hi = int(hi_v) if hi_v is not None else 1
                                 extents_c.append(str(max(0, hi - lo + 1)))
@@ -1148,7 +1169,7 @@ def lower_scope_storage_bindings(
                                 element_type=cpp_t,
                             )
                             stmts.append(CppVarDecl(name=pname, type=creftype))
-                    block_sz_v = guarded_case_value_or_none(splan.byte_size)
+                    block_sz_v = uniform_guarded_value_or_none(splan.byte_size)
                     block_sz = int(block_sz_v.byte_count) if isinstance(block_sz_v, StaticByteExtent) else running_off
                     stmts.append(
                         CppExprStmt(
@@ -1253,7 +1274,14 @@ def lower_scope_storage_bindings(
                             continue
                     stmts.append(
                         lower_storage_member_binding(
-                            program, mem, f"::{sym}", int_width, real_width, iife_capture=iife_capture
+                            program,
+                            mem,
+                            f"::{sym}",
+                            int_width,
+                            real_width,
+                            iife_capture=iife_capture,
+                            guard=splan.guard,
+                            arena=arena,
                         )
                     )
         elif skind is StorageKind.EQUIVALENCE:
@@ -1269,9 +1297,9 @@ def lower_scope_storage_bindings(
                 buf_name = base_eq if base_eq not in used_equiv_names else f"{base_eq}_{eq_idx}"
                 used_equiv_names.add(buf_name)
                 eq_idx += 1
-                byte_size_v = guarded_case_value_or_none(splan.byte_size)
+                byte_size_v = uniform_guarded_value_or_none(splan.byte_size)
                 sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 1
-                align_v = guarded_case_value_or_none(splan.alignment)
+                align_v = uniform_guarded_value_or_none(splan.alignment)
                 align = int(align_v) if align_v is not None else 1
                 eff_align = max(align, 16) if sz >= 4 else align
                 stmts.append(
@@ -1366,6 +1394,8 @@ def lower_scope_storage_bindings(
                             int_width,
                             real_width,
                             iife_capture=iife_capture,
+                            guard=mem.guard,
+                            arena=arena,
                         )
                     )
                 if is_dt_scalar and isinstance(mem_t, DerivedTypeExpr):
@@ -1430,9 +1460,9 @@ def lower_scope_storage_bindings(
                     stmts.extend(eq_dt_inits)
         elif skind is StorageKind.ENTRY_SHARED and len(splan.members) >= 2 and include_entry_shared_results:
             buf_name = "_f2c_entry_res"
-            byte_size_v = guarded_case_value_or_none(splan.byte_size)
+            byte_size_v = uniform_guarded_value_or_none(splan.byte_size)
             sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 8
-            align_v = guarded_case_value_or_none(splan.alignment)
+            align_v = uniform_guarded_value_or_none(splan.alignment)
             align = int(align_v) if align_v is not None else 1
             stmts.append(
                 CppVarDecl(
@@ -1448,7 +1478,14 @@ def lower_scope_storage_bindings(
                 emitted.add(mem.entity)
                 stmts.append(
                     lower_storage_member_binding(
-                        program, mem, f"{buf_name}.data()", int_width, real_width, iife_capture=iife_capture
+                        program,
+                        mem,
+                        f"{buf_name}.data()",
+                        int_width,
+                        real_width,
+                        iife_capture=iife_capture,
+                        guard=mem.guard,
+                        arena=arena,
                     )
                 )
         elif skind is StorageKind.CRAY_POINTEE:

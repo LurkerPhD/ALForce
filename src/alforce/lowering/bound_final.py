@@ -65,10 +65,10 @@ from alforce.hir.semantic_values import (
 from alforce.intrinsics import runtime_name
 from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_guards import (
-    guarded_case_value,
     guarded_case_value_or_none,
     guarded_comp_type_or_none,
     guarded_statements,
+    uniform_guarded_value,
 )
 from alforce.type_mapping import fortran_descriptor_type_name
 
@@ -200,7 +200,7 @@ def _role_in(program: BoundProgram, entity_id: EntityID, guard: GuardID | None =
     if not decls:
         return None
     g = guard if guard is not None else decls[0].guard
-    return guarded_case_value_or_none(decls[0].role, g)
+    return guarded_case_value_or_none(decls[0].role, g, program.guard_arena())
 
 
 def is_finalizable_type(
@@ -327,12 +327,12 @@ def _select_applicable_final(
             if pplan is not None:
                 f_elem = pplan.is_elemental
                 if pplan.formal_slots and pplan.formal_slots[0].cases:
-                    fd_slot = guarded_case_value_or_none(pplan.formal_slots[0], pplan.guard)
+                    fd_slot = guarded_case_value_or_none(pplan.formal_slots[0], pplan.guard, program.guard_arena())
                     if fd_slot is None:
-                        fd_slot = guarded_case_value(pplan.formal_slots[0])
+                        fd_slot = uniform_guarded_value(pplan.formal_slots[0])
                     fd_eid = fd_slot.dummy_entity
                     fd_decls = program.entity(fd_eid).declarations if program.has_entity(fd_eid) else ()
-                    fd_shape = guarded_case_value_or_none(fd_decls[0].shape, pplan.guard) if fd_decls else None
+                    fd_shape = guarded_case_value_or_none(fd_decls[0].shape, pplan.guard, program.guard_arena()) if fd_decls else None
                     if isinstance(fd_shape, ShapeSpec):
                         f_rank = len(fd_shape.dimensions)
                         f_assumed_shape = any(
@@ -624,7 +624,7 @@ def emit_finalize_object(
     def _emit_components_on(scalar_expr: CppExpression, *, include_parents: bool) -> list[CppStatement]:
         out: list[CppStatement] = []
         for mgv in layout.members:
-            comp = guarded_case_value_or_none(mgv, g)
+            comp = guarded_case_value_or_none(mgv, g, program.guard_arena())
             if comp is None:
                 continue
             crole = _role_in(program, comp.entity, g)
@@ -636,7 +636,7 @@ def emit_finalize_object(
             mname = DEFAULT_TARGET.safe_ident(
                 source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
             )
-            cshape = guarded_case_value_or_none(comp.shape, g)
+            cshape = guarded_case_value_or_none(comp.shape, g, program.guard_arena())
             crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
             out.extend(
                 emit_finalize_object(
@@ -654,7 +654,7 @@ def emit_finalize_object(
             )
         if include_parents:
             for pgv in layout.parent_types[:1]:
-                ptid = guarded_case_value_or_none(pgv, g)
+                ptid = guarded_case_value_or_none(pgv, g, program.guard_arena())
                 if ptid is not None and is_finalizable_type(program, ptid):
                     pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
                     out.extend(
@@ -686,7 +686,7 @@ def emit_finalize_object(
         stmts.extend(_emit_components_on(base_s, include_parents=True))
     else:
         has_comp_fin = any(
-            (comp := guarded_case_value_or_none(mgv, g)) is not None
+            (comp := guarded_case_value_or_none(mgv, g, program.guard_arena())) is not None
             and not ((crole := _role_in(program, comp.entity, g)) is not None and (crole.pointer or crole.allocatable))
             and isinstance((ct := guarded_comp_type_or_none(comp.type, g, program.guard_arena())), DerivedTypeExpr)
             and is_finalizable_type(program, ct.type_id)
@@ -702,7 +702,7 @@ def emit_finalize_object(
                 )
             )
         for pgv in layout.parent_types[:1]:
-            ptid = guarded_case_value_or_none(pgv, g)
+            ptid = guarded_case_value_or_none(pgv, g, program.guard_arena())
             if ptid is not None and is_finalizable_type(program, ptid):
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
                 stmts.extend(
@@ -754,7 +754,7 @@ def emit_finalize_and_dealloc_subcomponents(
     def _on_scalar(sc_expr: CppExpression) -> list[CppStatement]:
         out: list[CppStatement] = []
         for mgv in layout.members:
-            comp = guarded_case_value_or_none(mgv, g)
+            comp = guarded_case_value_or_none(mgv, g, program.guard_arena())
             if comp is None:
                 continue
             crole = _role_in(program, comp.entity, g)
@@ -765,7 +765,7 @@ def emit_finalize_and_dealloc_subcomponents(
                 source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
             )
             m_acc: CppExpression = CppMemberAccess(target=sc_expr, member=mname)
-            cshape = guarded_case_value_or_none(comp.shape, g)
+            cshape = guarded_case_value_or_none(comp.shape, g, program.guard_arena())
             crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
             # A deferred-length ALLOCATABLE CHARACTER component is split
             # record storage; its DEALLOCATE / ALLOCATED answer through the
@@ -822,7 +822,7 @@ def emit_finalize_and_dealloc_subcomponents(
                     )
                 )
         for pgv in layout.parent_types[:1]:
-            ptid = guarded_case_value_or_none(pgv, g)
+            ptid = guarded_case_value_or_none(pgv, g, program.guard_arena())
             if ptid is not None and ptid not in next_seen and has_alloc_or_finalizable_subcomp(program, ptid):
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
                 out.extend(
@@ -857,16 +857,16 @@ def _has_default_init_component(
     next_seen = seen | {type_id}
     layout = program.type_layout(type_id)
     for mgv in layout.members:
-        comp = guarded_case_value_or_none(mgv, guard)
+        comp = guarded_case_value_or_none(mgv, guard, program.guard_arena())
         if comp is None:
             continue
         decls = program.entity(comp.entity).declarations
         if not decls:
             continue
         comp_decl = decls[0]
-        c_role = guarded_case_value_or_none(comp_decl.role, guard)
+        c_role = guarded_case_value_or_none(comp_decl.role, guard, program.guard_arena())
         c_type = guarded_comp_type_or_none(comp_decl.type, guard, program.guard_arena())
-        c_init = guarded_case_value_or_none(comp_decl.initializer, guard)
+        c_init = guarded_case_value_or_none(comp_decl.initializer, guard, program.guard_arena())
         if c_init is not None and not isinstance(c_init, type(None)):
             from alforce.hir.semantic_plans import Initializer
             if isinstance(c_init, Initializer):
@@ -879,7 +879,7 @@ def _has_default_init_component(
         ):
             return True
     for pgv in layout.parent_types:
-        ptid = guarded_case_value_or_none(pgv, guard)
+        ptid = guarded_case_value_or_none(pgv, guard, program.guard_arena())
         if ptid is not None and _has_default_init_component(program, ptid, guard, next_seen):
             return True
     return False

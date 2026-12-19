@@ -531,6 +531,15 @@ class AbiTarget:
         """
         return f"F2C_ABI_MODULE({module}, {name})"
 
+    def common_symbol(self, block_name: str) -> str:
+        """Return the C ABI linker symbol for a named or blank COMMON block."""
+        return self.mangle(block_name) if block_name else "__BLNK__"
+
+    def procedure_symbol(self, name: str, mod_name: str = "") -> str:
+        """Return the C ABI linker or macro symbol for a Fortran procedure."""
+        ea_name = (name or "").lower()
+        return self.module_symbol(mod_name, ea_name) if mod_name else self.mangle(ea_name)
+
     def gfortran_unique_type_string(self, module: str, type_name: str) -> str:
         """Return gfortran's ``get_unique_type_string`` for a module derived type.
 

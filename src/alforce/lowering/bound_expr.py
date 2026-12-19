@@ -1097,12 +1097,12 @@ def lower_proc_target_expr(
         if isinstance(val_node.records, tuple):
             ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
             if ref_id is not None and program.reference(ref_id).targets.cases:
-                r_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard)
+                r_eid = guarded_case_value(program.reference(ref_id).targets, val_node.source_guard, program.guard_arena())
         r_role = None
         if r_eid is not None and program.has_entity(r_eid):
             r_decls = program.entity(r_eid).declarations
             if r_decls and r_decls[0].role.cases:
-                r_role = guarded_case_value(r_decls[0].role, val_node.source_guard)
+                r_role = guarded_case_value(r_decls[0].role, val_node.source_guard, program.guard_arena())
         if r_role and r_role.pointer:
             return lower_bound_expr(
                 program, target_nid, int_width, real_width,

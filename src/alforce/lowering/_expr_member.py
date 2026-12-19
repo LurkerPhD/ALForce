@@ -173,12 +173,12 @@ def _lower_member_expr(
             if tgt_ref_id is not None:
                 tgt_bref = program.reference(tgt_ref_id)
                 if tgt_bref.targets.cases:
-                    tgt_eid = guarded_case_value(tgt_bref.targets, bound_node.source_guard)
+                    tgt_eid = guarded_case_value(tgt_bref.targets, bound_node.source_guard, program.guard_arena())
                     tgt_decls = program.entity(tgt_eid).declarations
                     if tgt_decls:
-                        tgt_role = guarded_case_value_or_none(tgt_decls[0].role, bound_node.source_guard)
-                        tgt_shape = guarded_case_value_or_none(tgt_decls[0].shape, bound_node.source_guard)
-                        tgt_storage = guarded_case_value_or_none(tgt_decls[0].storage, bound_node.source_guard)
+                        tgt_role = guarded_case_value_or_none(tgt_decls[0].role, bound_node.source_guard, program.guard_arena())
+                        tgt_shape = guarded_case_value_or_none(tgt_decls[0].shape, bound_node.source_guard, program.guard_arena())
+                        tgt_storage = guarded_case_value_or_none(tgt_decls[0].storage, bound_node.source_guard, program.guard_arena())
                         if (
                             tgt_role is not None
                             and (tgt_role.allocatable or tgt_role.pointer)
@@ -244,7 +244,7 @@ def _lower_member_expr(
                         for p_gv in o_layout.parent_types:
                             if not p_gv.cases:
                                 continue
-                            p_layout = program.type_layout(guarded_case_value(p_gv, bound_node.source_guard))
+                            p_layout = program.type_layout(guarded_case_value(p_gv, bound_node.source_guard, program.guard_arena()))
                             o_comp = next(
                                 (
                                     mc.value
@@ -261,7 +261,7 @@ def _lower_member_expr(
                     if o_comp is not None:
                         o_decls = program.entity(o_comp.entity).declarations
                         if o_decls:
-                            o_role = guarded_case_value_or_none(o_decls[0].role, bound_node.source_guard)
+                            o_role = guarded_case_value_or_none(o_decls[0].role, bound_node.source_guard, program.guard_arena())
                             if o_role is not None and (o_role.allocatable or o_role.pointer or o_role.polymorphic):
                                 via_pointer = True
     layout = program.type_layout(tgt_type.type_id)
@@ -284,7 +284,7 @@ def _lower_member_expr(
         for p_gv in layout.parent_types:
             if not p_gv.cases:
                 continue
-            p_tid = guarded_case_value(p_gv, bound_node.source_guard)
+            p_tid = guarded_case_value(p_gv, bound_node.source_guard, program.guard_arena())
             p_name = program.single_name_for(p_tid.defining_entity).emitted_name
             if p_name.lower() == member_name:
                 if tgt_rank > 0:
@@ -331,7 +331,7 @@ def _lower_member_expr(
         _comp_te = guarded_comp_type_or_none(comp.type, bound_node.source_guard, program.guard_arena())
         _comp_decls = program.entity(comp.entity).declarations
         _comp_sh = (
-            guarded_case_value_or_none(_comp_decls[0].shape, bound_node.source_guard)
+            guarded_case_value_or_none(_comp_decls[0].shape, bound_node.source_guard, program.guard_arena())
             if _comp_decls
             else None
         )
@@ -347,7 +347,7 @@ def _lower_member_expr(
         # component's resolved C++ type, the same authority the struct member
         # was typed from, so the access and the declaration cannot disagree.
         _comp_role_em = (
-            guarded_case_value_or_none(_comp_decls[0].role, bound_node.source_guard)
+            guarded_case_value_or_none(_comp_decls[0].role, bound_node.source_guard, program.guard_arena())
             if _comp_decls else None
         )
         if isinstance(_comp_te, IntrinsicTypeExpr) and _comp_te.category is IntrinsicCategory.CHARACTER:

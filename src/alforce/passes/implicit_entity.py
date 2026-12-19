@@ -12,7 +12,6 @@ from alforce.hir.semantic_builder import (
     CollectedDeclArm,
     CollectedCallRecord,
     SemanticBuilder,
-    StageToken,
     is_assignment_shaped_data_stmt,
     source_array_subscripts,
     source_decl_dimension_arms,
@@ -118,6 +117,31 @@ def _collect_designators_in_node(
             dc.error("E_UNSUP", str(err))
             return
         if tag == "DoLoop":
+            conc_ctrls = source_field(node, "concurrent_controls")
+            if conc_ctrls:
+                dc_idx_names: set[str] = set()
+                for item in conc_ctrls:
+                    if isinstance(item, SourceSequenceValue):
+                        parts = item.items
+                        if parts and isinstance(parts[0], SourceScalarValue) and isinstance(parts[0].value, str):
+                            vname = parts[0].value.strip().lower()
+                            if vname:
+                                dc_idx_names.add(vname)
+                        for part in parts[1:]:
+                            if isinstance(part, SourceChild):
+                                _collect_designators_in_node(
+                                    builder, part.node_id, dc, out, seen,
+                                    known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+                                )
+                dc_locals = local_vars | dc_idx_names
+                for fld_name in ("concurrent_mask", "body"):
+                    for item in source_field(node, fld_name):
+                        if isinstance(item, SourceChild):
+                            _collect_designators_in_node(
+                                builder, item.node_id, dc, out, seen,
+                                known_names=known_names, local_vars=dc_locals, in_array_ctor=in_array_ctor,
+                            )
+                return
             loop_var = source_scalar_str(node, "var_name").strip()
             if loop_var and loop_var.lower() not in local_vars:
                 out.append((node_id, loop_var))
@@ -1432,7 +1456,9 @@ class ImplicitEntityPass(Pass):
                             dummy_entity.scope, dummy_name, dummy_entity, sf.guard
                         )
 
-        ctx.implicit_entities_collected = StageToken("implicit-entity", self.name, ())
+        ctx.implicit_entities_collected = builder.issue_stage_token("implicit-entity", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

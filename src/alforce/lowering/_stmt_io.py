@@ -65,7 +65,16 @@ from alforce.hir.semantic_builder import (
 )
 from alforce.hir.semantic_plans import (
     DtioItemPlan,
+    IOControlKind,
+    IOControlValue,
+    IODefaultControl,
+    IOExpressionControl,
+    IOFormatStringControl,
+    IOIntegerControl,
+    IOLabelControl,
     IOPlan,
+    IOReferenceControl,
+    IOStarControl,
     ShapeSpec,
 )
 from alforce.hir.semantic_values import (
@@ -150,23 +159,23 @@ def _expand_io_expr_iter(
                 return
             ly = program.type_layout(tid)
             for pgv in ly.parent_types:
-                ptid = guarded_case_value_or_none(pgv, source_guard)
+                ptid = guarded_case_value_or_none(pgv, source_guard, program.guard_arena())
                 if ptid is not None:
                     pname = program.single_name_for(ptid.defining_entity).emitted_name
                     _collect_leaf_paths(ptid, (*prefix, pname))
             comps = [
                 comp
                 for m_gv in ly.members
-                if (comp := guarded_case_value_or_none(m_gv, source_guard)) is not None
+                if (comp := guarded_case_value_or_none(m_gv, source_guard, program.guard_arena())) is not None
             ]
             comps.sort(key=lambda comp: comp.source_order)
             for comp in comps:
                 cname = program.single_name_for(comp.entity).emitted_name
                 c_t = guarded_comp_type_or_none(comp.type, source_guard, program.guard_arena())
-                c_s = guarded_case_value_or_none(comp.shape, source_guard)
+                c_s = guarded_case_value_or_none(comp.shape, source_guard, program.guard_arena())
                 c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
                 c_decl = program.entity(comp.entity).declarations[0] if program.entity(comp.entity).declarations else None
-                c_role = guarded_case_value_or_none(c_decl.role, source_guard) if c_decl else None
+                c_role = guarded_case_value_or_none(c_decl.role, source_guard, program.guard_arena()) if c_decl else None
                 if (
                     isinstance(c_t, DerivedTypeExpr)
                     and c_rk == 0
@@ -197,7 +206,7 @@ def _expand_io_expr_iter(
         ly = program.type_layout(tex.type_id)
         out_e: list[CppExpression] = []
         for pgv in ly.parent_types:
-            ptid = guarded_case_value_or_none(pgv, source_guard)
+            ptid = guarded_case_value_or_none(pgv, source_guard, program.guard_arena())
             if ptid is not None:
                 pname = program.single_name_for(ptid.defining_entity).emitted_name
                 out_e.extend(_expand_io_expr_iter(
@@ -212,16 +221,16 @@ def _expand_io_expr_iter(
         io_comps = [
             comp
             for m_gv in ly.members
-            if (comp := guarded_case_value_or_none(m_gv, source_guard)) is not None
+            if (comp := guarded_case_value_or_none(m_gv, source_guard, program.guard_arena())) is not None
         ]
         io_comps.sort(key=lambda comp: comp.source_order)
         for comp in io_comps:
             cname = program.single_name_for(comp.entity).emitted_name
             c_t = guarded_comp_type_or_none(comp.type, source_guard, program.guard_arena())
-            c_s = guarded_case_value_or_none(comp.shape, source_guard)
+            c_s = guarded_case_value_or_none(comp.shape, source_guard, program.guard_arena())
             c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
             c_decl = program.entity(comp.entity).declarations[0] if program.entity(comp.entity).declarations else None
-            c_role = guarded_case_value_or_none(c_decl.role, source_guard) if c_decl else None
+            c_role = guarded_case_value_or_none(c_decl.role, source_guard, program.guard_arena()) if c_decl else None
             if (c_role and (c_role.pointer or c_role.allocatable)) and isinstance(c_t, DerivedTypeExpr) and c_t.type_id in next_seen:
                 continue
             sub_ptr = bool(c_rk == 0 and isinstance(c_t, DerivedTypeExpr) and (c_t.polymorphic or (c_role and (c_role.pointer or c_role.allocatable))))
@@ -261,20 +270,20 @@ def _build_nml_member_nodes(
     def _visit_layout_comps(cur_tid: TypeID, cur_prefix: tuple[str, ...]) -> None:
         cur_ly = program.type_layout(cur_tid)
         for pgv in cur_ly.parent_types[:1]:
-            ptid = guarded_case_value_or_none(pgv, source_guard)
+            ptid = guarded_case_value_or_none(pgv, source_guard, program.guard_arena())
             if ptid is not None:
                 pname = program.single_name_for(ptid.defining_entity).emitted_name
                 _visit_layout_comps(ptid, (*cur_prefix, pname))
         comps = [
             comp
             for m_gv in cur_ly.members
-            if (comp := guarded_case_value_or_none(m_gv, source_guard)) is not None
+            if (comp := guarded_case_value_or_none(m_gv, source_guard, program.guard_arena())) is not None
         ]
         comps.sort(key=lambda comp: comp.source_order)
         for comp in comps:
             cname = program.single_name_for(comp.entity).emitted_name
             c_t = guarded_comp_type_or_none(comp.type, source_guard, program.guard_arena())
-            c_s = guarded_case_value_or_none(comp.shape, source_guard)
+            c_s = guarded_case_value_or_none(comp.shape, source_guard, program.guard_arena())
             c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
             path = (*cur_prefix, cname)
             key_path = tuple(_fortran_nml_key(p) for p in path)
@@ -332,7 +341,7 @@ def _expand_nml_pairs_iter(
         ly = program.type_layout(tex.type_id)
         out_p: list[tuple[str, CppExpression]] = []
         for pgv in ly.parent_types[:1]:
-            ptid = guarded_case_value_or_none(pgv, source_guard)
+            ptid = guarded_case_value_or_none(pgv, source_guard, program.guard_arena())
             if ptid is not None:
                 pname = program.single_name_for(ptid.defining_entity).emitted_name
                 out_p.extend(_expand_nml_pairs_iter(
@@ -346,16 +355,16 @@ def _expand_nml_pairs_iter(
         nml_comps = [
             comp
             for m_gv in ly.members
-            if (comp := guarded_case_value_or_none(m_gv, source_guard)) is not None
+            if (comp := guarded_case_value_or_none(m_gv, source_guard, program.guard_arena())) is not None
         ]
         nml_comps.sort(key=lambda comp: comp.source_order)
         for comp in nml_comps:
             cname = program.single_name_for(comp.entity).emitted_name
             c_t = guarded_comp_type_or_none(comp.type, source_guard, program.guard_arena())
-            c_s = guarded_case_value_or_none(comp.shape, source_guard)
+            c_s = guarded_case_value_or_none(comp.shape, source_guard, program.guard_arena())
             c_rk = len(c_s.dimensions) if isinstance(c_s, ShapeSpec) else 0
             c_decl = program.entity(comp.entity).declarations[0] if program.entity(comp.entity).declarations else None
-            c_role = guarded_case_value_or_none(c_decl.role, source_guard) if c_decl else None
+            c_role = guarded_case_value_or_none(c_decl.role, source_guard, program.guard_arena()) if c_decl else None
             sub_ptr = bool(c_rk == 0 and isinstance(c_t, DerivedTypeExpr) and (c_t.polymorphic or (c_role and (c_role.pointer or c_role.allocatable))))
             out_p.extend(_expand_nml_pairs_iter(
                 program, source_guard, f"{name_prefix}%{_fortran_nml_key(cname)}",
@@ -418,7 +427,7 @@ def _lower_io_statement(
             None,
         )
         if ref_io is not None and program.reference(ref_io).targets.cases:
-            eid_io = guarded_case_value(program.reference(ref_io).targets, bnode.source_guard)
+            eid_io = guarded_case_value(program.reference(ref_io).targets, bnode.source_guard, program.guard_arena())
             np_io = program.single_name_for(eid_io)
             return module_var_ref_expr(program, eid_io, np_io).render()
         from alforce.abi.target import DEFAULT_TARGET
@@ -442,7 +451,38 @@ def _lower_io_statement(
             return raw_sv
         return _resolve_io_var_name(fld_name, raw_sv)
 
+    def _io_plan_control(kind: IOControlKind) -> IOControlValue | None:
+        if io_plan is None:
+            return None
+        for ctrl_gv in io_plan.controls:
+            cval = guarded_case_value_or_none(ctrl_gv, bnode.source_guard, program.guard_arena())
+            if cval is not None and cval.kind is kind:
+                return cval.value
+        return None
+
     def _io_unit_str(default_unit: str) -> str:
+        uval = _io_plan_control(IOControlKind.UNIT)
+        if uval is not None:
+            if isinstance(uval, (IOStarControl, IODefaultControl)):
+                return default_unit
+            if isinstance(uval, IOIntegerControl):
+                return str(uval.value)
+            if isinstance(uval, IOExpressionControl):
+                return lower_bound_expr(
+                    program, uval.expression, int_width, real_width,
+                    local_vars=active_state.local_vars or None,
+                    optional_bindings=active_state.optional_bindings,
+                    non_ptr_shadows=active_state.non_ptr_shadows,
+                ).render()
+            if isinstance(uval, IOReferenceControl):
+                bref_u = program.reference(uval.reference)
+                if bref_u.targets.cases:
+                    eid_u = guarded_case_value(bref_u.targets, bnode.source_guard, program.guard_arena())
+                    np_u = program.single_name_for(eid_u)
+                    low_u = np_u.emitted_name.strip().lower()
+                    if low_u in active_state.local_vars:
+                        return active_state.local_vars[low_u]
+                    return module_var_ref_expr(program, eid_u, np_u).render()
         uf = source_single_field(syntax, "unit")
         if isinstance(uf, SourceChild):
             return lower_bound_expr(
@@ -516,7 +556,7 @@ def _lower_io_statement(
         if low_s in active_state.local_vars:
             return "", CppVariableRef(name=active_state.local_vars[low_s])
         if ref_id is not None and program.reference(ref_id).targets.cases:
-            eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard)
+            eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
             np = program.single_name_for(eid)
             return "", CppVariableRef(name=np.emitted_name, module_name=np.module_name)
         return "", CppVariableRef(name=low_s)
@@ -707,15 +747,24 @@ def _lower_io_statement(
             if isinstance(io_plan, IOPlan) and io_plan.resolved_nml_group
             else source_scalar_str(syntax, "nml_group").strip().lower()
         )
-        fmt_expr_f = source_single_field(syntax, "fmt_expr")
+        fmt_val = _io_plan_control(IOControlKind.FORMAT)
         fmt_expr_c: CppExpression | None = None
         fmt_expr_is_char = True
         fmt_expr_is_array = False
         raw_fmt = source_scalar_str(syntax, "fmt", "").strip()
-        if io_plan is not None and io_plan.resolved_format_text:
+        fmt_node_id: NodeID | None = None
+        if isinstance(fmt_val, IOExpressionControl):
+            fmt_node_id = fmt_val.expression
+        elif fmt_val is None:
+            fmt_expr_f = source_single_field(syntax, "fmt_expr")
+            if isinstance(fmt_expr_f, SourceChild):
+                fmt_node_id = fmt_expr_f.node_id
+        if isinstance(fmt_val, IOLabelControl) and io_plan is not None and io_plan.resolved_format_text:
             cpp_fmt = _fortran_fmt_to_cpp(io_plan.resolved_format_text, from_format_stmt=True)
-        elif not nml_group and isinstance(fmt_expr_f, SourceChild):
-            fn_syn = program.node(fmt_expr_f.node_id).syntax.source
+        elif fmt_val is None and io_plan is not None and io_plan.resolved_format_text:
+            cpp_fmt = _fortran_fmt_to_cpp(io_plan.resolved_format_text, from_format_stmt=True)
+        elif not nml_group and fmt_node_id is not None:
+            fn_syn = program.node(fmt_node_id).syntax.source
             fn_sp = fn_syn.node_id.structural_path
             fn_tag = str(fn_sp[1]) if len(fn_sp) > 1 else ""
             if (
@@ -761,26 +810,30 @@ def _lower_io_statement(
                     cpp_fmt = "*"
                 else:
                     fmt_expr_c = lower_bound_expr(
-                        program, fmt_expr_f.node_id, int_width, real_width,
+                        program, fmt_node_id, int_width, real_width,
                         local_vars=active_state.local_vars or None,
                         optional_bindings=active_state.optional_bindings,
                         non_ptr_shadows=active_state.non_ptr_shadows,
                     )
-                    ft = expr_type_in_domain(program, fmt_expr_f.node_id)
+                    ft = expr_type_in_domain(program, fmt_node_id)
                     fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
-                    fmt_expr_is_array = expr_rank_in_domain(program, fmt_expr_f.node_id) > 0
+                    fmt_expr_is_array = expr_rank_in_domain(program, fmt_node_id) > 0
                     cpp_fmt = _fortran_fmt_to_cpp(raw_fmt) if raw_fmt else "*"
             else:
                 fmt_expr_c = lower_bound_expr(
-                    program, fmt_expr_f.node_id, int_width, real_width,
+                    program, fmt_node_id, int_width, real_width,
                     local_vars=active_state.local_vars or None,
                     optional_bindings=active_state.optional_bindings,
                     non_ptr_shadows=active_state.non_ptr_shadows,
                 )
-                ft = expr_type_in_domain(program, fmt_expr_f.node_id)
+                ft = expr_type_in_domain(program, fmt_node_id)
                 fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
-                fmt_expr_is_array = expr_rank_in_domain(program, fmt_expr_f.node_id) > 0
+                fmt_expr_is_array = expr_rank_in_domain(program, fmt_node_id) > 0
                 cpp_fmt = _fortran_fmt_to_cpp(raw_fmt) if raw_fmt else "*"
+        elif isinstance(fmt_val, IOFormatStringControl):
+            cpp_fmt = _fortran_fmt_to_cpp(fmt_val.text)
+        elif isinstance(fmt_val, (IOStarControl, IODefaultControl)):
+            cpp_fmt = "*"
         elif raw_fmt == "*":
             cpp_fmt = "*"
         elif raw_fmt:
@@ -795,11 +848,17 @@ def _lower_io_statement(
         is_std_unit = False
         ifile_f = source_single_field(syntax, "internal_file")
         if not isinstance(ifile_f, SourceChild):
-            uf_cand = source_single_field(syntax, "unit")
-            if isinstance(uf_cand, SourceChild):
-                ut_cand = expr_type_in_domain(program, uf_cand.node_id)
+            uval_if = _io_plan_control(IOControlKind.UNIT)
+            if isinstance(uval_if, IOExpressionControl):
+                ut_cand = expr_type_in_domain(program, uval_if.expression)
                 if isinstance(ut_cand, IntrinsicTypeExpr) and ut_cand.category is IntrinsicCategory.CHARACTER:
-                    ifile_f = uf_cand
+                    ifile_f = SourceChild(uval_if.expression)
+            else:
+                uf_cand = source_single_field(syntax, "unit")
+                if isinstance(uf_cand, SourceChild):
+                    ut_cand = expr_type_in_domain(program, uf_cand.node_id)
+                    if isinstance(ut_cand, IntrinsicTypeExpr) and ut_cand.category is IntrinsicCategory.CHARACTER:
+                        ifile_f = uf_cand
         if isinstance(ifile_f, SourceChild):
             ifile_e = lower_bound_expr(
                 program, ifile_f.node_id, int_width, real_width,
@@ -832,11 +891,11 @@ def _lower_io_statement(
                             None,
                         )
                         if if_is_ident and if_ref is not None and program.reference(if_ref).targets.cases:
-                            if_eid = guarded_case_value(program.reference(if_ref).targets, bnode.source_guard)
+                            if_eid = guarded_case_value(program.reference(if_ref).targets, bnode.source_guard, program.guard_arena())
                             if_decls = program.entity(if_eid).declarations
                             if if_decls:
-                                if_st = guarded_case_value_or_none(if_decls[0].storage, bnode.source_guard)
-                                if_shp = guarded_case_value_or_none(if_decls[0].shape, bnode.source_guard)
+                                if_st = guarded_case_value_or_none(if_decls[0].storage, bnode.source_guard, program.guard_arena())
+                                if_shp = guarded_case_value_or_none(if_decls[0].shape, bnode.source_guard, program.guard_arena())
                                 if (
                                     not isinstance(if_shp, _SS_if)
                                     and isinstance(if_st, StorageID)
@@ -865,7 +924,7 @@ def _lower_io_statement(
             io_type in ("WRITE", "READ")
             and not nml_group
             and fmt_expr_c is None
-            and not isinstance(fmt_expr_f, SourceChild)
+            and fmt_node_id is None
             and (io_plan is None or not io_plan.resolved_format_text)
             and raw_fmt == ""
             and not is_std_unit
@@ -875,15 +934,15 @@ def _lower_io_statement(
         nml_pairs: list[tuple[str, CppExpression]] = []
         if io_plan is not None and io_plan.namelist_entities:
             for ent_gv in io_plan.namelist_entities:
-                neid = guarded_case_value_or_none(ent_gv, bnode.source_guard)
+                neid = guarded_case_value_or_none(ent_gv, bnode.source_guard, program.guard_arena())
                 if neid is None:
                     continue
                 n_np = program.single_name_for(neid)
                 nname = n_np.emitted_name
                 n_decl = program.entity(neid).declarations[0] if program.entity(neid).declarations else None
-                n_t = guarded_case_value_or_none(n_decl.type, bnode.source_guard) if n_decl else None
-                n_s = guarded_case_value_or_none(n_decl.shape, bnode.source_guard) if n_decl else None
-                n_role = guarded_case_value_or_none(n_decl.role, bnode.source_guard) if n_decl else None
+                n_t = guarded_case_value_or_none(n_decl.type, bnode.source_guard, program.guard_arena()) if n_decl else None
+                n_s = guarded_case_value_or_none(n_decl.shape, bnode.source_guard, program.guard_arena()) if n_decl else None
+                n_role = guarded_case_value_or_none(n_decl.role, bnode.source_guard, program.guard_arena()) if n_decl else None
                 n_rk = len(n_s.dimensions) if isinstance(n_s, ShapeSpec) else 0
                 base_is_ptr = bool(
                     n_rk == 0

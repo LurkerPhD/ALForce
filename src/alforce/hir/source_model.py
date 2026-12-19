@@ -336,7 +336,7 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.BLOCKCONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body'),
     SourceSyntaxClass.ASSOCIATION: ('name', 'target', 'selector_parenthesized'),
     SourceSyntaxClass.ASSOCIATECONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'associations', 'body', 'end_label'),
-    SourceSyntaxClass.DOLOOP: ('node_type', 'line', 'col', 'source_file', 'label', 'var_name', 'start', 'end', 'step', 'body', 'stmt_label', 'is_do_while', 'while_condition', 'construct_name'),
+    SourceSyntaxClass.DOLOOP: ('node_type', 'line', 'col', 'source_file', 'label', 'var_name', 'start', 'end', 'step', 'body', 'stmt_label', 'is_do_while', 'while_condition', 'construct_name', 'concurrent_controls', 'concurrent_mask'),
     SourceSyntaxClass.GOTO: ('node_type', 'line', 'col', 'source_file', 'label', 'target_label', 'is_assigned', 'label_variable', 'allowed_labels'),
     SourceSyntaxClass.COMPUTEDGOTO: ('node_type', 'line', 'col', 'source_file', 'label', 'labels', 'expression'),
     SourceSyntaxClass.ARITHMETICIF: ('node_type', 'line', 'col', 'source_file', 'label', 'expression', 'neg_label', 'zero_label', 'pos_label'),
@@ -1998,6 +1998,9 @@ def _iter_branch_body_items(
         return
     if ((construct_tag == "SelectCase" and field_name == "cases")
             or (construct_tag == "WhereConstruct" and field_name == "elsewhere_body")):
+        if isinstance(item, SourceChild):
+            yield item
+            return
         if isinstance(item, SourceSequenceValue) and len(item.items) >= 2:
             yield item.items[1]
         return

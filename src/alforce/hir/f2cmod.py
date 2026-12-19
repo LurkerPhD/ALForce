@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -422,6 +423,7 @@ class F2cModArtifact:
     program: SourceProgram
     referenced_procs: tuple[str, ...] = ()
     header_rel_path: str = ""
+    artifact_stage: str = "syntax_snapshot"
     version: int = F2CMOD_VERSION
 
 
@@ -431,6 +433,7 @@ def build_f2cmod_artifact(
     flags: dict[str, Any],
     program: SourceProgram,
     header_rel_path: str = "",
+    artifact_stage: str = "syntax_snapshot",
 ) -> F2cModArtifact:
     """Strip executable bodies from *program* and wrap it into an ``F2cModArtifact``."""
     syms = extract_f2cmod_symbols(program)
@@ -448,7 +451,19 @@ def build_f2cmod_artifact(
         program=stripped,
         referenced_procs=syms["referenced_procs"],
         header_rel_path=header_rel_path,
+        artifact_stage=artifact_stage,
     )
+
+
+def is_f2cmod_fresh(artifact: F2cModArtifact) -> bool:
+    """Verify disk source digest matches ``artifact.source_sha256`` when applicable."""
+    if len(artifact.source_sha256) == 64 and artifact.source_path and os.path.isfile(artifact.source_path):
+        try:
+            disk_sha = hashlib.sha256(Path(artifact.source_path).read_bytes()).hexdigest()
+        except OSError:
+            return False
+        return disk_sha == artifact.source_sha256
+    return True
 
 
 def write_f2cmod(path: Path, artifact: F2cModArtifact) -> None:
@@ -466,6 +481,7 @@ def write_f2cmod(path: Path, artifact: F2cModArtifact) -> None:
         "is_block_data": artifact.is_block_data,
         "has_program": artifact.has_program,
         "header_rel_path": artifact.header_rel_path,
+        "artifact_stage": artifact.artifact_stage,
         "program": source_checkpoint_to_data(artifact.program),
     }
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -521,6 +537,7 @@ def read_f2cmod(path: Path) -> F2cModArtifact:
         program=program,
         referenced_procs=tuple(str(x) for x in payload.get("referenced_procs", ())),
         header_rel_path=str(payload.get("header_rel_path", "")),
+        artifact_stage=str(payload.get("artifact_stage", "syntax_snapshot")),
         version=F2CMOD_VERSION,
     )
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Type
 
 from alforce.compile_commands import FileCompileFlags
 from alforce.diagnostics import DiagnosticCollector
@@ -29,17 +29,36 @@ class PassResult:
     ok: bool = True
     output: Any = None
     diagnostics: DiagnosticCollector = field(default_factory=DiagnosticCollector)
+    published_outputs: Optional[FrozenSet[str]] = None
+    valid_files: Optional[FrozenSet[str]] = None
 
     @classmethod
     def success(cls, output: Any,
-                diagnostics: Optional[DiagnosticCollector] = None) -> 'PassResult':
-        return cls(ok=True, output=output,
-                   diagnostics=diagnostics or DiagnosticCollector())
+                diagnostics: Optional[DiagnosticCollector] = None,
+                *,
+                published_outputs: Optional[Iterable[str]] = None,
+                valid_files: Optional[Iterable[str]] = None) -> 'PassResult':
+        return cls(
+            ok=True,
+            output=output,
+            diagnostics=diagnostics or DiagnosticCollector(),
+            published_outputs=frozenset(published_outputs) if published_outputs is not None else None,
+            valid_files=frozenset(valid_files) if valid_files is not None else None,
+        )
 
     @classmethod
     def failure(cls, diagnostics: DiagnosticCollector,
-                partial_output: Any = None) -> 'PassResult':
-        return cls(ok=False, output=partial_output, diagnostics=diagnostics)
+                partial_output: Any = None,
+                *,
+                published_outputs: Optional[Iterable[str]] = None,
+                valid_files: Optional[Iterable[str]] = None) -> 'PassResult':
+        return cls(
+            ok=False,
+            output=partial_output,
+            diagnostics=diagnostics,
+            published_outputs=frozenset(published_outputs) if published_outputs is not None else None,
+            valid_files=frozenset(valid_files) if valid_files is not None else None,
+        )
 
 
 class PassDependencyError(Exception):
@@ -70,6 +89,19 @@ class PassContext:
     mod_out_dir: Optional[str] = None
     preloaded_f2cmod_paths: Tuple[str, ...] = ()
     session_has_program_override: Optional[bool] = None
+    external_module_loader: Optional[Callable[[str, List[str], str], Any]] = None
+    external_module_manifest: Dict[str, str] = field(default_factory=dict)
+    allow_heuristic_module_scan: bool = True
+    module_scan_excluded_dirs: FrozenSet[str] = field(
+        default_factory=lambda: frozenset({
+            "e2e_single",
+            "e2e_multi",
+            "codegen_check",
+            "codegen_check_multi",
+            "tests",
+        })
+    )
+    _pending_f2cmods: List[Tuple[str, Any]] = field(default_factory=list, repr=False)
 
     # ── Branch-aware M2 bound pipeline artifacts ──
     source_program: Any = None
@@ -216,6 +248,7 @@ class PassPipeline:
     _pass_times: list = field(default_factory=list, repr=False)
     _completed: set = field(default_factory=set, repr=False)
     _produced: set = field(default_factory=set, repr=False)
+    _failed_produces: set = field(default_factory=set, repr=False)
 
     def add(self, p: Pass) -> None:
         self.passes.append(p)
@@ -232,6 +265,8 @@ class PassPipeline:
 
         self._completed = set()
         self._produced = {"parse_result"}
+        self._failed_produces = set()
+        agg_valid_files: Optional[FrozenSet[str]] = None
         data = initial_input
         agg_dc = DiagnosticCollector()
         ran = 0
@@ -242,9 +277,10 @@ class PassPipeline:
                 if not self._dependency_gate(p):
                     continue
             except PassDependencyError as e:
-                dc = DiagnosticCollector()
-                dc.error("E060", str(e))
-                return PassResult.failure(dc, partial_output=data)
+                agg_dc.error("E060", str(e))
+                return PassResult.failure(
+                    agg_dc, partial_output=data, valid_files=agg_valid_files
+                )
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data, self.dump_ir)
             if self.time_passes:
@@ -265,10 +301,23 @@ class PassPipeline:
                 )
             if result.diagnostics is not None:
                 _absorb(agg_dc, result.diagnostics)
+            if result.valid_files is not None:
+                agg_valid_files = (
+                    result.valid_files
+                    if agg_valid_files is None
+                    else (agg_valid_files & result.valid_files)
+                )
+            published = (
+                result.published_outputs
+                if result.published_outputs is not None
+                else (frozenset(p.produces) if result.ok else frozenset())
+            )
             if not result.ok and fail_fast:
                 return result
             self._completed.add(p.name)
-            self._produced.update(p.produces)
+            self._produced.update(published)
+            if not result.ok:
+                self._failed_produces.update(set(p.produces) - set(published))
             data = self._maybe_purge_ast(i, ctx, result.output)
             if self.release_intermediate_ir:
                 import gc
@@ -289,8 +338,12 @@ class PassPipeline:
         if self.time_passes:
             self._report_pass_times()
         if agg_dc.has_errors:
-            return PassResult.failure(agg_dc, partial_output=data)
-        return PassResult.success(data, diagnostics=agg_dc)
+            return PassResult.failure(
+                agg_dc, partial_output=data, valid_files=agg_valid_files
+            )
+        return PassResult.success(
+            data, diagnostics=agg_dc, valid_files=agg_valid_files
+        )
 
     def _report_pass_times(self) -> None:
         import sys
@@ -316,6 +369,9 @@ class PassPipeline:
             print(f"[WARN] {p.name} running with unmet deps (pass-filter "
                   f"active): {', '.join(sorted(unmet))}", file=sys.stderr)
             return True
+        if unmet <= self._failed_produces:
+            self._failed_produces.update(set(p.produces) - self._produced)
+            return False
         raise PassDependencyError(
             f"{p.name} requires ctx fields not produced by any earlier pass: "
             f"{', '.join(sorted(unmet))}")

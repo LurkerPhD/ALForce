@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 from alforce.hir.bound_program import BoundEntity
@@ -27,7 +26,6 @@ from alforce.hir.semantic_builder import (
 from alforce.hir.semantic_plans import (
     BoundDeclaration,
     BoundExpression,
-    ConstructTokenHeader,
     DimensionPlan,
     Initializer,
     NoBoundExpression,
@@ -43,7 +41,6 @@ from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
     DerivedTypeExpr,
     EntityKind,
-    FileID,
     GuardedCase,
     GuardID,
     IntentMode,
@@ -170,219 +167,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
         elif isinstance(val, SourceSequenceValue):
             for seq_sub in val.items:
                 solve_stmt_field_value(scope_id, seq_sub, seen_stmts, local_types)
-
-    file_logical_stmts_cache: dict[FileID, list[tuple[int, int, tuple[str, ...]]]] = {}
-
-    def _get_file_logical_stmts(file_id: FileID) -> list[tuple[int, int, tuple[str, ...]]]:
-        cached_ls = file_logical_stmts_cache.get(file_id)
-        if cached_ls is not None:
-            return cached_ls
-        line_map: dict[int, list[str]] = {}
-        _starts, text_items = builder.text_events_for_file(file_id)
-        for _sl, _el, toks in text_items:
-            for tok in toks:
-                t_s = tok.spelling.strip()
-                if not t_s or t_s.startswith("!"):
-                    continue
-                line_map.setdefault(tok.origin.source_span.start_line, []).append(t_s)
-        stmts_out: list[tuple[int, int, tuple[str, ...]]] = []
-        cur_toks: list[str] = []
-        cur_start = 0
-        cur_end = 0
-        for lno in sorted(line_map):
-            ltoks = line_map[lno]
-            if not ltoks:
-                continue
-            if cur_start == 0:
-                cur_start = lno
-            has_cont = ltoks[-1] == "&"
-            if ltoks[0] == "&" and cur_toks:
-                ltoks = ltoks[1:]
-            if has_cont:
-                ltoks = ltoks[:-1]
-            cur_toks.extend(ltoks)
-            cur_end = lno
-            if not has_cont and cur_toks:
-                seg: list[str] = []
-                for t_i in cur_toks:
-                    if t_i == ";":
-                        if seg:
-                            stmts_out.append((cur_start, cur_end, tuple(seg)))
-                            seg = []
-                    else:
-                        seg.append(t_i)
-                if seg:
-                    stmts_out.append((cur_start, cur_end, tuple(seg)))
-                cur_toks = []
-                cur_start = 0
-        if cur_toks:
-            stmts_out.append((cur_start, cur_end, tuple(cur_toks)))
-        file_logical_stmts_cache[file_id] = stmts_out
-        return stmts_out
-
-    def _extract_balanced_parens(toks: Sequence[str], lp_idx: int) -> tuple[list[str], int]:
-        d = 0
-        for idx_p in range(lp_idx, len(toks)):
-            if toks[idx_p] == "(":
-                d += 1
-            elif toks[idx_p] == ")":
-                d -= 1
-                if d == 0:
-                    return list(toks[lp_idx + 1:idx_p]), idx_p + 1
-        return list(toks[lp_idx + 1:]), len(toks)
-
-    def _split_top_level(toks: Sequence[str], sep: str) -> list[list[str]]:
-        parts: list[list[str]] = [[]]
-        d = 0
-        for t in toks:
-            if t == "(":
-                d += 1
-            elif t == ")":
-                d = max(0, d - 1)
-            if t == sep and d == 0:
-                parts.append([])
-            else:
-                parts[-1].append(t)
-        return parts
-
-    def _parse_control_triplet(
-        seg: Sequence[str],
-    ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
-        eq_idx = -1
-        d = 0
-        for idx_s, tok in enumerate(seg):
-            if tok == "(":
-                d += 1
-            elif tok == ")":
-                d = max(0, d - 1)
-            elif tok == "=" and d == 0:
-                eq_idx = idx_s
-                break
-        if eq_idx <= 0:
-            return None
-        vname = "".join(seg[:eq_idx]).strip().lower()
-        rhs = seg[eq_idx + 1:]
-        bounds = _split_top_level(rhs, ":")
-        if len(bounds) < 2:
-            return None
-        return vname, tuple(bounds[0]), tuple(bounds[1]), (tuple(bounds[2]) if len(bounds) >= 3 else ())
-
-    def _maybe_record_where_header(nid_w: NodeID, stmt_w: Any) -> None:
-        from bisect import bisect_left
-        fid_w = stmt_w.origin.file_id
-        s_line_w = stmt_w.origin.source_span.start_line
-        lstms = _get_file_logical_stmts(fid_w)
-        starts = [x[0] for x in lstms]
-        i_w = bisect_left(starts, s_line_w)
-        if i_w >= len(lstms):
-            return
-        _, _, head_toks = lstms[i_w]
-        hlow = [t.lower() for t in head_toks]
-        pos_w = 2 if (len(hlow) >= 2 and hlow[1] == ":") else 0
-        if pos_w >= len(hlow) or hlow[pos_w] != "where" or pos_w + 1 >= len(hlow) or hlow[pos_w + 1] != "(":
-            return
-        _, after_p = _extract_balanced_parens(head_toks, pos_w + 1)
-        if after_p < len(head_toks):
-            return
-        depth_w = 1
-        ew_headers: list[tuple[int, tuple[str, ...]]] = []
-        for ln_s, _ln_e, toks_s in lstms[i_w + 1:]:
-            low_s = [t.lower() for t in toks_s]
-            p_s = 2 if (len(low_s) >= 2 and low_s[1] == ":") else 0
-            if p_s >= len(low_s):
-                continue
-            if low_s[p_s] == "where" and p_s + 1 < len(low_s) and low_s[p_s + 1] == "(":
-                _, end_wp = _extract_balanced_parens(low_s, p_s + 1)
-                if end_wp >= len(low_s):
-                    depth_w += 1
-            elif (p_s + 1 < len(low_s) and low_s[p_s] == "end" and low_s[p_s + 1] == "where") or low_s[p_s] == "endwhere":
-                depth_w -= 1
-                if depth_w == 0:
-                    break
-            elif depth_w == 1 and (low_s[p_s] == "elsewhere" or (p_s + 1 < len(low_s) and low_s[p_s] == "else" and low_s[p_s + 1] == "where")):
-                after_kw = p_s + (2 if low_s[p_s] == "else" else 1)
-                mask_toks: tuple[str, ...] = ()
-                if after_kw < len(toks_s) and toks_s[after_kw] == "(":
-                    m_list, _ = _extract_balanced_parens(toks_s, after_kw)
-                    mask_toks = tuple(m_list)
-                ew_headers.append((ln_s, mask_toks))
-        if ew_headers and any(bool(mk) for _ln, mk in ew_headers):
-            builder.set_construct_header(nid_w, ConstructTokenHeader(where_elsewhere_headers=tuple(ew_headers)))
-
-    def _maybe_record_forall_header(nid_f: NodeID, stmt_f: Any) -> None:
-        from bisect import bisect_left
-        fid_f = stmt_f.origin.file_id
-        s_line_f = stmt_f.origin.source_span.start_line
-        lstms = _get_file_logical_stmts(fid_f)
-        starts = [x[0] for x in lstms]
-        i_f = bisect_left(starts, s_line_f)
-        if i_f >= len(lstms):
-            return
-        _, _, head_toks = lstms[i_f]
-        hlow = [t.lower() for t in head_toks]
-        pos_f = 2 if (len(hlow) >= 2 and hlow[1] == ":") else 0
-        if pos_f >= len(hlow) or hlow[pos_f] != "forall" or pos_f + 1 >= len(hlow) or hlow[pos_f + 1] != "(":
-            return
-        inner_f, _ = _extract_balanced_parens(head_toks, pos_f + 1)
-        d_c = 0
-        for ci, ct in enumerate(inner_f):
-            if ct == "(":
-                d_c += 1
-            elif ct == ")":
-                d_c = max(0, d_c - 1)
-            elif ct == "::" and d_c == 0:
-                inner_f = inner_f[ci + 1:]
-                break
-        ctrls_f = []
-        for seg_f in _split_top_level(inner_f, ","):
-            parsed_f = _parse_control_triplet(seg_f)
-            if parsed_f is not None:
-                ctrls_f.append(parsed_f)
-        if any(st for _vn, _s, _e, st in ctrls_f) or len(ctrls_f) > len(source_field(stmt_f, "indices")):
-            builder.set_construct_header(nid_f, ConstructTokenHeader(forall_controls=tuple(ctrls_f)))
-
-    def _maybe_record_do_concurrent_header(nid_d: NodeID, stmt_d: Any) -> None:
-        from bisect import bisect_left
-        fid_d = stmt_d.origin.file_id
-        s_line_d = stmt_d.origin.source_span.start_line
-        lstms = _get_file_logical_stmts(fid_d)
-        starts = [x[0] for x in lstms]
-        i_d = bisect_left(starts, s_line_d)
-        if i_d >= len(lstms):
-            return
-        _, _, head_toks = lstms[i_d]
-        hlow = [t.lower() for t in head_toks]
-        pos_d = 0
-        if hlow and hlow[0].isdigit():
-            pos_d += 1
-        if pos_d + 1 < len(hlow) and hlow[pos_d + 1] == ":":
-            pos_d += 2
-        if pos_d + 2 >= len(hlow) or hlow[pos_d] != "do" or hlow[pos_d + 1] != "concurrent" or hlow[pos_d + 2] != "(":
-            return
-        inner_d, _ = _extract_balanced_parens(head_toks, pos_d + 2)
-        d_c = 0
-        for ci, ct in enumerate(inner_d):
-            if ct == "(":
-                d_c += 1
-            elif ct == ")":
-                d_c = max(0, d_c - 1)
-            elif ct == "::" and d_c == 0:
-                inner_d = inner_d[ci + 1:]
-                break
-        ctrls_d = []
-        mask_d: tuple[str, ...] = ()
-        segs_d = _split_top_level(inner_d, ",")
-        for idx_sd, seg_d in enumerate(segs_d):
-            parsed_d = _parse_control_triplet(seg_d)
-            if parsed_d is not None:
-                ctrls_d.append(parsed_d)
-            elif idx_sd == len(segs_d) - 1 and seg_d:
-                mask_d = tuple(seg_d)
-        if ctrls_d:
-            builder.set_construct_header(
-                nid_d,
-                ConstructTokenHeader(do_concurrent_controls=tuple(ctrls_d), do_concurrent_mask=mask_d),
-            )
 
     def solve_stmt_node(
         scope_id: ScopeID,
@@ -854,6 +638,7 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
             for item in source_field(stmt, "else_body"):
                 solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
         elif tag == "DoLoop":
+            body_locals: dict[str, tuple[IntrinsicTypeExpr, int]] | None = local_types
             if source_scalar_bool(stmt, "is_do_while", False):
                 wcond = source_single_field(stmt, "while_condition")
                 if isinstance(wcond, SourceChild):
@@ -866,38 +651,56 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                             node_id=child_id,
                         )
             else:
-                _maybe_record_do_concurrent_header(child_id, stmt)
-                loop_var = source_scalar_str(stmt, "var_name").strip().lower()
-                if loop_var:
-                    arms = decls_by_key.get((scope_id, loop_var), ())
-                    if arms:
-                        type_gv = entity_type_gvs[arms[0].entity_id]
-                        if any(
-                            isinstance(c.value, IntrinsicTypeExpr)
-                            and c.value.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL)
-                            for c in type_gv.cases
-                        ):
-                            _emit_conf(
-                                CellKey(child_id, "R2", "do_var_type"),
-                                "E_TYPE",
-                                f"DO loop variable '{loop_var}' must be INTEGER or REAL",
-                                node_id=child_id,
-                            )
-                for bfld_name in ("start", "end", "step"):
-                    bfld = source_single_field(stmt, bfld_name)
-                    if isinstance(bfld, SourceChild):
-                        bt = solve_expr_type(bfld.node_id, scope_id, local_types)
-                        if bt is not None and (
-                            bt.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL)
-                        ):
-                            _emit_conf(
-                                CellKey(child_id, "R2", f"do_{bfld_name}_type"),
-                                "E_TYPE",
-                                f"DO loop {bfld_name} must be INTEGER or REAL",
-                                node_id=child_id,
-                            )
+                conc_ctrls = source_field(stmt, "concurrent_controls")
+                if conc_ctrls:
+                    dc_locals = dict(local_types) if local_types is not None else {}
+                    for ctrl_item in conc_ctrls:
+                        if isinstance(ctrl_item, SourceSequenceValue):
+                            parts = ctrl_item.items
+                            for part in parts[1:]:
+                                if isinstance(part, SourceChild):
+                                    solve_expr_fact(part.node_id, scope_id, local_types)
+                            if parts and isinstance(parts[0], SourceScalarValue) and isinstance(parts[0].value, str):
+                                cv_name = parts[0].value.strip().lower()
+                                if cv_name:
+                                    dc_locals[cv_name] = (make_intrinsic_type(IntrinsicCategory.INTEGER, None), 0)
+                    conc_mask = source_single_field(stmt, "concurrent_mask")
+                    if isinstance(conc_mask, SourceChild):
+                        solve_expr_fact(conc_mask.node_id, scope_id, dc_locals)
+                    body_locals = dc_locals
+                else:
+                    loop_var = source_scalar_str(stmt, "var_name").strip().lower()
+                    if loop_var:
+                        arms = decls_by_key.get((scope_id, loop_var), ())
+                        if arms:
+                            type_gv = entity_type_gvs[arms[0].entity_id]
+                            if any(
+                                isinstance(c.value, IntrinsicTypeExpr)
+                                and c.value.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL)
+                                for c in type_gv.cases
+                            ):
+                                _emit_conf(
+                                    CellKey(child_id, "R2", "do_var_type"),
+                                    "E_TYPE",
+                                    f"DO loop variable '{loop_var}' must be INTEGER or REAL",
+                                    node_id=child_id,
+                                )
+                    for bfld_name in ("start", "end", "step"):
+                        bfld = source_single_field(stmt, bfld_name)
+                        if isinstance(bfld, SourceChild):
+                            bt = solve_expr_type(bfld.node_id, scope_id, local_types)
+                            if bt is not None and (
+                                bt.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL)
+                            ):
+                                _emit_conf(
+                                    CellKey(child_id, "R2", f"do_{bfld_name}_type"),
+                                    "E_TYPE",
+                                    f"DO loop {bfld_name} must be INTEGER or REAL",
+                                    node_id=child_id,
+                                )
+                    body_locals = local_types
             for item in source_field(stmt, "body"):
-                solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
+                solve_stmt_field_value(scope_id, item, seen_stmts, body_locals)
         elif tag == "SelectCase":
             expr_f = source_single_field(stmt, "expression")
             sel_t = solve_expr_type(expr_f.node_id, scope_id, local_types) if isinstance(expr_f, SourceChild) else None
@@ -1039,7 +842,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                     else:
                         dynamic_rank_locals.discard(assoc_name_st)
         elif tag == "WhereConstruct":
-            _maybe_record_where_header(child_id, stmt)
             mask_f = source_single_field(stmt, "mask_expr")
             if isinstance(mask_f, SourceChild):
                 solve_expr_fact(mask_f.node_id, scope_id, local_types)
@@ -1054,7 +856,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                 else:
                     solve_stmt_field_value(scope_id, ew_item, seen_stmts, local_types)
         elif tag == "ForallConstruct":
-            _maybe_record_forall_header(child_id, stmt)
             fa_locals = dict(local_types) if local_types is not None else {}
             for idx_item in source_field(stmt, "indices"):
                 if isinstance(idx_item, SourceSequenceValue):

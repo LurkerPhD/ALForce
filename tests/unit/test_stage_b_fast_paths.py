@@ -71,7 +71,6 @@ def test_validate_and_seal_trusts_source_nodes_while_manual_rejects_mutable(tmp_
         expr_guarded_constants=bp.expr_guarded_constants,
         external_file_ids=bp.external_file_ids,
         file_compile_options=bp.file_compile_options,
-        construct_headers=bp.construct_headers,
         invalid_subdomains=bp.invalid_subdomains,
     )
     object.__setattr__(bad, "entities", ["mutable"])

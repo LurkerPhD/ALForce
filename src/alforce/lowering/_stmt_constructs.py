@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
+from decimal import Decimal
 import re
+from typing import Any
 
 from alforce.abi.names import (
     default_int_type_name,
@@ -22,6 +24,7 @@ from alforce.cpp_ir.cpp_types import (
 from alforce.cpp_ir.expressions import (
     CppArrayRef,
     CppBinaryOp,
+    CppConditional,
     CppExpression,
     CppF2CAbiCall,
     CppF2CArg,
@@ -33,7 +36,6 @@ from alforce.cpp_ir.expressions import (
     CppMethodCall,
     CppParenExpr,
     CppSliceRef,
-    CppStringLiteral,
     CppStaticCast,
     CppSubstringRef,
     CppUnaryOp,
@@ -70,6 +72,7 @@ from alforce.lowering.bound_guards import (
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_comp_type_or_none,
+    uniform_guarded_value,
 )
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -87,6 +90,7 @@ from alforce.hir.semantic_plans import (
 from alforce.hir.semantic_values import (
     DerivedTypeExpr,
     EntityID,
+    GuardedValue,
     GuardID,
     IntentMode,
     IntrinsicCategory,
@@ -162,79 +166,167 @@ def _lower_body_fields(
 
 
 
-def _step_sign_class(step_s: str | None) -> str:
-    if step_s is None:
-        return "pos"
-    s = str(step_s).strip()
-    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-        s = s[1:-1].strip()
-    if not s:
-        return "runtime"
-    compact = re.sub(r"\s+", "", s)
-    if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact):
-        return "neg" if compact.startswith("-") else "pos"
-    if compact.startswith("-(") and compact.endswith(")"):
-        inner = compact[2:-1]
-        if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", inner):
-            return "neg"
-    return "runtime"
+def _single_active_value_in_domain(
+    gv: GuardedValue[Any] | None,
+    domain_g: GuardID,
+    arena: GuardArena,
+) -> Any | None:
+    """Return the unique active value of *gv* under *domain_g*, or None if missing/multi-valued."""
+    if gv is None or not gv.cases:
+        return None
+    if arena.satisfiable(arena.and_(domain_g, gv.missing)) is not Proof.NO:
+        return None
+    active = [
+        c.value
+        for c in gv.cases
+        if arena.satisfiable(arena.and_(domain_g, c.guard)) is not Proof.NO
+    ]
+    if not active:
+        return None
+    first = active[0]
+    return first if all(v == first for v in active[1:]) else None
 
 
-def _toks_unit_step(st_toks: Sequence[str] | None) -> int | None:
-    if not st_toks:
-        return 1
-    toks = [t.strip() for t in st_toks if t and t.strip()]
-    if toks == ["1"]:
-        return 1
-    if toks == ["-1"] or toks == ["-", "1"]:
-        return -1
+def _const_numeric_from_hir(
+    program: BoundProgram,
+    fld: object,
+    domain_g: GuardID,
+    arena: GuardArena,
+) -> int | float | Decimal | None:
+    """Return HIR-folded numeric constant for *fld* when unambiguous in *domain_g*."""
+    if not isinstance(fld, SourceChild):
+        return None
+    val = _single_active_value_in_domain(program.expr_guarded_constant(fld.node_id), domain_g, arena)
+    if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+        return val
+    bnode = program.node(fld.node_id)
+    sp = bnode.node_id.structural_path
+    tag = str(sp[1]) if len(sp) > 1 else ""
+    if tag == "Identifier" and isinstance(bnode.records, tuple):
+        ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+        if ref_id is not None:
+            eid = _single_active_value_in_domain(program.reference(ref_id).targets, domain_g, arena)
+            if isinstance(eid, EntityID):
+                cv = _single_active_value_in_domain(program.constant_value(eid), domain_g, arena)
+                if isinstance(cv, (int, float, Decimal)) and not isinstance(cv, bool):
+                    return cv
     return None
 
 
-def _is_compile_time_constant_str(rendered: str | None) -> bool:
-    if rendered is None:
-        return False
-    s = str(rendered).strip()
-    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-        s = s[1:-1].strip()
-    compact = re.sub(r"\s+", "", s)
-    return bool(re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact))
-
-
-def _literal_int_value(rendered: str | None) -> int | None:
-    if rendered is None:
+def _const_numeric_from_cpp_expr(expr: CppExpression | None) -> int | float | None:
+    """Extract numeric literal value by traversing structured CppExpression AST."""
+    if expr is None:
         return None
-    s = str(rendered).strip()
-    changed = True
-    while changed:
-        changed = False
-        while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
-            s = s[1:-1].strip()
-            changed = True
-        m_cast = re.match(r"^(?:f2c_i[1248]|static_cast<[^>]+>)\((.+)\)$", s)
-        if m_cast:
-            s = m_cast.group(1).strip()
-            changed = True
-    compact = re.sub(r"\s+", "", s)
-    compact = re.sub(r"(?:ULL|ull|LL|ll|UL|ul|LU|lu|[ULul])$", "", compact)
-    return int(compact) if re.match(r"^[+-]?\d+$", compact) else None
+    if isinstance(expr, CppParenExpr):
+        return _const_numeric_from_cpp_expr(expr.inner)
+    if isinstance(expr, CppStaticCast):
+        return _const_numeric_from_cpp_expr(expr.inner)
+    if isinstance(expr, CppUnaryOp):
+        inner_v = _const_numeric_from_cpp_expr(expr.operand)
+        if inner_v is None:
+            return None
+        if expr.op == "-":
+            return -inner_v
+        if expr.op == "+":
+            return inner_v
+        return None
+    if isinstance(expr, CppLiteral):
+        raw = str(expr.value).strip()
+        if expr.lit_type == "INTEGER" or (expr.lit_type in ("", "OTHER") and raw.lstrip("+-").rstrip("uUlL").isdigit()):
+            cleaned = raw.rstrip("uUlL")
+            try:
+                return int(cleaned)
+            except ValueError:
+                return None
+        if expr.lit_type == "REAL" or expr.lit_type in ("", "OTHER"):
+            cleaned_f = raw.rstrip("fFlL")
+            try:
+                return float(cleaned_f)
+            except ValueError:
+                return None
+    return None
 
 
-def _do_end_can_reach_model(end_s: str | None, step_s: str | None, int_width: int) -> bool:
-    cls = _step_sign_class(step_s)
-    if cls == "runtime":
+def _const_numeric_for_loop_expr(
+    program: BoundProgram,
+    fld: object,
+    domain_g: GuardID,
+    arena: GuardArena,
+    cpp_expr: CppExpression | None,
+) -> int | float | Decimal | None:
+    hir_v = _const_numeric_from_hir(program, fld, domain_g, arena)
+    if hir_v is not None:
+        return hir_v
+    return _const_numeric_from_cpp_expr(cpp_expr)
+
+
+def _step_sign_class_hir(
+    program: BoundProgram,
+    step_fld: object,
+    domain_g: GuardID,
+    arena: GuardArena,
+    step_expr: CppExpression | None,
+) -> str:
+    if step_expr is None and not isinstance(step_fld, (SourceChild, SourceChoice)):
+        return "pos"
+    val = _const_numeric_for_loop_expr(program, step_fld, domain_g, arena, step_expr)
+    if val is None:
+        return "runtime"
+    return "neg" if val < 0 else "pos"
+
+
+def _cpp_expr_has_numeric_limit(expr: CppExpression | None) -> bool:
+    """Return True if *expr* contains a numeric_limits / max / min boundary call."""
+    if expr is None:
         return False
-    if end_s and ("numeric_limits" in end_s or "::max()" in end_s or "::min()" in end_s):
+    stack: list[object] = [expr]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, CppFunctionCall):
+            if "numeric_limits" in cur.name or cur.name.endswith(("::max", "::min")):
+                return True
+        elif isinstance(cur, (CppLiteral, CppVariableRef)):
+            sval = cur.value if isinstance(cur, CppLiteral) else cur.name
+            if "numeric_limits" in sval or "::max()" in sval or "::min()" in sval:
+                return True
+        if is_dataclass(cur):
+            for f in fields(cur):
+                v = getattr(cur, f.name)
+                if isinstance(v, (list, tuple)):
+                    stack.extend(v)
+                elif is_dataclass(v):
+                    stack.append(v)
+    return False
+
+
+def _do_end_can_reach_model_hir(
+    program: BoundProgram,
+    end_fld: object,
+    step_fld: object,
+    step_cls: str,
+    domain_g: GuardID,
+    arena: GuardArena,
+    end_expr: CppExpression | None,
+    step_expr: CppExpression | None,
+    int_width: int,
+) -> bool:
+    if step_cls == "runtime":
+        return False
+    if _cpp_expr_has_numeric_limit(end_expr):
         return True
-    mag = _literal_int_value(step_s)
-    if mag is None:
-        mag = 1
-    mag = abs(mag) or 1
+    mag_raw = _const_numeric_for_loop_expr(program, step_fld, domain_g, arena, step_expr)
+    mag = abs(int(mag_raw)) if isinstance(mag_raw, (int, Decimal)) else 1
+    mag = mag or 1
     tmax = 2 ** (8 * int_width - 1) - 1
     tmin = -tmax - 1
-    value = _literal_int_value(end_s)
-    if value is not None:
-        return (value > tmax - mag) if cls == "pos" else (value < tmin + mag)
+    end_val = _const_numeric_for_loop_expr(program, end_fld, domain_g, arena, end_expr)
+    if isinstance(end_val, (int, Decimal)):
+        val_i = int(end_val)
+        return (val_i > tmax - mag) if step_cls == "pos" else (val_i < tmin + mag)
     return False
 
 
@@ -352,211 +444,6 @@ def _swap_forall_outer_lhs_name(expr: CppExpression, snap_to_lhs: Mapping[str, s
     if isinstance(expr, CppMethodCall) and expr.target is not None:
         return _dc_replace_lhs(expr, target=_swap_forall_outer_lhs_name(expr.target, snap_to_lhs))
     return expr
-
-
-def _parse_toks_to_cpp(
-    toks: Sequence[str],
-    program: BoundProgram,
-    scope_id: ScopeID | None,
-    state: BoundLoweringState,
-    int_width: int,
-    real_width: int,
-    *,
-    where_loop_var: str | None = None,
-    where_size_owner: list[CppExpression] | None = None,
-) -> CppExpression:
-    """Parse a recovered Fortran token slice (from ConstructTokenHeader) into a CppExpression."""
-    from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C, runtime_name
-    from alforce.type_mapping import literal_to_cpp
-
-    clean_toks = [t for t in toks if t and not t.isspace()]
-    pos = [0]
-
-    # Build quick entity lookup for scope_id + parent scopes + visible entities
-    scope_entities: dict[str, tuple[EntityID, str, str, int]] = {}
-    if scope_id is not None:
-        walk_s: ScopeID | None = scope_id
-        ordered_scopes: list[ScopeID] = []
-        while walk_s is not None:
-            ordered_scopes.append(walk_s)
-            walk_s = walk_s.parent
-        scope_depth = {s: i for i, s in enumerate(ordered_scopes)}
-        best_depth: dict[str, int] = {}
-        for ent in program.entities:
-            eid = ent.entity_id
-            d_s = scope_depth.get(eid.scope, 999)
-            try:
-                np = program.single_name_for(eid)
-            except (MissingBoundRecord, ValueError):
-                continue
-            try:
-                v_key = source_scalar_str(program.node(eid.declaration_node).syntax.source, "name").strip().lower() if eid.declaration_node is not None else np.emitted_name.lower()
-            except MissingBoundRecord:
-                v_key = np.emitted_name.lower()
-            v_key = v_key or np.emitted_name.lower()
-            rk = 0
-            if ent.declarations and ent.declarations[0].shape.cases:
-                sh = guarded_case_value_or_none(ent.declarations[0].shape)
-                if isinstance(sh, ShapeSpec):
-                    rk = len(sh.dimensions)
-            prev_d = best_depth.get(v_key, 1000)
-            if d_s < prev_d:
-                best_depth[v_key] = d_s
-                scope_entities[v_key] = (eid, np.emitted_name, np.module_name, rk)
-
-    def _peek() -> str | None:
-        return clean_toks[pos[0]] if pos[0] < len(clean_toks) else None
-
-    def _peek_low() -> str | None:
-        t = _peek()
-        return t.lower() if t is not None else None
-
-    def _consume() -> str:
-        t = clean_toks[pos[0]]
-        pos[0] += 1
-        return t
-
-    # Handle dotted operators split across tokens: ['.', 'and', '.'] -> '.and.'
-    merged_toks: list[str] = []
-    mi = 0
-    while mi < len(clean_toks):
-        if (
-            clean_toks[mi] == "."
-            and mi + 2 < len(clean_toks)
-            and clean_toks[mi + 1].isalpha()
-            and clean_toks[mi + 2] == "."
-        ):
-            merged_toks.append("." + clean_toks[mi + 1].lower() + ".")
-            mi += 3
-        elif (
-            clean_toks[mi] in ("/", "=", "<", ">", "*")
-            and mi + 1 < len(clean_toks)
-            and clean_toks[mi] + clean_toks[mi + 1] in ("/=", "==", "<=", ">=", "**")
-        ):
-            merged_toks.append(clean_toks[mi] + clean_toks[mi + 1])
-            mi += 2
-        else:
-            merged_toks.append(clean_toks[mi])
-            mi += 1
-    clean_toks = merged_toks
-
-    def _parse_expr(min_prec: int = 0) -> CppExpression:
-        lhs = _parse_unary()
-        op_table: dict[str, tuple[int, str, bool]] = {
-            ".eqv.": (1, " == ", False),
-            ".neqv.": (1, " != ", False),
-            ".or.": (2, " || ", False),
-            ".and.": (3, " && ", False),
-            "==": (4, " == ", False),
-            ".eq.": (4, " == ", False),
-            "/=": (4, " != ", False),
-            ".ne.": (4, " != ", False),
-            "<": (4, " < ", False),
-            ".lt.": (4, " < ", False),
-            "<=": (4, " <= ", False),
-            ".le.": (4, " <= ", False),
-            ">": (4, " > ", False),
-            ".gt.": (4, " > ", False),
-            ">=": (4, " >= ", False),
-            ".ge.": (4, " >= ", False),
-            "+": (5, " + ", False),
-            "-": (5, " - ", False),
-            "*": (6, " * ", False),
-            "/": (6, " / ", False),
-            "**": (7, "**", True),
-        }
-        while True:
-            olow = _peek_low()
-            if olow is None or olow not in op_table:
-                break
-            prec, cpp_op, right_assoc = op_table[olow]
-            if prec < min_prec:
-                break
-            _consume()
-            rhs = _parse_expr(prec if right_assoc else prec + 1)
-            if cpp_op == "**":
-                lhs = CppFunctionCall(name=runtime_name("POW", int_width, real_width), args=[lhs, rhs], is_intrinsic=True)
-            else:
-                lhs = CppBinaryOp(left=lhs, op=cpp_op, right=rhs)
-        return lhs
-
-    def _parse_unary() -> CppExpression:
-        olow = _peek_low()
-        if olow == "-":
-            _consume()
-            return CppUnaryOp(op="-", operand=_parse_unary())
-        if olow == "+":
-            _consume()
-            return _parse_unary()
-        if olow == ".not.":
-            _consume()
-            return CppUnaryOp(op="!", operand=_parse_unary())
-        return _parse_primary()
-
-    def _parse_primary() -> CppExpression:
-        t = _peek()
-        if t is None:
-            return CppLiteral(value="0", lit_type="INTEGER")
-        if t == "(":
-            _consume()
-            inner = _parse_expr(0)
-            if _peek() == ")":
-                _consume()
-            return CppParenExpr(inner=inner)
-        _consume()
-        tl = t.lower()
-        if tl in (".true.", ".false."):
-            return CppLiteral(value="true" if tl == ".true." else "false", lit_type="LOGICAL")
-        if (t.startswith("'") and t.endswith("'")) or (t.startswith('"') and t.endswith('"')):
-            cv = literal_to_cpp("CHARACTER", t) or '""'
-            return CppStringLiteral(value=cv)
-        if t[0].isdigit() or t[0] == ".":
-            lit_cpp = literal_to_cpp("DOUBLE" if "d" in tl else ("REAL" if ("." in t or "e" in tl) else "INTEGER"), t.replace("d", "e").replace("D", "E"))
-            return CppLiteral(value=lit_cpp or t, lit_type="REAL" if ("." in t or "e" in tl or "d" in tl) else "INTEGER")
-        ident_l = tl
-        if _peek() == "(":
-            _consume()
-            args_e: list[CppExpression] = []
-            if _peek() != ")":
-                while True:
-                    args_e.append(_parse_expr(0))
-                    if _peek() == ",":
-                        _consume()
-                    else:
-                        break
-            if _peek() == ")":
-                _consume()
-            if ident_l in state.local_vars:
-                vname_m = state.local_vars[ident_l]
-                return CppFortranArrayRef(name=vname_m, safe_name=vname_m, indices=args_e)
-            ent_info = scope_entities.get(ident_l)
-            if ent_info is not None and ent_info[3] > 0:
-                _, en_m, mod_m, _ = ent_info
-                return CppFortranArrayRef(name=en_m, safe_name=en_m, module_name=mod_m, indices=args_e)
-            intr_up = ident_l.upper()
-            if intr_up in FORTRAN_INTRINSIC_TO_C or intr_up in ("REAL", "INT", "ABS", "MOD", "MIN", "MAX"):
-                return CppFunctionCall(name=runtime_name(intr_up, int_width, real_width), args=args_e, is_intrinsic=True)
-            return CppFunctionCall(name=ident_l, args=args_e)
-        if ident_l in state.local_vars:
-            vref: CppExpression = CppVariableRef(name=state.local_vars[ident_l])
-            rk_v = 0
-        elif ident_l in scope_entities:
-            _, en_v, mod_v, rk_v = scope_entities[ident_l]
-            vref = CppVariableRef(name=en_v, module_name=mod_v)
-        else:
-            vref = CppVariableRef(name=ident_l)
-            rk_v = 0
-        if where_loop_var is not None and rk_v > 0:
-            if where_size_owner is not None and not where_size_owner:
-                where_size_owner.append(vref)
-            return CppMethodCall(
-                target=vref,
-                method="flat_elem",
-                args=[CppBinaryOp(left=CppVariableRef(name=where_loop_var), op=" - ", right=CppLiteral(value="1", lit_type="INTEGER"))],
-            )
-        return vref
-
-    return _parse_expr(0)
 
 
 def _cpp_node_refs_var(node: object, var_name: str) -> bool:
@@ -732,7 +619,7 @@ def _identifier_root_designator(
     bref = program.reference(ref_id)
     if len(bref.targets.cases) != 1:
         return None
-    eid = guarded_case_value(bref.targets)
+    eid = uniform_guarded_value(bref.targets)
     if not program.has_entity(eid):
         return None
     return eid, program.single_name_for(eid).emitted_name
@@ -806,7 +693,7 @@ def _is_loop_invariant_end(
     bref = program.reference(ref_id)
     if len(bref.targets.cases) != 1:
         return False
-    target_eid = guarded_case_value(bref.targets)
+    target_eid = uniform_guarded_value(bref.targets)
     if not _entity_is_loop_invariant(program, arena, target_eid, body, root_ref.name):
         return False
     # A bound naming the loop's own control variable changes every iteration.
@@ -861,10 +748,151 @@ def _lower_do_loop_impl(
     state: BoundLoweringState,
     cname: str,
 ) -> list[CppStatement]:
+    terminal_label = source_scalar_int(syntax, "label", 0)
+    is_while = source_scalar_bool(syntax, "is_do_while", False)
+    do_domain_g = program.node(syntax.node_id).source_guard
+    conc_ctrls = [c for c in source_field(syntax, "concurrent_controls") if isinstance(c, SourceSequenceValue)]
+    if conc_ctrls and not is_while:
+        from dataclasses import replace as _dc_replace_dc
+
+        dc_lvars = dict(state.local_vars)
+        dc_scope = state.scope_id
+        ordered_scopes: list[ScopeID] = []
+        walk_s: ScopeID | None = dc_scope
+        while walk_s is not None:
+            ordered_scopes.append(walk_s)
+            walk_s = walk_s.parent
+        ctrl_specs: list[tuple[str, bool, object, object, object]] = []
+        for ctrl_seq in conc_ctrls:
+            parts = ctrl_seq.items
+            if len(parts) < 3 or not isinstance(parts[0], SourceScalarValue) or not isinstance(parts[0].value, str):
+                continue
+            ctrl_var = parts[0].value.strip().lower()
+            ctrl_cpp = dc_lvars.get(ctrl_var, "")
+            is_local_index = False
+            if not ctrl_cpp:
+                for sc_c in ordered_scopes:
+                    for ent in program.entities:
+                        if ent.entity_id.scope == sc_c and ent.entity_id.declaration_node is not None:
+                            try:
+                                dname_e = source_scalar_str(
+                                    program.node(ent.entity_id.declaration_node).syntax.source, "name"
+                                ).strip().lower()
+                            except MissingBoundRecord:
+                                continue
+                            if dname_e == ctrl_var:
+                                ctrl_cpp = program.single_name_for(ent.entity_id).emitted_name
+                                break
+                    if ctrl_cpp:
+                        break
+            if not ctrl_cpp:
+                ctrl_cpp = ctrl_var
+                is_local_index = True
+            dc_lvars[ctrl_var] = ctrl_cpp
+            ctrl_specs.append((ctrl_cpp, is_local_index, parts[1], parts[2], parts[3] if len(parts) > 3 else None))
+
+        dc_state = _dc_replace_dc(state, local_vars=dc_lvars)
+        body = _lower_body_fields(
+            program, arena, source_field(syntax, "body"), int_width, real_width, emitted_entities, dc_state
+        )
+        if terminal_label > 0:
+            if not body_has_goto_to(body, terminal_label):
+                body = [
+                    s for s in body
+                    if not (isinstance(s, CppLabel) and s.label == terminal_label)
+                ]
+            elif not body_defines_label(body, terminal_label):
+                body.append(CppLabel(label=terminal_label))
+
+        conc_mask_f = source_single_field(syntax, "concurrent_mask")
+        if isinstance(conc_mask_f, SourceChild):
+            mask_cpp = lower_bound_expr(
+                program,
+                conc_mask_f.node_id,
+                int_width,
+                real_width,
+                local_vars=dc_lvars or None,
+                optional_bindings=state.optional_bindings,
+                non_ptr_shadows=state.non_ptr_shadows,
+            )
+            body = [CppIf(cond_obj=mask_cpp, then_body=body)]
+
+        for ctrl_cpp, is_local_index, s_v, e_v, st_v in reversed(ctrl_specs):
+            s_expr_node: CppExpression = (
+                lower_bound_expr(
+                    program, s_v.node_id, int_width, real_width,
+                    local_vars=state.local_vars or None,
+                    optional_bindings=state.optional_bindings,
+                    non_ptr_shadows=state.non_ptr_shadows,
+                )
+                if isinstance(s_v, SourceChild)
+                else CppLiteral(value="1", lit_type="INTEGER")
+            )
+            s_expr = s_expr_node.render()
+            e_expr_node: CppExpression = (
+                lower_bound_expr(
+                    program, e_v.node_id, int_width, real_width,
+                    local_vars=state.local_vars or None,
+                    optional_bindings=state.optional_bindings,
+                    non_ptr_shadows=state.non_ptr_shadows,
+                )
+                if isinstance(e_v, SourceChild)
+                else CppLiteral(value="1", lit_type="INTEGER")
+            )
+            st_expr_node: CppExpression | None = (
+                lower_bound_expr(
+                    program, st_v.node_id, int_width, real_width,
+                    local_vars=state.local_vars or None,
+                    optional_bindings=state.optional_bindings,
+                    non_ptr_shadows=state.non_ptr_shadows,
+                )
+                if isinstance(st_v, SourceChild)
+                else None
+            )
+            st_expr = st_expr_node.render() if st_expr_node is not None else None
+            st_unit: int | None = 1 if st_expr_node is None else None
+            if isinstance(st_v, SourceChild):
+                st_c = _const_numeric_from_hir(program, st_v, do_domain_g, arena)
+                if isinstance(st_c, int) and not isinstance(st_c, bool) and st_c in (1, -1):
+                    st_unit = st_c
+            st_cls = _step_sign_class_hir(
+                program,
+                st_v if isinstance(st_v, SourceChild) else None,
+                do_domain_g,
+                arena,
+                st_expr_node,
+            )
+            init_decl = (
+                f"{default_int_type_name(int_width)} {ctrl_cpp} = {s_expr}"
+                if is_local_index
+                else f"{ctrl_cpp} = {s_expr}"
+            )
+            if st_cls == "pos":
+                incr_dc = f"++{ctrl_cpp}" if st_unit == 1 else f"{ctrl_cpp} += {st_expr}"
+                cond_dc: CppExpression = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=e_expr_node)
+                body = [CppFor(init=init_decl, cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
+            elif st_cls == "neg":
+                incr_dc = f"--{ctrl_cpp}" if st_unit == -1 else f"{ctrl_cpp} += ({st_expr})"
+                cond_dc = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=e_expr_node)
+                body = [CppFor(init=init_decl, cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
+            else:
+                st_val_node: CppExpression = st_expr_node if st_expr_node is not None else CppLiteral(value="1", lit_type="INTEGER")
+                st_val = st_val_node.render()
+                cond_dc = CppConditional(
+                    condition=CppBinaryOp(
+                        left=st_val_node,
+                        op=" > ",
+                        right=CppLiteral(value="0", lit_type="INTEGER"),
+                    ),
+                    when_true=CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=e_expr_node),
+                    when_false=CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=e_expr_node),
+                )
+                body = [CppFor(init=init_decl, cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body, iter_var=ctrl_cpp)]
+        return _wrap_construct_name_for(body, cname)
+
     body = _lower_body_fields(
         program, arena, source_field(syntax, "body"), int_width, real_width, emitted_entities, state
     )
-    terminal_label = source_scalar_int(syntax, "label", 0)
     if terminal_label > 0:
         if not body_has_goto_to(body, terminal_label):
             body = [
@@ -874,8 +902,6 @@ def _lower_do_loop_impl(
         elif not body_defines_label(body, terminal_label):
             body.append(CppLabel(label=terminal_label))
 
-    is_while = source_scalar_bool(syntax, "is_do_while", False)
-    do_domain_g = program.node(syntax.node_id).source_guard
     if is_while:
         wcond_fld = source_single_field(syntax, "while_condition")
         cond_expr = (
@@ -889,48 +915,6 @@ def _lower_do_loop_impl(
         )
         return _wrap_construct_name_while([CppWhile(cond_obj=cond_expr, body=body)], cname)
 
-    hdr_do = program.construct_header(syntax.node_id)
-    if hdr_do is not None and hdr_do.do_concurrent_controls:
-        ref_id_dc = next(
-            (rec for rec in bnode_records if isinstance(rec, ReferenceID)),
-            None,
-        ) if isinstance(bnode_records, tuple) else None
-        bref_dc = program.reference(ref_id_dc) if ref_id_dc is not None else None
-        dc_scope = guarded_case_value(bref_dc.targets).scope if (bref_dc is not None and bref_dc.targets.cases) else None
-        if hdr_do.do_concurrent_mask:
-            mask_cpp = _parse_toks_to_cpp(hdr_do.do_concurrent_mask, program, dc_scope, state, int_width, real_width)
-            body = [CppIf(cond_obj=mask_cpp, then_body=body)]
-        for ctrl_var, s_toks, e_toks, st_toks in reversed(hdr_do.do_concurrent_controls):
-            ctrl_cpp = state.local_vars.get(ctrl_var, ctrl_var)
-            if ctrl_var not in state.local_vars and dc_scope is not None:
-                for ent in program.entities:
-                    if ent.entity_id.scope == dc_scope and ent.entity_id.declaration_node is not None:
-                        try:
-                            dname_e = source_scalar_str(program.node(ent.entity_id.declaration_node).syntax.source, "name").strip().lower()
-                        except MissingBoundRecord:
-                            continue
-                        if dname_e == ctrl_var:
-                            ctrl_cpp = program.single_name_for(ent.entity_id).emitted_name
-                            break
-            s_expr = _parse_toks_to_cpp(s_toks, program, dc_scope, state, int_width, real_width).render()
-            e_expr = _parse_toks_to_cpp(e_toks, program, dc_scope, state, int_width, real_width).render()
-            st_expr = _parse_toks_to_cpp(st_toks, program, dc_scope, state, int_width, real_width).render() if st_toks else None
-            st_unit = _toks_unit_step(st_toks)
-            st_cls = _step_sign_class(st_expr)
-            if st_cls == "pos":
-                incr_dc = f"++{ctrl_cpp}" if st_unit == 1 else f"{ctrl_cpp} += {st_expr}"
-                cond_dc: CppExpression = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" <= ", right=CppLiteral(value=e_expr))
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
-            elif st_cls == "neg":
-                incr_dc = f"--{ctrl_cpp}" if st_unit == -1 else f"{ctrl_cpp} += ({st_expr})"
-                cond_dc = CppBinaryOp(left=CppVariableRef(name=ctrl_cpp), op=" >= ", right=CppLiteral(value=e_expr))
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=incr_dc, body=body, iter_var=ctrl_cpp)]
-            else:
-                st_val = st_expr or "1"
-                cond_dc = CppLiteral(value=f"(({st_val}) > 0 ? {ctrl_cpp} <= ({e_expr}) : {ctrl_cpp} >= ({e_expr}))")
-                body = [CppFor(init=f"{ctrl_cpp} = {s_expr}", cond_obj=cond_dc, incr=f"{ctrl_cpp} += ({st_val})", body=body, iter_var=ctrl_cpp)]
-        return _wrap_construct_name_for(body, cname)
-
     var_name = source_scalar_str(syntax, "var_name").strip()
     if not var_name:
         return _wrap_construct_name_while(
@@ -943,11 +927,11 @@ def _lower_do_loop_impl(
     ) if isinstance(bnode_records, tuple) else None
     assert ref_id is not None
     bref = program.reference(ref_id)
-    target_eid = guarded_case_value(bref.targets)
+    target_eid = uniform_guarded_value(bref.targets)
     var_cpp = program.single_name_for(target_eid).emitted_name
     loop_type_expr: object
     if len(bref.value_type.cases) == 1:
-        loop_type_expr = guarded_case_value(bref.value_type)
+        loop_type_expr = uniform_guarded_value(bref.value_type)
         loop_cpp_type = _type_expr_to_cpp(loop_type_expr, int_width, real_width, program=program)
     else:
         loop_type_expr = guarded_comp_type_or_none(bref.value_type, program.node(syntax.node_id).source_guard, arena)
@@ -960,15 +944,16 @@ def _lower_do_loop_impl(
     start_fld = source_single_field(syntax, "start")
     end_fld = source_single_field(syntax, "end")
     step_fld = source_single_field(syntax, "step")
-    start_s = (
+    start_expr_node: CppExpression = (
         lower_bound_field_expr(
             program, arena, start_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
-        ).render()
+        )
         if isinstance(start_fld, (SourceChild, SourceChoice))
-        else "1"
+        else CppLiteral(value="1", lit_type="INTEGER")
     )
+    start_s = start_expr_node.render()
     end_expr = (
         lower_bound_field_expr(
             program, arena, end_fld, do_domain_g, int_width, real_width,
@@ -976,20 +961,20 @@ def _lower_do_loop_impl(
             non_ptr_shadows=state.non_ptr_shadows,
         )
         if isinstance(end_fld, (SourceChild, SourceChoice))
-        else CppLiteral(value="1")
+        else CppLiteral(value="1", lit_type="INTEGER")
     )
-    end_s = end_expr.render()
-    step_s = (
+    step_expr_node: CppExpression | None = (
         lower_bound_field_expr(
             program, arena, step_fld, do_domain_g, int_width, real_width,
             local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
             non_ptr_shadows=state.non_ptr_shadows,
-        ).render()
+        )
         if isinstance(step_fld, (SourceChild, SourceChoice))
         else None
     )
+    step_s = step_expr_node.render() if step_expr_node is not None else None
 
-    step_cls = _step_sign_class(step_s)
+    step_cls = _step_sign_class_hir(program, step_fld, do_domain_g, arena, step_expr_node)
     is_real_var = (
         isinstance(loop_type_expr, IntrinsicTypeExpr)
         and loop_type_expr.category is IntrinsicCategory.REAL
@@ -1003,18 +988,35 @@ def _lower_do_loop_impl(
     if (
         step_cls == "runtime"
         or is_real_var
-        or _do_end_can_reach_model(end_s, step_s, loop_var_size)
+        or _do_end_can_reach_model_hir(
+            program, end_fld, step_fld, step_cls, do_domain_g, arena, end_expr, step_expr_node, loop_var_size
+        )
     ):
         state.do_trip_counter += 1
         uniq = state.do_trip_counter
         step_n = f"_do_step_{uniq}"
         trip_n = f"_do_trip_{uniq}"
         it_n = f"_do_it_{uniq}"
-        step_val_s = step_s if step_s is not None else "1"
+        step_rhs: CppExpression = (
+            step_expr_node
+            if step_expr_node is not None
+            else CppLiteral(value="1", lit_type="INTEGER")
+        )
         if is_real_var:
             int_t = default_int_type_name(eff_int_w)
             count_t = CppFundamentalType(name=int_t, size=eff_int_w)
-            trip_src = f"static_cast<{int_t}>((({end_s}) - ({start_s}) + {step_n}) / {step_n})"
+            trip_expr: CppExpression = CppStaticCast(
+                target_type=int_t,
+                inner=CppBinaryOp(
+                    left=CppBinaryOp(
+                        left=CppBinaryOp(left=end_expr, op=" - ", right=start_expr_node),
+                        op=" + ",
+                        right=CppVariableRef(name=step_n),
+                    ),
+                    op=" / ",
+                    right=CppVariableRef(name=step_n),
+                ),
+            )
             pre: list[CppStatement] = [
                 CppVarDecl(name=it_n, type=count_t),
                 CppVarDecl(name=step_n, type=loop_cpp_type),
@@ -1022,7 +1024,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=step_n),
                         op=" = ",
-                        right=CppLiteral(value=f"({step_val_s})"),
+                        right=step_rhs,
                     )
                 ),
                 CppVarDecl(name=trip_n, type=count_t),
@@ -1030,7 +1032,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=trip_n),
                         op=" = ",
-                        right=CppLiteral(value=trip_src),
+                        right=trip_expr,
                     )
                 ),
                 CppIf(
@@ -1055,9 +1057,13 @@ def _lower_do_loop_impl(
             from alforce.cpp_ir.emitter import emit_type
             count_t = CppFundamentalType(name="std::uint64_t", size=8)
             var_c_t = emit_type(loop_cpp_type) if isinstance(loop_cpp_type, CppFundamentalType) else default_int_type_name(eff_int_w)
-            trip_src = (
-                f"{do_trip_fn_name()}(static_cast<{var_c_t}>({start_s}), "
-                f"static_cast<{var_c_t}>({end_s}), {step_n})"
+            trip_expr = CppFunctionCall(
+                name=do_trip_fn_name(),
+                args=[
+                    CppStaticCast(target_type=var_c_t, inner=start_expr_node),
+                    CppStaticCast(target_type=var_c_t, inner=end_expr),
+                    CppVariableRef(name=step_n),
+                ],
             )
             pre = [
                 CppVarDecl(name=it_n, type=count_t),
@@ -1066,7 +1072,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=step_n),
                         op=" = ",
-                        right=CppLiteral(value=f"({step_val_s})"),
+                        right=step_rhs,
                     )
                 ),
                 CppVarDecl(name=trip_n, type=count_t),
@@ -1074,7 +1080,7 @@ def _lower_do_loop_impl(
                     expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=trip_n),
                         op=" = ",
-                        right=CppLiteral(value=trip_src),
+                        right=trip_expr,
                     )
                 ),
             ]
@@ -1096,8 +1102,9 @@ def _lower_do_loop_impl(
     incr = f"{var_cpp} += {step_s}" if step_s is not None else f"++{var_cpp}"
     pre_fast: list[CppStatement] = []
     bound_ref: CppExpression = end_expr
-    if not _is_compile_time_constant_str(end_s) and not _is_loop_invariant_end(
-        program, arena, end_fld, end_expr, body, var_cpp
+    if (
+        _const_numeric_for_loop_expr(program, end_fld, do_domain_g, arena, end_expr) is None
+        and not _is_loop_invariant_end(program, arena, end_fld, end_expr, body, var_cpp)
     ):
         state.do_trip_counter += 1
         end_n = f"_do_end_{state.do_trip_counter}"
@@ -1652,7 +1659,7 @@ def _lower_where_branch_stmts(
                     PassingKind,
                     ProcedurePlan,
                 )
-                var_case = guarded_case_value_or_none(assign_plan.variant, bnode.source_guard)
+                var_case = guarded_case_value_or_none(assign_plan.variant, bnode.source_guard, program.guard_arena())
                 if isinstance(var_case, CallVariant):
                     slot_vals = [lhs_elem, rhs_elem]
                     call_args_w: list[CppExpression] = []
@@ -1660,7 +1667,7 @@ def _lower_where_branch_stmts(
                     for s_idx, sgv in enumerate(assign_plan.argument_slots):
                         if s_idx >= len(slot_vals):
                             break
-                        ac = guarded_case_value_or_none(sgv, bnode.source_guard)
+                        ac = guarded_case_value_or_none(sgv, bnode.source_guard, program.guard_arena())
                         sv = slot_vals[s_idx]
                         if ac is not None and ac.representation is PassingKind.BY_VALUE:
                             call_args_w.append(sv)
@@ -1727,33 +1734,6 @@ def _lower_where_branch_stmts(
     return out
 
 
-def _find_descendant_scope(program: BoundProgram, root: object) -> ScopeID | None:
-    """Find the enclosing ScopeID from any ReferenceID under *root*."""
-    stack: list[object] = [root]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, SourceChild):
-            bn = program.node(cur.node_id)
-            if isinstance(bn.records, tuple):
-                for rec in bn.records:
-                    if isinstance(rec, ReferenceID) and program.reference(rec).targets.cases:
-                        return guarded_case_value(program.reference(rec).targets).scope
-            for fld in bn.syntax.source.fields:
-                stack.extend(fld.items)
-        elif isinstance(cur, SourceSequenceValue):
-            stack.extend(cur.items)
-        elif isinstance(cur, SourceChoice):
-            for alt in cur.alternatives:
-                stack.extend(alt.items)
-        elif isinstance(cur, SourceFieldValueChoice):
-            for valt in cur.alternatives:
-                stack.append(valt.value)
-        elif isinstance(cur, SourceMappingValue):
-            for me in cur.entries:
-                stack.append(me.value)
-    return None
-
-
 def _lower_where_construct(
     program: BoundProgram,
     arena: GuardArena,
@@ -1781,92 +1761,39 @@ def _lower_where_construct(
         program, arena, source_field(syntax, "body"), loop_var, prelude, int_width, real_width, emitted_entities, state
     )
     elsewhere_list: list[CppElsewhere] = []
-    hdr_w = program.construct_header(syntax.node_id)
-    if hdr_w is not None and hdr_w.where_elsewhere_headers:
-        w_scope = _find_descendant_scope(program, mask_f)
-        if w_scope is None:
-            for b_it in source_field(syntax, "body"):
-                w_scope = _find_descendant_scope(program, b_it)
-                if w_scope is not None:
-                    break
-        ew_hdrs = sorted(hdr_w.where_elsewhere_headers, key=lambda x: x[0])
-        grouped: list[list[object]] = [[] for _ in ew_hdrs]
+    unmasked_ew_items: list[SourceChild] = []
 
-        def _item_start_line(ew_obj: object) -> int:
-            if isinstance(ew_obj, SourceChild):
-                return program.node(ew_obj.node_id).syntax.source.origin.source_span.start_line
-            if isinstance(ew_obj, SourceSequenceValue):
-                for sub_o in ew_obj.items:
-                    ln_o = _item_start_line(sub_o)
-                    if ln_o > 0:
-                        return ln_o
-            return 0
-
-        for ew_item in source_field(syntax, "elsewhere_body"):
-            ln_it = _item_start_line(ew_item)
-            tgt_grp = 0
-            for gi, (hdr_ln, _hdr_toks) in enumerate(ew_hdrs):
-                if ln_it >= hdr_ln:
-                    tgt_grp = gi
-            grouped[tgt_grp].append(ew_item)
-
-        for (_hdr_ln, hdr_toks), grp_items in zip(ew_hdrs, grouped):
+    def _flush_unmasked_ew() -> None:
+        if unmasked_ew_items:
             ew_stmts = _lower_where_branch_stmts(
-                program, arena, grp_items, loop_var, prelude, int_width, real_width, emitted_entities, state
+                program, arena, unmasked_ew_items, loop_var, prelude, int_width, real_width, emitted_entities, state
             )
-            if hdr_toks:
-                owner_box: list[CppExpression] = []
-                ew_mask_expr = _parse_toks_to_cpp(
-                    hdr_toks,
-                    program,
-                    w_scope,
-                    state,
-                    int_width,
-                    real_width,
-                    where_loop_var=loop_var,
-                    where_size_owner=owner_box,
-                )
-                if size_owner is None and owner_box:
-                    size_owner = owner_box[0]
-                elsewhere_list.append(CppElsewhere(mask=ew_mask_expr.render(), body=ew_stmts))
-            else:
-                elsewhere_list.append(CppElsewhere(mask=None, body=ew_stmts))
-    else:
-        unmasked_ew_items: list[SourceChild] = []
+            elsewhere_list.append(CppElsewhere(mask=None, body=ew_stmts))
+            unmasked_ew_items.clear()
 
-        def _flush_unmasked_ew() -> None:
-            if unmasked_ew_items:
+    for ew_item in source_field(syntax, "elsewhere_body"):
+        if isinstance(ew_item, SourceChild):
+            unmasked_ew_items.append(ew_item)
+        elif isinstance(ew_item, SourceSequenceValue) and len(ew_item.items) >= 2:
+            cond_v, ew_body_v = ew_item.items[0], ew_item.items[1]
+            if isinstance(cond_v, SourceChild):
+                _flush_unmasked_ew()
+                ew_mask_e, ew_owner = _lower_where_elem(
+                    program, cond_v.node_id, loop_var, prelude, state, int_width, real_width
+                )
+                if size_owner is None:
+                    size_owner = ew_owner
                 ew_stmts = _lower_where_branch_stmts(
-                    program, arena, unmasked_ew_items, loop_var, prelude, int_width, real_width, emitted_entities, state
+                    program, arena, (ew_body_v,), loop_var, prelude, int_width, real_width, emitted_entities, state
+                )
+                elsewhere_list.append(CppElsewhere(mask=ew_mask_e.render(), body=ew_stmts))
+            else:
+                _flush_unmasked_ew()
+                ew_stmts = _lower_where_branch_stmts(
+                    program, arena, (ew_body_v,), loop_var, prelude, int_width, real_width, emitted_entities, state
                 )
                 elsewhere_list.append(CppElsewhere(mask=None, body=ew_stmts))
-                unmasked_ew_items.clear()
-
-        for ew_item in source_field(syntax, "elsewhere_body"):
-            if isinstance(ew_item, SourceChild):
-                unmasked_ew_items.append(ew_item)
-            elif isinstance(ew_item, SourceSequenceValue) and len(ew_item.items) >= 2:
-                cond_v, ew_body_v = ew_item.items[0], ew_item.items[1]
-                if isinstance(cond_v, SourceChild):
-                    _flush_unmasked_ew()
-                    ew_mask_e, ew_owner = _lower_where_elem(
-                        program, cond_v.node_id, loop_var, prelude, state, int_width, real_width
-                    )
-                    if size_owner is None:
-                        size_owner = ew_owner
-                    ew_stmts = _lower_where_branch_stmts(
-                        program, arena, (ew_body_v,), loop_var, prelude, int_width, real_width, emitted_entities, state
-                    )
-                    elsewhere_list.append(CppElsewhere(mask=ew_mask_e.render(), body=ew_stmts))
-                elif isinstance(ew_body_v, SourceChild):
-                    unmasked_ew_items.append(ew_body_v)
-                else:
-                    _flush_unmasked_ew()
-                    ew_stmts = _lower_where_branch_stmts(
-                        program, arena, (ew_body_v,), loop_var, prelude, int_width, real_width, emitted_entities, state
-                    )
-                    elsewhere_list.append(CppElsewhere(mask=None, body=ew_stmts))
-        _flush_unmasked_ew()
+    _flush_unmasked_ew()
 
     loop_bound = ""
     if not nested and size_owner is not None:
@@ -1960,49 +1887,40 @@ def _lower_forall_construct(
 
     indices: list[CppForallIndex] = []
     fa_lvars = dict(state.local_vars)
-    hdr_fa = program.construct_header(syntax.node_id)
-    if hdr_fa is not None and hdr_fa.forall_controls:
-        fa_scope: ScopeID | None = None
-        for b_item in source_field(syntax, "body"):
-            if isinstance(b_item, SourceChild):
-                b_recs = program.node(b_item.node_id).records
-                for rec_f in (b_recs if isinstance(b_recs, tuple) else ()):
-                    if isinstance(rec_f, ReferenceID) and program.reference(rec_f).targets.cases:
-                        fa_scope = guarded_case_value(program.reference(rec_f).targets).scope
-                        break
-            if fa_scope is not None:
-                break
-        for vname, s_toks, e_toks, st_toks in hdr_fa.forall_controls:
-            start_s = _parse_toks_to_cpp(s_toks, program, fa_scope, state, int_width, real_width).render() if s_toks else "1"
-            end_s = _parse_toks_to_cpp(e_toks, program, fa_scope, state, int_width, real_width).render() if e_toks else "1"
-            step_s = _parse_toks_to_cpp(st_toks, program, fa_scope, state, int_width, real_width).render() if st_toks else "1"
-            indices.append(CppForallIndex(var=vname, start=start_s, end=end_s, step=step_s))
-            fa_lvars[vname] = vname
-    else:
-        for idx_item in source_field(syntax, "indices"):
-            if not isinstance(idx_item, SourceSequenceValue):
-                continue
-            parts = idx_item.items
-            if not parts or not isinstance(parts[0], SourceScalarValue) or not isinstance(parts[0].value, str):
-                continue
-            vname = parts[0].value.strip().lower()
-            start_s = (
-                lower_bound_expr(program, parts[1].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
-                if len(parts) > 1 and isinstance(parts[1], SourceChild)
-                else "1"
+    for idx_item in source_field(syntax, "indices"):
+        if not isinstance(idx_item, SourceSequenceValue):
+            continue
+        parts = idx_item.items
+        if not parts or not isinstance(parts[0], SourceScalarValue) or not isinstance(parts[0].value, str):
+            continue
+        vname = parts[0].value.strip().lower()
+        start_node = (
+            lower_bound_expr(program, parts[1].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
+            if len(parts) > 1 and isinstance(parts[1], SourceChild)
+            else CppLiteral(value="1", lit_type="INTEGER")
+        )
+        end_node = (
+            lower_bound_expr(program, parts[2].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
+            if len(parts) > 2 and isinstance(parts[2], SourceChild)
+            else CppLiteral(value="1", lit_type="INTEGER")
+        )
+        step_node = (
+            lower_bound_expr(program, parts[3].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
+            if len(parts) > 3 and isinstance(parts[3], SourceChild)
+            else CppLiteral(value="1", lit_type="INTEGER")
+        )
+        indices.append(
+            CppForallIndex(
+                var=vname,
+                start=start_node.render(),
+                end=end_node.render(),
+                step=step_node.render(),
+                start_expr=start_node,
+                end_expr=end_node,
+                step_expr=step_node,
             )
-            end_s = (
-                lower_bound_expr(program, parts[2].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
-                if len(parts) > 2 and isinstance(parts[2], SourceChild)
-                else "1"
-            )
-            step_s = (
-                lower_bound_expr(program, parts[3].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
-                if len(parts) > 3 and isinstance(parts[3], SourceChild)
-                else "1"
-            )
-            indices.append(CppForallIndex(var=vname, start=start_s, end=end_s, step=step_s))
-            fa_lvars[vname] = vname
+        )
+        fa_lvars[vname] = vname
 
     fa_state = _dc_replace_fa(state, local_vars=fa_lvars)
     mask_s: str | None = None
@@ -2158,11 +2076,11 @@ def _is_scalar_ptr_selector(
         bref = program.reference(ref_id)
         if not bref.targets.cases:
             return False
-        eid = guarded_case_value(bref.targets, source_guard)
+        eid = guarded_case_value(bref.targets, source_guard, program.guard_arena())
         decls = program.entity(eid).declarations
         if not decls:
             return False
-        role = guarded_case_value_or_none(decls[0].role, source_guard)
+        role = guarded_case_value_or_none(decls[0].role, source_guard, program.guard_arena())
         return bool(role is not None and (role.allocatable or role.pointer))
     if tag == "MemberAccess":
         base_f = source_single_field(syn, "target")
@@ -2194,13 +2112,13 @@ def _is_scalar_ptr_selector(
             )
             for p_gv in layout.parent_types:
                 if p_gv.cases:
-                    queue.append(guarded_case_value(p_gv, source_guard))
+                    queue.append(guarded_case_value(p_gv, source_guard, program.guard_arena()))
         if comp is None:
             return False
         decls = program.entity(comp.entity).declarations
         if not decls:
             return False
-        role = guarded_case_value_or_none(decls[0].role, source_guard)
+        role = guarded_case_value_or_none(decls[0].role, source_guard, program.guard_arena())
         return bool(role is not None and (role.allocatable or role.pointer) and not role.polymorphic)
     return False
 

@@ -26,10 +26,17 @@ from alforce.hir.semantic_plans import (
     ExpressionFormat,
     IOControl,
     IOControlKind,
+    IOControlValue,
+    IODefaultControl,
     IODirection,
+    IOExpressionControl,
+    IOFormatStringControl,
+    IOIntegerControl,
     IOItem,
-    IOLiteralControl,
+    IOLabelControl,
     IOPlan,
+    IOReferenceControl,
+    IOStarControl,
     LabelFormat,
     ListDirectedFormat,
     LiteralFormat,
@@ -51,6 +58,7 @@ from alforce.hir.semantic_values import (
     OperationKind,
     PlanFamily,
     PlanID,
+    ReferenceID,
     ScopeID,
     TypeID,
 )
@@ -235,6 +243,12 @@ def plan_io_operations(state: OperationPlanState) -> None:
                         if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO:
                             return bool(rc.value.pointer or rc.value.allocatable)
         return False
+
+    unit_ref_by_node: dict[NodeID, ReferenceID] = {
+        ref_id.node_id: ref_id
+        for ref_id, _ in builder.references()
+        if ref_id.field_path == ("unit",)
+    }
 
     for unit in builder.units():
         if builder.is_external_file(unit.unit_node_id.origin.file_id):
@@ -452,8 +466,54 @@ def plan_io_operations(state: OperationPlanState) -> None:
 
             op_id = OperationID(child_id, OperationKind.IO, 0)
             plan_id = PlanID(op_id, PlanFamily.IO)
-            unit_ctrl = IOControl(kind=IOControlKind.UNIT, value=IOLiteralControl(literal=child_id))
-            fmt_ctrl = IOControl(kind=IOControlKind.FORMAT, value=IOLiteralControl(literal=child_id))
+            unit_val: IOControlValue
+            if io_type in ("PRINT", "TYPE"):
+                unit_val = IOStarControl()
+            elif isinstance(unit_f, SourceChild):
+                unit_val = IOExpressionControl(expression=unit_f.node_id)
+            elif (
+                isinstance(unit_f, SourceScalarValue)
+                and isinstance(unit_f.value, int)
+                and not isinstance(unit_f.value, bool)
+            ):
+                unit_val = IOIntegerControl(value=unit_f.value)
+            else:
+                raw_u = source_scalar_str(stmt, "unit", "").strip()
+                if raw_u in ("", "*") and io_type in ("REWIND", "BACKSPACE", "ENDFILE", "FLUSH"):
+                    first_io_child = next(
+                        (it for it in source_field(stmt, "io_list") if isinstance(it, SourceChild)),
+                        None,
+                    )
+                    if first_io_child is not None:
+                        unit_val = IOExpressionControl(expression=first_io_child.node_id)
+                    elif raw_u == "*":
+                        unit_val = IOStarControl()
+                    else:
+                        unit_val = IODefaultControl()
+                elif raw_u == "*":
+                    unit_val = IOStarControl()
+                elif raw_u == "":
+                    unit_val = IODefaultControl()
+                elif raw_u.lstrip("+-").isdigit():
+                    unit_val = IOIntegerControl(value=int(raw_u))
+                else:
+                    u_ref = unit_ref_by_node.get(child_id)
+                    unit_val = IOReferenceControl(reference=u_ref) if u_ref is not None else IODefaultControl()
+
+            fmt_val: IOControlValue
+            if fmt_label > 0 and isinstance(fmt_src, LabelFormat):
+                fmt_val = IOLabelControl(label=fmt_src.label)
+            elif isinstance(fmt_expr_f, SourceChild):
+                fmt_val = IOExpressionControl(expression=fmt_expr_f.node_id)
+            elif raw_fmt == "*":
+                fmt_val = IOStarControl()
+            elif raw_fmt == "":
+                fmt_val = IODefaultControl()
+            else:
+                fmt_val = IOFormatStringControl(text=raw_fmt)
+
+            unit_ctrl = IOControl(kind=IOControlKind.UNIT, value=unit_val)
+            fmt_ctrl = IOControl(kind=IOControlKind.FORMAT, value=fmt_val)
             ctrl_cases = (
                 GuardedCase(stmt_guard, unit_ctrl, (stmt.origin,)),
                 GuardedCase(stmt_guard, fmt_ctrl, (stmt.origin,)),

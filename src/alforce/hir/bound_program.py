@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from enum import Enum
 import operator
 from types import MappingProxyType
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, TypeVar
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_plans import (
@@ -16,7 +16,6 @@ from alforce.hir.semantic_plans import (
     AccessPlan,
     BoundDeclaration,
     CallPlan,
-    ConstructTokenHeader,
     DynamicByteExtent,
     ExportPlan,
     HiddenSlotKind,
@@ -255,6 +254,10 @@ PlanRecord: TypeAlias = (
 )
 
 
+_MISSING_LAZY = object()
+_T_LAZY = TypeVar("_T_LAZY")
+
+
 @dataclass(frozen=True, slots=True)
 class BoundProgram:
     compilation_id: CompilationID
@@ -283,7 +286,6 @@ class BoundProgram:
     expr_guarded_constants: tuple[tuple[NodeID, GuardedValue[SemanticConstValue]], ...] = ()
     external_file_ids: tuple[FileID, ...] = ()
     file_compile_options: tuple[tuple[FileID, FileCompileOptions], ...] = ()
-    construct_headers: tuple[tuple[NodeID, ConstructTokenHeader], ...] = ()
     invalid_subdomains: tuple[InvalidSubdomainRecord, ...] = ()
     fortran_compiler: str = "gfortran"
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
@@ -296,7 +298,6 @@ class BoundProgram:
     _export_map: dict[PlanID, ExportPlan] = field(init=False, repr=False, compare=False)
     _file_path_map: dict[FileID, str] = field(init=False, repr=False, compare=False)
     _file_compile_options_map: dict[FileID, FileCompileOptions] = field(init=False, repr=False, compare=False)
-    _construct_header_map: dict[NodeID, ConstructTokenHeader] = field(init=False, repr=False, compare=False)
     _arm_directive_map: dict[ArmID, str] = field(init=False, repr=False, compare=False)
     _end_directive_map: dict[OriginID, str] = field(init=False, repr=False, compare=False)
     _file_macro_directive_map: dict[FileID, tuple[tuple[tuple[str, ...], str, str], ...]] = field(
@@ -348,7 +349,6 @@ class BoundProgram:
         object.__setattr__(self, "_export_map", export_map)
         object.__setattr__(self, "_file_path_map", file_path_map)
         object.__setattr__(self, "_file_compile_options_map", dict(self.file_compile_options))
-        object.__setattr__(self, "_construct_header_map", dict(self.construct_headers))
         object.__setattr__(self, "_arm_directive_map", arm_dir_map)
         object.__setattr__(self, "_end_directive_map", end_dir_map)
         object.__setattr__(self, "_file_macro_directive_map", dict(self.file_macro_directives))
@@ -510,9 +510,6 @@ class BoundProgram:
     ) -> GuardedValue[SemanticConstValue] | None:
         return self._expr_guarded_constant_map.get(node_id)
 
-    def construct_header(self, node_id: NodeID) -> ConstructTokenHeader | None:
-        return self._construct_header_map.get(node_id)
-
     def procedure_plan_for_node(self, unit_node_id: NodeID) -> ProcedurePlan | None:
         bnode = self.node(unit_node_id)
         if not isinstance(bnode.records, tuple):
@@ -556,6 +553,14 @@ class BoundProgram:
                 if isinstance(rec, StatementFunctionPlan):
                     return rec
         return None
+
+    def cached_analysis(self, key: str, factory: Callable[[], _T_LAZY]) -> _T_LAZY:
+        """Return a derived analysis cached per sealed BoundProgram instance."""
+        val = self._lazy.get(key, _MISSING_LAZY)
+        if val is _MISSING_LAZY:
+            val = factory()
+            self._lazy[key] = val
+        return val  # type: ignore[return-value]
 
     def guard_arena(self) -> GuardArena:
         """Shared GuardArena over this program's guard domain (built once)."""
@@ -1237,11 +1242,6 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         if hasattr(builder, "all_file_compile_options")
         else ()
     )
-    construct_headers = (
-        _verify_sealed_immutable(builder.construct_headers(), verified_ids)
-        if hasattr(builder, "construct_headers")
-        else ()
-    )
     builder.seal()
     sealed_program = BoundProgram(
         compilation_id=compilation_id,
@@ -1268,7 +1268,6 @@ def validate_and_seal(builder: Any, *, fortran_compiler: str = "gfortran") -> Bo
         expr_guarded_constants=expr_guarded_constants,
         external_file_ids=external_file_ids,
         file_compile_options=file_compile_options,
-        construct_headers=construct_headers,
         invalid_subdomains=invalid_subdomains,
         fortran_compiler=fortran_compiler,
     )

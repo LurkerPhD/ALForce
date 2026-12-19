@@ -139,6 +139,7 @@ from alforce.lowering._stmt_decls import (
 from alforce.lowering._stmt_storage import (
     _collect_invalid_subdomains_in_syntax,
     _modules_with_preproc_decls,
+    abi_target_for_program,
     common_abi_symbol,
     emit_use_module_var_aliases,
     is_uncond_module_common_scalar,
@@ -165,6 +166,7 @@ __all__ = [
     "_is_entity_saved_at_guard",
     "_modules_with_preproc_decls",
     "_program_ref_index",
+    "abi_target_for_program",
     "collect_unit_assign_labels",
     "collect_unit_exit_labels",
     "collect_unit_format_labels",
@@ -693,10 +695,10 @@ def _lower_bound_stmt_body(
                         else None
                     )
                     if recv_ref is not None and program.reference(recv_ref).targets.cases:
-                        r_eid = guarded_case_value(program.reference(recv_ref).targets, recv_bnode.source_guard)
+                        r_eid = guarded_case_value(program.reference(recv_ref).targets, recv_bnode.source_guard, program.guard_arena())
                         r_decls = program.entity(r_eid).declarations
                         if r_decls and r_decls[0].role.cases:
-                            r_role = guarded_case_value(r_decls[0].role, recv_bnode.source_guard)
+                            r_role = guarded_case_value(r_decls[0].role, recv_bnode.source_guard, program.guard_arena())
                             via_ptr = bool(r_role.allocatable or r_role.pointer)
                 cv_src = program.node(called_via_fld.node_id).syntax.source
                 cv_tag = str(cv_src.node_id.structural_path[1]) if len(cv_src.node_id.structural_path) > 1 else ""
@@ -803,7 +805,10 @@ def _lower_bound_stmt_body(
                             right=CppLiteral(value="nullptr"),
                         ),
                         when_true=addr,
-                        when_false=CppLiteral(value=f"static_cast<decltype({addr.render()})>(nullptr)"),
+                        when_false=CppStaticCast(
+                            target_type=f"decltype({addr.render()})",
+                            inner=CppLiteral(value="nullptr"),
+                        ),
                     )
 
                 if fn_name == "DATE_AND_TIME":
@@ -1910,7 +1915,7 @@ def _lower_bound_stmt_body(
                         and r.field_path == ("alternate_var",)), None)
             if ref is None or not ref.targets.cases:
                 raise ValueError("alternate RETURN variable has no bound reference")
-            alt_eid = guarded_case_value(ref.targets, bnode.source_guard)
+            alt_eid = guarded_case_value(ref.targets, bnode.source_guard, program.guard_arena())
             name = program.single_name_for(alt_eid).emitted_name
             stmts = (
                 [CppReturn(value_expr=CppStaticCast(

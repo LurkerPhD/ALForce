@@ -108,6 +108,37 @@ def _collect_refs_recursive(
                         sel_stack.append(e.value)
         return
 
+    if tag == "DoLoop":
+        conc_ctrls = source_field(node, "concurrent_controls")
+        if conc_ctrls:
+            dc_idx_names: set[str] = set()
+            for item in conc_ctrls:
+                if isinstance(item, SourceSequenceValue):
+                    parts = item.items
+                    if parts and isinstance(parts[0], SourceScalarValue) and isinstance(parts[0].value, str):
+                        vname = parts[0].value.strip().lower()
+                        if vname:
+                            dc_idx_names.add(vname)
+                    for part in parts[1:]:
+                        if isinstance(part, SourceChild):
+                            _collect_refs_recursive(
+                                builder, scope_id, part.node_id, dc, seen,
+                                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                                in_array_ctor=False, is_write_ctx=False,
+                                stmt_func_dummies=stmt_func_dummies,
+                            )
+            dc_local = local_vars | dc_idx_names
+            for fld_name in ("concurrent_mask", "body"):
+                for b_item in source_field(node, fld_name):
+                    if isinstance(b_item, SourceChild):
+                        _collect_refs_recursive(
+                            builder, scope_id, b_item.node_id, dc, seen,
+                            decls_by_key=decls_by_key, call_keys=call_keys, local_vars=dc_local,
+                            in_array_ctor=False, is_write_ctx=None,
+                            stmt_func_dummies=stmt_func_dummies,
+                        )
+            return
+
     if tag == "ForallConstruct":
         idx_names: set[str] = set()
         for item in source_field(node, "indices"):
@@ -1047,5 +1078,7 @@ class ReferenceInventoryPass(Pass):
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

@@ -15,7 +15,6 @@ from alforce.hir.semantic_builder import (
     CollectedEntryRecord,
     CollectedUnitRecord,
     SemanticBuilder,
-    StageToken,
     merge_source_guard_domains,
     source_dummy_arguments,
     source_field,
@@ -1166,7 +1165,13 @@ class ScopeCollectPass(Pass):
     description = "Merge source guard domains and collect program/module/procedure/block scopes"
     input_type = dict
     output_type = dict
-    requires = {"source_programs", "source_file_paths", "source_validated"}
+    requires = {
+        "source_programs",
+        "source_file_paths",
+        "source_validated",
+        "external_module_file_ids",
+        "source_file_flag_ids",
+    }
     produces = {"guard_domain", "semantic_builder", "scopes_collected", "mixed_build"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -1350,7 +1355,9 @@ class ScopeCollectPass(Pass):
             ctx.mixed_build = not ctx.session_has_program_override
         else:
             ctx.mixed_build = not any(u.unit_kind == "Program" for u in builder.units())
-        ctx.scopes_collected = StageToken("scope-collect", self.name, ())
+        ctx.scopes_collected = builder.issue_stage_token("scope-collect", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

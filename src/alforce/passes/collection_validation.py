@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from alforce.hir.guards import GuardArena, Proof
-from alforce.hir.semantic_builder import SemanticBuilder, StageToken
+from alforce.hir.semantic_builder import SemanticBuilder
 from alforce.hir.semantic_values import ConfigDomainStatus, GuardID, InvalidSubdomainRecord, ScopeID
 from alforce.passes.infrastructure import (
     DiagnosticCollector,
@@ -180,7 +180,9 @@ class CollectionValidationPass(Pass):
                     )
                     dc.error("E_UNBOUND", msg)
 
-        ctx.collection_ready = StageToken("collection-validation", self.name, ())
+        ctx.collection_ready = builder.issue_stage_token("collection-validation", self.name)
         if dc.has_errors:
-            return PassResult.failure(dc, partial_output=input_data)
+            return PassResult.failure(
+                dc, partial_output=input_data, published_outputs=self.produces
+            )
         return PassResult.success(input_data, diagnostics=dc)

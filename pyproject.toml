@@ -194,3 +194,9 @@ ignore_imports = [
     "alforce.passes.emit_pass -> alforce.cpp_ir.emitter",
     "alforce.passes.infrastructure -> alforce.cpp_ir.nodes",
 ]
+
+[[tool.importlinter.contracts]]
+name = "passes must not import steps"
+type = "forbidden"
+source_modules = ["alforce.passes"]
+forbidden_modules = ["alforce.steps"]

@@ -12,7 +12,16 @@ from alforce.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, Cpp
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof, select_guarded_case
 from alforce.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
-from alforce.hir.semantic_values import GuardedValue, GuardID, NodeID, OriginID, SemanticConstValue, TypeExpr
+from alforce.hir.semantic_values import (
+    DerivedTypeExpr,
+    GuardedValue,
+    GuardID,
+    IntrinsicTypeExpr,
+    NodeID,
+    OriginID,
+    SemanticConstValue,
+    TypeExpr,
+)
 
 _T = TypeVar("_T")
 
@@ -99,7 +108,8 @@ def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID
     origin, arms = _split(program, arena, domain, cases, visited)
     result = [CppPreprocessorArm(directive,
               guarded_statements(program, arena, branch, cases, visited | {origin})
-              if arena.satisfiable(branch) is not Proof.NO else []) for directive, branch in arms]
+              if arena.satisfiable(branch) is not Proof.NO else [],
+              condition=branch.expression_key) for directive, branch in arms]
     if all(not arm.body for arm in result):
         return []
     return [CppPreprocessorChoice(arms=result, end_directive=program.end_directive(origin))]
@@ -274,14 +284,16 @@ def expr_const_in_domain(
     return None
 
 
-def guarded_case_value(
-    gv: GuardedValue[_T],
-    guard: GuardID | None = None,
-    arena: GuardArena | None = None,
-) -> _T:
-    """Return the unique active case value of *gv* (under *guard* or uniform across cases)."""
-    if guard is not None and arena is not None:
-        return select_guarded_case(gv, guard, arena)
+def _type_category_key(t: TypeExpr) -> tuple[object, ...]:
+    if isinstance(t, IntrinsicTypeExpr):
+        return (IntrinsicTypeExpr, t.category)
+    if isinstance(t, DerivedTypeExpr):
+        return (DerivedTypeExpr, t.type_id, t.polymorphic)
+    return (type(t),)
+
+
+def uniform_guarded_value(gv: GuardedValue[_T]) -> _T:
+    """Return the single guard-independent value of *gv*, or raise ValueError if multi-arm."""
     it = iter(gv.cases)
     first = next(it).value
     if all(case.value == first for case in it):
@@ -289,32 +301,57 @@ def guarded_case_value(
     raise ValueError(f"ambiguous multi-arm GuardedValue with {len(gv.cases)} cases")
 
 
-def guarded_case_value_or_none(
-    gv: GuardedValue[_T],
-    guard: GuardID | None = None,
-    arena: GuardArena | None = None,
-) -> _T | None:
-    """Return the unique active case value of *gv*, or None if *gv* has no cases."""
+def uniform_guarded_value_or_none(gv: GuardedValue[_T]) -> _T | None:
+    """Return the single guard-independent value of *gv*, or None if empty."""
     if not gv.cases:
         return None
-    return guarded_case_value(gv, guard, arena)
+    return uniform_guarded_value(gv)
+
+
+def guarded_case_value(
+    gv: GuardedValue[_T],
+    guard: GuardID,
+    arena: GuardArena,
+) -> _T:
+    """Return the unique active case value of *gv* under *guard* in *arena*."""
+    return select_guarded_case(gv, guard, arena)
+
+
+def guarded_case_value_or_none(
+    gv: GuardedValue[_T],
+    guard: GuardID,
+    arena: GuardArena,
+) -> _T | None:
+    """Return the unique active case value of *gv* under *guard*, or None if empty."""
+    if not gv.cases:
+        return None
+    return select_guarded_case(gv, guard, arena)
 
 
 def guarded_comp_type_or_none(
     gv: GuardedValue[TypeExpr],
-    guard: GuardID | None = None,
-    arena: GuardArena | None = None,
+    guard: GuardID | None,
+    arena: GuardArena,
 ) -> TypeExpr | None:
-    """Return the active TypeExpr for a component, tolerating multi-kind variants."""
+    """Return the active TypeExpr for a component, checking structural consistency across kind variants."""
     if not gv.cases:
         return None
-    if guard is not None and arena is not None:
+    if guard is not None:
         active = [
             c.value for c in gv.cases
             if arena.satisfiable(arena.and_(c.guard, guard)) is not Proof.NO
         ]
-        return active[0] if active else None
-    return next(iter(gv.cases)).value
+    else:
+        active = [c.value for c in gv.cases]
+    if not active:
+        return None
+    unique_vals = list(dict.fromkeys(active))
+    if len(unique_vals) == 1:
+        return unique_vals[0]
+    keys = {_type_category_key(t) for t in unique_vals}
+    if len(keys) > 1:
+        raise ValueError(f"conflicting component TypeExpr categories: {unique_vals!r}")
+    return min(unique_vals, key=repr)
 
 
 def guarded_struct_members(

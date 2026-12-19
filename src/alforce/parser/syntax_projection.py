@@ -279,6 +279,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.DOLOOP: frozenset({
         "var_name", "start", "end", "step", "body", "stmt_label",
         "is_do_while", "while_condition", "construct_name",
+        "concurrent_controls", "concurrent_mask",
     }),
     SourceSyntaxClass.EQUIVALENCE: frozenset({"groups"}),
     SourceSyntaxClass.FORALLCONSTRUCT: frozenset({"indices", "mask", "body"}),
@@ -1108,6 +1109,8 @@ def _proj_ast_only(
             dw_v = None
             wc_v = None
             cn_v = None
+            cc_v = None
+            cm_v = None
             lbl_v = 0
             ln_v = 0
             cl_v = 0
@@ -1132,6 +1135,10 @@ def _proj_ast_only(
                     wc_v = f.value
                 elif fk == "construct_name":
                     cn_v = f.value
+                elif fk == "concurrent_controls":
+                    cc_v = f.value
+                elif fk == "concurrent_mask":
+                    cm_v = f.value
                 elif fk == "label" and type(f.value) is SyntaxScalar:
                     lbl_v = cast(int, f.value.value)
                 elif fk == "line" and type(f.value) is SyntaxScalar:
@@ -1151,6 +1158,8 @@ def _proj_ast_only(
                 dw_p = _proj_ast_only(dw_v, source_file, depth + 1, ctx)
                 wc_p = _proj_ast_only(wc_v, source_file, depth + 1, ctx)
                 cn_p = _proj_ast_only(cn_v, source_file, depth + 1, ctx)
+                cc_p = _proj_ast_only(cc_v, source_file, depth + 1, ctx) if cc_v is not None else []
+                cm_p = _proj_ast_only(cm_v, source_file, depth + 1, ctx) if cm_v is not None else None
                 if val.source_tokens:
                     sp = val.source_tokens[0].origin.source_span
                     if not ln_v:
@@ -1162,7 +1171,8 @@ def _proj_ast_only(
                 return DoLoop(
                     var_name=vn_p, start=st_p, end=en_p, step=sp_p, body=bd_p,
                     stmt_label=sl_p, is_do_while=dw_p, while_condition=wc_p,
-                    construct_name=cn_p, label=lbl_v, line=ln_v, col=cl_v,
+                    construct_name=cn_p, concurrent_controls=cc_p, concurrent_mask=cm_p,
+                    label=lbl_v, line=ln_v, col=cl_v,
                     source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.GOTO:
@@ -2984,7 +2994,7 @@ def _project_value(
                                  ("call", 1, (current, cname, lbl_v, line_v, col_v)), in_expr))
                     work.append((c_args, allow_choice, False, None, in_expr))
                     continue
-            if sc is SourceSyntaxClass.DOLOOP and 10 <= len(current.fields) <= 12:
+            if sc is SourceSyntaxClass.DOLOOP and 10 <= len(current.fields) <= 14:
                 vname = ""
                 d_start: Any = None
                 d_end: Any = None
@@ -3019,6 +3029,10 @@ def _project_value(
                         pass
                     elif fk == "construct_name" and type(fval) is SyntaxScalar:
                         cname = cast(str, fval.value)
+                    elif fk == "concurrent_controls" and type(fval) is SyntaxSequence and not fval.items:
+                        pass
+                    elif fk == "concurrent_mask" and type(fval) is SyntaxAbsent:
+                        pass
                     elif fk == "line" and type(fval) is SyntaxScalar:
                         line_v = cast(int, fval.value)
                     elif fk == "col" and type(fval) is SyntaxScalar:

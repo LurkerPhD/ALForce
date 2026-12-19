@@ -28,7 +28,7 @@ from alforce.passes.storage_lifecycle_plan import StorageLifecyclePlanPass
 def create_full_pipeline() -> PassPipeline:
     """Return the canonical M2 bound pipeline: SourceProgram -> BoundProgram -> CppIR -> C++."""
     pipeline = PassPipeline([cls() for cls in (*_PHASE1_PASS_CLASSES, *_PHASE2_PASS_CLASSES)])
-    pipeline.purge_ast_after_n_passes = 8
+    pipeline.purge_ast_after_n_passes = len(_PHASE1_PASS_CLASSES)
     return pipeline
 
 

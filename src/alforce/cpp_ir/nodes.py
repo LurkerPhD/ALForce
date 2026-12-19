@@ -149,6 +149,7 @@ class CppStructBinding:
     #: scope``).  Carried as data for the same reason ``scalar_final_module``
     #: is: the emitter states the answer, it does not look one up.
     target_module: str = ""
+    target_abi_symbol: str = ""
 
 
 @dataclass
@@ -403,10 +404,14 @@ class CppCompound(CppStatement):
     stmts: List[CppStatement] = field(default_factory=list)
 
 
+CppGuardExpr = Tuple[Any, ...]
+
+
 @dataclass
 class CppPreprocessorArm:
     directive: str = ""
     body: List[CppStatement] = field(default_factory=list)
+    condition: Optional[CppGuardExpr] = None
 
 
 @dataclass
@@ -1315,6 +1320,9 @@ class CppForallIndex:
     start: str = "1"
     end: str = "1"
     step: str = "1"
+    start_expr: Optional[CppExpression] = None
+    end_expr: Optional[CppExpression] = None
+    step_expr: Optional[CppExpression] = None
 
 
 # ═══════════════════════════════════════════════════════════════════

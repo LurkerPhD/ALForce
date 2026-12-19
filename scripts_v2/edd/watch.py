@@ -62,7 +62,12 @@ def _usage_text(report: dict[str, Any], lang: str) -> str:
 
     amount = _fmt_usage_cost(report, lang)
     elapsed = _fmt_duration(report.get('duration_s'))
-    source = f"{report['ts']}  {report.get('backend') or '—'}  {elapsed}"
+    client = str(report.get('client') or report.get('backend') or '—')
+    model = str(report.get('model') or '').strip()
+    effort = str(report.get('effort') or '').strip()
+    spec = '/'.join(x for x in (model, effort) if x)
+    who = f'{client} ({spec})' if spec else client
+    source = f"{report['ts']}  {who}  {elapsed}"
     inputs, outputs = tokens('input_tokens'), tokens('output_tokens')
     read, write = tokens('cache_read_input_tokens'), tokens('cache_creation_input_tokens')
     if lang == 'zh':
@@ -926,6 +931,21 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
         tname = str(data.get('tool_name') or '-')
         _add_pair('工具', 'Tool', tname, style=_tool_name_style(tname))
         _add_pair('后端', 'Backend', data.get('backend') or '-', style='bright_cyan')
+        client = str(data.get('client') or '').strip()
+        profile = str(data.get('profile') or '').strip()
+        model = str(data.get('model') or '').strip()
+        effort = str(data.get('effort') or '').strip()
+        if client or profile:
+            agent_disp = (
+                f'{client} ({profile})'
+                if (client and profile and profile != client)
+                else (client or profile)
+            )
+            _add_pair('客户端', 'Client', agent_disp, style='bright_magenta')
+        if model:
+            _add_pair('模型', 'Model', model, style='bright_cyan')
+        if effort:
+            _add_pair('Effort', 'Effort', effort, style='cyan')
         _add_pair('时间', 'Time', data.get('ts') or '-', style='dim')
         _add_pair('Call ID', 'Call ID', data.get('tool_call_id') or '-', style='dim')
         _add_pair(
@@ -982,10 +1002,26 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             kl in ('et_agent', 'tdd_agent_fix', 'tdd_code_review', 'tdd_repair_test')
             or raw_ukey.startswith(('fix:et_agent:', 'tdd:fix:', 'tdd:codereview:', 'tdd:repair:'))
         ):
+            meta = data.get('agent_meta') if isinstance(data.get('agent_meta'), dict) else {}
             usage = data.get('agent_usage') if isinstance(data.get('agent_usage'), dict) else {}
             hb = data.get('heartbeat') if isinstance(data.get('heartbeat'), dict) else {}
-            backend = res_data.get('agent') or res_data.get('backend') or usage.get('backend')
-            _add_pair('Agent', 'Agent', backend or '-', style='bright_magenta')
+            client = str(meta.get('client') or usage.get('client') or '').strip()
+            profile = str(
+                meta.get('profile') or usage.get('profile') or res_data.get('agent') or ''
+            ).strip()
+            model = str(meta.get('model') or usage.get('model') or '').strip()
+            effort = str(meta.get('effort') or usage.get('effort') or '').strip()
+            backend = client or profile or res_data.get('backend') or usage.get('backend')
+            agent_disp = (
+                f'{client} ({profile})'
+                if (client and profile and profile != client)
+                else backend
+            )
+            _add_pair('Agent', 'Agent', agent_disp or '-', style='bright_magenta')
+            if model:
+                _add_pair('模型', 'Model', model, style='bright_cyan')
+            if effort:
+                _add_pair('Effort', 'Effort', effort, style='cyan')
             _add_pair('工具调用', 'Tools', data.get('tool_calls_count', 0), style='yellow')
             if usage:
                 cost_s = _fmt_usage_cost(usage, lang)

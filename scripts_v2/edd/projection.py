@@ -114,6 +114,10 @@ def _parse_usage_record(row: Any) -> dict[str, Any] | None:
         return None
 
     report['backend'] = data.get('backend') or None
+    for k in ('profile', 'client', 'model', 'effort'):
+        val = str(data.get(k) or '').strip()
+        if val:
+            report[k] = val
     for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
                 'cache_creation_input_tokens', 'total_cost_usd'):
         report[key] = number(key)
@@ -567,7 +571,21 @@ def _latest_agent_usage(conn: sqlite3.Connection, corpus: str | None) -> dict[st
     rows = _safe_rows(conn, sql + ' ORDER BY e.id DESC LIMIT 1', params)
     if not rows:
         return None
-    return _parse_usage_record(rows[0])
+    report = _parse_usage_record(rows[0])
+    if report is not None and report.get('unit_key') and not report.get('client'):
+        meta_rows = _safe_rows(
+            conn,
+            'SELECT data_json FROM events WHERE kind="agent.meta" AND unit_key=? '
+            'ORDER BY id DESC LIMIT 1',
+            (str(report['unit_key']),),
+        )
+        if meta_rows:
+            mdata = _parse_json(meta_rows[0]['data_json'])
+            for k in ('profile', 'client', 'model', 'effort'):
+                val = str(mdata.get(k) or '').strip()
+                if val and not report.get(k):
+                    report[k] = val
+    return report
 
 
 def collect_snapshot(
@@ -696,6 +714,19 @@ def collect_snapshot(
                 hdata['ts'] = hr['ts']
                 hb_by_unit[str(hr['unit_key'])] = hdata
 
+            meta_rows = _safe_rows(
+                conn,
+                f'SELECT unit_key, ts, data_json FROM events '
+                f'WHERE kind = "agent.meta" AND unit_key IN ({ph}) '
+                f'ORDER BY id ASC',
+                unit_keys,
+            )
+            meta_by_unit: dict[str, dict[str, Any]] = {}
+            for mr in meta_rows:
+                mdata = _parse_json(mr['data_json'])
+                if mdata:
+                    meta_by_unit[str(mr['unit_key'])] = mdata
+
             for u in (*active_units, *recent_units_list):
                 ukey = str(u.get('unit_key') or '')
                 u['tool_calls_count'] = tool_counts.get(ukey, 0)
@@ -703,6 +734,8 @@ def collect_snapshot(
                     u['agent_usage'] = usage_by_unit[ukey]
                 if ukey in hb_by_unit:
                     u['heartbeat'] = hb_by_unit[ukey]
+                if ukey in meta_by_unit:
+                    u['agent_meta'] = meta_by_unit[ukey]
 
         snap['recent_units'] = recent_units_list
 
@@ -790,7 +823,7 @@ def collect_snapshot(
         tool_calls: list[dict[str, Any]] = []
         for tr in reversed(tc_rows):
             tdata = _parse_json(tr['data_json'])
-            tool_calls.append({
+            tc_item: dict[str, Any] = {
                 'id': int(tr['id']),
                 'ts': tr['ts'],
                 'unit_key': tr['unit_key'],
@@ -799,7 +832,12 @@ def collect_snapshot(
                 'tool_call_id': str(tdata.get('tool_call_id', '')),
                 'summary': _tool_summary(tdata),
                 'detail': _tool_detail(tdata),
-            })
+            }
+            for mk in ('profile', 'client', 'model', 'effort'):
+                mv = str(tdata.get(mk) or '').strip()
+                if mv:
+                    tc_item[mk] = mv
+            tool_calls.append(tc_item)
         if tool_calls:
             tc_ids = [int(tc['id']) for tc in tool_calls]
             ph = ','.join('?' for _ in tc_ids)
@@ -811,6 +849,30 @@ def collect_snapshot(
             wf_by_id = {int(r['id']): str(r['workflow_id'] or '') for r in wf_rows}
             for tc in tool_calls:
                 tc['workflow_id'] = wf_by_id.get(int(tc['id']), '')
+            missing_meta_units = list({
+                str(tc.get('unit_key') or '')
+                for tc in tool_calls
+                if tc.get('unit_key') and not tc.get('client')
+            })
+            if missing_meta_units:
+                uph = ','.join('?' for _ in missing_meta_units)
+                tc_meta_rows = _safe_rows(
+                    conn,
+                    f'SELECT unit_key, data_json FROM events '
+                    f'WHERE kind = "agent.meta" AND unit_key IN ({uph}) ORDER BY id ASC',
+                    missing_meta_units,
+                )
+                tc_meta_by_unit = {
+                    str(r['unit_key']): _parse_json(r['data_json'])
+                    for r in tc_meta_rows
+                }
+                for tc in tool_calls:
+                    mdata = tc_meta_by_unit.get(str(tc.get('unit_key') or ''))
+                    if mdata:
+                        for mk in ('profile', 'client', 'model', 'effort'):
+                            mv = str(mdata.get(mk) or '').strip()
+                            if mv and not tc.get(mk):
+                                tc[mk] = mv
         snap['recent_tool_calls'] = tool_calls
 
         # 5. Latest build progress

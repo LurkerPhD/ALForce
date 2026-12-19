@@ -26,6 +26,7 @@ config.json 结构:
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
+
+try:
+    from .check_no_scratch_debris import cleanup_new_root_debris, snapshot_root_debris
+except ImportError:
+    from check_no_scratch_debris import (  # type: ignore[no-redef]
+        cleanup_new_root_debris,
+        snapshot_root_debris,
+    )
 
 try:
     from .stream_parsers import (
@@ -217,6 +226,97 @@ def list_agent_names(config_path: Optional[str] = None,
     if not names:
         raise RuntimeError(f'Failed to load agent config from {path}: no named agent profiles')
     return names
+
+
+def _read_codex_config_defaults() -> tuple[str, str]:
+    """Read top-level ``model`` and ``model_reasoning_effort`` from Codex config.toml."""
+    codex_home = Path(os.environ.get('CODEX_HOME') or (Path.home() / '.codex'))
+    cfg_path = codex_home / 'config.toml'
+    if not cfg_path.is_file():
+        return '', ''
+    try:
+        lines = cfg_path.read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return '', ''
+    model = ''
+    effort = ''
+    for raw in lines:
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith('['):
+            break
+        m_mod = re.match(r'^model\s*=\s*["\']([^"\']+)["\']$', line)
+        if m_mod:
+            model = m_mod.group(1).strip()
+            continue
+        m_eff = re.match(r'^model_reasoning_effort\s*=\s*["\']([^"\']+)["\']$', line)
+        if m_eff:
+            effort = m_eff.group(1).strip()
+    return model, effort
+
+
+def describe_agent_profile(profile: dict) -> dict[str, str]:
+    """Extract normalized ``profile``, ``client``, ``model``, and ``effort`` metadata."""
+    profile_name = str(profile.get('name') or '')
+    args = [str(a) for a in (profile.get('args') or [])]
+    client = profile_name
+    for tok in args:
+        if tok == 'env' or ('=' in tok and not tok.startswith('-')):
+            continue
+        client = Path(tok).name
+        break
+
+    model = ''
+    effort = ''
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ''
+        if tok in ('--model', '-m') and nxt:
+            model = nxt
+            i += 2
+            continue
+        if tok.startswith('--model='):
+            model = tok.split('=', 1)[1]
+            i += 1
+            continue
+        if tok.startswith('-m='):
+            model = tok.split('=', 1)[1]
+            i += 1
+            continue
+        if tok in ('--effort', '--reasoning-effort', '--model-reasoning-effort') and nxt:
+            effort = nxt
+            i += 2
+            continue
+        if tok.startswith(('--effort=', '--reasoning-effort=', '--model-reasoning-effort=')):
+            effort = tok.split('=', 1)[1]
+            i += 1
+            continue
+        if tok in ('-c', '--config') and nxt:
+            m_eff = re.search(r'model_reasoning_effort\s*=\s*["\']?([^"\'\s,]+)["\']?', nxt)
+            if m_eff:
+                effort = m_eff.group(1).strip()
+            m_mod = re.search(r'(?:^|\.)model\s*=\s*["\']?([^"\'\s,]+)["\']?', nxt)
+            if m_mod:
+                model = m_mod.group(1).strip()
+            i += 2
+            continue
+        i += 1
+
+    if client == 'codex' and (not model or not effort):
+        cfg_model, cfg_effort = _read_codex_config_defaults()
+        if not model:
+            model = cfg_model
+        if not effort:
+            effort = cfg_effort
+
+    return {
+        'profile': profile_name,
+        'client': client,
+        'model': model,
+        'effort': effort,
+    }
 
 
 def _stream_process(
@@ -712,23 +812,45 @@ def run_agent(
     effective_env.update(env or {})
     probe = _probe_command(args)
     cmd = _build_command(args, prompt, continue_session)
-    if log_path:
-        path = Path(log_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open('w', encoding='utf-8', buffering=1) as out:
-            print(f'[agent_runner] log: {path}', file=sys.stderr, flush=True)
-            if role:
-                out.write(f'# role: {role}\n')
-            out.write(f'# profile: {profile["name"]}\n')
-            _run_probe(probe, effective_env, cwd, out)
-            out.write(f'# task start: {time.strftime("%Y-%m-%d %H:%M:%S")}\n')
-            out.flush()
+    watch_roots: list[Path] = []
+    primary_root = Path(cwd) if cwd else (Path(eff_root) if eff_root is not None else _ROOT)
+    watch_roots.append(primary_root)
+    if eff_root is not None and Path(eff_root) != primary_root:
+        watch_roots.append(Path(eff_root))
+    debris_snapshots = [(r, snapshot_root_debris(r)) for r in watch_roots]
+    try:
+        if log_path:
+            path = Path(log_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('w', encoding='utf-8', buffering=1) as out:
+                print(f'[agent_runner] log: {path}', file=sys.stderr, flush=True)
+                if role:
+                    out.write(f'# role: {role}\n')
+                out.write(f'# profile: {profile["name"]}\n')
+                _run_probe(probe, effective_env, cwd, out)
+                out.write(f'# task start: {time.strftime("%Y-%m-%d %H:%M:%S")}\n')
+                out.flush()
+                _run_task(
+                    cmd,
+                    effective_env,
+                    cwd,
+                    timeout,
+                    out,
+                    on_event=on_event,
+                    on_heartbeat=on_heartbeat,
+                    heartbeat_interval=heartbeat_interval,
+                    stall_timeout=stall_timeout,
+                    tool_stall_timeout=tool_stall_timeout,
+                    on_spawn=on_spawn,
+                )
+        else:
+            _run_probe(probe, effective_env, cwd, sys.stderr)
             _run_task(
                 cmd,
                 effective_env,
                 cwd,
                 timeout,
-                out,
+                sys.stdout,
                 on_event=on_event,
                 on_heartbeat=on_heartbeat,
                 heartbeat_interval=heartbeat_interval,
@@ -736,21 +858,9 @@ def run_agent(
                 tool_stall_timeout=tool_stall_timeout,
                 on_spawn=on_spawn,
             )
-    else:
-        _run_probe(probe, effective_env, cwd, sys.stderr)
-        _run_task(
-            cmd,
-            effective_env,
-            cwd,
-            timeout,
-            sys.stdout,
-            on_event=on_event,
-            on_heartbeat=on_heartbeat,
-            heartbeat_interval=heartbeat_interval,
-            stall_timeout=stall_timeout,
-            tool_stall_timeout=tool_stall_timeout,
-            on_spawn=on_spawn,
-        )
+    finally:
+        for root_dir, before in debris_snapshots:
+            cleanup_new_root_debris(root_dir, before)
     return 0
 
 

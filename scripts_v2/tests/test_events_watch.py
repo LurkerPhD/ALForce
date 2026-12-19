@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'util'))
 import alforce_cli  # noqa: E402
 from agent_runner import HeartbeatInfo  # noqa: E402
 from edd import agent as edd_agent  # noqa: E402
-from edd import events, projection, runner, state as st, store, todo_v2, watch, webprogress  # noqa: E402
+from edd import events, projection, runner, state as st, store, supervisor_api, todo_v2, watch, webprogress  # noqa: E402
 from flow import run as flow_run  # noqa: E402
 from stream_parsers import StreamEvent  # noqa: E402
 from util import check_tree_monotonic  # noqa: E402
@@ -3123,5 +3123,69 @@ def test_watch_renders_codereview_agent_usage_and_verdict():
     txt_legacy = watch._build_hover_text({'kind': 'unit', 'data': row_legacy}, lang='zh').plain
     assert 'Agent: codex' in txt_legacy
     assert '审查结论: approve' in txt_legacy
+
+
+def test_agent_meta_hydrates_watch_unit_tool_call_and_usage(tmp_path):
+    db_path = tmp_path / 'agent_meta.db'
+    wf_id = 'wf-meta-1'
+    ukey = 'tdd:codereview:gap_x:1:h'
+    meta = {
+        'profile': 'codex-astra-6.3-medium',
+        'client': 'codex',
+        'model': 'gpt-6.3-astra',
+        'effort': 'medium',
+    }
+    with store.Store(db_path) as s:
+        s.units.start(ukey, workflow_id=wf_id, run_id='r1', kind='tdd_code_review', attempt=1)
+        sink = events.EventSink(store=s, workflow_id=wf_id, run_id='r1', unit_key=ukey)
+        sink.emit('agent.meta', dict(meta))
+        cb = events.make_agent_event_cb(sink, agent_meta=meta)
+        cb(StreamEvent(
+            kind='tool_call',
+            backend='codex',
+            tool_name='exec_command',
+            tool_call_id='call_1',
+            tool_input={'cmd': 'git diff'},
+        ))
+        cb(StreamEvent(
+            kind='usage',
+            backend='codex',
+            usage={'input_tokens': 1200, 'cached_input_tokens': 400, 'output_tokens': 150},
+        ))
+
+    snap = projection.collect_snapshot(db_path)
+    assert snap['active_units'][0]['agent_meta'] == meta
+    assert snap['recent_tool_calls'][0]['client'] == 'codex'
+    assert snap['recent_tool_calls'][0]['model'] == 'gpt-6.3-astra'
+    assert snap['recent_tool_calls'][0]['effort'] == 'medium'
+    assert snap['latest_agent_usage']['client'] == 'codex'
+    assert snap['latest_agent_usage']['model'] == 'gpt-6.3-astra'
+    assert snap['latest_agent_usage']['effort'] == 'medium'
+
+    unit_hover = watch._build_hover_text({'kind': 'unit', 'data': snap['active_units'][0]}, lang='zh').plain
+    assert 'Agent: codex (codex-astra-6.3-medium)' in unit_hover
+    assert '模型: gpt-6.3-astra' in unit_hover
+    assert 'Effort: medium' in unit_hover
+
+    tc_hover = watch._build_hover_text({'kind': 'tool_call', 'data': snap['recent_tool_calls'][0]}, lang='zh').plain
+    assert '客户端: codex (codex-astra-6.3-medium)' in tc_hover
+    assert '模型: gpt-6.3-astra' in tc_hover
+    assert 'Effort: medium' in tc_hover
+
+    usage_txt = watch._usage_text(snap['latest_agent_usage'], 'zh')
+    assert 'codex (gpt-6.3-astra/medium)' in usage_txt
+
+    trace_res = supervisor_api.get_agent_trace(tmp_path, db_path=db_path, unit_key=ukey)
+    assert trace_res['agent_meta'] == meta
+    assert trace_res['tool_calls'][0]['client'] == 'codex'
+    assert trace_res['tool_calls'][0]['model'] == 'gpt-6.3-astra'
+    assert trace_res['tool_calls'][0]['effort'] == 'medium'
+
+    usage_res = supervisor_api.get_agent_usage(tmp_path, db_path=db_path)
+    assert usage_res['latest']['client'] == 'codex'
+    assert usage_res['records'][0]['client'] == 'codex'
+    assert usage_res['records'][0]['model'] == 'gpt-6.3-astra'
+    assert usage_res['records'][0]['effort'] == 'medium'
+
 
 

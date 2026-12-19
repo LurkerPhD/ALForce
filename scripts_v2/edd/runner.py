@@ -24,6 +24,13 @@ import yaml
 
 from .config import PROJECT_ROOT
 from git_utils import newest_mtime
+try:
+    from check_no_scratch_debris import cleanup_new_root_debris, snapshot_root_debris
+except ImportError:
+    from util.check_no_scratch_debris import (  # type: ignore[no-redef]
+        cleanup_new_root_debris,
+        snapshot_root_debris,
+    )
 
 FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
 # The tree a run WALKS and the tree it walks BY DEFAULT are two different
@@ -689,22 +696,27 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                    if classify_test(t) not in PYTEST_KINDS]
 
     results: list[RunResult] = []
-    if len(unit_tests) == 1:
-        # Unit tests are NEVER cached.  A unit verdict is a statement about
-        # ``src/`` right now; a stored PASS on a pytest file is a held-over
-        # result, not a measurement, and re-running a pytest file is cheap.
-        r = _run_unit_test(unit_tests[0])
-        results.append(r)
-        if on_result:
-            on_result(r)
-    elif unit_tests:
-        from concurrent.futures import ThreadPoolExecutor
-        workers = min(len(unit_tests), jobs or os.cpu_count() or 4, 24)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for r in pool.map(_run_unit_test, unit_tests):
+    if unit_tests:
+        before_unit_debris = snapshot_root_debris(PROJECT_ROOT)
+        try:
+            if len(unit_tests) == 1:
+                # Unit tests are NEVER cached.  A unit verdict is a statement about
+                # ``src/`` right now; a stored PASS on a pytest file is a held-over
+                # result, not a measurement, and re-running a pytest file is cheap.
+                r = _run_unit_test(unit_tests[0])
                 results.append(r)
                 if on_result:
                     on_result(r)
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                workers = min(len(unit_tests), jobs or os.cpu_count() or 4, 24)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for r in pool.map(_run_unit_test, unit_tests):
+                        results.append(r)
+                        if on_result:
+                            on_result(r)
+        finally:
+            cleanup_new_root_debris(PROJECT_ROOT, before_unit_debris)
 
     if stop_after_config is not None and unit_tests and stop_after_config(results):
         return results

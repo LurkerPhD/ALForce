@@ -14,6 +14,7 @@ from agent_runner import (  # noqa: F401
     AgentCallFailed,
     HeartbeatInfo,
     StreamEvent,
+    describe_agent_profile,
     load_agent_config,
     run_agent,
 )
@@ -107,8 +108,21 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
         tool_stall_timeout if tool_stall_timeout is not None else cfg_tool_stall
     )
     sink = event_sink if event_sink is not None else events.get_active_sink()
+    agent_meta: dict[str, str] = {}
+    try:
+        prof = load_agent_config(agent, repo_root=root, role=role)
+        agent_meta = describe_agent_profile(prof)
+        if role:
+            agent_meta['role'] = str(role)
+    except Exception:
+        agent_meta = {}
+    if sink is not None and agent_meta:
+        try:
+            sink.emit('agent.meta', dict(agent_meta))
+        except Exception:
+            pass
     eff_on_event = (
-        _compose_cb(on_event, events.make_agent_event_cb(sink))
+        _compose_cb(on_event, events.make_agent_event_cb(sink, agent_meta=agent_meta or None))
         if sink is not None else on_event
     )
     eff_on_heartbeat = (

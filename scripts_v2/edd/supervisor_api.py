@@ -285,6 +285,18 @@ def get_agent_trace(
                 **hdata,
             }
 
+        agent_meta: dict[str, Any] | None = None
+        if target_unit:
+            meta_row = conn.execute(
+                'SELECT data_json FROM events WHERE kind = "agent.meta" AND unit_key = ? '
+                'ORDER BY id DESC LIMIT 1',
+                (target_unit,),
+            ).fetchone()
+            if meta_row is not None:
+                mdata = _parse_json_obj(meta_row['data_json'])
+                if mdata:
+                    agent_meta = mdata
+
         tc_sql = (
             'SELECT id, ts, workflow_id, run_id, unit_key, data_json '
             'FROM events WHERE kind = "agent.tool_call"'
@@ -299,7 +311,7 @@ def get_agent_trace(
         calls: list[dict[str, Any]] = []
         for r in reversed(rows):
             tdata = _parse_json_obj(r['data_json'])
-            calls.append({
+            call_item: dict[str, Any] = {
                 'id': int(r['id']),
                 'ts': r['ts'],
                 'workflow_id': r['workflow_id'],
@@ -309,10 +321,16 @@ def get_agent_trace(
                 'tool_name': str(tdata.get('tool_name', '')),
                 'tool_call_id': str(tdata.get('tool_call_id', '')),
                 'tool_input': tdata.get('tool_input'),
-            })
+            }
+            for mk in ('profile', 'client', 'model', 'effort'):
+                mv = str(tdata.get(mk) or (agent_meta.get(mk) if agent_meta else '') or '').strip()
+                if mv:
+                    call_item[mk] = mv
+            calls.append(call_item)
         return {
             'db_path': str(resolved_db),
             'unit_key': target_unit,
+            'agent_meta': agent_meta,
             'heartbeat': hb_dict,
             'count': len(calls),
             'tool_calls': calls,
@@ -355,10 +373,11 @@ def get_agent_usage(
         params.append(max(1, int(limit)))
         rows = conn.execute(sql, params).fetchall()
         records: list[dict[str, Any]] = []
+        missing_meta_units: list[str] = []
         for r in rows:
             data = _parse_json_obj(r['data_json'])
             usage = data.get('usage')
-            records.append({
+            rec: dict[str, Any] = {
                 'id': int(r['id']),
                 'ts': r['ts'],
                 'workflow_id': r['workflow_id'],
@@ -366,7 +385,30 @@ def get_agent_usage(
                 'unit_key': r['unit_key'],
                 'backend': data.get('backend') or None,
                 'usage': usage if isinstance(usage, dict) else {},
-            })
+            }
+            for mk in ('profile', 'client', 'model', 'effort'):
+                mv = str(data.get(mk) or '').strip()
+                if mv:
+                    rec[mk] = mv
+            if rec['unit_key'] and not rec.get('client'):
+                missing_meta_units.append(str(rec['unit_key']))
+            records.append(rec)
+        if missing_meta_units:
+            uniq_units = list(dict.fromkeys(missing_meta_units))
+            uph = ','.join('?' for _ in uniq_units)
+            mrows = conn.execute(
+                f'SELECT unit_key, data_json FROM events WHERE kind = "agent.meta" '
+                f'AND unit_key IN ({uph}) ORDER BY id ASC',
+                uniq_units,
+            ).fetchall()
+            mby_unit = {str(mr['unit_key']): _parse_json_obj(mr['data_json']) for mr in mrows}
+            for rec in records:
+                mdata = mby_unit.get(str(rec.get('unit_key') or ''))
+                if mdata:
+                    for mk in ('profile', 'client', 'model', 'effort'):
+                        mv = str(mdata.get(mk) or '').strip()
+                        if mv and not rec.get(mk):
+                            rec[mk] = mv
         return {
             'db_path': str(resolved_db),
             'latest': snap.get('latest_agent_usage'),

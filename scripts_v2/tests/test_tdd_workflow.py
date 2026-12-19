@@ -1866,3 +1866,101 @@ def test_u_tdd_agent_fix_does_not_replay_when_src_worktree_changed(tmp_path, mon
     assert calls['n'] == 2
 
 
+def test_full_regression_reports_newly_broken_before_pending(tmp_path, monkeypatch):
+    repo = _init_tdd_repo(tmp_path / 'broken_before_pending')
+    db = tmp_path / 'broken_before_pending.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+            todo_v2.Entry(id='leftover', status='done', kind='e2e_single'),
+        ], updated='t0')
+
+    def _break_and_leave_pending(**_kw):
+        with Store(db) as s:
+            s.todo.replace_all([
+                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                              fail_type='OTHER', configs=['i4_gfortran']),
+                todo_v2.Entry(id='leftover', status='pending', kind='e2e_single'),
+            ], updated='t1')
+        return True
+
+    monkeypatch.setattr(verify, 'run_full_regression', _break_and_leave_pending)
+    res = u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='src1',
+        tests_worktree_hash='tst1',
+        parent_workflow_id='wf-1',
+    ))
+    assert res.passed is False
+    assert res.reason.startswith('full regression broke other test(s): other_case')
+
+
+def test_full_regression_failed_cache_does_not_skip_across_workflows(tmp_path, monkeypatch):
+    repo = _init_tdd_repo(tmp_path / 'fullreg_cross_wf')
+    db = tmp_path / 'fullreg_cross_wf.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+        ], updated='t0')
+
+    calls = {'n': 0}
+
+    def _flaky_once(**kw):
+        calls['n'] += 1
+        with Store(db) as s:
+            if calls['n'] == 1:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+                    todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                                  fail_type='OTHER', configs=['i4_gfortran']),
+                ], updated='t1')
+            else:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                    todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+                ], updated='t2')
+                if isinstance(kw.get('passed_ids'), set):
+                    kw['passed_ids'].add('gap_target')
+        return True
+
+    from orch import tdd_activities as tdd_act_mod, unit as unit_mod
+    monkeypatch.setattr(verify, 'run_full_regression', _flaky_once)
+
+    monkeypatch.setattr(tdd_act_mod, '_activity_meta', lambda: ('wf-1', 'r1', 1))
+    monkeypatch.setattr(unit_mod, '_activity_meta', lambda: ('wf-1', 'r1', 1))
+    res1 = u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='src1',
+        tests_worktree_hash='tst1',
+        parent_workflow_id='parent-wf',
+    ))
+    assert res1.passed is False
+    assert calls['n'] == 1
+
+    # Different workflow must NOT blindly replay cached failed regression from wf-1.
+    monkeypatch.setattr(tdd_act_mod, '_activity_meta', lambda: ('wf-2', 'r2', 1))
+    monkeypatch.setattr(unit_mod, '_activity_meta', lambda: ('wf-2', 'r2', 1))
+    res2 = u_tdd_full_regression(TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='src1',
+        tests_worktree_hash='tst1',
+        parent_workflow_id='parent-wf',
+    ))
+    assert res2.skipped is False
+    assert res2.passed is True
+    assert calls['n'] == 2
+
+
+

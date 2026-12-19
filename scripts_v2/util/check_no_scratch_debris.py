@@ -45,6 +45,7 @@ Exit 0 when clean, 1 with a report otherwise.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -55,9 +56,11 @@ ROOT = Path(__file__).resolve().parents[2]
 BAD_DIRS = {"out", "_out", "ref"}
 # Build/generated extensions that are gitignored elsewhere but must never be
 # an untracked surprise at a path we are about to read as source.
-BAD_SUFFIXES = {".mod", ".o", ".a", ".so", ".gch", ".pch"}
+BAD_SUFFIXES = {".mod", ".smod", ".o", ".obj", ".a", ".so", ".gch", ".pch"}
 # Fortran source at top level = a scratch reproduction program.
 FORTRAN_SUFFIXES = {".f", ".for", ".f77", ".f90", ".f95", ".f03", ".f08"}
+# Default Fortran unit I/O files written when an ad-hoc program writes without OPEN(FILE=...).
+FORT_UNIT_RE = re.compile(r"^fort\.\d+$")
 
 
 def _untracked() -> list[str]:
@@ -77,10 +80,81 @@ def _is_elf(path: Path) -> bool:
         return False
 
 
+def _is_tracked(rel: str, root: Path = ROOT) -> bool:
+    r = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "--", rel],
+        cwd=root, capture_output=True, text=True,
+    )
+    return r.returncode == 0
+
+
+def is_root_scratch_debris(path: Path) -> bool:
+    """Return True if *path* is an ad-hoc compiler/Fortran artifact at repo root."""
+    if not path.is_file():
+        return False
+    return bool(
+        path.suffix in BAD_SUFFIXES
+        or path.suffix in FORTRAN_SUFFIXES
+        or FORT_UNIT_RE.match(path.name)
+        or _is_elf(path)
+    )
+
+
+def snapshot_root_debris(root: Path | str = ROOT) -> set[str]:
+    """Return filenames currently present at *root* that look like scratch debris."""
+    base = Path(root)
+    if not base.is_dir():
+        return set()
+    return {
+        child.name
+        for child in base.iterdir()
+        if is_root_scratch_debris(child)
+    }
+
+
+def cleanup_new_root_debris(
+    root: Path | str = ROOT,
+    before: set[str] | None = None,
+) -> list[str]:
+    """Remove untracked scratch debris created at *root* since *before*.
+
+    Tracked files are never deleted. Returns the sorted list of removed names.
+    """
+    base = Path(root)
+    if not base.is_dir():
+        return []
+    preexisting = before or set()
+    removed: list[str] = []
+    for child in sorted(base.iterdir()):
+        if child.name in preexisting or not is_root_scratch_debris(child):
+            continue
+        if _is_tracked(child.name, base):
+            continue
+        try:
+            child.unlink()
+            removed.append(child.name)
+        except OSError:
+            pass
+    return removed
+
+
+def _root_reason(path: Path) -> str | None:
+    if path.suffix in BAD_SUFFIXES:
+        return f"build artifact {path.suffix!r} at the repo root"
+    if path.suffix in FORTRAN_SUFFIXES:
+        return "scratch Fortran program at the repo root"
+    if FORT_UNIT_RE.match(path.name):
+        return "scratch Fortran unit file (fort.*) at the repo root"
+    if path.is_file() and _is_elf(path):
+        return "compiled ELF binary at the repo root"
+    return None
+
+
 def find_debris(paths: list[str] | None = None) -> list[tuple[str, str]]:
     """Return ``(path, reason)`` for each scratch artifact found."""
     candidates = paths if paths is not None else _untracked()
     found: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for rel in candidates:
         p = Path(rel)
         if not p.is_absolute():
@@ -89,19 +163,28 @@ def find_debris(paths: list[str] | None = None) -> list[tuple[str, str]]:
         hit = BAD_DIRS.intersection(parts)
         if hit:
             found.append((rel, f"generated-output directory {sorted(hit)[0]!r}"))
+            seen.add(rel)
             continue
         if p.suffix in BAD_SUFFIXES:
             found.append((rel, f"build artifact {p.suffix!r}"))
+            seen.add(rel)
             continue
         if len(parts) == len(ROOT.parts) + 1:
-            # A top-level file: only Fortran sources and ELF binaries are
-            # unambiguously scratch — anything else could be a real new file.
-            if p.suffix in FORTRAN_SUFFIXES:
-                found.append((rel, "scratch Fortran program at the repo root"))
+            # A top-level file: Fortran sources, fort.* I/O units, build
+            # artifacts, and ELF binaries are unambiguously scratch.
+            reason = _root_reason(p)
+            if reason is not None:
+                found.append((rel, reason))
+                seen.add(rel)
                 continue
-            if p.is_file() and _is_elf(p):
-                found.append((rel, "compiled ELF binary at the repo root"))
+    if paths is None and ROOT.is_dir():
+        for child in sorted(ROOT.iterdir()):
+            if child.name in seen or not child.is_file():
                 continue
+            reason = _root_reason(child)
+            if reason is not None and not _is_tracked(child.name, ROOT):
+                found.append((child.name, reason))
+                seen.add(child.name)
     return found
 
 

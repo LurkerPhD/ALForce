@@ -1155,12 +1155,12 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             # Only commit_src may close this entry durably.
             _reopen_entry(s, inp.entry_id)
         reason = ''
-        if pending:
-            reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
-        elif newly_broken:
+        if newly_broken:
             reason = f'full regression broke other test(s): {", ".join(newly_broken[:5])}'
         elif not entry_verified:
             reason = 'entry not verified by full regression'
+        elif pending:
+            reason = f'full regression left tests unverified: {", ".join(pending[:5])}'
         elif ret is False:
             reason = 'full regression returned False'
         passed = not reason
@@ -1178,12 +1178,36 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
     eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
         dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
     )
+    with store_mod.Store(dpath) as s:
+        existing_fullreg = s.units.get_completed(unit_key)
+    fullreg_res = existing_fullreg.get('result') if existing_fullreg is not None else None
+    wf_id, _, _ = _activity_meta()
+    cur_parent_wf = inp.parent_workflow_id or ''
+    same_failed_scope = not (
+        existing_fullreg is not None
+        and (
+            (
+                wf_id
+                and existing_fullreg.get('workflow_id')
+                and existing_fullreg['workflow_id'] != wf_id
+            )
+            or (
+                cur_parent_wf
+                and existing_fullreg.get('parent_workflow_id')
+                and existing_fullreg['parent_workflow_id'] != cur_parent_wf
+            )
+        )
+    )
+    can_skip_fullreg = (
+        isinstance(fullreg_res, dict) and fullreg_res.get('passed') is True
+    ) or same_failed_scope
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_full_regression',
         db_path=dpath,
         repo_root=root,
+        skip_if_completed=can_skip_fullreg,
         corpus=eff_corpus,
         stage=eff_stage,
         parent_workflow_id=inp.parent_workflow_id,

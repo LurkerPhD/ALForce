@@ -190,6 +190,7 @@ def make_agent_event_cb(
     *,
     span: str = 'agent',
     include_raw: bool = False,
+    agent_meta: dict[str, Any] | None = None,
 ) -> Callable[[Any], None]:
     """Create an ``agent_runner.on_event`` callback that persists to *sink*.
 
@@ -198,6 +199,11 @@ def make_agent_event_cb(
     (and ``agent.raw`` when *include_raw* is True).
     """
     scoped = sink.child(span=span) if span else sink
+    meta_fields = {
+        k: str(agent_meta.get(k) or '')
+        for k in ('profile', 'client', 'model', 'effort')
+        if agent_meta and str(agent_meta.get(k) or '')
+    }
 
     def _on_event(ev: Any) -> None:
         raw_kind = getattr(ev, 'kind', '')
@@ -210,6 +216,8 @@ def make_agent_event_cb(
         payload: dict[str, Any] = {
             'backend': str(getattr(ev, 'backend', '') or ''),
         }
+        if meta_fields and raw_kind in ('tool_call', 'usage', 'final'):
+            payload.update(meta_fields)
         if raw_kind == 'tool_call':
             payload['tool_name'] = str(getattr(ev, 'tool_name', '') or '')
             payload['tool_call_id'] = str(getattr(ev, 'tool_call_id', '') or '')

@@ -20,6 +20,12 @@ from alforce.cpp_ir.nodes import (
     CppGlobalVar,
     CppCommonBlock,
 )
+from alforce.cpp_ir.expressions import (
+    CppAddrOf,
+    CppExpression,
+    CppReinterpretCast,
+    CppVariableRef,
+)
 from alforce.abi.names import (
     POLY_OPT_OUT_MACRO,
     common_scalar_layout,
@@ -531,15 +537,17 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 continue
             if not b.target:
                 continue
-            addr = None
-            try:
+            addr: CppExpression
+            if b.target_abi_symbol:
+                addr = CppReinterpretCast(
+                    target_type="void*",
+                    inner=CppAddrOf(inner=CppVariableRef(name=b.target_abi_symbol)),
+                )
+            else:
                 from alforce.abi.call_lowering import named_procedure_address
                 addr = named_procedure_address(
-                    b.target, getattr(b, 'target_module', '') or '')
-            except Exception:
-                addr = None
-            if addr is None:
-                continue
+                    b.target, getattr(b, "target_module", "") or ""
+                )
             flat.append('{"%s", %s}' % (b.name.lower(),
                                         addr.render(emit_type)))
         if flat:

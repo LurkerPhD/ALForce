@@ -55,6 +55,7 @@ from alforce.lowering.bound_guards import (
 from alforce.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from alforce.lowering.bound_stmt import (
     BoundLoweringState,
+    abi_target_for_program,
     collect_unit_assign_labels,
     collect_unit_exit_labels,
     collect_unit_format_labels,
@@ -631,9 +632,10 @@ def _lower_bound_program_impl(
                 if p_plan is not None and not p_plan.module_name:
                     proc_abi_syms.add(p_plan.fixed_abi_name)
             tu_commons: dict[str, str] = {}
+            abi_t_cb = abi_target_for_program(program)
             for fid_u in tu_file_ids:
                 for splan in common_storage_by_file.get(fid_u, ()):
-                    sym = common_abi_symbol(splan.common_block_name)
+                    sym = splan.common_abi_name or common_abi_symbol(splan.common_block_name, target=abi_t_cb)
                     if sym not in proc_abi_syms:
                         tu_commons.setdefault(sym, splan.common_block_name)
             for sym, bname in sorted(tu_commons.items()):
@@ -1717,6 +1719,7 @@ def _lower_bound_program_impl(
             from alforce.hir.source_model import SourceChoice, SourceScalarValue, SourceSequenceValue
             dt_syntax = program.node(ly.type_id.declaration_node).syntax.source
             dt_fortran_name = source_scalar_str(dt_syntax, "name", "").strip().lower()
+            abi_t_dt = abi_target_for_program(program)
             cpp_bindings: list[CppStructBinding] = []
             binding_eids_by_name: dict[str, str] = {}
             from alforce.hir.bound_program import MissingBoundRecord as _MBR_bu
@@ -1741,6 +1744,11 @@ def _lower_bound_program_impl(
                     if bspec is None:
                         continue
                     tmod = binding_eids_by_name.get(bspec.target, mod_name_str) if bspec.target else ""
+                    tabsym = (
+                        abi_t_dt.procedure_symbol(bspec.target, tmod)
+                        if (bspec.target and not bspec.deferred and not bspec.generics)
+                        else ""
+                    )
                     cpp_bindings.append(
                         CppStructBinding(
                             name=bspec.name,
@@ -1752,6 +1760,7 @@ def _lower_bound_program_impl(
                             deferred=bspec.deferred,
                             non_overridable=bspec.non_overridable,
                             target_module=tmod,
+                            target_abi_symbol=tabsym,
                         )
                     )
             else:
@@ -1777,6 +1786,12 @@ def _lower_bound_program_impl(
                         if gens:
                             btarget = source_scalar_str(bnode, "target").strip().lower()
                         tmod = binding_eids_by_name.get(btarget, mod_name_str) if btarget else ""
+                        b_def = source_scalar_bool(bnode, "deferred", False)
+                        tabsym = (
+                            abi_t_dt.procedure_symbol(btarget, tmod)
+                            if (btarget and not b_def and not gens)
+                            else ""
+                        )
                         cpp_bindings.append(
                             CppStructBinding(
                                 name=bname,
@@ -1785,9 +1800,10 @@ def _lower_bound_program_impl(
                                 pass_arg=source_scalar_str(bnode, "pass_arg").strip().lower(),
                                 generics=gens,
                                 iface=source_scalar_str(bnode, "iface").strip().lower(),
-                                deferred=source_scalar_bool(bnode, "deferred", False),
+                                deferred=b_def,
                                 non_overridable=source_scalar_bool(bnode, "non_overridable", False),
                                 target_module=tmod,
+                                target_abi_symbol=tabsym,
                             )
                         )
                     elif isinstance(item, SourceSequenceValue):
@@ -1817,6 +1833,7 @@ def _lower_bound_program_impl(
                                 deferred=False,
                                 non_overridable=False,
                                 target_module=b_mod_v,
+                                target_abi_symbol=abi_t_dt.procedure_symbol(b_name_k, b_mod_v),
                             )
                         )
 

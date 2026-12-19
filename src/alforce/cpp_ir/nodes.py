@@ -149,6 +149,7 @@ class CppStructBinding:
     #: scope``).  Carried as data for the same reason ``scalar_final_module``
     #: is: the emitter states the answer, it does not look one up.
     target_module: str = ""
+    target_abi_symbol: str = ""
 
 
 @dataclass

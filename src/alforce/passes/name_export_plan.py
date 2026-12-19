@@ -78,7 +78,7 @@ class NameExportPlanPass(Pass):
         seen_type_names_by_file: dict[object, set[str]] = {}
         occupied_by_scope: dict[object, set[str]] = {}
         for cbrec in builder.common_blocks():
-            cb_sym = abi.mangle(cbrec.block_name) if cbrec.block_name else "__BLNK__"
+            cb_sym = abi.common_symbol(cbrec.block_name)
             occupied_by_scope.setdefault(cbrec.scope_id.file_id, set()).add(cb_sym)
 
         stmt_dummy_eids = {

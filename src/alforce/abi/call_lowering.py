@@ -10,7 +10,10 @@ Architecture audit N-4: extracted from ``src/lowering/call_hir.py``.
 """
 
 from __future__ import annotations
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from alforce.abi.target import AbiTarget
 
 from alforce.abi.arg_classes import require_arg_abi
 from alforce.abi.calling import char_array_elem_len, char_array_runtime_elem_len
@@ -1356,7 +1359,12 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         f"unreachable: {abi!r} is a known class but has no arm")
 
 
-def named_procedure_address(name: str, mod_name: str = "") -> CppExpression:
+def named_procedure_address(
+    name: str,
+    mod_name: str = "",
+    *,
+    target: AbiTarget | None = None,
+) -> CppExpression:
     """The ``void*`` code address of the procedure *name*.
 
     The ONE spelling of "the address of a named procedure" for every
@@ -1364,19 +1372,18 @@ def named_procedure_address(name: str, mod_name: str = "") -> CppExpression:
     and a derived type's procedure-pointer component whose DEFAULT
     INITIALIZER names a procedure (``procedure(iface), pointer :: p => proc``
     — ``type_mapping.derived_type_member_to_cpp_member``).  Both must reach
-    the same symbol, so both build the expression here.
+    the same symbol, so both build the expression here through ``AbiTarget``.
 
     *mod_name* is the module that DEFINES the procedure, when it is a module
     procedure — the address then exists only at that module's mangled symbol
     (``AbiTarget.module_symbol``, the spelling the definition and its forward
     declaration are emitted from).  Empty otherwise, which keeps the bare
-    underscore-mangled name for a top-level procedure.
+    suffix-mangled name for a top-level procedure.
     """
-    ea_name = (name or "").lower()
     from alforce.abi.target import DEFAULT_TARGET
-    from alforce.cpp_ir.emitter import emit_abi_func_name
-    sym = (DEFAULT_TARGET.module_symbol(mod_name, ea_name) if mod_name
-           else emit_abi_func_name(ea_name))
+
+    tgt = target or DEFAULT_TARGET
+    sym = tgt.procedure_symbol(name, mod_name)
     return CppReinterpretCast(
         target_type="void*",
         inner=CppAddrOf(inner=CppVariableRef(name=sym)))

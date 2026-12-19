@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
+from alforce.abi.target import AbiTarget, DEFAULT_TARGET
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
     CollectedDerivedTypeRecord,
@@ -491,7 +492,7 @@ class StorageLifecyclePlanPass(Pass):
     description = "Compute scalar and array storage layouts and lifecycle plans"
     input_type = dict
     output_type = dict
-    requires = {"semantic_builder", "planned_program"}
+    requires = {"semantic_builder", "planned_program", "abi_target"}
     produces = {"storage_lifecycle_ready"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -501,6 +502,7 @@ class StorageLifecyclePlanPass(Pass):
             dc.error("E060", "storage-lifecycle-plan missing semantic_builder")
             return PassResult.failure(dc, partial_output=input_data)
 
+        abi: AbiTarget = ctx.abi_target or DEFAULT_TARGET
         arena: GuardArena = builder.guard_arena()
 
         layouts_by_tid: dict[TypeID, TypeLayout] = {}
@@ -1247,6 +1249,7 @@ class StorageLifecyclePlanPass(Pass):
                         alignment=cb_align_gv,
                         initialization=tuple(cb_inits),
                         common_block_name=bname,
+                        common_abi_name=abi.common_symbol(bname),
                     )
                 )
 

@@ -139,6 +139,7 @@ from alforce.lowering._stmt_decls import (
 from alforce.lowering._stmt_storage import (
     _collect_invalid_subdomains_in_syntax,
     _modules_with_preproc_decls,
+    abi_target_for_program,
     common_abi_symbol,
     emit_use_module_var_aliases,
     is_uncond_module_common_scalar,
@@ -165,6 +166,7 @@ __all__ = [
     "_is_entity_saved_at_guard",
     "_modules_with_preproc_decls",
     "_program_ref_index",
+    "abi_target_for_program",
     "collect_unit_assign_labels",
     "collect_unit_exit_labels",
     "collect_unit_format_labels",

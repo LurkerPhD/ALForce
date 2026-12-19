@@ -10,6 +10,7 @@ from alforce.abi.names import (
     module_namespace_name,
     raw_byte_buffer_type_name,
 )
+from alforce.abi.target import AbiTarget, DEFAULT_TARGET
 from alforce.cpp_ir.cpp_types import (
     KIND_COMMON_REF,
     CppArrayType,
@@ -379,13 +380,18 @@ def lower_scope_data_initializations(
     ]
 
 
-def common_abi_symbol(block_name: str) -> str:
-    """Return the C ABI linker symbol for a named or blank COMMON block."""
-    from alforce.cpp_ir.emitter import emit_abi_func_name
+def abi_target_for_program(program: BoundProgram) -> AbiTarget:
+    """Return the session ``AbiTarget`` derived from ``program.compilation_id``."""
+    suffix = str(program.compilation_id.abi_axis_key[2])
+    if suffix == DEFAULT_TARGET.name_suffix:
+        return DEFAULT_TARGET
+    return AbiTarget(name_suffix=suffix)
 
-    if not block_name:
-        return "__BLNK__"
-    return emit_abi_func_name(block_name)
+
+def common_abi_symbol(block_name: str, *, target: AbiTarget | None = None) -> str:
+    """Return the C ABI linker symbol for a named or blank COMMON block."""
+    tgt = target or DEFAULT_TARGET
+    return tgt.common_symbol(block_name)
 
 
 def lower_storage_member_binding(
@@ -1091,12 +1097,13 @@ def lower_scope_storage_bindings(
     eq_idx = 0
     unit_pfx = state.unit_name.lower() if state is not None and state.unit_name else ""
     used_equiv_names: set[str] = set()
+    abi_t = abi_target_for_program(program)
     for splan in program.storage_for_scope(scope_id):
         skind = splan.storage_id.kind
         if only_common and skind is not StorageKind.COMMON:
             continue
         if skind is StorageKind.COMMON:
-            sym = common_abi_symbol(splan.common_block_name)
+            sym = splan.common_abi_name or common_abi_symbol(splan.common_block_name, target=abi_t)
             all_uncond = iife_capture != "" and all(
                 mem.entity not in emitted
                 and len(mem.byte_offset.cases) == 1

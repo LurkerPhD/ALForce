@@ -392,6 +392,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
         OptionalBindings(
             dict(parent_optional.optional_value_flags),
             dict(parent_optional.optional_ptr_names),
+            set(parent_optional.optional_const_ptrs),
         )
         if parent_optional is not None
         else OptionalBindings()
@@ -866,6 +867,8 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                     shape = shape_case.value
                     if slot.optional:
                         optional.optional_ptr_names[slot.dummy_entity] = ptr
+                        if param.is_const:
+                            optional.optional_const_ptrs.add(slot.dummy_entity)
                     from alforce.hir.semantic_values import DerivedTypeExpr as _DTE_p, UnlimitedPolymorphicTypeExpr as _UPTE_p
                     is_poly_case = not is_proc_dummy and (
                         isinstance(case.value, _UPTE_p)

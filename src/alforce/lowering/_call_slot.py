@@ -635,7 +635,20 @@ def _slot_parts(
                 ]))
             actual_value = CppVariableRef(name=fwd_name)
         else:
-            value = CppVariableRef(name=ptr_name) if ptr_name else CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
+            if ptr_name:
+                value = CppVariableRef(name=ptr_name)
+                if (
+                    not target_is_bind_c
+                    and optional is not None
+                    and isinstance(source, EntityID)
+                    and source in optional.optional_const_ptrs
+                ):
+                    value = CppConstCast(
+                        target_type="void*",
+                        inner=CppStaticCast(target_type="const void*", inner=value),
+                    )
+            else:
+                value = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
             actual_value = CppConditional(condition=condition, when_true=value,
                                           when_false=CppLiteral(value="nullptr"))
         if arg.hidden_presence_needed:

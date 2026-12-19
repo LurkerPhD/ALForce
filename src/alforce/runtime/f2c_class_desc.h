@@ -2007,7 +2007,7 @@ inline void class_move_alloc_class(F& from, class_desc<T>& to,
 template<typename F, typename T>
 inline void class_move_alloc_class(F& from, class_desc<T>& to) {
     to.deallocate();
-    to.data = from.data;
+    to.data = static_cast<T*>(static_cast<void*>(from.data));
     to.set_tag(from.resolved_tag());
     from.nullify();
 }

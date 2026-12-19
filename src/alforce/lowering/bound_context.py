@@ -15,6 +15,7 @@ class OptionalBindings:
 
     optional_value_flags: dict[EntityID, str] = field(default_factory=dict)
     optional_ptr_names: dict[EntityID, str] = field(default_factory=dict)
+    optional_const_ptrs: set[EntityID] = field(default_factory=set)
 
 
 @dataclass(slots=True)

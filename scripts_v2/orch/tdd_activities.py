@@ -267,6 +267,37 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
 
 # ── Activity 2: u_tdd_agent_fix ──────────────────────────────────────────
 
+def _tdd_fix_can_skip(
+    db_path: Path,
+    root: Path,
+    unit_key: str,
+    *,
+    head_before: str,
+    supervisor_hint: str,
+) -> bool:
+    """Only replay cached u_tdd_agent_fix when the live worktree and context match."""
+    with store_mod.Store(db_path) as s:
+        existing = s.units.get_completed(unit_key)
+    if existing is None:
+        return False
+    res = existing.get('result')
+    if not isinstance(res, dict) or res.get('outcome') != 'next':
+        return False
+    if supervisor_hint.strip():
+        wf_id, _, _ = _activity_meta()
+        if not wf_id or existing.get('workflow_id') != wf_id:
+            return False
+    if (root / '.git').exists():
+        cur_head = head_before or _safe_git_head(root)
+        cached_head = str(res.get('head_before') or '')
+        if cached_head and cur_head and cached_head != cur_head:
+            return False
+        cached_wh = str(res.get('src_worktree_hash') or '')
+        if not res.get('verify_only') and cached_wh and worktree_hash(root, 'src') != cached_wh:
+            return False
+    return True
+
+
 @activity.defn(name=ACT_TDD_AGENT_FIX)
 def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
     """Run fixer agent + ``check_new_tests`` + report contract parsing (C1/C4).
@@ -463,6 +494,13 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
         db_path=dpath,
         repo_root=root,
         heartbeat_interval_s=0,
+        skip_if_completed=_tdd_fix_can_skip(
+            dpath,
+            root,
+            unit_key,
+            head_before=inp.head_before,
+            supervisor_hint=inp.supervisor_hint,
+        ),
         corpus=eff_corpus,
         stage=eff_stage,
         parent_workflow_id=inp.parent_workflow_id,
@@ -994,12 +1032,18 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
+    with store_mod.Store(dpath) as s:
+        existing_rev = s.units.get_completed(unit_key)
+    rev_res_data = existing_rev.get('result') if existing_rev is not None else None
+    can_skip_rev = isinstance(rev_res_data, dict) and rev_res_data.get('approved') is True
+
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_code_review',
         db_path=dpath,
         repo_root=root,
+        skip_if_completed=can_skip_rev,
         corpus=eff_corpus,
         stage=eff_stage,
         parent_workflow_id=inp.parent_workflow_id,

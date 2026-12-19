@@ -1803,3 +1803,66 @@ def test_tdd_workflow_retries_when_commit_src_rejected(
     assert len(seen_hints) == 2
     assert 'pre-commit mypy failed' in seen_hints[1]
 
+
+def test_u_tdd_agent_fix_does_not_replay_when_src_worktree_changed(tmp_path, monkeypatch):
+    """Cached tdd_agent_fix must not replay once src/ diff is discarded."""
+    repo = _init_tdd_repo(tmp_path / 'fix_cache_repo')
+    db_path = tmp_path / 'fix_cache.db'
+    entry_id = 'gap_demo'
+    with Store(db_path) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(
+                id=entry_id,
+                status='open',
+                kind='e2e_single',
+                fail_type='BUILD_FAIL',
+                configs=['i4_gfortran'],
+            ),
+        ], updated='t0')
+
+    calls = {'n': 0}
+
+    def fake_agent(prompt, label, cwd, **_kw):
+        calls['n'] += 1
+        (repo / 'src' / 'passes' / 'a.py').write_text(
+            f'fixed = {calls["n"]}\n',
+            encoding='utf-8',
+        )
+        rpath = report_mod.report_path(repo, entry_id)
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        rpath.write_text(json.dumps({
+            'schema_version': 1,
+            'id': entry_id,
+            'conclusion': 'fixed',
+            'root_cause': 'ok',
+            'files_changed': ['src/passes/a.py'],
+            'verification': [{'command': 'test.py', 'result': 'pass', 'note': 'ok'}],
+        }), encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake_agent)
+
+    inp = TddFixInput(
+        repo_root=str(repo),
+        entry_id=entry_id,
+        attempt=1,
+        db_path=str(db_path),
+    )
+    res1 = u_tdd_agent_fix(inp)
+    assert res1.skipped is False
+    assert res1.outcome == 'next'
+    assert calls['n'] == 1
+
+    # Matching dirty src/ without a cross-workflow hint may replay cleanly.
+    res2 = u_tdd_agent_fix(inp)
+    assert res2.skipped is True
+    assert calls['n'] == 1
+
+    # Discarding src/ invalidates the cached result so a fresh run executes the agent.
+    subprocess.run(['git', '-C', str(repo), 'checkout', '--', 'src/'], check=True)
+    res3 = u_tdd_agent_fix(inp)
+    assert res3.skipped is False
+    assert res3.outcome == 'next'
+    assert calls['n'] == 2
+
+

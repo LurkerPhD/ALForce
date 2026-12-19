@@ -268,6 +268,13 @@ def test_u_tdd_code_review_approve_reject_and_readonly_guard(tmp_path: Path, mon
     assert res_dirty.agent == 'claude'
     assert 'read-only' in res_dirty.reason
 
+    # Rejected review must NOT lock out future retries of the same (entry, attempt, src_worktree_hash).
+    res_retry = u_tdd_code_review(
+        TddCodeReviewInput(repo_root=str(repo), entry_id='gap_r', attempt=2, src_worktree_hash='h2', db_path=str(db_path)),
+    )
+    assert res_retry.skipped is False
+    assert res_retry.approved is False
+
 
 def test_tdd_workflow_checkpoint_hot_toggles_codereview(tmp_path: Path, temporal_server: str) -> None:
     """Changing configs/config.json after entry 1 takes effect on entry 2 checkpoint and handles reject->approve."""

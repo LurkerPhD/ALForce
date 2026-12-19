@@ -75,7 +75,7 @@ class NameExportPlanPass(Pass):
                 )
             )
 
-        seen_type_names_by_file: dict[object, set[str]] = {}
+        seen_type_names: set[str] = set()
         occupied_by_scope: dict[object, set[str]] = {}
         for cbrec in builder.common_blocks():
             cb_sym = abi.common_symbol(cbrec.block_name)
@@ -137,6 +137,12 @@ class NameExportPlanPass(Pass):
             used.add(cand)
             return cand
 
+        type_name_counts: dict[str, int] = {}
+        for entity in sorted_entities:
+            if entity.entity_id.kind is EntityKind.DERIVED_TYPE:
+                bn = abi.derived_type_name(builder.entity_name(entity.entity_id).lower())
+                type_name_counts[bn] = type_name_counts.get(bn, 0) + 1
+
         for entity in sorted_entities:
             eid = entity.entity_id
             if eid.kind is EntityKind.SYNTHETIC:
@@ -151,16 +157,15 @@ class NameExportPlanPass(Pass):
             )
             if eid.kind is EntityKind.DERIVED_TYPE:
                 base_name = abi.derived_type_name(raw_name.lower())
-                file_seen = seen_type_names_by_file.setdefault(eid.scope.file_id, set())
-                if base_name in file_seen:
+                if type_name_counts.get(base_name, 0) > 1 or base_name in seen_type_names:
                     scope_unit = units_by_scope.get(eid.scope)
                     suffix = abi.safe_ident(scope_unit.name.lower()) if scope_unit is not None else "local"
                     emitted_name = f"{base_name}_{suffix}"
-                    while emitted_name in file_seen:
+                    while emitted_name in seen_type_names:
                         emitted_name = f"{emitted_name}_t"
                 else:
                     emitted_name = base_name
-                file_seen.add(emitted_name)
+                seen_type_names.add(emitted_name)
                 name_kind = NameKind.ALLOCATED
                 vis_cases = [GuardedCase(domain, Visibility.EXPORTED if eid.scope.kind is ScopeKind.MODULE else Visibility.INTERNAL, ())]
             elif is_component:

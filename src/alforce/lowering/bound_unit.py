@@ -942,7 +942,7 @@ def _lower_bound_program_impl(
                                 mb = m_ent.declarations[0]
                                 if any(c.value.parameter for c in mb.role.cases):
                                     continue
-                                init_v = guarded_case_value_or_none(mb.initializer, mb.guard)
+                                init_v = guarded_case_value_or_none(mb.initializer, mb.guard, program.guard_arena())
                                 if isinstance(init_v, Initializer) and init_v.source_nodes:
                                     m_rhs = lower_bound_expr(program, init_v.source_nodes[0], int_width, real_width)
                                     m_np = program.single_name_for(mem.entity)
@@ -1097,10 +1097,10 @@ def _lower_bound_program_impl(
                         sbdecl = sent.declarations[0]
                         if not sbdecl.type.cases:
                             continue
-                        s_role = guarded_case_value_or_none(sbdecl.role, sbdecl.guard)
-                        s_shape = guarded_case_value_or_none(sbdecl.shape, sbdecl.guard) or NoShape()
+                        s_role = guarded_case_value_or_none(sbdecl.role, sbdecl.guard, program.guard_arena())
+                        s_shape = guarded_case_value_or_none(sbdecl.shape, sbdecl.guard, program.guard_arena()) or NoShape()
                         s_cpp_t = decl_cpp_type(
-                            guarded_case_value(sbdecl.type, sbdecl.guard), s_shape, s_role, int_width, real_width, program=program
+                            guarded_case_value(sbdecl.type, sbdecl.guard, program.guard_arena()), s_shape, s_role, int_width, real_width, program=program
                         )
                         s_emitted = program.single_name_for(seid).emitted_name
                         h_name = f"_f2c_save_{proc_lname}_{s_emitted}"
@@ -1109,7 +1109,7 @@ def _lower_bound_program_impl(
                         # constructs explicit-shape CppArrayType globals with their (extents[, lbs])
                         # instead of `= {}` (empty 0-element array), while non-arrays still emit `= {}`.
                         s_init = ""
-                        s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard)
+                        s_init_val = guarded_case_value_or_none(sbdecl.initializer, sbdecl.guard, program.guard_arena())
                         if isinstance(s_init_val, Initializer):
                             inodes = s_init_val.source_nodes
                             if inodes and not (s_role and (s_role.pointer or s_role.allocatable)):
@@ -1477,8 +1477,8 @@ def _lower_bound_program_impl(
             for m_gv in ly.members:
                 for mc in m_gv.cases:
                     mdecls = program.entity(mc.value.entity).declarations
-                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard) if mdecls else None
-                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard)
+                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard, program.guard_arena()) if mdecls else None
+                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard, program.guard_arena())
                     is_weak_ptr = bool(
                         mrole is not None
                         and (mrole.pointer or mrole.allocatable)
@@ -1710,7 +1710,7 @@ def _lower_bound_program_impl(
             extends_name = ""
             extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:
-                p_tid = guarded_case_value(ly.parent_types[0], ly.guard)
+                p_tid = guarded_case_value(ly.parent_types[0], ly.guard, program.guard_arena())
                 extends_name = program.single_name_for(p_tid.defining_entity).emitted_name
                 extends_zero_sized = _layout_zero_sized(p_tid)
             from alforce.hir.semantic_builder import source_field, source_scalar_bool
@@ -1737,7 +1737,7 @@ def _lower_bound_program_impl(
 
             if ly.binding_specs:
                 for bsgv in ly.binding_specs:
-                    bspec = guarded_case_value_or_none(bsgv, ly.guard)
+                    bspec = guarded_case_value_or_none(bsgv, ly.guard, program.guard_arena())
                     if bspec is None:
                         continue
                     tmod = binding_eids_by_name.get(bspec.target, mod_name_str) if bspec.target else ""
@@ -1845,9 +1845,9 @@ def _lower_bound_program_impl(
                         if isinstance(op, ProcedurePlan) and op.procedure == feid:
                             f_elem = op.is_elemental
                             if op.formal_slots and op.formal_slots[0].cases:
-                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard).dummy_entity
+                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard, program.guard_arena()).dummy_entity
                                 fd_decls = program.entity(fd_eid).declarations
-                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard) if fd_decls else None
+                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard, program.guard_arena()) if fd_decls else None
                                 if isinstance(fd_shape, ShapeSpec):
                                     f_rank = len(fd_shape.dimensions)
                             break

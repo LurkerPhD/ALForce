@@ -693,10 +693,10 @@ def _lower_bound_stmt_body(
                         else None
                     )
                     if recv_ref is not None and program.reference(recv_ref).targets.cases:
-                        r_eid = guarded_case_value(program.reference(recv_ref).targets, recv_bnode.source_guard)
+                        r_eid = guarded_case_value(program.reference(recv_ref).targets, recv_bnode.source_guard, program.guard_arena())
                         r_decls = program.entity(r_eid).declarations
                         if r_decls and r_decls[0].role.cases:
-                            r_role = guarded_case_value(r_decls[0].role, recv_bnode.source_guard)
+                            r_role = guarded_case_value(r_decls[0].role, recv_bnode.source_guard, program.guard_arena())
                             via_ptr = bool(r_role.allocatable or r_role.pointer)
                 cv_src = program.node(called_via_fld.node_id).syntax.source
                 cv_tag = str(cv_src.node_id.structural_path[1]) if len(cv_src.node_id.structural_path) > 1 else ""
@@ -1910,7 +1910,7 @@ def _lower_bound_stmt_body(
                         and r.field_path == ("alternate_var",)), None)
             if ref is None or not ref.targets.cases:
                 raise ValueError("alternate RETURN variable has no bound reference")
-            alt_eid = guarded_case_value(ref.targets, bnode.source_guard)
+            alt_eid = guarded_case_value(ref.targets, bnode.source_guard, program.guard_arena())
             name = program.single_name_for(alt_eid).emitted_name
             stmts = (
                 [CppReturn(value_expr=CppStaticCast(

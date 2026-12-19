@@ -50,6 +50,8 @@ from alforce.hir.semantic_values import ConfigDomainStatus, EntityKind, InvalidS
 from alforce.lowering.bound_guards import (
     guarded_case_value,
     guarded_case_value_or_none,
+    uniform_guarded_value,
+    uniform_guarded_value_or_none,
 )
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -169,8 +171,9 @@ def _lower_data_designator_expr(
     program: BoundProgram,
     desig: DataTargetDesignator,
     name_overrides: Mapping[EntityID, str] | None = None,
-    guard: GuardID | None = None,
-    arena: GuardArena | None = None,
+    *,
+    guard: GuardID,
+    arena: GuardArena,
 ) -> CppExpression:
     base_eid = desig.base_entity
     if name_overrides and base_eid in name_overrides:
@@ -403,17 +406,34 @@ def lower_storage_member_binding(
     from alforce.type_mapping import ARR_TEMPLATE, arr_type_name, common_ref_type_name
 
     assert isinstance(mem, StorageMember)
+    eff_arena = arena if arena is not None else program.guard_arena()
     name = program.single_name_for(mem.entity).emitted_name
-    offset_v = guarded_case_value_or_none(mem.byte_offset, guard, arena)
+    offset_v = (
+        guarded_case_value_or_none(mem.byte_offset, guard, eff_arena)
+        if guard is not None
+        else uniform_guarded_value_or_none(mem.byte_offset)
+    )
     offset = int(offset_v) if offset_v is not None else 0
-    texpr = guarded_case_value(mem.type, guard, arena)
-    shape_v = guarded_case_value_or_none(mem.shape, guard, arena)
+    texpr = (
+        guarded_case_value(mem.type, guard, eff_arena)
+        if guard is not None
+        else uniform_guarded_value(mem.type)
+    )
+    shape_v = (
+        guarded_case_value_or_none(mem.shape, guard, eff_arena)
+        if guard is not None
+        else uniform_guarded_value_or_none(mem.shape)
+    )
     shape = shape_v if shape_v is not None else NoShape()
     ptr_expr = f"(({base_expr}) + {offset})" if offset else base_expr
 
     b_ent = program.entity(mem.entity)
     b_role = (
-        guarded_case_value_or_none(b_ent.declarations[0].role, guard, arena)
+        (
+            guarded_case_value_or_none(b_ent.declarations[0].role, guard, eff_arena)
+            if guard is not None
+            else uniform_guarded_value_or_none(b_ent.declarations[0].role)
+        )
         if b_ent.declarations
         else None
     )
@@ -437,8 +457,8 @@ def lower_storage_member_binding(
         extents: list[int] = []
         lbs: list[int] = []
         for dim in shape.dimensions:
-            lo_v = guarded_case_value_or_none(dim.lower_value)
-            hi_v = guarded_case_value_or_none(dim.upper_value)
+            lo_v = uniform_guarded_value_or_none(dim.lower_value)
+            hi_v = uniform_guarded_value_or_none(dim.upper_value)
             lo = int(lo_v) if lo_v is not None else 1
             hi = int(hi_v) if hi_v is not None else 1
             extents.append(max(0, hi - lo + 1))
@@ -960,8 +980,8 @@ def _lower_alias_arr_view(
     extents: list[int] = []
     lbs: list[int] = []
     for dim in shape.dimensions:
-        lo_v = guarded_case_value_or_none(dim.lower_value)
-        hi_v = guarded_case_value_or_none(dim.upper_value)
+        lo_v = uniform_guarded_value_or_none(dim.lower_value)
+        hi_v = uniform_guarded_value_or_none(dim.upper_value)
         lo = int(lo_v) if lo_v is not None else 1
         hi = int(hi_v) if hi_v is not None else 1
         extents.append(max(0, hi - lo + 1))
@@ -1018,8 +1038,8 @@ def _lower_uncond_arr_view(
     extents: list[int] = []
     lbs: list[int] = []
     for dim in shape.dimensions:
-        lo_v = guarded_case_value_or_none(dim.lower_value)
-        hi_v = guarded_case_value_or_none(dim.upper_value)
+        lo_v = uniform_guarded_value_or_none(dim.lower_value)
+        hi_v = uniform_guarded_value_or_none(dim.upper_value)
         lo = int(lo_v) if lo_v is not None else 1
         hi = int(hi_v) if hi_v is not None else 1
         extents.append(max(0, hi - lo + 1))
@@ -1128,8 +1148,8 @@ def lower_scope_storage_bindings(
                             extents_c: list[str] = []
                             lbs_c: list[str] = []
                             for dim in shape.dimensions:
-                                lo_v = guarded_case_value_or_none(dim.lower_value)
-                                hi_v = guarded_case_value_or_none(dim.upper_value)
+                                lo_v = uniform_guarded_value_or_none(dim.lower_value)
+                                hi_v = uniform_guarded_value_or_none(dim.upper_value)
                                 lo = int(lo_v) if lo_v is not None else 1
                                 hi = int(hi_v) if hi_v is not None else 1
                                 extents_c.append(str(max(0, hi - lo + 1)))
@@ -1148,7 +1168,7 @@ def lower_scope_storage_bindings(
                                 element_type=cpp_t,
                             )
                             stmts.append(CppVarDecl(name=pname, type=creftype))
-                    block_sz_v = guarded_case_value_or_none(splan.byte_size)
+                    block_sz_v = uniform_guarded_value_or_none(splan.byte_size)
                     block_sz = int(block_sz_v.byte_count) if isinstance(block_sz_v, StaticByteExtent) else running_off
                     stmts.append(
                         CppExprStmt(
@@ -1253,7 +1273,14 @@ def lower_scope_storage_bindings(
                             continue
                     stmts.append(
                         lower_storage_member_binding(
-                            program, mem, f"::{sym}", int_width, real_width, iife_capture=iife_capture
+                            program,
+                            mem,
+                            f"::{sym}",
+                            int_width,
+                            real_width,
+                            iife_capture=iife_capture,
+                            guard=splan.guard,
+                            arena=arena,
                         )
                     )
         elif skind is StorageKind.EQUIVALENCE:
@@ -1269,9 +1296,9 @@ def lower_scope_storage_bindings(
                 buf_name = base_eq if base_eq not in used_equiv_names else f"{base_eq}_{eq_idx}"
                 used_equiv_names.add(buf_name)
                 eq_idx += 1
-                byte_size_v = guarded_case_value_or_none(splan.byte_size)
+                byte_size_v = uniform_guarded_value_or_none(splan.byte_size)
                 sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 1
-                align_v = guarded_case_value_or_none(splan.alignment)
+                align_v = uniform_guarded_value_or_none(splan.alignment)
                 align = int(align_v) if align_v is not None else 1
                 eff_align = max(align, 16) if sz >= 4 else align
                 stmts.append(
@@ -1366,6 +1393,8 @@ def lower_scope_storage_bindings(
                             int_width,
                             real_width,
                             iife_capture=iife_capture,
+                            guard=mem.guard,
+                            arena=arena,
                         )
                     )
                 if is_dt_scalar and isinstance(mem_t, DerivedTypeExpr):
@@ -1430,9 +1459,9 @@ def lower_scope_storage_bindings(
                     stmts.extend(eq_dt_inits)
         elif skind is StorageKind.ENTRY_SHARED and len(splan.members) >= 2 and include_entry_shared_results:
             buf_name = "_f2c_entry_res"
-            byte_size_v = guarded_case_value_or_none(splan.byte_size)
+            byte_size_v = uniform_guarded_value_or_none(splan.byte_size)
             sz = int(byte_size_v.byte_count) if isinstance(byte_size_v, StaticByteExtent) else 8
-            align_v = guarded_case_value_or_none(splan.alignment)
+            align_v = uniform_guarded_value_or_none(splan.alignment)
             align = int(align_v) if align_v is not None else 1
             stmts.append(
                 CppVarDecl(
@@ -1448,7 +1477,14 @@ def lower_scope_storage_bindings(
                 emitted.add(mem.entity)
                 stmts.append(
                     lower_storage_member_binding(
-                        program, mem, f"{buf_name}.data()", int_width, real_width, iife_capture=iife_capture
+                        program,
+                        mem,
+                        f"{buf_name}.data()",
+                        int_width,
+                        real_width,
+                        iife_capture=iife_capture,
+                        guard=mem.guard,
+                        arena=arena,
                     )
                 )
         elif skind is StorageKind.CRAY_POINTEE:

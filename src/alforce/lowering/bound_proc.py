@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import re
 from typing import Any
 
+from alforce.lowering.bound_guards import uniform_guarded_value
 from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
@@ -115,8 +116,7 @@ def _array_dimensions(
         lower: CppExpression
         extent: CppExpression
         if dim.lower_value.cases:
-            from alforce.lowering.bound_guards import guarded_case_value
-            lower = CppLiteral(value=str(guarded_case_value(dim.lower_value)))
+            lower = CppLiteral(value=str(uniform_guarded_value(dim.lower_value)))
         elif isinstance(dim.lower_expression, BoundExpression):
             source = dim.lower_expression.source
             lower = lower_bound_expr(program, source if isinstance(source, NodeID) else source.node_id,
@@ -125,8 +125,7 @@ def _array_dimensions(
             lower = CppLiteral(value='1')
         missing_upper = not dim.upper_value.cases and not isinstance(dim.upper_expression, BoundExpression)
         if dim.upper_value.cases:
-            from alforce.lowering.bound_guards import guarded_case_value
-            upper: CppExpression = CppLiteral(value=str(guarded_case_value(dim.upper_value)))
+            upper: CppExpression = CppLiteral(value=str(uniform_guarded_value(dim.upper_value)))
         elif isinstance(dim.upper_expression, BoundExpression):
             source = dim.upper_expression.source
             upper = lower_bound_expr(program, source if isinstance(source, NodeID) else source.node_id,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
+from alforce.lowering.bound_guards import uniform_guarded_value_or_none
 from alforce.cpp_ir.cpp_types import CppType
 from alforce.cpp_ir.expressions import (
     CppConstCast,
@@ -160,10 +161,10 @@ def _length(
         if len(st) > 1 and str(st[1]) == "Identifier" and isinstance(bnode.records, tuple):
             ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
             if ref_id is not None and program.reference(ref_id).targets.cases:
-                eid = guarded_case_value_or_none(program.reference(ref_id).targets, bnode.source_guard)
+                eid = guarded_case_value_or_none(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
                 if eid is not None and program.entity(eid).declarations:
                     decl = program.entity(eid).declarations[0]
-                    role = guarded_case_value_or_none(decl.role, bnode.source_guard)
+                    role = guarded_case_value_or_none(decl.role, bnode.source_guard, program.guard_arena())
                     from alforce.lowering.bound_guards import guarded_comp_type_or_none
                     typ = guarded_comp_type_or_none(decl.type, bnode.source_guard, program.guard_arena())
                     nps = program.names_for(eid)
@@ -251,7 +252,6 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
     from alforce.hir.semantic_values import DerivedTypeExpr, NodeID, ReferenceID, TypeID
     from alforce.hir.source_model import SourceChild
     from alforce.lowering.bound_array import expr_type_in_domain
-    from alforce.lowering.bound_guards import guarded_case_value_or_none
 
     assert isinstance(binding, ActualBinding) and isinstance(arg, ArgumentPlan)
     if arg.actual_is_section or binding.parenthesized or not isinstance(binding.actual, NodeID):
@@ -263,7 +263,7 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
     if tag == "Identifier" and isinstance(bnode.records, tuple):
         ref = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
         if ref is not None and program.reference(ref).targets.cases:
-            eid = guarded_case_value_or_none(program.reference(ref).targets)
+            eid = uniform_guarded_value_or_none(program.reference(ref).targets)
             if eid is not None and program.has_entity(eid):
                 return any(
                     rc.value.allocatable or rc.value.pointer
@@ -282,7 +282,7 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
                     except (KeyError, ValueError, TypeError, AttributeError):
                         return False
                     for mgv in ly.members:
-                        mc = guarded_case_value_or_none(mgv)
+                        mc = uniform_guarded_value_or_none(mgv)
                         if mc is None:
                             continue
                         mn = source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower()
@@ -293,7 +293,7 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
                                 for rc in fd.role.cases
                             )
                     for pt_gv in ly.parent_types:
-                        pt_id = guarded_case_value_or_none(pt_gv)
+                        pt_id = uniform_guarded_value_or_none(pt_gv)
                         if pt_id is not None and _find_alloc_or_ptr(pt_id):
                             return True
                     return False
@@ -736,7 +736,7 @@ def _slot_parts(
             else None
         )
         _act_eid_cr = (
-            _gcv_cr(program.reference(_act_ref_cr).targets, _act_bn_cr.source_guard)
+            _gcv_cr(program.reference(_act_ref_cr).targets, _act_bn_cr.source_guard, program.guard_arena())
             if _act_ref_cr is not None and program.reference(_act_ref_cr).targets.cases
             else None
         )
@@ -975,7 +975,7 @@ def _slot_parts(
                                  CppBinaryOp(left=section_ref, op=" = ", right=expr))
                 after.append(CppExprStmt(expr_obj=copy_expr))
     from alforce.hir.semantic_values import ReferenceID as _RID_pa, TypeID as _TID_pa
-    from alforce.lowering.bound_guards import guarded_case_value_or_none as _gcv_pa
+    from alforce.lowering.bound_guards import uniform_guarded_value_or_none as _ugvon_pa
 
     act_is_ptr_var = False
     _act_recs_pa = program.node(binding.actual).records
@@ -992,7 +992,7 @@ def _slot_parts(
         if _act_tag_pa == "Identifier":
             _a_ref = next((r for r in _act_recs_pa if isinstance(r, _RID_pa)), None)
             if _a_ref is not None and program.reference(_a_ref).targets.cases:
-                _a_eid = _gcv_pa(program.reference(_a_ref).targets)
+                _a_eid = _ugvon_pa(program.reference(_a_ref).targets)
                 if _a_eid is not None:
                     _a_decls = program.entity(_a_eid).declarations
                     act_is_ptr_var = bool(_a_decls and any(rc.value.pointer for ad in _a_decls for rc in ad.role.cases))
@@ -1010,7 +1010,7 @@ def _slot_parts(
                         except (KeyError, ValueError, TypeError, AttributeError):
                             return False
                         for mgv_p in ly_p.members:
-                            mc_p = _gcv_pa(mgv_p)
+                            mc_p = _ugvon_pa(mgv_p)
                             if mc_p is None:
                                 continue
                             mn_p = source_scalar_str(program.node(mc_p.entity.declaration_node).syntax.source, "name").strip().lower()
@@ -1018,7 +1018,7 @@ def _slot_parts(
                                 md_p = program.entity(mc_p.entity).declarations
                                 return bool(md_p and any(rc.value.pointer for fd_p in md_p for rc in fd_p.role.cases))
                         for pt_gv in ly_p.parent_types:
-                            pt_id = _gcv_pa(pt_gv)
+                            pt_id = _ugvon_pa(pt_gv)
                             if pt_id is not None and _find_ptr_member(pt_id):
                                 return True
                         return False
@@ -1602,15 +1602,15 @@ def _slot_parts(
                 arg.dummy_is_assumed_rank and arg.actual_rank > 0
             ):
                 from alforce.hir.semantic_plans import ShapeSpec as _SS_c
-                from alforce.lowering.bound_guards import guarded_case_value_or_none as _gcvon_c
+                from alforce.lowering.bound_guards import uniform_guarded_value_or_none as _ugvon_c
                 d_bounds: list[str] | None = None
                 if not arg.dummy_is_assumed_rank and isinstance(binding.dummy_entity, EntityID):
                     d_decls_b = program.entity(binding.dummy_entity).declarations
                     if d_decls_b:
-                        d_shp_b = _gcvon_c(d_decls_b[0].shape)
+                        d_shp_b = _ugvon_c(d_decls_b[0].shape)
                         if isinstance(d_shp_b, _SS_c):
                             d_bounds = [
-                                str(lb if (lb := _gcvon_c(dim.lower_value)) is not None else 1)
+                                str(lb if (lb := _ugvon_c(dim.lower_value)) is not None else 1)
                                 for dim in d_shp_b.dimensions
                             ]
                 eff_poly_rank = arg.actual_rank if arg.dummy_is_assumed_rank else arg.dummy_rank
@@ -1737,11 +1737,11 @@ def _slot_parts(
                 if isinstance(act_bn_ep.records, tuple):
                     for _r_ep in act_bn_ep.records:
                         if isinstance(_r_ep, _RID_ep) and program.reference(_r_ep).targets.cases:
-                            _ae_ep = _gcv_ep(program.reference(_r_ep).targets, act_bn_ep.source_guard)
+                            _ae_ep = _gcv_ep(program.reference(_r_ep).targets, act_bn_ep.source_guard, program.guard_arena())
                             if _ae_ep is not None and program.has_entity(_ae_ep):
                                 _ad_ep = program.entity(_ae_ep).declarations
                                 if _ad_ep:
-                                    _role_ep = _gcv_ep(_ad_ep[0].role, act_bn_ep.source_guard)
+                                    _role_ep = _gcv_ep(_ad_ep[0].role, act_bn_ep.source_guard, program.guard_arena())
                                     if (
                                         _role_ep is not None
                                         and not _role_ep.parameter
@@ -1828,7 +1828,7 @@ def _slot_parts(
                     if isinstance(_rec_t_pp, _DTE_c) and program.has_type_layout(_rec_t_pp.type_id):
                         _ly_pp = program.type_layout(_rec_t_pp.type_id)
                         for _mgv_pp in _ly_pp.members:
-                            _mc_pp = _gcv_pp2(_mgv_pp, act_bn_pp.source_guard)
+                            _mc_pp = _gcv_pp2(_mgv_pp, act_bn_pp.source_guard, program.guard_arena())
                             if _mc_pp is not None and _mc_pp.entity.kind is EntityKind.PROCEDURE:
                                 _mn_pp = source_scalar_str(program.node(_mc_pp.entity.declaration_node).syntax.source, "name").strip().lower()
                                 if _mn_pp == _m_name_pp:
@@ -1839,7 +1839,7 @@ def _slot_parts(
                 from alforce.lowering.bound_guards import guarded_case_value_or_none as _gcv_pp3
                 for _r_pp2 in act_bn_pp.records:
                     if isinstance(_r_pp2, _RID_pp2) and program.reference(_r_pp2).targets.cases:
-                        _ae_pp = _gcv_pp3(program.reference(_r_pp2).targets, act_bn_pp.source_guard)
+                        _ae_pp = _gcv_pp3(program.reference(_r_pp2).targets, act_bn_pp.source_guard, program.guard_arena())
                         if _ae_pp is not None and program.has_entity(_ae_pp):
                             _ad_pp = program.entity(_ae_pp).declarations
                             if _ad_pp and any(
@@ -1878,13 +1878,13 @@ def _slot_parts(
 
                     for _r_raw in act_bn_pp.records:
                         if isinstance(_r_raw, _RID_raw) and program.reference(_r_raw).targets.cases:
-                            _ae_raw = _gcv_raw(program.reference(_r_raw).targets, act_bn_pp.source_guard)
+                            _ae_raw = _gcv_raw(program.reference(_r_raw).targets, act_bn_pp.source_guard, program.guard_arena())
                             if _ae_raw is not None and program.has_entity(_ae_raw):
                                 if is_char_act:
                                     is_common_act = _ae_raw in program.storage_kind_entity_sets()[1]
                                 _ad_raw = program.entity(_ae_raw).declarations
                                 if _ad_raw:
-                                    _role_raw = _gcv_raw(_ad_raw[0].role, act_bn_pp.source_guard)
+                                    _role_raw = _gcv_raw(_ad_raw[0].role, act_bn_pp.source_guard, program.guard_arena())
                                     if (
                                         _role_raw is not None
                                         and not _role_raw.parameter
@@ -1924,11 +1924,11 @@ def _slot_parts(
 
                     for _r_arr in act_bn_pp.records:
                         if isinstance(_r_arr, _RID_arr) and program.reference(_r_arr).targets.cases:
-                            _ae_arr = _gcv_arr(program.reference(_r_arr).targets, act_bn_pp.source_guard)
+                            _ae_arr = _gcv_arr(program.reference(_r_arr).targets, act_bn_pp.source_guard, program.guard_arena())
                             if _ae_arr is not None and program.has_entity(_ae_arr):
                                 _ad_arr = program.entity(_ae_arr).declarations
                                 if _ad_arr:
-                                    _role_arr = _gcv_arr(_ad_arr[0].role, act_bn_pp.source_guard)
+                                    _role_arr = _gcv_arr(_ad_arr[0].role, act_bn_pp.source_guard, program.guard_arena())
                                     if _role_arr is not None and (
                                         _role_arr.parameter
                                         or (_role_arr.dummy and _role_arr.intent is IntentMode.IN and not _role_arr.value)
@@ -2307,15 +2307,15 @@ def _lower_called_via_expr(
                 if isinstance(prev_bn.records, tuple):
                     p_ref = next((r for r in prev_bn.records if isinstance(r, ReferenceID)), None)
                     if p_ref is not None and program.reference(p_ref).targets.cases:
-                        p_eid = guarded_case_value_or_none(program.reference(p_ref).targets, prev_bn.source_guard)
+                        p_eid = guarded_case_value_or_none(program.reference(p_ref).targets, prev_bn.source_guard, program.guard_arena())
                         if p_eid is not None and program.has_entity(p_eid) and program.entity(p_eid).declarations:
-                            p_role = guarded_case_value_or_none(program.entity(p_eid).declarations[0].role, prev_bn.source_guard)
+                            p_role = guarded_case_value_or_none(program.entity(p_eid).declarations[0].role, prev_bn.source_guard, program.guard_arena())
                             if p_role is not None and (p_role.allocatable or p_role.pointer):
                                 via_ptr = True
             layout = program.type_layout(prev_t.type_id)
             cpp_member: str | None = None
             for mgv in layout.members:
-                mc = guarded_case_value_or_none(mgv, step_bn.source_guard)
+                mc = guarded_case_value_or_none(mgv, step_bn.source_guard, program.guard_arena())
                 if mc is not None:
                     mn = source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower()
                     if mn == mname:
@@ -2325,7 +2325,7 @@ def _lower_called_via_expr(
                 walk_expr = cur_expr
                 walk_via = via_ptr
                 for pgv in layout.parent_types:
-                    ptid = guarded_case_value_or_none(pgv, step_bn.source_guard)
+                    ptid = guarded_case_value_or_none(pgv, step_bn.source_guard, program.guard_arena())
                     if ptid is None:
                         continue
                     pname = program.single_name_for(ptid.defining_entity).emitted_name
@@ -2334,7 +2334,7 @@ def _lower_called_via_expr(
                         (
                             mc
                             for mgv in walk_ly.members
-                            for mc in (guarded_case_value_or_none(mgv, step_bn.source_guard),)
+                            for mc in (guarded_case_value_or_none(mgv, step_bn.source_guard, program.guard_arena()),)
                             if mc is not None
                             and source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower() == mname
                         ),

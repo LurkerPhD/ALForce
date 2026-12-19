@@ -70,6 +70,8 @@ from alforce.lowering.bound_guards import (
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_comp_type_or_none,
+    uniform_guarded_value,
+    uniform_guarded_value_or_none,
 )
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
@@ -396,7 +398,7 @@ def _parse_toks_to_cpp(
             v_key = v_key or np.emitted_name.lower()
             rk = 0
             if ent.declarations and ent.declarations[0].shape.cases:
-                sh = guarded_case_value_or_none(ent.declarations[0].shape)
+                sh = uniform_guarded_value_or_none(ent.declarations[0].shape)
                 if isinstance(sh, ShapeSpec):
                     rk = len(sh.dimensions)
             prev_d = best_depth.get(v_key, 1000)
@@ -732,7 +734,7 @@ def _identifier_root_designator(
     bref = program.reference(ref_id)
     if len(bref.targets.cases) != 1:
         return None
-    eid = guarded_case_value(bref.targets)
+    eid = uniform_guarded_value(bref.targets)
     if not program.has_entity(eid):
         return None
     return eid, program.single_name_for(eid).emitted_name
@@ -806,7 +808,7 @@ def _is_loop_invariant_end(
     bref = program.reference(ref_id)
     if len(bref.targets.cases) != 1:
         return False
-    target_eid = guarded_case_value(bref.targets)
+    target_eid = uniform_guarded_value(bref.targets)
     if not _entity_is_loop_invariant(program, arena, target_eid, body, root_ref.name):
         return False
     # A bound naming the loop's own control variable changes every iteration.
@@ -896,7 +898,7 @@ def _lower_do_loop_impl(
             None,
         ) if isinstance(bnode_records, tuple) else None
         bref_dc = program.reference(ref_id_dc) if ref_id_dc is not None else None
-        dc_scope = guarded_case_value(bref_dc.targets).scope if (bref_dc is not None and bref_dc.targets.cases) else None
+        dc_scope = uniform_guarded_value(bref_dc.targets).scope if (bref_dc is not None and bref_dc.targets.cases) else None
         if hdr_do.do_concurrent_mask:
             mask_cpp = _parse_toks_to_cpp(hdr_do.do_concurrent_mask, program, dc_scope, state, int_width, real_width)
             body = [CppIf(cond_obj=mask_cpp, then_body=body)]
@@ -943,11 +945,11 @@ def _lower_do_loop_impl(
     ) if isinstance(bnode_records, tuple) else None
     assert ref_id is not None
     bref = program.reference(ref_id)
-    target_eid = guarded_case_value(bref.targets)
+    target_eid = uniform_guarded_value(bref.targets)
     var_cpp = program.single_name_for(target_eid).emitted_name
     loop_type_expr: object
     if len(bref.value_type.cases) == 1:
-        loop_type_expr = guarded_case_value(bref.value_type)
+        loop_type_expr = uniform_guarded_value(bref.value_type)
         loop_cpp_type = _type_expr_to_cpp(loop_type_expr, int_width, real_width, program=program)
     else:
         loop_type_expr = guarded_comp_type_or_none(bref.value_type, program.node(syntax.node_id).source_guard, arena)
@@ -1652,7 +1654,7 @@ def _lower_where_branch_stmts(
                     PassingKind,
                     ProcedurePlan,
                 )
-                var_case = guarded_case_value_or_none(assign_plan.variant, bnode.source_guard)
+                var_case = guarded_case_value_or_none(assign_plan.variant, bnode.source_guard, program.guard_arena())
                 if isinstance(var_case, CallVariant):
                     slot_vals = [lhs_elem, rhs_elem]
                     call_args_w: list[CppExpression] = []
@@ -1660,7 +1662,7 @@ def _lower_where_branch_stmts(
                     for s_idx, sgv in enumerate(assign_plan.argument_slots):
                         if s_idx >= len(slot_vals):
                             break
-                        ac = guarded_case_value_or_none(sgv, bnode.source_guard)
+                        ac = guarded_case_value_or_none(sgv, bnode.source_guard, program.guard_arena())
                         sv = slot_vals[s_idx]
                         if ac is not None and ac.representation is PassingKind.BY_VALUE:
                             call_args_w.append(sv)
@@ -1737,7 +1739,7 @@ def _find_descendant_scope(program: BoundProgram, root: object) -> ScopeID | Non
             if isinstance(bn.records, tuple):
                 for rec in bn.records:
                     if isinstance(rec, ReferenceID) and program.reference(rec).targets.cases:
-                        return guarded_case_value(program.reference(rec).targets).scope
+                        return uniform_guarded_value(program.reference(rec).targets).scope
             for fld in bn.syntax.source.fields:
                 stack.extend(fld.items)
         elif isinstance(cur, SourceSequenceValue):
@@ -1968,7 +1970,7 @@ def _lower_forall_construct(
                 b_recs = program.node(b_item.node_id).records
                 for rec_f in (b_recs if isinstance(b_recs, tuple) else ()):
                     if isinstance(rec_f, ReferenceID) and program.reference(rec_f).targets.cases:
-                        fa_scope = guarded_case_value(program.reference(rec_f).targets).scope
+                        fa_scope = uniform_guarded_value(program.reference(rec_f).targets).scope
                         break
             if fa_scope is not None:
                 break
@@ -2158,11 +2160,11 @@ def _is_scalar_ptr_selector(
         bref = program.reference(ref_id)
         if not bref.targets.cases:
             return False
-        eid = guarded_case_value(bref.targets, source_guard)
+        eid = guarded_case_value(bref.targets, source_guard, program.guard_arena())
         decls = program.entity(eid).declarations
         if not decls:
             return False
-        role = guarded_case_value_or_none(decls[0].role, source_guard)
+        role = guarded_case_value_or_none(decls[0].role, source_guard, program.guard_arena())
         return bool(role is not None and (role.allocatable or role.pointer))
     if tag == "MemberAccess":
         base_f = source_single_field(syn, "target")
@@ -2194,13 +2196,13 @@ def _is_scalar_ptr_selector(
             )
             for p_gv in layout.parent_types:
                 if p_gv.cases:
-                    queue.append(guarded_case_value(p_gv, source_guard))
+                    queue.append(guarded_case_value(p_gv, source_guard, program.guard_arena()))
         if comp is None:
             return False
         decls = program.entity(comp.entity).declarations
         if not decls:
             return False
-        role = guarded_case_value_or_none(decls[0].role, source_guard)
+        role = guarded_case_value_or_none(decls[0].role, source_guard, program.guard_arena())
         return bool(role is not None and (role.allocatable or role.pointer) and not role.polymorphic)
     return False
 

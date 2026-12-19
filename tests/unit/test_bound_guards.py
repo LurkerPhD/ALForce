@@ -19,6 +19,7 @@ from alforce.hir.source_model import ArmID
 from alforce.lowering.bound_guards import (
     expr_const_in_domain, expr_rank_in_domain, expr_type_in_domain, guarded_argument,
     guarded_case_value, guarded_function, guarded_parameter, guarded_statements, shape_state_rank,
+    uniform_guarded_value,
 )
 
 
@@ -127,7 +128,7 @@ def test_expression_metadata_uses_the_active_configuration(source_guards):
     raw_rank = guarded(1, 2)
     assert guarded_case_value(raw_rank, off, arena) == 2
     with pytest.raises(ValueError, match="ambiguous multi-arm GuardedValue"):
-        guarded_case_value(raw_rank)
+        uniform_guarded_value(raw_rank)
     with pytest.raises(ValueError, match="ambiguous guarded ShapeSpec rank"):
         shape_state_rank(replace(array, rank=raw_rank))
 

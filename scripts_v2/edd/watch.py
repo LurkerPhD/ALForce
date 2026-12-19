@@ -301,6 +301,8 @@ def _unit_category_meta(unit_key: str, kind: str, lang: str = 'zh') -> tuple[str
         return ('阶段通过' if lang == 'zh' else 'Stage Pass', 'bold bright_green')
     if 'commit' in k or ':commit:' in uk or ':et_commit:' in uk:
         return ('Git提交' if lang == 'zh' else 'Commit', 'bold bright_green')
+    if 'code_review' in k or uk.startswith('tdd:codereview:'):
+        return ('Agent审查' if lang == 'zh' else 'Agent-Review', 'bold bright_magenta')
     if 'tdd_agent_fix' in k or 'tdd_repair' in k or 'tdd_fix' in k or uk.startswith(
         ('tdd:fix:', 'tdd:repair:')
     ):
@@ -528,6 +530,8 @@ def _format_unit_action(
         return '本轮修复收尾' if zh else 'Finalize fix round'
 
     eid = parts[2] if len(parts) >= 3 else ''
+    if k == 'tdd_code_review' or unit_key.startswith('tdd:codereview:'):
+        return (f'代码审查 {eid}' if zh else f'Code review: {eid}').strip()
     if k in ('tdd_agent_fix', 'tdd_fix') or unit_key.startswith('tdd:fix:'):
         return (f'修改 src/ 修复 {eid}' if zh else f'Fix src/: {eid}').strip()
     if k == 'tdd_repair_test' or unit_key.startswith('tdd:repair:'):
@@ -974,7 +978,10 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
 
         kl = ukind.lower()
         shown_keys: set[str] = set()
-        if kl in ('et_agent', 'tdd_agent_fix') or raw_ukey.startswith(('fix:et_agent:', 'tdd:fix:')):
+        if (
+            kl in ('et_agent', 'tdd_agent_fix', 'tdd_code_review', 'tdd_repair_test')
+            or raw_ukey.startswith(('fix:et_agent:', 'tdd:fix:', 'tdd:codereview:', 'tdd:repair:'))
+        ):
             usage = data.get('agent_usage') if isinstance(data.get('agent_usage'), dict) else {}
             hb = data.get('heartbeat') if isinstance(data.get('heartbeat'), dict) else {}
             backend = res_data.get('agent') or res_data.get('backend') or usage.get('backend')
@@ -995,6 +1002,16 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
                     f"last={hb.get('last_tool_call') or '-'} lines={hb.get('output_lines', 0)} @ {hb.get('ts', '')}",
                     style='dim',
                 )
+            if kl == 'tdd_code_review' or raw_ukey.startswith('tdd:codereview:'):
+                verdict = res_data.get('verdict')
+                if verdict:
+                    v_style = 'bright_green' if str(verdict).lower() == 'approve' else 'bright_red'
+                    _add_pair('审查结论', 'Verdict', verdict, style=v_style)
+                if res_data.get('summary'):
+                    _add_pair('摘要', 'Summary', _fmt_kv_value(res_data['summary'], max_len=240), style='white')
+                if res_data.get('blocking_issues'):
+                    _add_pair('阻塞项', 'Blocking', _fmt_kv_value(res_data['blocking_issues'], max_len=240), style='yellow')
+                shown_keys.update({'verdict', 'summary', 'blocking_issues'})
             shown_keys.update({'agent', 'backend'})
         elif kl == 'et_commit_gap' or raw_ukey.startswith('fix:commit_gap:'):
             cases = res_data.get('gap_cases') or res_data.get('cases') or res_data.get('test_files')

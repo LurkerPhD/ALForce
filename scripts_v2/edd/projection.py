@@ -118,11 +118,17 @@ def _parse_usage_record(row: Any) -> dict[str, Any] | None:
                 'cache_creation_input_tokens', 'total_cost_usd'):
         report[key] = number(key)
 
-    # Support OpenAI/DeepSeek native usage field names when Anthropic keys are absent.
+    # Support OpenAI/Codex/Agy/DeepSeek usage field names when Anthropic keys are absent.
     if report['input_tokens'] is None:
         report['input_tokens'] = number('prompt_cache_miss_tokens')
     if report['cache_read_input_tokens'] is None:
-        report['cache_read_input_tokens'] = number('prompt_cache_hit_tokens')
+        for alias in ('cached_input_tokens', 'cache_read_tokens', 'prompt_cache_hit_tokens'):
+            val = number(alias)
+            if val is not None:
+                report['cache_read_input_tokens'] = val
+                break
+    if report['cache_creation_input_tokens'] is None:
+        report['cache_creation_input_tokens'] = number('cache_write_input_tokens')
     if report['output_tokens'] is None:
         report['output_tokens'] = number('completion_tokens')
 

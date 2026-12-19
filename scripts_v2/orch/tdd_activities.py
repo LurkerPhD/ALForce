@@ -887,9 +887,12 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
         sink = _make_sink(s, unit_key)
         events.emit_unit_start(sink, unit_key, kind='tdd_code_review', attempt=inp.attempt)
         handle.heartbeat({'phase': 'codereview', 'entry_id': inp.entry_id})
+        review_agent = _safe_agent_name(inp.agent, role='codereview', repo_root=root)
 
         if inp.dry_run:
-            res = TddCodeReviewResult(approved=True, outcome='next', verdict='approve', summary='dry-run')
+            res = TddCodeReviewResult(
+                approved=True, outcome='next', verdict='approve', agent=review_agent, summary='dry-run',
+            )
             out = asdict(res)
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out
@@ -927,7 +930,9 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
             except agent_mod.AgentCallFailed as exc:
                 review_path.unlink(missing_ok=True)
                 _reopen_entry(s, inp.entry_id)
-                res = TddCodeReviewResult(approved=False, outcome='agent_failed', reason=str(exc))
+                res = TddCodeReviewResult(
+                    approved=False, outcome='agent_failed', agent=review_agent, reason=str(exc),
+                )
                 out = asdict(res)
                 events.emit_unit_finish(sink, unit_key, status='failed', result=out)
                 return out
@@ -936,7 +941,11 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
             if rc != 0:
                 _reopen_entry(s, inp.entry_id)
                 res = TddCodeReviewResult(
-                    approved=False, outcome='retry', verdict='reject', reason=f'codereview agent rc={rc}',
+                    approved=False,
+                    outcome='retry',
+                    verdict='reject',
+                    agent=review_agent,
+                    reason=f'codereview agent rc={rc}',
                 )
             elif git_exists and (
                 worktree_hash(root, 'src') != src_before
@@ -947,6 +956,7 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                     approved=False,
                     outcome='retry',
                     verdict='reject',
+                    agent=review_agent,
                     reason='codereview agent modified src/ or tests/ (read-only contract violated)',
                 )
             else:
@@ -954,11 +964,15 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                 if rep is None:
                     _reopen_entry(s, inp.entry_id)
                     res = TddCodeReviewResult(
-                        approved=False, outcome='retry', verdict='reject', reason=err,
+                        approved=False, outcome='retry', verdict='reject', agent=review_agent, reason=err,
                     )
                 elif rep['verdict'] == 'approve':
                     res = TddCodeReviewResult(
-                        approved=True, outcome='next', verdict='approve', summary=rep['summary'].strip(),
+                        approved=True,
+                        outcome='next',
+                        verdict='approve',
+                        agent=review_agent,
+                        summary=rep['summary'].strip(),
                     )
                 else:
                     _reopen_entry(s, inp.entry_id)
@@ -968,6 +982,7 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                         approved=False,
                         outcome='retry',
                         verdict='reject',
+                        agent=review_agent,
                         blocking_issues=issues,
                         summary=rep['summary'].strip(),
                         reason=detail or rep['summary'].strip(),

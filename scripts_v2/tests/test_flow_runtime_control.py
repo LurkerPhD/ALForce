@@ -251,6 +251,7 @@ def test_u_tdd_code_review_approve_reject_and_readonly_guard(tmp_path: Path, mon
     )
     assert res_ok.approved is True
     assert res_ok.outcome == 'next'
+    assert res_ok.agent == 'claude'
     assert seen_roles == ['codereview']
     assert not (repo / 'tdd_log' / 'gap_r_review.json').exists()
 
@@ -264,6 +265,7 @@ def test_u_tdd_code_review_approve_reject_and_readonly_guard(tmp_path: Path, mon
     )
     assert res_dirty.approved is False
     assert res_dirty.outcome == 'retry'
+    assert res_dirty.agent == 'claude'
     assert 'read-only' in res_dirty.reason
 
 

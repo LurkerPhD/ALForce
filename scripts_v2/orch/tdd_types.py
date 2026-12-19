@@ -222,6 +222,7 @@ class TddCodeReviewResult:
     approved: bool = False
     outcome: str = 'retry'  # 'next' | 'retry' | 'agent_failed'
     verdict: str = ''
+    agent: str = ''
     blocking_issues: list[str] = field(default_factory=list)
     summary: str = ''
     reason: str = ''

@@ -3047,3 +3047,81 @@ def test_stop_requested_clears_after_workflow_exit_paused(tmp_path):
     snap_after = collect_snapshot(db_path)
     assert snap_after['stop_requested'] is None
 
+
+def test_watch_renders_codereview_agent_usage_and_verdict():
+    from edd import projection
+
+    assert watch._unit_category_meta('tdd:codereview:gap_x:1:h', 'tdd_code_review', 'zh') == (
+        'Agent审查',
+        'bold bright_magenta',
+    )
+    assert watch._format_unit_action('tdd:codereview:gap_x:1:h', 'tdd_code_review', {}, 'zh') == '代码审查 gap_x'
+
+    codex_usage = projection._parse_usage_record({
+        'id': 1,
+        'ts': '2026-12-19 19:26:55',
+        'workflow_id': 'wf',
+        'run_id': 'r1',
+        'unit_key': 'tdd:codereview:gap_x:1:h',
+        'data_json': json.dumps({
+            'backend': 'codex',
+            'usage': {
+                'input_tokens': 1000,
+                'cached_input_tokens': 800,
+                'cache_write_input_tokens': 50,
+                'output_tokens': 200,
+            },
+        }),
+    })
+    assert codex_usage is not None
+    assert codex_usage['cache_read_input_tokens'] == 800
+    assert codex_usage['cache_creation_input_tokens'] == 50
+
+    agy_usage = projection._parse_usage_record({
+        'id': 2,
+        'ts': '2026-12-19 19:25:39',
+        'workflow_id': 'wf',
+        'run_id': 'r1',
+        'unit_key': 'tdd:fix:gap_x:2',
+        'data_json': json.dumps({
+            'backend': 'agy',
+            'usage': {
+                'input_tokens': 500,
+                'cache_read_tokens': 300,
+                'output_tokens': 100,
+            },
+        }),
+    })
+    assert agy_usage is not None
+    assert agy_usage['cache_read_input_tokens'] == 300
+
+    # New review units carry explicit profile name in result.agent; legacy rows fall back to agent_usage.backend.
+    row_profile = {
+        'unit_key': 'tdd:codereview:gap_x:2:h',
+        'kind': 'tdd_code_review',
+        'status': 'completed',
+        'outcome': 'ok',
+        'attempt': 2,
+        'tool_calls_count': 10,
+        'agent_usage': codex_usage,
+        'result': {
+            'agent': 'codex-astra-6.3-medium',
+            'verdict': 'reject',
+            'summary': 'found ABI issue',
+            'blocking_issues': ['abi_mangle.h:87'],
+        },
+    }
+    txt_profile = watch._build_hover_text({'kind': 'unit', 'data': row_profile}, lang='zh').plain
+    assert 'Agent: codex-astra-6.3-medium' in txt_profile
+    assert '工具调用: 10' in txt_profile
+    assert 'cache=800' in txt_profile
+    assert '审查结论: reject' in txt_profile
+    assert '摘要: found ABI issue' in txt_profile
+
+    row_legacy = dict(row_profile)
+    row_legacy['result'] = {'verdict': 'approve', 'summary': 'ok'}
+    txt_legacy = watch._build_hover_text({'kind': 'unit', 'data': row_legacy}, lang='zh').plain
+    assert 'Agent: codex' in txt_legacy
+    assert '审查结论: approve' in txt_legacy
+
+

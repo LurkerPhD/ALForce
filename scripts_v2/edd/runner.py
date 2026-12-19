@@ -696,9 +696,9 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                    if classify_test(t) not in PYTEST_KINDS]
 
     results: list[RunResult] = []
-    if unit_tests:
-        before_unit_debris = snapshot_root_debris(PROJECT_ROOT)
-        try:
+    before_debris = snapshot_root_debris(PROJECT_ROOT)
+    try:
+        if unit_tests:
             if len(unit_tests) == 1:
                 # Unit tests are NEVER cached.  A unit verdict is a statement about
                 # ``src/`` right now; a stored PASS on a pytest file is a held-over
@@ -715,28 +715,28 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                         results.append(r)
                         if on_result:
                             on_result(r)
-        finally:
-            cleanup_new_root_debris(PROJECT_ROOT, before_unit_debris)
 
-    if stop_after_config is not None and unit_tests and stop_after_config(results):
-        return results
+        if stop_after_config is not None and unit_tests and stop_after_config(results):
+            return results
 
-    if build_tests:
-        # Everything else — e2e single/multi, codegen-check, runtime and
-        # custom — is built per (fc, int8) by the CMake-native flow, whose
-        # staleness authority is the Ninja graph (the results cache is gone;
-        # see scripts_v2/flow).  Imported lazily: flow's driver imports
-        # this module back, so a top-level import would be circular.
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from flow import run as flow_run
-        # Pass ``None`` through when the caller wanted EVERYTHING: the flow
-        # then registers by glob instead of a giant ``-DONLY`` name list.
-        flow_tests = None if want_all else build_tests
-        flow_kw = {} if stop_after_config is None else {
-            'stop_after_config': stop_after_config}
-        results += flow_run.run_all(flow_tests, fc=fc, int8=int8, jobs=jobs,
-                                    mode=mode, cc=cc, on_result=on_result,
-                                    **flow_kw)
+        if build_tests:
+            # Everything else — e2e single/multi, codegen-check, runtime and
+            # custom — is built per (fc, int8) by the CMake-native flow, whose
+            # staleness authority is the Ninja graph (the results cache is gone;
+            # see scripts_v2/flow).  Imported lazily: flow's driver imports
+            # this module back, so a top-level import would be circular.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from flow import run as flow_run
+            # Pass ``None`` through when the caller wanted EVERYTHING: the flow
+            # then registers by glob instead of a giant ``-DONLY`` name list.
+            flow_tests = None if want_all else build_tests
+            flow_kw = {} if stop_after_config is None else {
+                'stop_after_config': stop_after_config}
+            results += flow_run.run_all(flow_tests, fc=fc, int8=int8, jobs=jobs,
+                                        mode=mode, cc=cc, on_result=on_result,
+                                        **flow_kw)
+    finally:
+        cleanup_new_root_debris(PROJECT_ROOT, before_debris)
 
     return results
 

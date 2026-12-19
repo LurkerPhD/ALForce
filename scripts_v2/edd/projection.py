@@ -573,12 +573,21 @@ def _latest_agent_usage(conn: sqlite3.Connection, corpus: str | None) -> dict[st
         return None
     report = _parse_usage_record(rows[0])
     if report is not None and report.get('unit_key') and not report.get('client'):
-        meta_rows = _safe_rows(
-            conn,
-            'SELECT data_json FROM events WHERE kind="agent.meta" AND unit_key=? '
-            'ORDER BY id DESC LIMIT 1',
-            (str(report['unit_key']),),
-        )
+        wf_id = str(report.get('workflow_id') or '')
+        if wf_id:
+            meta_rows = _safe_rows(
+                conn,
+                'SELECT data_json FROM events WHERE kind="agent.meta" AND unit_key=? '
+                'AND (workflow_id=? OR workflow_id="") ORDER BY (workflow_id=?) DESC, id DESC LIMIT 1',
+                (str(report['unit_key']), wf_id, wf_id),
+            )
+        else:
+            meta_rows = _safe_rows(
+                conn,
+                'SELECT data_json FROM events WHERE kind="agent.meta" AND unit_key=? '
+                'AND workflow_id="" ORDER BY id DESC LIMIT 1',
+                (str(report['unit_key']),),
+            )
         if meta_rows:
             mdata = _parse_json(meta_rows[0]['data_json'])
             for k in ('profile', 'client', 'model', 'effort'):
@@ -681,61 +690,78 @@ def collect_snapshot(
             ph = ','.join('?' for _ in unit_keys)
             tc_cnt_rows = _safe_rows(
                 conn,
-                f'SELECT unit_key, COUNT(*) AS n FROM events '
+                f'SELECT workflow_id, unit_key, COUNT(*) AS n FROM events '
                 f'WHERE kind = "agent.tool_call" AND unit_key IN ({ph}) '
-                f'GROUP BY unit_key',
+                f'GROUP BY workflow_id, unit_key',
                 unit_keys,
             )
-            tool_counts = {str(r['unit_key']): int(r['n']) for r in tc_cnt_rows}
+            tool_counts_by_wf = {
+                (str(r['workflow_id'] or ''), str(r['unit_key'])): int(r['n'])
+                for r in tc_cnt_rows
+            }
 
             usage_rows = _safe_rows(
                 conn,
-                f'SELECT unit_key, ts, data_json FROM events '
+                f'SELECT workflow_id, unit_key, ts, data_json FROM events '
                 f'WHERE kind = "agent.usage" AND unit_key IN ({ph}) '
                 f'ORDER BY id ASC',
                 unit_keys,
             )
-            usage_by_unit: dict[str, dict[str, Any]] = {}
+            usage_by_wf: dict[tuple[str, str], dict[str, Any]] = {}
             for ur in usage_rows:
                 parsed = _parse_usage_record(ur)
                 if parsed is not None:
-                    usage_by_unit[str(ur['unit_key'])] = parsed
+                    usage_by_wf[(str(ur['workflow_id'] or ''), str(ur['unit_key']))] = parsed
 
             hb_rows = _safe_rows(
                 conn,
-                f'SELECT unit_key, ts, data_json FROM events '
+                f'SELECT workflow_id, unit_key, ts, data_json FROM events '
                 f'WHERE kind = "unit.heartbeat" AND unit_key IN ({ph}) '
                 f'ORDER BY id ASC',
                 unit_keys,
             )
-            hb_by_unit: dict[str, dict[str, Any]] = {}
+            hb_by_wf: dict[tuple[str, str], dict[str, Any]] = {}
             for hr in hb_rows:
                 hdata = _parse_json(hr['data_json'])
                 hdata['ts'] = hr['ts']
-                hb_by_unit[str(hr['unit_key'])] = hdata
+                hb_by_wf[(str(hr['workflow_id'] or ''), str(hr['unit_key']))] = hdata
 
             meta_rows = _safe_rows(
                 conn,
-                f'SELECT unit_key, ts, data_json FROM events '
+                f'SELECT workflow_id, unit_key, ts, data_json FROM events '
                 f'WHERE kind = "agent.meta" AND unit_key IN ({ph}) '
                 f'ORDER BY id ASC',
                 unit_keys,
             )
-            meta_by_unit: dict[str, dict[str, Any]] = {}
+            meta_by_wf: dict[tuple[str, str], dict[str, Any]] = {}
             for mr in meta_rows:
                 mdata = _parse_json(mr['data_json'])
                 if mdata:
-                    meta_by_unit[str(mr['unit_key'])] = mdata
+                    meta_by_wf[(str(mr['workflow_id'] or ''), str(mr['unit_key']))] = mdata
+
+            def _lookup_wf(mapping: dict[tuple[str, str], Any], u_wf: str, ukey: str) -> Any:
+                if (u_wf, ukey) in mapping:
+                    return mapping[(u_wf, ukey)]
+                if not u_wf:
+                    return None
+                return mapping.get(('', ukey))
 
             for u in (*active_units, *recent_units_list):
                 ukey = str(u.get('unit_key') or '')
-                u['tool_calls_count'] = tool_counts.get(ukey, 0)
-                if ukey in usage_by_unit:
-                    u['agent_usage'] = usage_by_unit[ukey]
-                if ukey in hb_by_unit:
-                    u['heartbeat'] = hb_by_unit[ukey]
-                if ukey in meta_by_unit:
-                    u['agent_meta'] = meta_by_unit[ukey]
+                u_wf = str(u.get('workflow_id') or '')
+                tc_n = tool_counts_by_wf.get((u_wf, ukey))
+                if tc_n is None and u_wf:
+                    tc_n = tool_counts_by_wf.get(('', ukey))
+                u['tool_calls_count'] = int(tc_n or 0)
+                usage_val = _lookup_wf(usage_by_wf, u_wf, ukey)
+                if usage_val is not None:
+                    u['agent_usage'] = usage_val
+                hb_val = _lookup_wf(hb_by_wf, u_wf, ukey)
+                if hb_val is not None:
+                    u['heartbeat'] = hb_val
+                meta_val = _lookup_wf(meta_by_wf, u_wf, ukey)
+                if meta_val is not None:
+                    u['agent_meta'] = meta_val
 
         snap['recent_units'] = recent_units_list
 
@@ -858,16 +884,20 @@ def collect_snapshot(
                 uph = ','.join('?' for _ in missing_meta_units)
                 tc_meta_rows = _safe_rows(
                     conn,
-                    f'SELECT unit_key, data_json FROM events '
+                    f'SELECT workflow_id, unit_key, data_json FROM events '
                     f'WHERE kind = "agent.meta" AND unit_key IN ({uph}) ORDER BY id ASC',
                     missing_meta_units,
                 )
-                tc_meta_by_unit = {
-                    str(r['unit_key']): _parse_json(r['data_json'])
+                tc_meta_by_wf = {
+                    (str(r['workflow_id'] or ''), str(r['unit_key'])): _parse_json(r['data_json'])
                     for r in tc_meta_rows
                 }
                 for tc in tool_calls:
-                    mdata = tc_meta_by_unit.get(str(tc.get('unit_key') or ''))
+                    ukey = str(tc.get('unit_key') or '')
+                    tc_wf = str(tc.get('workflow_id') or '')
+                    mdata = tc_meta_by_wf.get((tc_wf, ukey))
+                    if mdata is None and tc_wf:
+                        mdata = tc_meta_by_wf.get(('', ukey))
                     if mdata:
                         for mk in ('profile', 'client', 'model', 'effort'):
                             mv = str(mdata.get(mk) or '').strip()

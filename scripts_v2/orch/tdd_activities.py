@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -911,6 +912,57 @@ def _validate_codereview_report(review_path: Path, entry_id: str) -> tuple[dict[
     return raw, ''
 
 
+def _git_z_paths(root: Path, *args: str) -> list[str]:
+    r = subprocess.run(
+        ['git', '-C', str(root), *args],
+        capture_output=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return []
+    return [p.decode('utf-8', errors='replace') for p in r.stdout.split(b'\0') if p]
+
+
+def _snapshot_scope_dirty(root: Path, scopes: tuple[str, ...]) -> dict[str, bytes | None]:
+    """Capture dirty/untracked files under *scopes* before a read-only agent runs."""
+    if not (root / '.git').exists():
+        return {}
+    dirty: set[str] = set()
+    dirty.update(_git_z_paths(root, 'diff', '--name-only', '-z', 'HEAD', '--', *scopes))
+    dirty.update(_git_z_paths(root, 'diff', '--cached', '--name-only', '-z', 'HEAD', '--', *scopes))
+    dirty.update(_git_z_paths(root, 'ls-files', '--others', '--exclude-standard', '-z', '--', *scopes))
+    snap: dict[str, bytes | None] = {}
+    for rel in sorted(dirty):
+        p = root / rel
+        if p.is_file() and not p.is_symlink():
+            snap[rel] = p.read_bytes()
+        elif not p.exists():
+            snap[rel] = None
+    return snap
+
+
+def _restore_scope_dirty(
+    root: Path,
+    scopes: tuple[str, ...],
+    snap: dict[str, bytes | None],
+) -> None:
+    """Restore *scopes* to *snap* after a read-only agent violated git boundaries."""
+    if not (root / '.git').exists():
+        return
+    subprocess.run(['git', '-C', str(root), 'reset', '-q', 'HEAD', '--', *scopes], check=False)
+    subprocess.run(['git', '-C', str(root), 'checkout', 'HEAD', '--', *scopes], check=False)
+    for rel in _git_z_paths(root, 'ls-files', '--others', '--exclude-standard', '-z', '--', *scopes):
+        if rel not in snap:
+            (root / rel).unlink(missing_ok=True)
+    for rel, data in snap.items():
+        p = root / rel
+        if data is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+
 @activity.defn(name=ACT_TDD_CODE_REVIEW)
 def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
     """Optional read-only review of uncommitted src/ diff before full regression."""
@@ -941,6 +993,7 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
         git_exists = (root / '.git').exists()
         src_before = worktree_hash(root, 'src') if git_exists else None
         tests_before = worktree_hash(root, 'tests') if git_exists else None
+        scope_snap = _snapshot_scope_dirty(root, ('src', 'tests')) if git_exists else {}
 
         hb_bridge = _make_hb_bridge(handle)
         log_path = root / 'tdd_log' / f'tdd_{log.file_ts()}_review_{inp.entry_id}.log'
@@ -966,6 +1019,11 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                     **rev_kwargs,
                 )
             except agent_mod.AgentCallFailed as exc:
+                if git_exists and (
+                    worktree_hash(root, 'src') != src_before
+                    or worktree_hash(root, 'tests') != tests_before
+                ):
+                    _restore_scope_dirty(root, ('src', 'tests'), scope_snap)
                 review_path.unlink(missing_ok=True)
                 _reopen_entry(s, inp.entry_id)
                 res = TddCodeReviewResult(
@@ -976,7 +1034,16 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                 return out
 
         try:
-            if rc != 0:
+            violated_ro = bool(
+                git_exists
+                and (
+                    worktree_hash(root, 'src') != src_before
+                    or worktree_hash(root, 'tests') != tests_before
+                )
+            )
+            if violated_ro:
+                _restore_scope_dirty(root, ('src', 'tests'), scope_snap)
+            if rc != 0 and not violated_ro:
                 _reopen_entry(s, inp.entry_id)
                 res = TddCodeReviewResult(
                     approved=False,
@@ -985,10 +1052,7 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                     agent=review_agent,
                     reason=f'codereview agent rc={rc}',
                 )
-            elif git_exists and (
-                worktree_hash(root, 'src') != src_before
-                or worktree_hash(root, 'tests') != tests_before
-            ):
+            elif violated_ro:
                 _reopen_entry(s, inp.entry_id)
                 res = TddCodeReviewResult(
                     approved=False,

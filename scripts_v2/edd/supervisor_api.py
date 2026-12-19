@@ -240,6 +240,7 @@ def get_agent_trace(
     *,
     db_path: Path | str | None = None,
     unit_key: str | None = None,
+    workflow_id: str | None = None,
     limit: int = 30,
 ) -> dict[str, Any]:
     """Return recent ``agent.tool_call`` events and heartbeat for a unit."""
@@ -248,21 +249,34 @@ def get_agent_trace(
     snap = projection.collect_snapshot(resolved_db)
 
     target_unit = unit_key
+    target_wf = str(workflow_id or '').strip() or None
     if not target_unit:
         active = snap.get('active_units') or []
         if active:
             target_unit = str(active[-1].get('unit_key') or '') or None
+            if not target_wf:
+                target_wf = str(active[-1].get('workflow_id') or '') or None
 
     conn = _open_ro(resolved_db)
     if conn is None:
         return {
             'db_path': str(resolved_db),
             'unit_key': target_unit,
+            'workflow_id': target_wf,
+            'agent_meta': None,
             'heartbeat': None,
             'tool_calls': [],
         }
 
     try:
+        if target_unit and not target_wf:
+            wf_row = conn.execute(
+                'SELECT workflow_id FROM units WHERE unit_key = ? ORDER BY id DESC LIMIT 1',
+                (target_unit,),
+            ).fetchone()
+            if wf_row is not None and wf_row['workflow_id']:
+                target_wf = str(wf_row['workflow_id'])
+
         hb_sql = (
             'SELECT id, ts, workflow_id, run_id, unit_key, data_json '
             'FROM events WHERE kind = "unit.heartbeat"'
@@ -271,6 +285,9 @@ def get_agent_trace(
         if target_unit:
             hb_sql += ' AND unit_key = ?'
             hb_params.append(target_unit)
+        if target_wf:
+            hb_sql += ' AND (workflow_id = ? OR workflow_id = "")'
+            hb_params.append(target_wf)
         hb_sql += ' ORDER BY id DESC LIMIT 1'
         hb_row = conn.execute(hb_sql, hb_params).fetchone()
         hb_dict: dict[str, Any] | None = None
@@ -287,11 +304,13 @@ def get_agent_trace(
 
         agent_meta: dict[str, Any] | None = None
         if target_unit:
-            meta_row = conn.execute(
-                'SELECT data_json FROM events WHERE kind = "agent.meta" AND unit_key = ? '
-                'ORDER BY id DESC LIMIT 1',
-                (target_unit,),
-            ).fetchone()
+            meta_sql = 'SELECT data_json FROM events WHERE kind = "agent.meta" AND unit_key = ?'
+            meta_params: list[Any] = [target_unit]
+            if target_wf:
+                meta_sql += ' AND (workflow_id = ? OR workflow_id = "")'
+                meta_params.append(target_wf)
+            meta_sql += ' ORDER BY id DESC LIMIT 1'
+            meta_row = conn.execute(meta_sql, meta_params).fetchone()
             if meta_row is not None:
                 mdata = _parse_json_obj(meta_row['data_json'])
                 if mdata:
@@ -305,6 +324,9 @@ def get_agent_trace(
         if target_unit:
             tc_sql += ' AND unit_key = ?'
             tc_params.append(target_unit)
+        if target_wf:
+            tc_sql += ' AND (workflow_id = ? OR workflow_id = "")'
+            tc_params.append(target_wf)
         tc_sql += ' ORDER BY id DESC LIMIT ?'
         tc_params.append(max(1, int(limit)))
         rows = conn.execute(tc_sql, tc_params).fetchall()
@@ -330,6 +352,7 @@ def get_agent_trace(
         return {
             'db_path': str(resolved_db),
             'unit_key': target_unit,
+            'workflow_id': target_wf,
             'agent_meta': agent_meta,
             'heartbeat': hb_dict,
             'count': len(calls),

@@ -3188,4 +3188,49 @@ def test_agent_meta_hydrates_watch_unit_tool_call_and_usage(tmp_path):
     assert usage_res['records'][0]['effort'] == 'medium'
 
 
+def test_unit_events_do_not_bleed_across_workflows_reusing_unit_key(tmp_path):
+    db_path = tmp_path / 'wf_scope.db'
+    ukey = 'tdd:fix:gap_shared:1'
+    meta_old = {'profile': 'old', 'client': 'claude', 'model': 'opus', 'effort': 'low'}
+    meta_new = {'profile': 'agy', 'client': 'agy', 'model': 'gemini-helium', 'effort': 'high'}
+
+    with store.Store(db_path) as s:
+        s.units.start(ukey, workflow_id='wf-1', run_id='r1', kind='tdd_agent_fix', attempt=1)
+        sink1 = events.EventSink(store=s, workflow_id='wf-1', run_id='r1', unit_key=ukey)
+        sink1.emit('agent.meta', dict(meta_old))
+        events.make_heartbeat_cb(sink1)(HeartbeatInfo(
+            elapsed_s=10.0, last_tool_call='edit_file', output_lines=5, output_bytes=100, tool_calls=7,
+        ))
+        cb1 = events.make_agent_event_cb(sink1, agent_meta=meta_old)
+        cb1(StreamEvent(kind='tool_call', backend='claude', tool_name='edit_file', tool_call_id='c1', tool_input={}))
+        cb1(StreamEvent(kind='usage', backend='claude', usage={'input_tokens': 999, 'output_tokens': 11}))
+        s.units.finish(ukey, status='paused', outcome='paused', workflow_id='wf-1')
+
+        # Second workflow starts same unit_key BEFORE any tool_call or usage occurs.
+        s.units.start(ukey, workflow_id='wf-2', run_id='r2', kind='tdd_agent_fix', attempt=1)
+        sink2 = events.EventSink(store=s, workflow_id='wf-2', run_id='r2', unit_key=ukey)
+        sink2.emit('agent.meta', dict(meta_new))
+
+    snap = projection.collect_snapshot(db_path)
+    assert len(snap['active_units']) == 1
+    active = snap['active_units'][0]
+    assert active['workflow_id'] == 'wf-2'
+    assert active['agent_meta'] == meta_new
+    assert active['tool_calls_count'] == 0
+    assert 'heartbeat' not in active
+    assert 'agent_usage' not in active
+
+    trace_default = supervisor_api.get_agent_trace(tmp_path, db_path=db_path)
+    assert trace_default['workflow_id'] == 'wf-2'
+    assert trace_default['agent_meta'] == meta_new
+    assert trace_default['heartbeat'] is None
+    assert trace_default['tool_calls'] == []
+
+    trace_wf1 = supervisor_api.get_agent_trace(tmp_path, db_path=db_path, unit_key=ukey, workflow_id='wf-1')
+    assert trace_wf1['agent_meta'] == meta_old
+    assert trace_wf1['count'] == 1
+    assert trace_wf1['heartbeat']['tool_calls'] == 7
+
+
+
 

@@ -311,7 +311,8 @@ end program consumer
         assert res_gxx.returncode == 0, res_gxx.stderr + res_gxx.stdout
 
         res_gf = subprocess.run(
-            [gfortran, str(mod_src), str(app_src), "-o", str(gf_bin)],
+            [gfortran, "-J", str(tmp_path), str(mod_src), str(app_src), "-o", str(gf_bin)],
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,
@@ -520,7 +521,8 @@ end program main_prog
         assert res_gxx.returncode == 0, res_gxx.stderr + res_gxx.stdout
 
         res_gf = subprocess.run(
-            [gfortran, *[str(s) for s in srcs], "-o", str(gf_bin)],
+            [gfortran, "-J", str(tmp_path), *[str(s) for s in srcs], "-o", str(gf_bin)],
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,
@@ -617,7 +619,8 @@ def test_batched_transpilation_external_entry_prototype_links(tmp_path: Path) ->
         )
         assert res_gxx.returncode == 0, res_gxx.stderr + res_gxx.stdout
         res_gf = subprocess.run(
-            [gfortran, str(provider), str(caller), "-o", str(gf_bin)],
+            [gfortran, "-J", str(tmp_path), str(provider), str(caller), "-o", str(gf_bin)],
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,
@@ -742,7 +745,8 @@ end program app_char
         )
         assert res_gxx.returncode == 0, res_gxx.stderr + res_gxx.stdout
         res_gf = subprocess.run(
-            [gfortran, str(iface_src), str(impl_src), str(app_src), "-o", str(gf_bin)],
+            [gfortran, "-J", str(tmp_path), str(iface_src), str(impl_src), str(app_src), "-o", str(gf_bin)],
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,

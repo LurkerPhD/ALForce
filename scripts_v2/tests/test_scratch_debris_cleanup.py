@@ -95,6 +95,29 @@ def test_runner_run_all_cleans_root_unit_test_debris(tmp_path, monkeypatch):
     assert preexisting.exists()
 
 
+def test_runner_run_all_cleans_root_build_test_debris(tmp_path, monkeypatch):
+    from flow import run as flow_run
+
+    repo = tmp_path / 'repo'
+    _init_git_repo(repo)
+    preexisting = repo / 'keep.mod'
+    preexisting.write_text('keep', encoding='utf-8')
+
+    monkeypatch.setattr(runner, 'PROJECT_ROOT', repo)
+    monkeypatch.setattr(runner, 'classify_test', lambda _name: runner.KIND_E2E_MULTI)
+
+    def _polluting_flow_run(*_a, **_kw):
+        (repo / 'branch_oop_mod.mod').write_text('mod from build test', encoding='utf-8')
+        raise RuntimeError('simulated build failure')
+
+    monkeypatch.setattr(flow_run, 'run_all', _polluting_flow_run)
+    with pytest.raises(RuntimeError, match='simulated build failure'):
+        runner.run_all(['bound_pipeline_runtime'])
+
+    assert not (repo / 'branch_oop_mod.mod').exists()
+    assert preexisting.exists()
+
+
 def test_describe_agent_profile_extracts_client_model_effort(tmp_path, monkeypatch):
     agy_meta = agent_runner.describe_agent_profile({
         'name': 'agy',

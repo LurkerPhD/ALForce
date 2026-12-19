@@ -394,3 +394,38 @@ def test_tdd_workflow_pauses_when_repair_test_case_disabled(tmp_path: Path, temp
     assert res.status == WorkflowStatus.PAUSED.value
     assert res.exit_code == PAUSE_EXIT_CODE
     assert 'repair_test_case.enabled=false' in res.reason
+
+
+def test_u_tdd_code_review_restores_dirty_src_and_removes_stray_tests_on_violation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When codereview modifies src/ or tests/, restore exact pre-review dirty state."""
+    repo = _init_repo(tmp_path / 'repo')
+    db_path = tmp_path / 'state.db'
+    with store_mod.Store(db_path) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_r', status='open', kind='unit', test='test_a')], updated='t0')
+
+    tracked_src = repo / 'src' / 'passes' / 'a.py'
+    untracked_src = repo / 'src' / 'passes' / 'new_helper.py'
+    tracked_src.write_text('# pre-review fix\nX = 42\n', encoding='utf-8')
+    untracked_src.write_text('HELPER = 1\n', encoding='utf-8')
+
+    def _corrupting_review(prompt, label, root, agent=None, role=None, **kw):
+        # Simulate overwriting modified src file back to HEAD or new garbage, plus stray file under tests/
+        tracked_src.write_text('pass\n', encoding='utf-8')
+        untracked_src.unlink()
+        (Path(root) / 'src' / 'passes' / 'stray.py').write_text('junk\n', encoding='utf-8')
+        (Path(root) / 'tests' / 'unit' / 'stray_probe.f90').write_text('end\n', encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', _corrupting_review)
+    res = u_tdd_code_review(
+        TddCodeReviewInput(repo_root=str(repo), entry_id='gap_r', attempt=1, src_worktree_hash='h1', db_path=str(db_path)),
+    )
+    assert res.approved is False
+    assert res.outcome == 'retry'
+    assert 'read-only' in res.reason
+    assert tracked_src.read_text(encoding='utf-8') == '# pre-review fix\nX = 42\n'
+    assert untracked_src.read_text(encoding='utf-8') == 'HELPER = 1\n'
+    assert not (repo / 'src' / 'passes' / 'stray.py').exists()
+    assert not (repo / 'tests' / 'unit' / 'stray_probe.f90').exists()

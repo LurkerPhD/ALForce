@@ -494,7 +494,8 @@ def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path)
             tag = f"i{int_width}_{arm_name}"
             ref_exe = tmp_path / f"ref_{tag}"
             r_ref = subprocess.run(
-                [gfortran, "-cpp", cpp_def, *fc_extra, str(procs_src), str(drv_src), "-o", str(ref_exe)],
+                [gfortran, "-J", str(tmp_path), "-cpp", cpp_def, *fc_extra, str(procs_src), str(drv_src), "-o", str(ref_exe)],
+                cwd=tmp_path,
                 capture_output=True,
                 text=True,
             )
@@ -522,7 +523,8 @@ def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path)
 
             drv_obj = tmp_path / f"drv_{tag}.o"
             r_drv = subprocess.run(
-                [gfortran, "-cpp", cpp_def, *fc_extra, "-c", str(drv_src), "-o", str(drv_obj)],
+                [gfortran, "-J", str(tmp_path), "-cpp", cpp_def, *fc_extra, "-c", str(drv_src), "-o", str(drv_obj)],
+                cwd=tmp_path,
                 capture_output=True,
                 text=True,
             )
@@ -531,6 +533,7 @@ def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path)
             dut_exe = tmp_path / f"dut_{tag}"
             r_lnk = subprocess.run(
                 [gfortran, str(drv_obj), str(cpp_obj), "-lstdc++", "-lm", "-o", str(dut_exe)],
+                cwd=tmp_path,
                 capture_output=True,
                 text=True,
             )
@@ -732,7 +735,8 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
         # Compile native reference
         ref_exe = tmp_path / f"ref_i{int_width}"
         r_ref = subprocess.run(
-            [gfortran, *fc_extra, str(callees_gf_src), str(caller_gf_src), "-o", str(ref_exe)],
+            [gfortran, "-J", str(tmp_path), *fc_extra, str(callees_gf_src), str(caller_gf_src), "-o", str(ref_exe)],
+            cwd=tmp_path,
             capture_output=True,
             text=True,
         )
@@ -777,13 +781,13 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
                     check=True, capture_output=True, text=True,
                 )
                 subprocess.run(
-                    [gfortran, *fc_extra, "-c", str(callees_gf_src), "-o", str(f_obj)],
-                    check=True, capture_output=True, text=True,
+                    [gfortran, "-J", str(tmp_path), *fc_extra, "-c", str(callees_gf_src), "-o", str(f_obj)],
+                    cwd=tmp_path, check=True, capture_output=True, text=True,
                 )
                 exe = tmp_path / f"dut_{tag}"
                 subprocess.run(
                     [gfortran, str(f_obj), str(c_obj), "-lstdc++", "-lm", "-o", str(exe)],
-                    check=True, capture_output=True, text=True,
+                    cwd=tmp_path, check=True, capture_output=True, text=True,
                 )
             else:
                 c_obj = tmp_path / f"{tag}_c.o"
@@ -794,13 +798,13 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
                     check=True, capture_output=True, text=True,
                 )
                 subprocess.run(
-                    [gfortran, *fc_extra, "-c", str(caller_gf_src), "-o", str(f_obj)],
-                    check=True, capture_output=True, text=True,
+                    [gfortran, "-J", str(tmp_path), *fc_extra, "-c", str(caller_gf_src), "-o", str(f_obj)],
+                    cwd=tmp_path, check=True, capture_output=True, text=True,
                 )
                 exe = tmp_path / f"dut_{tag}"
                 subprocess.run(
                     [gfortran, str(f_obj), str(c_obj), "-lstdc++", "-lm", "-o", str(exe)],
-                    check=True, capture_output=True, text=True,
+                    cwd=tmp_path, check=True, capture_output=True, text=True,
                 )
             dut_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             assert dut_out.stdout == ref_out.stdout, f"ABI parity mismatch ({tag}):\nDUT:\n{dut_out.stdout}\nREF:\n{ref_out.stdout}"
@@ -1167,7 +1171,7 @@ end program m6c_runtime
     )
 
     ref_exe = tmp_path / "ref"
-    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    subprocess.run([gfortran, "-J", str(tmp_path), str(src), "-o", str(ref_exe)], cwd=tmp_path, check=True)
     ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
 
     ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
@@ -1234,7 +1238,7 @@ def test_m7a_derived_type_layout_structure_ctor_vax_and_abi_runtime(tmp_path: Pa
     assert any(ly.members for ly in vax_ctx.bound_program.layouts)
 
     ref_exe = tmp_path / "ref"
-    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    subprocess.run([gfortran, "-J", str(tmp_path), str(src), "-o", str(ref_exe)], cwd=tmp_path, check=True)
     ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
 
     cpp_path = tmp_path / "gap_branch_rebuild_derived_types.cpp"
@@ -1277,7 +1281,7 @@ def test_m7b_allocatable_pointer_dynamic_memory_and_abi_runtime(tmp_path: Path) 
     assert ctx.bound_program is not None
 
     ref_exe = tmp_path / "ref"
-    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    subprocess.run([gfortran, "-J", str(tmp_path), str(src), "-o", str(ref_exe)], cwd=tmp_path, check=True)
     ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
 
     cpp_path = tmp_path / "gap_branch_rebuild_alloc_pointer.cpp"
@@ -1320,7 +1324,7 @@ def test_m7c_extends_polymorphic_select_type_tbp_operator_final_runtime(tmp_path
     assert ctx.bound_program is not None
 
     ref_exe = tmp_path / "ref"
-    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    subprocess.run([gfortran, "-J", str(tmp_path), str(src), "-o", str(ref_exe)], cwd=tmp_path, check=True)
     ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
 
     cpp_path = tmp_path / "gap_branch_rebuild_oop.cpp"
@@ -1498,7 +1502,7 @@ end program
     if gfortran is None or gxx is None:
         pytest.skip("gfortran or g++ not installed")
     ref_exe = tmp_path / "ref"
-    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True, capture_output=True, text=True)
+    subprocess.run([gfortran, "-J", str(tmp_path), str(src), "-o", str(ref_exe)], cwd=tmp_path, check=True, capture_output=True, text=True)
     ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
     cpp_path = tmp_path / "gap_branch_rebuild_save_data.cpp"
     h_path = tmp_path / "gap_branch_rebuild_save_data.h"
@@ -1679,7 +1683,7 @@ def test_m8b_common_blockdata_equivalence_and_entry_shared_runtime(tmp_path: Pat
 
     if shutil.which("gfortran"):
         gf_exe = tmp_path / "gf_out"
-        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        subprocess.run(["gfortran", "-J", str(tmp_path), str(src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
         gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
         gf_tokens = gf_run.stdout.split()
         assert len(gf_tokens) == len(cpp_tokens)
@@ -1754,7 +1758,7 @@ def test_m8c_cray_pointer_scalar_array_and_rebind_runtime(tmp_path: Path) -> Non
 
     if shutil.which("gfortran"):
         gf_exe = tmp_path / "gf_out"
-        subprocess.run(["gfortran", "-fcray-pointer", str(src), "-o", str(gf_exe)], check=True)
+        subprocess.run(["gfortran", "-J", str(tmp_path), "-fcray-pointer", str(src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
         gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
         assert cpp_tokens == gf_run.stdout.split()
 
@@ -1817,7 +1821,7 @@ end program main
 
     if shutil.which("gfortran"):
         gf_exe = tmp_path / "gf_out"
-        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        subprocess.run(["gfortran", "-J", str(tmp_path), str(src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
         gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
         assert cpp_tokens == gf_run.stdout.split()
 
@@ -1894,7 +1898,7 @@ end program main
 
     if shutil.which("gfortran"):
         gf_exe = tmp_path / "gf_out"
-        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        subprocess.run(["gfortran", "-J", str(tmp_path), str(src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
         gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
         assert cpp_tokens == gf_run.stdout.split()
 
@@ -1960,7 +1964,7 @@ end program main
 
     if shutil.which("gfortran"):
         gf_exe = tmp_path / "gf_out"
-        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        subprocess.run(["gfortran", "-J", str(tmp_path), str(src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
         gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
         assert cpp_tokens == gf_run.stdout.split()
 
@@ -2120,7 +2124,7 @@ end program m10_main
         cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
         if shutil.which("gfortran"):
             gf_exe = out_dir / ("gf_d" if extra_flags else "gf_s")
-            subprocess.run(["gfortran", *extra_flags, str(mod_src), str(main_src), "-o", str(gf_exe)], check=True)
+            subprocess.run(["gfortran", "-J", str(tmp_path), *extra_flags, str(mod_src), str(main_src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
             gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
             assert cpp_run.stdout.split() == gf_run.stdout.split()
 
@@ -2167,7 +2171,7 @@ end program m10_cpp_cond
         assert cpp_run.stdout.split() == [expected]
         if shutil.which("gfortran"):
             gf_exe = tmp_path / f"gf_{len(flags)}_{expected}"
-            subprocess.run(["gfortran", *flags, str(src), "-o", str(gf_exe)], check=True)
+            subprocess.run(["gfortran", "-J", str(tmp_path), *flags, str(src), "-o", str(gf_exe)], cwd=tmp_path, check=True)
             gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
             assert cpp_run.stdout.split() == gf_run.stdout.split()
 
@@ -2219,6 +2223,6 @@ def test_m10_al_matrix_and_linear_ir_growth(tmp_path: Path) -> None:
         cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
         if shutil.which("gfortran"):
             gf_exe = tmp_path / f"gf_m_{len(flags)}"
-            subprocess.run(["gfortran", *flags, str(p4), "-o", str(gf_exe)], check=True)
+            subprocess.run(["gfortran", "-J", str(tmp_path), *flags, str(p4), "-o", str(gf_exe)], cwd=tmp_path, check=True)
             gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
             assert cpp_run.stdout.split() == gf_run.stdout.split()

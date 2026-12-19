@@ -192,6 +192,7 @@
       "## 硬边界（违反任一条直接判定无效并打回）",
       "- **绝对只读**：禁止修改、创建或删除 src/、tests/、scripts_v2/、configs/ 下的任何文件；只允许写入报告文件 tdd_log/{entry_id}_review.json。",
       "- 如需跑单测或编译器探针验证假设，所有临时源、.mod、.o、fort.* 与可执行文件只能建在 /tmp/<子目录> 下并在该目录内运行，禁止在仓库内写入任何临时文件。",
+      "- **警惕 `runtime` 符号链接**：`alforce` 转换输出目录下的 `out/runtime` 是指向仓库 `src/alforce/runtime/` 的符号链接——绝不能往 `out/runtime/*` 写入或覆盖任何文件；若要在 `/tmp` 替换头文件做对比实验，先删掉该符号链接或用 `cp -rL` 复制出独立实体目录。",
       "- 禁止任何 git 写操作（add、commit、checkout、reset、stash 等）。",
       "",
       "## 审查范围与收敛铁律（防拉锯）",

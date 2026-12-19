@@ -37,6 +37,13 @@ sys.path.insert(0, str(PROJ / 'ALCorpora'))
 from edd import runner, count, verify                     # noqa: E402
 from alcorpora.verify import log                          # noqa: E402
 from alcorpora.verify.log import Action                   # noqa: E402
+try:
+    from check_no_scratch_debris import cleanup_new_root_debris, snapshot_root_debris
+except ImportError:
+    from util.check_no_scratch_debris import (  # type: ignore[no-redef]
+        cleanup_new_root_debris,
+        snapshot_root_debris,
+    )
 
 _kind = runner.classify_test
 
@@ -813,20 +820,24 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     eff_mode = normalize_build_mode(mode)
     supports_mode = 'mode' in inspect.signature(run_config).parameters
     results: list[runner.RunResult] = []
-    for i8 in int8_modes:
-        for f in fc_list:
-            kw: dict = {'cc': cc, 'tests_root': root}
-            if on_progress is not None:
-                kw['on_progress'] = on_progress
-            if supports_mode:
-                kw['mode'] = eff_mode
-            res = run_config(f, i8, partial, **kw)
-            for r in res:
-                if on_result:
-                    on_result(r)
-            results += res
-            if stop_after_config is not None and stop_after_config(res):
-                return results
+    before_debris = snapshot_root_debris(PROJ)
+    try:
+        for i8 in int8_modes:
+            for f in fc_list:
+                kw: dict = {'cc': cc, 'tests_root': root}
+                if on_progress is not None:
+                    kw['on_progress'] = on_progress
+                if supports_mode:
+                    kw['mode'] = eff_mode
+                res = run_config(f, i8, partial, **kw)
+                for r in res:
+                    if on_result:
+                        on_result(r)
+                results += res
+                if stop_after_config is not None and stop_after_config(res):
+                    return results
+    finally:
+        cleanup_new_root_debris(PROJ, before_debris)
     return results
 
 

@@ -85,8 +85,8 @@ def test_sparse_valid_domain_multiconfig_runtime_parity(tmp_path: Path) -> None:
         f_exe = tmp_path / f"f_{len(flags)}"
         c_exe = tmp_path / f"c_{len(flags)}"
         f_comp = subprocess.run(
-            [gfortran, "-cpp", *flags, str(f90_path), "-o", str(f_exe)],
-            capture_output=True, text=True, check=False,
+            [gfortran, "-J", str(tmp_path), "-cpp", *flags, str(f90_path), "-o", str(f_exe)],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
         )
         assert f_comp.returncode == 0, f_comp.stderr
         c_comp = subprocess.run(
@@ -99,8 +99,8 @@ def test_sparse_valid_domain_multiconfig_runtime_parity(tmp_path: Path) -> None:
         assert c_run.stdout.strip() == f_run.stdout.strip()
 
     bad_f = subprocess.run(
-        [gfortran, "-cpp", "-DUSE_X", str(f90_path), "-o", str(tmp_path / "bad_f")],
-        capture_output=True, text=True, check=False,
+        [gfortran, "-J", str(tmp_path), "-cpp", "-DUSE_X", str(f90_path), "-o", str(tmp_path / "bad_f")],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
     )
     bad_c = subprocess.run(
         [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", "-DUSE_X", str(cpp_path), "-o", str(tmp_path / "bad_c")],
@@ -194,7 +194,7 @@ def test_sparse_invalid_function_call_under_implicit_none(tmp_path: Path) -> Non
 
     f_exe = tmp_path / "f_ok"
     c_exe = tmp_path / "c_ok"
-    subprocess.run([gfortran, "-cpp", str(f90_path), "-o", str(f_exe)], check=True)
+    subprocess.run([gfortran, "-J", str(tmp_path), "-cpp", str(f90_path), "-o", str(f_exe)], cwd=tmp_path, check=True)
     subprocess.run(
         [gxx, "-std=gnu++17", f"-I{REPO_ROOT / 'src' / 'alforce'}", f"-I{tmp_path}", str(cpp_path), "-o", str(c_exe)],
         check=True,

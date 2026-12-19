@@ -857,7 +857,12 @@ class EddWorkflow:
                             break
 
                         if sb_res.build_ok:
-                            if not inp.sweep_benchmark:
+                            eff_sweep_benchmark = (
+                                sb_res.sweep_benchmark
+                                if sb_res.sweep_benchmark is not None
+                                else inp.sweep_benchmark
+                            )
+                            if not eff_sweep_benchmark:
                                 break
                             ctrl = self._check_control()
                             if ctrl is not None:
@@ -956,13 +961,16 @@ class EddWorkflow:
                         reason=load_res.reason or 'edd_load_state failed',
                     )
                 self._is_baseline = bool(load_res.is_baseline)
+                flow_runtime_mode = (load_res.runtime_mode or '').strip().lower()
+            else:
+                flow_runtime_mode = ''
 
             # ── Main branch: Baseline vs Bisect vs Per-Stem
             ctrl = self._check_control()
             if ctrl is not None:
                 return ctrl
 
-            runtime_mode = (inp.runtime_mode or 'bisect').strip().lower()
+            runtime_mode = flow_runtime_mode or (inp.runtime_mode or 'bisect').strip().lower()
 
             if (inp.action == 'allcpp' or runtime_mode != 'bisect') and self._is_baseline:
                 # Unit 10: u_baseline_build

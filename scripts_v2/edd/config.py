@@ -46,8 +46,8 @@ class Tuning:
     @classmethod
     def load(cls) -> 'Tuning':
         try:
-            root_cfg = json.loads(root_config_path().read_text())
-        except (OSError, json.JSONDecodeError):
+            root_cfg = load_root_config(PROJECT_ROOT, missing_ok=True)
+        except (OSError, RuntimeError, ValueError):
             return cls()
         t = cls()
         edd = root_cfg.get('edd')
@@ -76,8 +76,53 @@ def fix_attempt_budget(override: int | None = None) -> int:
     return override
 
 
+def deep_merge_config(base: dict, override: dict) -> dict:
+    """Deep-merge sparse *override* onto *base* (``default_config`` -> ``config``)."""
+    merged = dict(base)
+    for k, v in override.items():
+        if k == 'agent' and isinstance(v, list) and isinstance(merged.get(k), list):
+            if not v:
+                merged[k] = []
+                continue
+            by_idx: dict[str, int] = {}
+            out_agents = [dict(p) if isinstance(p, dict) else p for p in merged[k]]
+            for idx, item in enumerate(out_agents):
+                if isinstance(item, dict) and item.get('name'):
+                    by_idx[str(item['name'])] = idx
+            for ov_item in v:
+                if isinstance(ov_item, dict) and ov_item.get('name'):
+                    nm = str(ov_item['name'])
+                    if nm in by_idx:
+                        out_agents[by_idx[nm]] = dict(ov_item)
+                    else:
+                        by_idx[nm] = len(out_agents)
+                        out_agents.append(dict(ov_item))
+                else:
+                    out_agents.append(ov_item)
+            merged[k] = out_agents
+        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge_config(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def root_config_layers(root: Path = PROJECT_ROOT) -> list[Path]:
+    """Return existing root config layers from lowest to highest precedence."""
+    layers: list[Path] = []
+    for rel in (
+        Path('configs') / 'default_config.json',
+        Path('configs') / 'config.json',
+        Path('config.json'),
+    ):
+        cand = root / rel
+        if cand.is_file():
+            layers.append(cand)
+    return layers
+
+
 def root_config_path(root: Path = PROJECT_ROOT) -> Path:
-    """Locate ``config.json`` at *root* or ``<root>/configs/``, falling back to ``default_config.json``."""
+    """Locate highest-precedence config path at *root* or ``<root>/configs/``."""
     for rel in (
         Path('config.json'),
         Path('configs') / 'config.json',
@@ -87,6 +132,74 @@ def root_config_path(root: Path = PROJECT_ROOT) -> Path:
         if cand.is_file():
             return cand
     return root / 'configs' / 'default_config.json'
+
+
+def load_root_config(root: Path = PROJECT_ROOT, *, missing_ok: bool = False) -> dict:
+    """Load and deep-merge ``default_config.json`` with sparse ``config.json`` overrides."""
+    layers = root_config_layers(root)
+    if not layers:
+        if missing_ok:
+            return {}
+        raise FileNotFoundError(root / 'configs' / 'default_config.json')
+    merged: dict = {}
+    for layer in layers:
+        try:
+            raw = json.loads(layer.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f'Failed to load config from {layer}: {exc}') from exc
+        if not isinstance(raw, dict):
+            raise RuntimeError(f'Failed to load config from {layer}: root must be a JSON object')
+        merged = deep_merge_config(merged, raw) if merged else raw
+    return merged
+
+
+def load_flow_config(root: Path = PROJECT_ROOT) -> dict:
+    """Load the effective ``flow`` runtime control section from *root*."""
+    try:
+        raw = load_root_config(root, missing_ok=True)
+    except RuntimeError:
+        return {}
+    flow = raw.get('flow')
+    return dict(flow) if isinstance(flow, dict) else {}
+
+
+def load_tdd_flow_policy(root: Path = PROJECT_ROOT) -> dict:
+    """Load normalized runtime policy for ``TddWorkflow`` checkpoints."""
+    flow = load_flow_config(root)
+    tdd = flow.get('tdd') if isinstance(flow.get('tdd'), dict) else {}
+    cr = tdd.get('codereview') if isinstance(tdd.get('codereview'), dict) else {}
+    rep = tdd.get('repair_test_case') if isinstance(tdd.get('repair_test_case'), dict) else {}
+
+    cr_enabled = cr.get('enabled') if isinstance(cr.get('enabled'), bool) else False
+    raw_max = cr.get('max_rejects')
+    cr_max_rejects = (
+        raw_max
+        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 1
+        else 2
+    )
+    rep_enabled = rep.get('enabled') if isinstance(rep.get('enabled'), bool) else True
+    return {
+        'codereview_enabled': cr_enabled,
+        'codereview_max_rejects': cr_max_rejects,
+        'repair_test_case_enabled': rep_enabled,
+    }
+
+
+def load_edd_flow_policy(root: Path = PROJECT_ROOT) -> dict:
+    """Load normalized runtime policy for ``EddWorkflow`` checkpoints."""
+    flow = load_flow_config(root)
+    edd = flow.get('edd') if isinstance(flow.get('edd'), dict) else {}
+    sb = edd.get('sweep_benchmark') if isinstance(edd.get('sweep_benchmark'), bool) else None
+    raw_rm = edd.get('runtime_mode')
+    rm = (
+        raw_rm.strip().lower()
+        if isinstance(raw_rm, str) and raw_rm.strip().lower() in ('bisect', 'stem')
+        else ''
+    )
+    return {
+        'sweep_benchmark': sb,
+        'runtime_mode': rm,
+    }
 
 
 def resolve_corpus_config_path(config_arg: str | Path, root: Path = PROJECT_ROOT) -> Path:

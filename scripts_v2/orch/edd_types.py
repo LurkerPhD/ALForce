@@ -243,6 +243,7 @@ class SweepBuildResult:
     skipped: bool = False
     unit_key: str = ''
     next_fix_round: int = 0
+    sweep_benchmark: bool | None = None
 
 
 @dataclass
@@ -291,6 +292,7 @@ class EddLoadStateResult:
     total_stems: int = 0
     done_stems: int = 0
     reason: str = ''
+    runtime_mode: str = ''
 
 
 # ── Baseline branch units (10–11) ────────────────────────────────────────

@@ -328,19 +328,12 @@ def _build_et_prompt(
     )
     prompt_text = ''
     for candidate_root in (root, edd_config.PROJECT_ROOT):
-        cfg_file = edd_config.root_config_path(candidate_root)
-        if cfg_file.is_file():
-            try:
-                cfg = json.loads(cfg_file.read_text(encoding='utf-8'))
-            except (json.JSONDecodeError, OSError) as exc:
-                raise RuntimeError(f'Failed to load config from {cfg_file}: {exc}') from exc
-            if not isinstance(cfg, dict):
-                raise RuntimeError(f'Failed to load config from {cfg_file}: root must be a JSON object')
-            lines = (cfg.get('prompt') or {}).get(key)
-            if lines:
-                seq = lines if isinstance(lines, list) else [lines]
-                prompt_text = '\n'.join(seq).format(**kwargs)
-                break
+        cfg = edd_config.load_root_config(candidate_root, missing_ok=True)
+        lines = (cfg.get('prompt') or {}).get(key)
+        if lines:
+            seq = lines if isinstance(lines, list) else [lines]
+            prompt_text = '\n'.join(seq).format(**kwargs)
+            break
     if not prompt_text:
         prompt_text = fix_mod.et_task_prompt(
             stem=stem,

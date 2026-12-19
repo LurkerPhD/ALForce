@@ -47,6 +47,7 @@ def test_agent_roles_route_per_role_fallback_and_reject_unknown(tmp_path: Path) 
                 "error_to_test": "agy",
                 "tdd": "claude",
                 "repair_test_case": "codex",
+                "codereview": "agy",
             },
         }),
         encoding="utf-8",
@@ -54,6 +55,7 @@ def test_agent_roles_route_per_role_fallback_and_reject_unknown(tmp_path: Path) 
     assert load_agent_config(config_path=str(cfg), role="error_to_test")["name"] == "agy"
     assert load_agent_config(config_path=str(cfg), role="tdd")["name"] == "claude"
     assert load_agent_config(config_path=str(cfg), role="repair_test_case")["name"] == "codex"
+    assert load_agent_config(config_path=str(cfg), role="codereview")["name"] == "agy"
     assert load_agent_config(config_path=str(cfg), role="unspecified_role")["name"] == "claude"
     assert load_agent_config(config_path=str(cfg))["name"] == "claude"
 
@@ -73,27 +75,46 @@ def test_agent_roles_route_per_role_fallback_and_reject_unknown(tmp_path: Path) 
 
 
 def test_config_override_priority_root_then_configs_then_default(tmp_path: Path) -> None:
-    """Priority order is <root>/config.json > <root>/configs/config.json > <root>/configs/default_config.json."""
+    """Sparse overlay priority: <root>/config.json > <root>/configs/config.json > <root>/configs/default_config.json."""
     cfg_dir = tmp_path / "configs"
     cfg_dir.mkdir(parents=True)
     default_cfg = cfg_dir / "default_config.json"
-    default_cfg.write_text('{"agent": [{"name": "claude", "args": ["claude"]}]}', encoding="utf-8")
+    default_cfg.write_text(
+        json.dumps({
+            "agent": [
+                {"name": "claude", "args": ["claude"]},
+                {"name": "agy", "args": ["agy", "--base"]},
+                {"name": "codex", "args": ["codex"]},
+            ],
+            "agent_roles": {"default": "claude", "tdd": "claude"},
+        }),
+        encoding="utf-8",
+    )
 
     assert root_config_path(tmp_path) == default_cfg
-    assert load_agent_config(repo_root=tmp_path)["name"] == "claude"
-    assert list_agent_names(repo_root=tmp_path) == ["claude"]
+    assert load_agent_config(repo_root=tmp_path, role="tdd")["name"] == "claude"
+    assert list_agent_names(repo_root=tmp_path) == ["claude", "agy", "codex"]
 
     local_cfg = cfg_dir / "config.json"
-    local_cfg.write_text('{"agent": [{"name": "agy", "args": ["agy"]}]}', encoding="utf-8")
+    local_cfg.write_text(json.dumps({"agent_roles": {"tdd": "agy"}}), encoding="utf-8")
     assert root_config_path(tmp_path) == local_cfg
-    assert load_agent_config(repo_root=tmp_path)["name"] == "agy"
-    assert list_agent_names(repo_root=tmp_path) == ["agy"]
+    assert load_agent_config(repo_root=tmp_path, role="default")["name"] == "claude"
+    assert load_agent_config(repo_root=tmp_path, role="tdd")["name"] == "agy"
+    assert load_agent_config(repo_root=tmp_path, role="tdd")["args"] == ["agy", "--base"]
+    assert list_agent_names(repo_root=tmp_path) == ["claude", "agy", "codex"]
 
     top_cfg = tmp_path / "config.json"
-    top_cfg.write_text('{"agent": [{"name": "codex", "args": ["codex"]}]}', encoding="utf-8")
+    top_cfg.write_text(
+        json.dumps({
+            "agent": [{"name": "agy", "args": ["agy", "--fast"]}],
+            "agent_roles": {"tdd": "codex"},
+        }),
+        encoding="utf-8",
+    )
     assert root_config_path(tmp_path) == top_cfg
-    assert load_agent_config(repo_root=tmp_path)["name"] == "codex"
-    assert list_agent_names(repo_root=tmp_path) == ["codex"]
+    assert load_agent_config(repo_root=tmp_path, role="tdd")["name"] == "codex"
+    assert load_agent_config(repo_root=tmp_path, name="agy")["args"] == ["agy", "--fast"]
+    assert list_agent_names(repo_root=tmp_path) == ["claude", "agy", "codex"]
 
 
 def test_missing_or_invalid_config_raises_runtime_error(tmp_path: Path) -> None:

@@ -355,8 +355,87 @@ def _check_skill_markdown_links(repo_root: Path, md_path: Path) -> list[str]:
     return errors
 
 
+def _validate_effective_config(cfg: dict, rel_cfg: str) -> list[str]:
+    """Validate effective (merged) harness config schema."""
+    errors: list[str] = []
+    agents = cfg.get('agent')
+    profile_names: set[str] = set()
+    if not isinstance(agents, list) or not agents:
+        errors.append(f'{rel_cfg}:1: config-json: agent must be a non-empty list')
+    else:
+        for i, item in enumerate(agents):
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get('name'), str)
+                or not item['name'].strip()
+                or not isinstance(item.get('args'), list)
+                or not item['args']
+            ):
+                errors.append(f'{rel_cfg}:1: config-json: invalid agent profile at index {i}')
+            else:
+                profile_names.add(item['name'])
+    roles = cfg.get('agent_roles')
+    if not isinstance(roles, dict):
+        errors.append(f'{rel_cfg}:1: config-json: agent_roles must be a JSON object')
+    else:
+        for req_role in ('default', 'error_to_test', 'tdd', 'repair_test_case', 'codereview'):
+            val = roles.get(req_role)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f'{rel_cfg}:1: config-json: missing agent_roles.{req_role}')
+        for rname, pname in roles.items():
+            if isinstance(pname, str) and pname.strip() and profile_names and pname not in profile_names:
+                errors.append(
+                    f'{rel_cfg}:1: config-json: agent_roles.{rname} references unknown profile {pname!r}'
+                )
+    prompt = cfg.get('prompt')
+    if not isinstance(prompt, dict):
+        errors.append(f'{rel_cfg}:1: config-json: prompt must be a JSON object')
+    else:
+        for req in ('tdd', 'error_to_test', 'error_to_test_baseline', 'codereview'):
+            if not prompt.get(req):
+                errors.append(f'{rel_cfg}:1: config-json: missing prompt.{req}')
+    flow = cfg.get('flow')
+    if not isinstance(flow, dict):
+        errors.append(f'{rel_cfg}:1: config-json: flow must be a JSON object')
+    else:
+        ftdd = flow.get('tdd')
+        if not isinstance(ftdd, dict):
+            errors.append(f'{rel_cfg}:1: config-json: flow.tdd must be a JSON object')
+        else:
+            fcr = ftdd.get('codereview')
+            if not isinstance(fcr, dict):
+                errors.append(f'{rel_cfg}:1: config-json: flow.tdd.codereview must be a JSON object')
+            else:
+                if not isinstance(fcr.get('enabled'), bool):
+                    errors.append(f'{rel_cfg}:1: config-json: flow.tdd.codereview.enabled must be bool')
+                mr = fcr.get('max_rejects')
+                if not isinstance(mr, int) or isinstance(mr, bool) or mr < 1:
+                    errors.append(f'{rel_cfg}:1: config-json: flow.tdd.codereview.max_rejects must be int >= 1')
+            frep = ftdd.get('repair_test_case')
+            if not isinstance(frep, dict) or not isinstance(frep.get('enabled'), bool):
+                errors.append(f'{rel_cfg}:1: config-json: flow.tdd.repair_test_case.enabled must be bool')
+        fedd = flow.get('edd')
+        if not isinstance(fedd, dict):
+            errors.append(f'{rel_cfg}:1: config-json: flow.edd must be a JSON object')
+        else:
+            if not isinstance(fedd.get('sweep_benchmark'), bool):
+                errors.append(f'{rel_cfg}:1: config-json: flow.edd.sweep_benchmark must be bool')
+            rm = fedd.get('runtime_mode')
+            if not isinstance(rm, str) or rm not in ('bisect', 'stem'):
+                errors.append(f'{rel_cfg}:1: config-json: flow.edd.runtime_mode must be bisect or stem')
+    return errors
+
+
+def _merge_config_overlay(base: dict, override: dict) -> dict:
+    scripts_v2 = str(Path(__file__).resolve().parents[1])
+    if scripts_v2 not in sys.path:
+        sys.path.insert(0, scripts_v2)
+    from edd.config import deep_merge_config
+    return deep_merge_config(base, override)
+
+
 def check_resources(repo_root: Path) -> list[str]:
-    """Validate skill frontmatter uniqueness, repair-test-case contract, and configs/config.json."""
+    """Validate skill frontmatter uniqueness, repair-test-case contract, and harness config JSON."""
     errors: list[str] = []
     skills_dir = repo_root / '.github' / 'skills'
     if skills_dir.is_dir():
@@ -397,57 +476,34 @@ def check_resources(repo_root: Path) -> list[str]:
         for md_file in sorted(skills_dir.rglob('*.md')):
             errors.extend(_check_skill_markdown_links(repo_root, md_file))
 
-    for cfg_path in (
-        repo_root / 'configs' / 'default_config.json',
-        repo_root / 'configs' / 'config.json',
-    ):
-        if not cfg_path.is_file():
-            continue
-        rel_cfg = cfg_path.relative_to(repo_root).as_posix()
+    def_path = repo_root / 'configs' / 'default_config.json'
+    def_cfg: dict | None = None
+    if def_path.is_file():
+        rel_def = def_path.relative_to(repo_root).as_posix()
         try:
-            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            raw_def = json.loads(def_path.read_text(encoding='utf-8'))
         except (json.JSONDecodeError, OSError) as exc:
-            errors.append(f'{rel_cfg}:1: config-json: invalid JSON ({exc})')
+            errors.append(f'{rel_def}:1: config-json: invalid JSON ({exc})')
         else:
-            if not isinstance(cfg, dict):
-                errors.append(f'{rel_cfg}:1: config-json: root must be a JSON object')
+            if not isinstance(raw_def, dict):
+                errors.append(f'{rel_def}:1: config-json: root must be a JSON object')
             else:
-                agents = cfg.get('agent')
-                profile_names: set[str] = set()
-                if not isinstance(agents, list) or not agents:
-                    errors.append(f'{rel_cfg}:1: config-json: agent must be a non-empty list')
-                else:
-                    for i, item in enumerate(agents):
-                        if (
-                            not isinstance(item, dict)
-                            or not isinstance(item.get('name'), str)
-                            or not item['name'].strip()
-                            or not isinstance(item.get('args'), list)
-                            or not item['args']
-                        ):
-                            errors.append(f'{rel_cfg}:1: config-json: invalid agent profile at index {i}')
-                        else:
-                            profile_names.add(item['name'])
-                roles = cfg.get('agent_roles')
-                if not isinstance(roles, dict):
-                    errors.append(f'{rel_cfg}:1: config-json: agent_roles must be a JSON object')
-                else:
-                    for req_role in ('default', 'error_to_test', 'tdd', 'repair_test_case'):
-                        val = roles.get(req_role)
-                        if not isinstance(val, str) or not val.strip():
-                            errors.append(f'{rel_cfg}:1: config-json: missing agent_roles.{req_role}')
-                    for rname, pname in roles.items():
-                        if isinstance(pname, str) and pname.strip() and profile_names and pname not in profile_names:
-                            errors.append(
-                                f'{rel_cfg}:1: config-json: agent_roles.{rname} references unknown profile {pname!r}'
-                            )
-                prompt = cfg.get('prompt')
-                if not isinstance(prompt, dict):
-                    errors.append(f'{rel_cfg}:1: config-json: prompt must be a JSON object')
-                else:
-                    for req in ('tdd', 'error_to_test', 'error_to_test_baseline'):
-                        if not prompt.get(req):
-                            errors.append(f'{rel_cfg}:1: config-json: missing prompt.{req}')
+                def_cfg = raw_def
+                errors.extend(_validate_effective_config(raw_def, rel_def))
+
+    local_path = repo_root / 'configs' / 'config.json'
+    if local_path.is_file():
+        rel_loc = local_path.relative_to(repo_root).as_posix()
+        try:
+            raw_loc = json.loads(local_path.read_text(encoding='utf-8'))
+        except (json.JSONDecodeError, OSError) as exc:
+            errors.append(f'{rel_loc}:1: config-json: invalid JSON ({exc})')
+        else:
+            if not isinstance(raw_loc, dict):
+                errors.append(f'{rel_loc}:1: config-json: root must be a JSON object')
+            else:
+                effective = _merge_config_overlay(def_cfg, raw_loc) if def_cfg is not None else raw_loc
+                errors.extend(_validate_effective_config(effective, rel_loc))
     return errors
 
 

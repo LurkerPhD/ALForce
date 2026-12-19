@@ -71,7 +71,7 @@ class HeartbeatInfo:
     state: str = 'waiting_model'
 
 
-AGENT_ROLES = ("default", "error_to_test", "tdd", "repair_test_case")
+AGENT_ROLES = ("default", "error_to_test", "tdd", "repair_test_case", "codereview")
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -101,19 +101,78 @@ def _resolve_config_path(config_path: Optional[str] = None,
     return _resolve_root_config(_ROOT)
 
 
-def _read_config_agents(path: Path) -> tuple[dict, list[dict]]:
-    try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f'Failed to load agent config from {path}: {exc}') from exc
-    if not isinstance(cfg, dict):
-        raise RuntimeError(f'Failed to load agent config from {path}: root must be a JSON object')
+def _deep_merge_config(base: dict, override: dict) -> dict:
+    """Deep-merge sparse *override* onto *base* (keeps ``util`` independent of ``edd``)."""
+    merged = dict(base)
+    for k, v in override.items():
+        if k == 'agent' and isinstance(v, list) and isinstance(merged.get(k), list):
+            if not v:
+                merged[k] = []
+                continue
+            by_idx: dict[str, int] = {}
+            out_agents = [dict(p) if isinstance(p, dict) else p for p in merged[k]]
+            for idx, item in enumerate(out_agents):
+                if isinstance(item, dict) and item.get('name'):
+                    by_idx[str(item['name'])] = idx
+            for ov_item in v:
+                if isinstance(ov_item, dict) and ov_item.get('name'):
+                    nm = str(ov_item['name'])
+                    if nm in by_idx:
+                        out_agents[by_idx[nm]] = dict(ov_item)
+                    else:
+                        by_idx[nm] = len(out_agents)
+                        out_agents.append(dict(ov_item))
+                else:
+                    out_agents.append(ov_item)
+            merged[k] = out_agents
+        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_config(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _read_config_agents(config_path: Optional[str] = None,
+                        repo_root: Optional[Union[str, Path]] = None) -> tuple[Path, dict, list[dict]]:
+    if config_path:
+        path = Path(config_path)
+        try:
+            cfg = json.loads(path.read_text(encoding='utf-8'))
+        except (json.JSONDecodeError, OSError) as exc:
+            raise RuntimeError(f'Failed to load agent config from {path}: {exc}') from exc
+        if not isinstance(cfg, dict):
+            raise RuntimeError(f'Failed to load agent config from {path}: root must be a JSON object')
+    else:
+        base = Path(repo_root) if repo_root is not None else _ROOT
+        layers = [
+            base / rel
+            for rel in (
+                Path('configs') / 'default_config.json',
+                Path('configs') / 'config.json',
+                Path('config.json'),
+            )
+            if (base / rel).is_file()
+        ]
+        if not layers:
+            path = base / 'configs' / 'default_config.json'
+            raise RuntimeError(f'Failed to load agent config from {path}: file not found')
+        path = layers[-1]
+        cfg = {}
+        for layer in layers:
+            try:
+                raw = json.loads(layer.read_text(encoding='utf-8'))
+            except (json.JSONDecodeError, OSError) as exc:
+                raise RuntimeError(f'Failed to load agent config from {layer}: {exc}') from exc
+            if not isinstance(raw, dict):
+                raise RuntimeError(f'Failed to load agent config from {layer}: root must be a JSON object')
+            cfg = _deep_merge_config(cfg, raw) if cfg else raw
+
     agents = cfg.get('agent') or []
     if isinstance(agents, dict):  # tolerate old single-object form
         agents = [agents]
     if not isinstance(agents, list) or not agents:
         raise RuntimeError(f'Failed to load agent config from {path}: empty agent profile list')
-    return cfg, agents
+    return path, cfg, agents
 
 
 def load_agent_config(name: Optional[str] = None,
@@ -122,24 +181,10 @@ def load_agent_config(name: Optional[str] = None,
                       role: Optional[str] = None) -> dict:
     """Load an agent profile from config's `agent` catalog via `agent_roles` or explicit name.
 
-    Args:
-        name: explicit profile name override. When None, selects via
-            `agent_roles[role]` (falling back to `agent_roles["default"]`,
-            then the first entry in `agent` when `agent_roles` is absent).
-        config_path: explicit config JSON path (default: resolved repo config).
-        repo_root: optional workspace root whose config overrides default.
-        role: workflow role key (`default`, `error_to_test`, `tdd`, `repair_test_case`).
-
-    Returns:
-        The matching profile dict {"name": str, "args": list}.
-
-    Raises:
-        RuntimeError: if the config file is missing/unreadable, contains
-            invalid JSON, defines no usable agent profiles, or binds the
-            requested role to an unknown profile name.
+    When *config_path* is None, deep-merges ``configs/default_config.json`` with
+    any sparse ``configs/config.json`` / ``config.json`` overrides under *repo_root*.
     """
-    path = _resolve_config_path(config_path, repo_root=repo_root)
-    cfg, agents = _read_config_agents(path)
+    path, cfg, agents = _read_config_agents(config_path, repo_root=repo_root)
     by_name: dict[str, dict] = {}
     for profile in agents:
         if isinstance(profile, dict) and profile.get('name') and profile.get('args'):
@@ -166,18 +211,8 @@ def load_agent_config(name: Optional[str] = None,
 
 def list_agent_names(config_path: Optional[str] = None,
                      repo_root: Optional[Union[str, Path]] = None) -> list[str]:
-    """Return the names of all agent profiles in the active config's ``agent`` array.
-
-    Args:
-        config_path: explicit config JSON path (default: resolved repo config).
-        repo_root: optional workspace root whose config overrides default.
-
-    Raises:
-        RuntimeError: if the config file is missing/unreadable, contains
-            invalid JSON, or defines no named agent profiles.
-    """
-    path = _resolve_config_path(config_path, repo_root=repo_root)
-    _, agents = _read_config_agents(path)
+    """Return the names of all agent profiles in the active config's ``agent`` array."""
+    path, _, agents = _read_config_agents(config_path, repo_root=repo_root)
     names = [a.get('name') for a in agents if isinstance(a, dict) and a.get('name')]
     if not names:
         raise RuntimeError(f'Failed to load agent config from {path}: no named agent profiles')

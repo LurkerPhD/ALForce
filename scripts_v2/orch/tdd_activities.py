@@ -24,6 +24,7 @@ Resolves conflicts C1 and C4 from ``docs/ignore/ctx-migration-table.md``:
 from __future__ import annotations
 
 import inspect
+import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -50,12 +51,15 @@ from .ctx_shim import CtxShim, WorkflowConfig
 from .signals import UnitStatus
 from .tdd_types import (
     ACT_TDD_AGENT_FIX,
+    ACT_TDD_CODE_REVIEW,
     ACT_TDD_COMMIT_SRC,
     ACT_TDD_FULL_REGRESSION,
     ACT_TDD_GIT_GUARD,
     ACT_TDD_REPAIR_TEST,
     ACT_TDD_SELECT_ENTRY,
     ACT_TDD_TARGETED_VERIFY,
+    TddCodeReviewInput,
+    TddCodeReviewResult,
     TddCommitInput,
     TddCommitResult,
     TddFixInput,
@@ -243,6 +247,7 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
         head_before = _safe_git_head(root)
         ekind = 'unit' if entry.kind in ('unit', 'unit_test') else 'default'
         ftype = getattr(entry.fail_type, 'value', str(entry.fail_type))
+        policy = edd_config.load_tdd_flow_policy(root)
         res = TddSelectResult(
             has_entry=True,
             outcome='next',
@@ -252,6 +257,9 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
             fail_type=ftype,
             configs=list(entry.configs),
             head_before=head_before,
+            codereview_enabled=bool(policy['codereview_enabled']),
+            codereview_max_rejects=int(policy['codereview_max_rejects']),
+            repair_test_case_enabled=bool(policy['repair_test_case_enabled']),
         )
         events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
         return res
@@ -810,6 +818,185 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
     return TddVerifyResult(**{k: v for k, v in data.items() if k in TddVerifyResult.__dataclass_fields__})
 
 
+# ── Optional Activity: u_tdd_code_review ─────────────────────────────────
+
+def _load_codereview_prompt(root: Path, *, entry_id: str, report: dict[str, Any] | None) -> str:
+    """Assemble read-only code-review prompt from merged default_config.json + config.json."""
+    template = ''
+    for cand_root in (root, edd_config.PROJECT_ROOT):
+        cfg = edd_config.load_root_config(cand_root, missing_ok=True)
+        raw = (cfg.get('prompt') or {}).get('codereview')
+        if isinstance(raw, list) and raw:
+            template = '\n'.join(str(x) for x in raw)
+            break
+        if isinstance(raw, str) and raw.strip():
+            template = raw
+            break
+    if not template:
+        raise RuntimeError(f'prompt.codereview missing from config under {root}')
+    rep = report or {}
+    raw_files = rep.get('files_changed')
+    files_changed = ', '.join(str(f) for f in raw_files) if isinstance(raw_files, list) and raw_files else '(unknown)'
+    root_cause = str(rep.get('root_cause') or '(not provided)')
+    return template.format(
+        entry_id=entry_id,
+        files_changed=files_changed,
+        root_cause=root_cause,
+    )
+
+
+def _validate_codereview_report(review_path: Path, entry_id: str) -> tuple[dict[str, Any] | None, str]:
+    """Validate strict JSON verdict written to ``tdd_log/<entry_id>_review.json``."""
+    if not review_path.is_file():
+        return None, f'missing codereview report: {review_path}'
+    try:
+        raw = json.loads(review_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f'invalid codereview report JSON: {exc}'
+    if not isinstance(raw, dict):
+        return None, 'codereview report root must be a JSON object'
+    if raw.get('schema_version') != 1:
+        return None, 'codereview report schema_version must be 1'
+    if raw.get('id') != entry_id:
+        return None, f'codereview report id mismatch: {raw.get("id")!r} != {entry_id!r}'
+    verdict = raw.get('verdict')
+    if verdict not in ('approve', 'reject'):
+        return None, f'codereview verdict must be approve or reject, got {verdict!r}'
+    summary = raw.get('summary')
+    if not isinstance(summary, str) or not summary.strip():
+        return None, 'codereview summary must be a non-empty string'
+    issues = raw.get('blocking_issues')
+    if not isinstance(issues, list) or not all(isinstance(i, str) and i.strip() for i in issues):
+        return None, 'codereview blocking_issues must be a list of non-empty strings'
+    if verdict == 'reject' and not issues:
+        return None, 'codereview verdict=reject requires non-empty blocking_issues'
+    return raw, ''
+
+
+@activity.defn(name=ACT_TDD_CODE_REVIEW)
+def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
+    """Optional read-only review of uncommitted src/ diff before full regression."""
+    root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
+    unit_key = f'tdd:codereview:{inp.entry_id}:{inp.attempt}:{inp.src_worktree_hash}'
+    eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
+        dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
+    )
+
+    def _body(handle: UnitHandle) -> dict[str, Any]:
+        s = handle.store
+        sink = _make_sink(s, unit_key)
+        events.emit_unit_start(sink, unit_key, kind='tdd_code_review', attempt=inp.attempt)
+        handle.heartbeat({'phase': 'codereview', 'entry_id': inp.entry_id})
+
+        if inp.dry_run:
+            res = TddCodeReviewResult(approved=True, outcome='next', verdict='approve', summary='dry-run')
+            out = asdict(res)
+            events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+            return out
+
+        review_path = root / 'tdd_log' / f'{inp.entry_id}_review.json'
+        if review_path.exists():
+            review_path.unlink(missing_ok=True)
+        git_exists = (root / '.git').exists()
+        src_before = worktree_hash(root, 'src') if git_exists else None
+        tests_before = worktree_hash(root, 'tests') if git_exists else None
+
+        hb_bridge = _make_hb_bridge(handle)
+        log_path = root / 'tdd_log' / f'tdd_{log.file_ts()}_review_{inp.entry_id}.log'
+        prompt = _load_codereview_prompt(root, entry_id=inp.entry_id, report=inp.report)
+
+        with events.use_sink(sink):
+            try:
+                rev_kwargs: dict[str, Any] = {
+                    'agent': inp.agent or None,
+                    'continue_session': False,
+                    'log_path': log_path,
+                    'timeout': inp.agent_timeout if inp.agent_timeout > 0 else None,
+                    'on_heartbeat': hb_bridge,
+                    'heartbeat_interval': inp.heartbeat_interval,
+                    'event_sink': sink,
+                }
+                if 'role' in inspect.signature(agent_mod.run).parameters:
+                    rev_kwargs['role'] = 'codereview'
+                rc = agent_mod.run(
+                    prompt,
+                    f'codereview {inp.entry_id}',
+                    root,
+                    **rev_kwargs,
+                )
+            except agent_mod.AgentCallFailed as exc:
+                review_path.unlink(missing_ok=True)
+                _reopen_entry(s, inp.entry_id)
+                res = TddCodeReviewResult(approved=False, outcome='agent_failed', reason=str(exc))
+                out = asdict(res)
+                events.emit_unit_finish(sink, unit_key, status='failed', result=out)
+                return out
+
+        try:
+            if rc != 0:
+                _reopen_entry(s, inp.entry_id)
+                res = TddCodeReviewResult(
+                    approved=False, outcome='retry', verdict='reject', reason=f'codereview agent rc={rc}',
+                )
+            elif git_exists and (
+                worktree_hash(root, 'src') != src_before
+                or worktree_hash(root, 'tests') != tests_before
+            ):
+                _reopen_entry(s, inp.entry_id)
+                res = TddCodeReviewResult(
+                    approved=False,
+                    outcome='retry',
+                    verdict='reject',
+                    reason='codereview agent modified src/ or tests/ (read-only contract violated)',
+                )
+            else:
+                rep, err = _validate_codereview_report(review_path, inp.entry_id)
+                if rep is None:
+                    _reopen_entry(s, inp.entry_id)
+                    res = TddCodeReviewResult(
+                        approved=False, outcome='retry', verdict='reject', reason=err,
+                    )
+                elif rep['verdict'] == 'approve':
+                    res = TddCodeReviewResult(
+                        approved=True, outcome='next', verdict='approve', summary=rep['summary'].strip(),
+                    )
+                else:
+                    _reopen_entry(s, inp.entry_id)
+                    issues = [s_.strip() for s_ in rep['blocking_issues']]
+                    detail = '; '.join(issues[:5])
+                    res = TddCodeReviewResult(
+                        approved=False,
+                        outcome='retry',
+                        verdict='reject',
+                        blocking_issues=issues,
+                        summary=rep['summary'].strip(),
+                        reason=detail or rep['summary'].strip(),
+                    )
+        finally:
+            review_path.unlink(missing_ok=True)
+
+        out = asdict(res)
+        events.emit_unit_finish(sink, unit_key, status='completed', result=out)
+        return out
+
+    unit_res = run_unit(
+        unit_key,
+        _body,
+        kind='tdd_code_review',
+        db_path=dpath,
+        repo_root=root,
+        corpus=eff_corpus,
+        stage=eff_stage,
+        parent_workflow_id=inp.parent_workflow_id,
+    )
+    data = dict(unit_res.data)
+    data['skipped'] = unit_res.skipped
+    if unit_res.skipped and not data.get('approved'):
+        with store_mod.Store(dpath) as s:
+            _reopen_entry(s, inp.entry_id)
+    return TddCodeReviewResult(**{k: v for k, v in data.items() if k in TddCodeReviewResult.__dataclass_fields__})
+
+
 # ── Activity 6: u_tdd_full_regression ────────────────────────────────────
 
 @activity.defn(name=ACT_TDD_FULL_REGRESSION)
@@ -1207,6 +1394,7 @@ TDD_ACTIVITIES = [
     u_tdd_repair_test,
     u_tdd_git_guard,
     u_tdd_targeted_verify,
+    u_tdd_code_review,
     u_tdd_full_regression,
     u_tdd_commit_src,
 ]

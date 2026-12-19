@@ -18,6 +18,7 @@ ACT_TDD_AGENT_FIX = 'u_tdd_agent_fix'
 ACT_TDD_REPAIR_TEST = 'u_tdd_repair_test'
 ACT_TDD_GIT_GUARD = 'u_tdd_git_guard'
 ACT_TDD_TARGETED_VERIFY = 'u_tdd_targeted_verify'
+ACT_TDD_CODE_REVIEW = 'u_tdd_code_review'
 ACT_TDD_FULL_REGRESSION = 'u_tdd_full_regression'
 ACT_TDD_COMMIT_SRC = 'u_tdd_commit_src'
 
@@ -82,6 +83,9 @@ class TddSelectResult:
     configs: list[str] = field(default_factory=list)
     head_before: str = ''
     reason: str = ''
+    codereview_enabled: bool = False
+    codereview_max_rejects: int = 2
+    repair_test_case_enabled: bool = True
 
 
 # ── Activity 2: u_tdd_agent_fix ──────────────────────────────────────────
@@ -192,6 +196,36 @@ class TddTargetedVerifyInput:
     parent_workflow_id: str = ''
     corpus: str = ''
     stage: str = ''
+
+
+# ── Optional checkpoint Activity: u_tdd_code_review ──────────────────────
+
+@dataclass
+class TddCodeReviewInput:
+    repo_root: str
+    entry_id: str
+    attempt: int
+    src_worktree_hash: str
+    report: dict[str, Any] | None = None
+    agent: str = ''
+    db_path: str = ''
+    dry_run: bool = False
+    agent_timeout: float = 7200.0
+    heartbeat_interval: float = 15.0
+    parent_workflow_id: str = ''
+    corpus: str = ''
+    stage: str = ''
+
+
+@dataclass
+class TddCodeReviewResult:
+    approved: bool = False
+    outcome: str = 'retry'  # 'next' | 'retry' | 'agent_failed'
+    verdict: str = ''
+    blocking_issues: list[str] = field(default_factory=list)
+    summary: str = ''
+    reason: str = ''
+    skipped: bool = False
 
 
 # ── Activity 6: u_tdd_full_regression ────────────────────────────────────

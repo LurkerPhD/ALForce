@@ -8,7 +8,6 @@ agent.
 
 
 import hashlib
-import json
 import subprocess
 from pathlib import Path
 
@@ -16,7 +15,7 @@ from git_utils import git_config_user_name, git_head, git_commit
 
 from . import report as report_mod
 from . import store, todo_v2
-from .config import PROJECT_ROOT, root_config_path
+from .config import PROJECT_ROOT, load_root_config
 from .gitguard import git_status_all
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
@@ -24,8 +23,8 @@ from alcorpora.verify.log import Action
 
 # ── Task book template (fixed; the agent follows it step by step) ──
 def _load_prompt(key: str, root: Path) -> list[str]:
-    """Load a prompt template from config.json (user-owned)."""
-    cfg = json.loads(root_config_path(root).read_text(encoding='utf-8'))
+    """Load a prompt template from merged default_config.json + config.json."""
+    cfg = load_root_config(root)
     lines = cfg['prompt'][key]
     return lines if isinstance(lines, list) else [lines]
 

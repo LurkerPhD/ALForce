@@ -854,6 +854,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
     )
     payload = dict(res.data or {})
     next_fix_round = _next_unfinalized_fix_round(db_path, corpus, 'baseline/baseline')
+    edd_policy = edd_config.load_edd_flow_policy(root)
     return SweepBuildResult(
         enabled=bool(payload.get('enabled', True)),
         empty=bool(payload.get('empty', False)),
@@ -867,6 +868,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         skipped=bool(res.skipped),
         unit_key=str(payload.get('unit_key') or unit_key),
         next_fix_round=next_fix_round,
+        sweep_benchmark=edd_policy['sweep_benchmark'],
     )
 
 
@@ -1011,11 +1013,13 @@ def u_edd_load_state(inp: EddLoadStateInput) -> EddLoadStateResult:
     _save_stems_to_store(ctx, db_path, corpus)
     total = len(ctx.stem_status)
     done = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
+    edd_policy = edd_config.load_edd_flow_policy(_root)
     return EddLoadStateResult(
         ok=True,
         is_baseline=ctx.is_baseline(),
         total_stems=total,
         done_stems=done,
+        runtime_mode=str(edd_policy['runtime_mode'] or ''),
     )
 
 

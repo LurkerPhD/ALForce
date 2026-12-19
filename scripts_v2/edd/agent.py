@@ -7,7 +7,6 @@ must check it (unlike v1, where tdd_loop ignored it).
 
 
 import inspect
-import json
 from pathlib import Path
 from typing import Callable, Optional, Union
 
@@ -21,7 +20,7 @@ from agent_runner import (  # noqa: F401
 
 from alcorpora.verify import log
 from . import events
-from .config import PROJECT_ROOT, root_config_path
+from .config import PROJECT_ROOT, load_root_config
 from alcorpora.verify.log import Action
 
 
@@ -44,10 +43,10 @@ def _agent_timeout_min() -> int:
     0 / missing → no timeout (unbounded, old behavior).  Defaults to 120.
     """
     try:
-        cfg = json.loads(root_config_path(PROJECT_ROOT).read_text('utf-8'))
+        cfg = load_root_config(PROJECT_ROOT, missing_ok=True)
         v = (cfg.get('edd') or {}).get('agent_timeout_min', 120)
         return int(v) if v else 0
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return 120
 
 
@@ -56,14 +55,14 @@ def _agent_stall_timeouts() -> tuple[Optional[float], Optional[float]]:
     default_wait = 300.0
     default_tool = 900.0
     try:
-        cfg = json.loads(root_config_path(PROJECT_ROOT).read_text('utf-8'))
+        cfg = load_root_config(PROJECT_ROOT, missing_ok=True)
         edd_cfg = cfg.get('edd') or {}
         raw_wait = edd_cfg.get('agent_stall_timeout_s', default_wait)
         raw_tool = edd_cfg.get('agent_tool_stall_timeout_s', default_tool)
         wait_v = float(raw_wait)
         tool_v = float(raw_tool)
         return (wait_v if wait_v > 0 else None), (tool_v if tool_v > 0 else None)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         return default_wait, default_tool
 
 

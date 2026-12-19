@@ -27,12 +27,15 @@ from .signals import (
 from .tdd_types import (
     ACT_RECONCILE_CRASH,
     ACT_TDD_AGENT_FIX,
+    ACT_TDD_CODE_REVIEW,
     ACT_TDD_COMMIT_SRC,
     ACT_TDD_FULL_REGRESSION,
     ACT_TDD_GIT_GUARD,
     ACT_TDD_REPAIR_TEST,
     ACT_TDD_SELECT_ENTRY,
     ACT_TDD_TARGETED_VERIFY,
+    TddCodeReviewInput,
+    TddCodeReviewResult,
     TddCommitInput,
     TddCommitResult,
     TddFixInput,
@@ -222,6 +225,7 @@ class TddWorkflow:
         run_key = f'{info.workflow_id}:{info.run_id}'
         attempts_by_entry: dict[str, int] = {}
         retry_reasons_by_entry: dict[str, str] = {}
+        review_rejects_by_entry: dict[str, int] = {}
         sticky_entry_id = ''
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
@@ -371,6 +375,12 @@ class TddWorkflow:
 
                 # Unit 3 (conditional): u_tdd_repair_test (agent, maximum_attempts=1)
                 if fix_res.outcome == 'need_help' or fix_res.conclusion == 'need_help':
+                    if not sel.repair_test_case_enabled:
+                        return self._finish(
+                            WorkflowStatus.PAUSED,
+                            exit_code=PAUSE_EXIT_CODE,
+                            reason=f'need_help for {entry_id} while flow.tdd.repair_test_case.enabled=false',
+                        )
                     rep_res = await self._run_act(
                         ACT_TDD_REPAIR_TEST,
                         TddRepairInput(
@@ -493,6 +503,55 @@ class TddWorkflow:
                         return ctrl
                     continue
 
+                # Optional checkpoint Unit: u_tdd_code_review (refreshed per u_tdd_select_entry)
+                if sel.codereview_enabled and not fix_res.verify_only and not inp.dry_run:
+                    rev_res = await self._run_act(
+                        ACT_TDD_CODE_REVIEW,
+                        TddCodeReviewInput(
+                            repo_root=inp.repo_root,
+                            entry_id=entry_id,
+                            attempt=attempt,
+                            src_worktree_hash=src_wh,
+                            report=fix_res.report,
+                            agent=inp.agent,
+                            db_path=inp.db_path,
+                            dry_run=inp.dry_run,
+                            agent_timeout=agent_timeout,
+                            heartbeat_interval=inp.heartbeat_interval,
+                            parent_workflow_id=inp.parent_workflow_id,
+                            corpus=inp.corpus,
+                            stage=inp.stage,
+                        ),
+                        TddCodeReviewResult,
+                        start_to_close_s=agent_timeout + 60.0,
+                        heartbeat_timeout_s=hb_timeout,
+                        max_attempts=1,
+                    )
+                    if rev_res.outcome == 'agent_failed':
+                        return self._finish(
+                            WorkflowStatus.FAILED,
+                            exit_code=AGENT_EXIT_CODE,
+                            reason=rev_res.reason or 'codereview agent failed',
+                        )
+                    if not rev_res.approved or rev_res.outcome == 'retry':
+                        reject_cnt = review_rejects_by_entry.get(entry_id, 0) + 1
+                        review_rejects_by_entry[entry_id] = reject_cnt
+                        ctrl = self._check_control()
+                        if ctrl is not None:
+                            return ctrl
+                        if reject_cnt >= max(1, int(sel.codereview_max_rejects)):
+                            return self._finish(
+                                WorkflowStatus.FAILED,
+                                exit_code=1,
+                                reason=(
+                                    f'codereview rejected {entry_id} '
+                                    f'{reject_cnt} time(s): {rev_res.reason}'
+                                ),
+                            )
+                        sticky_entry_id = entry_id
+                        retry_reasons_by_entry[entry_id] = f'[codereview] {rev_res.reason}'.strip()
+                        continue
+
                 # Unit 6: u_tdd_full_regression
                 completed_set = set(self._completed_entries)
                 active_ignored = [
@@ -553,6 +612,7 @@ class TddWorkflow:
                 if commit_res.marked_done:
                     sticky_entry_id = ''
                     retry_reasons_by_entry.pop(entry_id, None)
+                    review_rejects_by_entry.pop(entry_id, None)
                     self._completed_entries.append(entry_id)
                 else:
                     sticky_entry_id = entry_id

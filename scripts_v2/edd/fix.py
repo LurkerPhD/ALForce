@@ -13,14 +13,13 @@ import sys
 import threading
 from pathlib import Path
 
-from .config import PROJECT_ROOT, root_config_path
+from .config import PROJECT_ROOT, load_root_config
 from alcorpora.verify import log
 
 
 def _load_prompt(key: str, root: Path) -> list[str]:
-    """Load a prompt template from config.json (user-owned)."""
-    import json
-    cfg = json.loads(root_config_path(root).read_text(encoding='utf-8'))
+    """Load a prompt template from merged default_config.json + config.json."""
+    cfg = load_root_config(root)
     lines = cfg['prompt'][key]
     return lines if isinstance(lines, list) else [lines]
 

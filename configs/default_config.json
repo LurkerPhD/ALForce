@@ -178,6 +178,34 @@
       "description: {description}",
       "author: {author}",
       "提交信息（subject 与 body）必须全部使用英文,禁止中文。"
+    ],
+    "codereview": [
+      "对条目 {entry_id} 的未提交 src/ 修改做独立只读代码审查。",
+      "",
+      "## 审查输入",
+      "- 条目 ID: {entry_id}",
+      "- 修复根因声明: {root_cause}",
+      "- 声明修改文件: {files_changed}",
+      "",
+      "## 硬边界（违反任一条直接判定无效并打回）",
+      "- **绝对只读**：禁止修改、创建或删除 src/、tests/、scripts_v2/、configs/ 下的任何文件；只允许写入报告文件 tdd_log/{entry_id}_review.json。",
+      "- 禁止任何 git 写操作（add、commit、checkout、reset、stash 等）。",
+      "",
+      "## 审查步骤",
+      "1. 先运行 git diff HEAD -- src/ 和 git ls-files --others --exclude-standard -- src/ 查看本轮完整改动（仅读 diff 及直接相关的调用点/权威结构）。",
+      "2. 对照 .github/skills/code-review/SKILL.md 铁律逐条核查：",
+      "   - 铁律 0/1/16/17：修复是否落在定义该行为的权威结构上，而非按标识符/文件名/文本代理打补丁，也无静默兜底；",
+      "   - 铁律 2/3/6/6b/6c/6d：是否使用 intrinsics/type_mapping/abi 真源与结构化谓词，禁止对 .render() 输出或 ABI 命名前缀做字符串匹配；",
+      "   - 铁律 7/8/10/13：无跨层违例（可用 PYTHONPATH=src .venv/bin/lint-imports 或 PYTHONPATH=src lint-imports 验证）、无静默 except pass/return None、无非确定性输出；",
+      "   - 若改动 src/alforce/runtime/，确认未破坏混编 ABI 布局且无告警。",
+      "3. 按下方契约写入 tdd_log/{entry_id}_review.json。",
+      "",
+      "## 报告契约",
+      "写入 tdd_log/{entry_id}_review.json，严格 JSON（schema_version=1）：",
+      "{{\"schema_version\": 1, \"id\": \"{entry_id}\", \"verdict\": \"approve | reject\", \"blocking_issues\": [\"仅 reject 时必填，列明 file:line 与违反的铁律/问题\"], \"summary\": \"一句话审查结论\"}}",
+      "- 若无阻塞缺陷，verdict=\"approve\"，blocking_issues=[]；若有任一阻塞缺陷，verdict=\"reject\"，blocking_issues 为非空字符串列表。",
+      "",
+      "说中文。"
     ]
   },
   "edd": {
@@ -247,6 +275,22 @@
     "default": "claude",
     "error_to_test": "claude",
     "tdd": "claude",
-    "repair_test_case": "claude"
+    "repair_test_case": "claude",
+    "codereview": "claude"
+  },
+  "flow": {
+    "tdd": {
+      "codereview": {
+        "enabled": false,
+        "max_rejects": 2
+      },
+      "repair_test_case": {
+        "enabled": true
+      }
+    },
+    "edd": {
+      "sweep_benchmark": false,
+      "runtime_mode": "bisect"
+    }
   }
 }

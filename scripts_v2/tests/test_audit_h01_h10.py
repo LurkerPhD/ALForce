@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -249,9 +250,35 @@ def test_h08_check_resources_catches_duplicate_skills_todo_yml_and_bad_config(tm
     assert any('broken-skill-link' in e for e in errs)
     assert any('repair-test-case-contract' in e for e in errs)
     assert any('configs/config.json' in e and 'agent must be a non-empty list' in e for e in errs)
-    assert any('configs/config.json' in e and 'agent_roles must be a JSON object' in e for e in errs)
+    assert any('configs/config.json' in e and 'missing agent_roles.tdd' in e for e in errs)
     assert any('configs/config.json' in e and 'missing prompt.tdd' in e for e in errs)
+    assert any('configs/config.json' in e and 'flow must be a JSON object' in e for e in errs)
     assert any('configs/default_config.json' in e and 'missing agent_roles.tdd' in e for e in errs)
     assert any('configs/default_config.json' in e and 'unknown profile' in e for e in errs)
     assert any('configs/default_config.json' in e and 'missing prompt.tdd' in e for e in errs)
+    assert any('configs/default_config.json' in e and 'missing prompt.codereview' in e for e in errs)
+    assert any('configs/default_config.json' in e and 'flow must be a JSON object' in e for e in errs)
+
+
+def test_sparse_config_overlay_validates_against_default_config(tmp_path: Path) -> None:
+    """check_resources validates sparse configs/config.json merged atop default_config.json."""
+    from util import check_harness_invariants as gate
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cfg_dir = tmp_path / 'configs'
+    cfg_dir.mkdir(parents=True)
+    shutil.copy2(repo_root / 'configs' / 'default_config.json', cfg_dir / 'default_config.json')
+    (cfg_dir / 'config.json').write_text(
+        json.dumps({'agent_roles': {'tdd': 'agy'}, 'flow': {'tdd': {'codereview': {'enabled': True}}}}),
+        encoding='utf-8',
+    )
+    assert gate.check_resources(tmp_path) == []
+
+    (cfg_dir / 'config.json').write_text(
+        json.dumps({'agent_roles': {'tdd': 'nonexistent'}, 'flow': {'edd': {'runtime_mode': 'invalid'}}}),
+        encoding='utf-8',
+    )
+    errs = gate.check_resources(tmp_path)
+    assert any('configs/config.json' in e and 'unknown profile' in e for e in errs)
+    assert any('configs/config.json' in e and 'flow.edd.runtime_mode' in e for e in errs)
 

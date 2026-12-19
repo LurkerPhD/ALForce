@@ -157,7 +157,10 @@ def _translate_reduction_operators(tail: str) -> str:
     return _OMP_REDUCTION_OP_RE.sub(_replace, tail)
 
 
-def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
+def omp_payload_to_c(
+    payload: str,
+    name_map: Mapping[str, str] | None = None,
+) -> tuple[str | None, bool]:
     """Translate a Fortran OpenMP directive payload into ``(c_payload, mapped)``."""
     text = " ".join(payload.split()).lower()
     if text:
@@ -168,14 +171,20 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
             else:
                 break
         head, tail = text[:name_end], text[name_end:]
+        tail = _translate_reduction_operators(tail)
+        op_spans = tuple(m.span("op") for m in _OMP_REDUCTION_OP_RE.finditer(tail))
 
         def _mangle(match: re.Match[str]) -> str:
             word = match.group(0)
+            start = match.start()
+            if any(a <= start < b for a, b in op_spans):
+                return word
             if word in _OMP_CLAUSE_KEYWORDS:
                 return word
+            if name_map is not None and word in name_map:
+                return name_map[word]
             return _safe_ident(word)
 
-        tail = _translate_reduction_operators(tail)
         text = head + re.sub(r"[A-Za-z_]\w*", _mangle, tail)
     if not text:
         return None, True
@@ -868,10 +877,54 @@ def _expand_omp_private_arrays(stmts: list[CppStatement]) -> list[CppStatement]:
     return result
 
 
+def resolve_omp_scope_names(
+    program: "BoundProgram",
+    arena: "GuardArena",
+    node_id: "NodeID",
+    state: "BoundLoweringState",
+) -> dict[str, str]:
+    """Build a lowercase Fortran-name -> emitted C++ identifier map for OMP clauses.
+
+    Consults ``NamePlan.emitted_name`` for ``DATA`` entities visible in the
+    enclosing scope chain (so intrinsic-name escaping and unique-suffix
+    disambiguation match the procedure body) and layers ``state.local_vars``
+    shadows on top.
+    """
+    from alforce.hir.semantic_values import EntityKind
+
+    names: dict[str, str] = {}
+    scope = state.scope_id
+    if scope is not None:
+        guard = program.node(node_id).source_guard
+        cur: ScopeID | None = scope
+        while cur is not None:
+            for ent in program.entities_in_scope(cur):
+                eid = ent.entity_id
+                if eid.kind is not EntityKind.DATA:
+                    continue
+                name = _entity_declared_name(program, eid)
+                if not name or name in names:
+                    continue
+                np = _resolve_entity_name_plan(program, eid, guard, arena)
+                if np is None or np.module_name:
+                    continue
+                emitted = np.emitted_name
+                if emitted and _IDENTIFIER_RE.match(emitted):
+                    names[name] = emitted
+            cur = cur.parent
+    if state.local_vars:
+        for raw, mapped in state.local_vars.items():
+            key = raw.lower()
+            if mapped and _IDENTIFIER_RE.match(mapped):
+                names[key] = mapped
+    return names
+
+
 def lower_omp_directive(
     payload: str,
     array_reductions: Sequence[CppOmpArrayReduction] = (),
     private_arrays: Sequence[CppOmpPrivateArray] = (),
+    name_map: Mapping[str, str] | None = None,
 ) -> list[CppStatement]:
     """Lower an OpenMP sentinel directive payload into ``CppOmpDirective`` nodes."""
     words = _omp_construct_words(payload)
@@ -880,7 +933,7 @@ def lower_omp_directive(
         if not (set(end_words) & _OMP_LOOP_NAMES):
             return [_CppOmpEndMarker(construct=end_words)]
         return []
-    c_payload, mapped = omp_payload_to_c(payload)
+    c_payload, mapped = omp_payload_to_c(payload, name_map=name_map)
     if c_payload is None:
         return []
     return [CppOmpDirective(

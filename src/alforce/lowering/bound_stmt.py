@@ -1713,6 +1713,7 @@ def _lower_bound_stmt_body(
             lower_omp_directive,
             resolve_omp_array_reductions,
             resolve_omp_private_arrays,
+            resolve_omp_scope_names,
         )
         payload_omp = source_scalar_str(syntax, "payload")
         arr_reds = resolve_omp_array_reductions(
@@ -1722,7 +1723,10 @@ def _lower_bound_stmt_body(
             program, arena, node_id, active_state, payload_omp,
             int_width, real_width,
         )
-        stmts = lower_omp_directive(payload_omp, arr_reds, priv_arrs)
+        name_map = resolve_omp_scope_names(
+            program, arena, node_id, active_state,
+        )
+        stmts = lower_omp_directive(payload_omp, arr_reds, priv_arrs, name_map=name_map)
 
     elif tag == "Goto":
         if source_scalar_bool(syntax, "is_assigned", False):

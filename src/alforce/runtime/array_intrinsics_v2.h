@@ -611,6 +611,35 @@ reduce_dim(const arr<T, N>& a, int dim, Acc init, Step step, Finish finish,
         return reduce_dim<T>(a, dim, IDENT<T>(),                               \
                              [](T x, T v, int) { return FOLD(x, v); },         \
                              [](T x) { return x; }, [s](int) { return s; });   \
+    }                                                                          \
+    /* DIM, on an array section/view that materializes via to_arr() */         \
+    template<typename A,                                                       \
+             typename std::enable_if_t<                                        \
+                 is_array_section<std::decay_t<A>>::value                      \
+                 && _has_to_arr<std::decay_t<A>>::value                        \
+                 && !is_array_like<std::decay_t<A>>::value, int> = 0>          \
+    inline auto NAME(const A& a, int dim) {                                    \
+        return NAME(a.to_arr(), dim);                                          \
+    }                                                                          \
+    /* DIM + MASK as an ARRAY, on an array section/view */                     \
+    template<typename A, typename M,                                           \
+             typename = mask_like<M>,                                          \
+             typename std::enable_if_t<                                        \
+                 is_array_section<std::decay_t<A>>::value                      \
+                 && _has_to_arr<std::decay_t<A>>::value                        \
+                 && !is_array_like<std::decay_t<A>>::value, int> = 0>          \
+    inline auto NAME(const A& a, int dim, const M& m) {                        \
+        return NAME(a.to_arr(), dim, m);                                       \
+    }                                                                          \
+    /* DIM + MASK as a SCALAR, on an array section/view */                     \
+    template<typename A, typename M,                                           \
+             typename std::enable_if_t<                                        \
+                 is_array_section<std::decay_t<A>>::value                      \
+                 && _has_to_arr<std::decay_t<A>>::value                        \
+                 && !is_array_like<std::decay_t<A>>::value                     \
+                 && is_scalar_mask<M>::value, int> = 0>                        \
+    inline auto NAME(const A& a, int dim, M m) {                               \
+        return NAME(a.to_arr(), dim, m);                                       \
     }
 
 F2C_VALUE_REDUCTION(sum,     reduce_ident_sum,     reduce_fold_sum)

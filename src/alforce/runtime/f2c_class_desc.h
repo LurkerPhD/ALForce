@@ -2094,8 +2094,16 @@ inline void poly_move_alloc(F& from, poly& to, const poly_type* tag) {
         to.deallocate();
         return;
     }
-    poly_assign(to, from, tag);
-    from.deallocate();
+    if constexpr (is_scalar_ptr<std::decay_t<F>>::value
+                  && !std::is_same_v<typename poly_elem<std::decay_t<F>>::type, char>) {
+        const poly_type* rtag = resolve_poly_tag(tag);
+        to.deallocate();
+        to.bind_ptr(from.data(), rtag ? rtag : tag, 0);
+        from.nullify();
+    } else {
+        poly_assign(to, from, tag);
+        from.deallocate();
+    }
 }
 
 // MOVE_ALLOC(FROM, TO) where the SOURCE is itself unlimited polymorphic:

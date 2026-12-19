@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from enum import Enum
 import operator
 from types import MappingProxyType
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, TypeVar
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_plans import (
@@ -252,6 +252,10 @@ PlanRecord: TypeAlias = (
     AccessPlan | CallPlan | ExportPlan | IntrinsicCallPlan | IOPlan
     | LifecyclePlan | ProcedurePlan | StatementFunctionPlan
 )
+
+
+_MISSING_LAZY = object()
+_T_LAZY = TypeVar("_T_LAZY")
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,6 +553,14 @@ class BoundProgram:
                 if isinstance(rec, StatementFunctionPlan):
                     return rec
         return None
+
+    def cached_analysis(self, key: str, factory: Callable[[], _T_LAZY]) -> _T_LAZY:
+        """Return a derived analysis cached per sealed BoundProgram instance."""
+        val = self._lazy.get(key, _MISSING_LAZY)
+        if val is _MISSING_LAZY:
+            val = factory()
+            self._lazy[key] = val
+        return val  # type: ignore[return-value]
 
     def guard_arena(self) -> GuardArena:
         """Shared GuardArena over this program's guard domain (built once)."""

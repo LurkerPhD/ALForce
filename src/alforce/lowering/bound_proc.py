@@ -330,8 +330,52 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           entry_nullable_dummy_eids: set[EntityID] | None = None,
                           entry_dispatch_indices: list[int] | None = None) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
-    from alforce.lowering.bound_call import reset_retbuf_counter
-    reset_retbuf_counter()
+    from alforce.lowering.bound_call import retbuf_scope
+
+    with retbuf_scope():
+        return _lower_bound_procedure_impl(
+            program,
+            arena,
+            unit_node_id,
+            proc_plan,
+            int_width,
+            real_width,
+            source_path,
+            _selected_result=_selected_result,
+            _selected_guard=_selected_guard,
+            entry_plan=entry_plan,
+            entry_index=entry_index,
+            entry_name=entry_name,
+            hoisted_save_entities=hoisted_save_entities,
+            hoisted_equiv_buffers=hoisted_equiv_buffers,
+            hoisted_assign_vars=hoisted_assign_vars,
+            skip_body=skip_body,
+            parent_optional=parent_optional,
+            finit_local_zero=finit_local_zero,
+            entry_impl_name=entry_impl_name,
+            entry_extra_slot_groups=entry_extra_slot_groups,
+            entry_nullable_dummy_eids=entry_nullable_dummy_eids,
+            entry_dispatch_indices=entry_dispatch_indices,
+        )
+
+
+def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_node_id: NodeID,
+                                proc_plan: ProcedurePlan, int_width: int, real_width: int,
+                                source_path: str, *, _selected_result: object | None = None,
+                                _selected_guard: GuardID | None = None,
+                                entry_plan: ProcedurePlan | None = None,
+                                entry_index: int = -1,
+                                entry_name: str = '',
+                                hoisted_save_entities: Mapping[EntityID, str] | None = None,
+                                hoisted_equiv_buffers: Mapping[object, str] | None = None,
+                                hoisted_assign_vars: Mapping[str, str] | None = None,
+                                skip_body: bool = False,
+                                parent_optional: OptionalBindings | None = None,
+                                finit_local_zero: bool = False,
+                                entry_impl_name: str = '',
+                                entry_extra_slot_groups: list[Any] | None = None,
+                                entry_nullable_dummy_eids: set[EntityID] | None = None,
+                                entry_dispatch_indices: list[int] | None = None) -> CppFunction:
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
     active_plan = entry_plan or proc_plan

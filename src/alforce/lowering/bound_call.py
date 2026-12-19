@@ -40,6 +40,7 @@ from alforce.lowering._call_slot import (
     _next_retbuf_idx,
     _slot_parts,
     reset_retbuf_counter,
+    retbuf_scope,
 )
 from alforce.lowering._call_user_func import lower_bound_user_func_call
 
@@ -54,6 +55,7 @@ __all__ = [
     "lower_bound_stmt_func_decl",
     "lower_bound_user_func_call",
     "reset_retbuf_counter",
+    "retbuf_scope",
 ]
 
 

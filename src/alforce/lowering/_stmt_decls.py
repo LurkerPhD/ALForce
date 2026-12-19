@@ -252,15 +252,6 @@ def _make_cpp_var_decl(
     )
 
 
-_LAST_REF_IDX_CID: object = None
-_LAST_REF_IDX_VAL: tuple[
-    dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
-    dict[object, list[tuple[ReferenceID, BoundReference]]],
-    frozenset[EntityID],
-    dict[object, list[EntityID]],
-] | None = None
-
-
 def _program_ref_index(
     program: BoundProgram,
 ) -> tuple[
@@ -269,31 +260,33 @@ def _program_ref_index(
     frozenset[EntityID],
     dict[object, list[EntityID]],
 ]:
-    """Build single-entry cached reference/storage/entity indices for *program*."""
-    global _LAST_REF_IDX_CID, _LAST_REF_IDX_VAL
-    if _LAST_REF_IDX_CID == program.compilation_id and _LAST_REF_IDX_VAL is not None:
-        return _LAST_REF_IDX_VAL
-    refs_by_eid: dict[EntityID, list[tuple[ReferenceID, BoundReference]]] = {}
-    refs_by_file: dict[object, list[tuple[ReferenceID, BoundReference]]] = {}
-    for rid, ref in program.references:
-        refs_by_file.setdefault(rid.node_id.origin.file_id, []).append((rid, ref))
-        seen_t: set[EntityID] = set()
-        for tc in ref.targets.cases:
-            if tc.value not in seen_t:
-                seen_t.add(tc.value)
-                refs_by_eid.setdefault(tc.value, []).append((rid, ref))
-    shared_eids: set[EntityID] = set()
-    for sp_rec in program.storage:
-        if sp_rec.common_block_name or len(sp_rec.members) > 1:
-            for m in sp_rec.members:
-                shared_eids.add(m.entity)
-    entities_by_scope: dict[object, list[EntityID]] = {}
-    for ent in program.entities:
-        entities_by_scope.setdefault(ent.entity_id.scope, []).append(ent.entity_id)
-    val = (refs_by_eid, refs_by_file, frozenset(shared_eids), entities_by_scope)
-    _LAST_REF_IDX_CID = program.compilation_id
-    _LAST_REF_IDX_VAL = val
-    return val
+    """Build compilation-scoped reference/storage/entity indices for *program*."""
+    def _compute() -> tuple[
+        dict[EntityID, list[tuple[ReferenceID, BoundReference]]],
+        dict[object, list[tuple[ReferenceID, BoundReference]]],
+        frozenset[EntityID],
+        dict[object, list[EntityID]],
+    ]:
+        refs_by_eid: dict[EntityID, list[tuple[ReferenceID, BoundReference]]] = {}
+        refs_by_file: dict[object, list[tuple[ReferenceID, BoundReference]]] = {}
+        for rid, ref in program.references:
+            refs_by_file.setdefault(rid.node_id.origin.file_id, []).append((rid, ref))
+            seen_t: set[EntityID] = set()
+            for tc in ref.targets.cases:
+                if tc.value not in seen_t:
+                    seen_t.add(tc.value)
+                    refs_by_eid.setdefault(tc.value, []).append((rid, ref))
+        shared_eids: set[EntityID] = set()
+        for sp_rec in program.storage:
+            if sp_rec.common_block_name or len(sp_rec.members) > 1:
+                for m in sp_rec.members:
+                    shared_eids.add(m.entity)
+        entities_by_scope: dict[object, list[EntityID]] = {}
+        for ent in program.entities:
+            entities_by_scope.setdefault(ent.entity_id.scope, []).append(ent.entity_id)
+        return (refs_by_eid, refs_by_file, frozenset(shared_eids), entities_by_scope)
+
+    return program.cached_analysis("program_ref_index", _compute)
 
 
 def _entity_used_as_whole_array(

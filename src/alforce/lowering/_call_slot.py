@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
 from alforce.lowering.bound_guards import uniform_guarded_value_or_none
@@ -24,13 +26,26 @@ from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
 from alforce.lowering._component_access import is_char_component_access_expr
 
-_retbuf_counter: int = 0
+_RETBUF_COUNTER: ContextVar[list[int] | None] = ContextVar("_RETBUF_COUNTER", default=None)
+
+
+@contextmanager
+def retbuf_scope() -> Iterator[None]:
+    """Isolate character return-buffer numbering for one lowered procedure."""
+    tok = _RETBUF_COUNTER.set([0])
+    try:
+        yield
+    finally:
+        _RETBUF_COUNTER.reset(tok)
 
 
 def reset_retbuf_counter() -> None:
-    """Reset the per-procedure character result buffer index."""
-    global _retbuf_counter
-    _retbuf_counter = 0
+    """Reset the active context's character result buffer index."""
+    slot = _RETBUF_COUNTER.get()
+    if slot is None:
+        _RETBUF_COUNTER.set([0])
+    else:
+        slot[0] = 0
 
 
 def _first_live_arg_plan(
@@ -48,9 +63,12 @@ def _first_live_arg_plan(
 
 
 def _next_retbuf_idx() -> int:
-    global _retbuf_counter
-    idx = _retbuf_counter
-    _retbuf_counter += 1
+    slot = _RETBUF_COUNTER.get()
+    if slot is None:
+        slot = [0]
+        _RETBUF_COUNTER.set(slot)
+    idx = slot[0]
+    slot[0] += 1
     return idx
 
 

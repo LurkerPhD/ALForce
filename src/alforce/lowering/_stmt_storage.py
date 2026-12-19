@@ -591,32 +591,26 @@ def _collect_unit_only_modules(
     return only_mods
 
 
-_LAST_PREPROC_MODS_CID: object = None
-_LAST_PREPROC_MODS_VAL: set[str] | None = None
-
-
 def _modules_with_preproc_decls(program: BoundProgram) -> set[str]:
     """Return lowercase module names whose top-level body contains preprocessor directives."""
-    global _LAST_PREPROC_MODS_CID, _LAST_PREPROC_MODS_VAL
-    if _LAST_PREPROC_MODS_CID == program.compilation_id and _LAST_PREPROC_MODS_VAL is not None:
-        return _LAST_PREPROC_MODS_VAL
-    from alforce.hir.source_model import SourceNode
+    def _compute() -> set[str]:
+        from alforce.hir.source_model import SourceNode
 
-    preproc_mods: set[str] = set()
-    for rn in program.root_nodes():
-        syn = rn.syntax.source
-        if not isinstance(syn, SourceNode) or _source_node_tag(syn) != "Module":
-            continue
-        mname = source_scalar_str(syn, "name", "").strip().lower()
-        if not mname:
-            continue
-        for child in _iter_unit_body_children(program, syn):
-            if not isinstance(child, SourceNode) or _source_node_tag(child) == "PreprocDirective":
-                preproc_mods.add(mname)
-                break
-    _LAST_PREPROC_MODS_CID = program.compilation_id
-    _LAST_PREPROC_MODS_VAL = preproc_mods
-    return preproc_mods
+        preproc_mods: set[str] = set()
+        for rn in program.root_nodes():
+            syn = rn.syntax.source
+            if not isinstance(syn, SourceNode) or _source_node_tag(syn) != "Module":
+                continue
+            mname = source_scalar_str(syn, "name", "").strip().lower()
+            if not mname:
+                continue
+            for child in _iter_unit_body_children(program, syn):
+                if not isinstance(child, SourceNode) or _source_node_tag(child) == "PreprocDirective":
+                    preproc_mods.add(mname)
+                    break
+        return preproc_mods
+
+    return program.cached_analysis("modules_with_preproc_decls", _compute)
 
 
 def emit_use_module_var_aliases(

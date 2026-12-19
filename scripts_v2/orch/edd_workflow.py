@@ -828,6 +828,8 @@ class EddWorkflow:
                 if inp.fix:
                     prev_sweep_sig = ''
                     sweep_round = 0
+                    sweep_build_ok = True
+                    sweep_fail_reason = ''
                     while True:
                         ctrl = self._check_control()
                         if ctrl is not None:
@@ -854,9 +856,11 @@ class EddWorkflow:
                             max_attempts=det_attempts,
                         )
                         if not sb_res.enabled or sb_res.empty:
+                            sweep_build_ok = True
                             break
 
                         if sb_res.build_ok:
+                            sweep_build_ok = True
                             eff_sweep_benchmark = (
                                 sb_res.sweep_benchmark
                                 if sb_res.sweep_benchmark is not None
@@ -895,13 +899,23 @@ class EddWorkflow:
                             sweep_log_path = sbench_res.log_path or sb_res.log_path
                             sweep_parent_unit_key = sbench_res.unit_key
                         else:
+                            sweep_build_ok = False
                             sweep_fail_status = sb_res.fail_status or 'BUILD_FAIL'
                             sweep_fail_details = sb_res.fail_details
                             sweep_sig = sb_res.failure_sig
                             sweep_log_path = sb_res.log_path
                             sweep_parent_unit_key = sb_res.unit_key
+                            sweep_fail_reason = (
+                                f'all-C++ build failed ({sweep_fail_status}): '
+                                f'{(sweep_fail_details or "unknown error")[:240]}'
+                            )
 
                         if sweep_sig and sweep_sig == prev_sweep_sig:
+                            if not sweep_build_ok:
+                                sweep_fail_reason = (
+                                    f'all-C++ build failed repeatedly with identical signature '
+                                    f'({sweep_fail_status}): {(sweep_fail_details or "unknown error")[:240]}'
+                                )
                             break
                         prev_sweep_sig = sweep_sig
 
@@ -931,7 +945,19 @@ class EddWorkflow:
                         if term is not None:
                             return term
                         if fix_res.fix_outcome == 'giveup':
+                            if not sweep_build_ok and fix_res.reason:
+                                sweep_fail_reason = (
+                                    f'all-C++ build failed ({sweep_fail_status}) '
+                                    f'and baseline fix gave up: {fix_res.reason[:240]}'
+                                )
                             break
+
+                    if not sweep_build_ok:
+                        return self._finish(
+                            WorkflowStatus.FAILED,
+                            exit_code=1,
+                            reason=sweep_fail_reason or 'all-C++ build stage did not pass',
+                        )
 
                 ctrl = self._check_control()
                 if ctrl is not None:

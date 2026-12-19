@@ -750,6 +750,16 @@ def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:
         return _next_unfinalized_fix_round_with_store(s, corpus, key)
 
 
+def _sweep_unit_can_skip(db_path: Path, unit_key: str, ok_key: str) -> bool:
+    """Only replay a cached sweep unit when the prior completed record passed."""
+    with store_mod.Store(db_path) as s:
+        existing = s.units.get_completed(unit_key)
+    if existing is None:
+        return False
+    result = existing.get('result')
+    return isinstance(result, dict) and result.get(ok_key) is True
+
+
 @activity.defn(name=ACT_SWEEP_BUILD_ALL_CPP)
 def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
     """Unit 7: build whole tree as C++ using an IN-MEMORY all-PASS overlay (C8).
@@ -851,6 +861,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         repo_root=root,
         corpus=corpus,
         stage='build',
+        skip_if_completed=_sweep_unit_can_skip(db_path, unit_key, 'build_ok'),
     )
     payload = dict(res.data or {})
     next_fix_round = _next_unfinalized_fix_round(db_path, corpus, 'baseline/baseline')
@@ -970,6 +981,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
         repo_root=root,
         corpus=corpus,
         stage='runtime',
+        skip_if_completed=_sweep_unit_can_skip(db_path, unit_key, 'bench_ok'),
     )
     payload = dict(res.data or {})
     return SweepBenchResult(

@@ -1487,3 +1487,121 @@ def test_next_unfinalized_fix_round_advances_when_et_exhausted(tmp_path: Path):
         ps.units.start('fix:et_exhausted:demo:baseline/baseline:1', corpus='demo', kind='et_check_extracted')
         ps.units.finish('fix:et_exhausted:demo:baseline/baseline:1', status='completed', outcome='ok')
     assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 2
+
+
+def test_edd_sweep_build_failure_blocks_runtime_stage(
+    temporal_server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from orch.bisect_activities import BISECT_ACTIVITIES
+    from orch.bisect_workflow import BisectWorkflow
+
+    stems = ['sub/a.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    target_dir = repo / 'build_demo'
+    _materialize_cpp_candidates(target_dir, stems)
+
+    with Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(target_dir))
+        s.stems.replace_all('demo', {'sub/a.f': st.STATE_TODO})
+
+    builder = _FakeBuilder(
+        on_build_mixed=lambda _bd, _st: (False, 'sub/a.cpp:1:1: error: build fail\n')
+    )
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(
+        bench,
+        'ensure_origin',
+        lambda ctx, **k: (ctx.origin_dir.mkdir(parents=True, exist_ok=True) or True),
+    )
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda *a, **k: False)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        '_FIX_HOOK_HANDLER',
+        lambda _inp: FixWorkflowResult(
+            status=WorkflowStatus.COMPLETED.value,
+            fix_outcome='giveup',
+            reason='extraction exhausted all verify retries',
+        ),
+    )
+
+    wf_input = EddWorkflowInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='resume',
+        runtime_mode='bisect',
+        fix=True,
+        sweep_benchmark=False,
+        max_fix_attempts=2,
+    )
+    res = asyncio.run(
+        _run_edd_wf(
+            temporal_server,
+            wf_input,
+            wf_id=f'edd-sweep-gate-{os.getpid()}',
+            task_queue=f'tq-edd-sweep-gate-{os.getpid()}',
+            workflows=[EddWorkflow, _StubFixWorkflow, BisectWorkflow],
+            activities=[
+                u_reconcile_crash,
+                u_wf_lifecycle,
+                *EDD_ACTIVITIES,
+                *BISECT_ACTIVITIES,
+                _u_test_fix_hook,
+            ],
+        )
+    )
+
+    assert res.status == WorkflowStatus.FAILED.value
+    assert res.exit_code == 1
+    assert 'build failed' in res.reason
+    with Store(db_path) as s:
+        bisect_cnt = s.conn.execute(
+            "SELECT count(*) FROM units WHERE corpus='demo' AND kind LIKE 'u_bisect_%'"
+        ).fetchone()[0]
+        assert bisect_cnt == 0
+
+
+def test_sweep_build_does_not_replay_cached_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stems = ['sub/a.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    target_dir = repo / 'build_demo'
+    _materialize_cpp_candidates(target_dir, stems)
+
+    with Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(target_dir))
+        s.stems.replace_all('demo', {'sub/a.f': st.STATE_TODO})
+
+    calls = {'n': 0}
+
+    def _on_build(_bd: Path, _state: dict[str, Any]):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return False, 'sub/a.cpp:1:1: error: first fail\n'
+        return True, ''
+
+    builder = _FakeBuilder(on_build_mixed=_on_build)
+    monkeypatch.setattr(builder_seam, 'builder_for', lambda *a, **k: builder)
+    monkeypatch.setattr(reconcile_mod, 'ensure_current', lambda *a, **k: False)
+
+    sb_inp = SweepBuildInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        round_no=1,
+    )
+    res1 = u_sweep_build_all_cpp(sb_inp)
+    assert res1.build_ok is False
+    assert res1.skipped is False
+
+    res2 = u_sweep_build_all_cpp(sb_inp)
+    assert res2.build_ok is True
+    assert res2.skipped is False
+    assert len(builder.mixed_calls) == 2
+

@@ -1677,3 +1677,49 @@ def test_et_verify_tdd_rejects_remaining_open_todo(tmp_path):
     assert res.ok is False
     assert res.fix_outcome == 'retry'
     assert 'gap_leftover' in res.reason
+
+
+def test_et_verify_tdd_does_not_cache_failure(tmp_path):
+    """u_et_verify_tdd must re-check todo rather than replaying a cached retry."""
+    repo, _cfg = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+
+    gap_file = repo / 'tests' / 'e2e_single' / 'gap_retry_entry.f'
+    gap_file.parent.mkdir(parents=True, exist_ok=True)
+    gap_file.write_text('      PROGRAM R\n      END\n', encoding='utf-8')
+    _git(repo, 'add', 'tests/e2e_single/gap_retry_entry.f')
+    _git(repo, 'commit', '-q', '-m', 'gap: seed test')
+
+    with Store(db_path) as s:
+        s.todo.replace_all([], updated='seed')
+
+    inp = EtVerifyTddInput(
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        key='baseline/baseline',
+        et_entry_id='gap_retry_entry',
+        et_entry_ids=['gap_retry_entry'],
+        fix_round=1,
+    )
+    res1 = u_et_verify_tdd(inp)
+    assert res1.ok is False
+    assert res1.fix_outcome == 'retry'
+    assert 'not marked done' in res1.reason
+
+    with Store(db_path) as s:
+        s.todo.upsert(
+            todo_v2.Entry(
+                id='gap_retry_entry',
+                status='done',
+                kind='e2e_single',
+                fail_type='BUILD_FAIL',
+                corpus='demo',
+            )
+        )
+
+    res2 = u_et_verify_tdd(inp)
+    assert res2.ok is True
+    assert res2.skipped is False
+    assert res2.fix_outcome == 'done'
+

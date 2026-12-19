@@ -1453,6 +1453,7 @@ def u_et_verify_tdd(inp: EtVerifyTddInput) -> EtVerifyTddResult:
         stage=inp.stage,
         parent_workflow_id=inp.parent_workflow_id,
         parent_unit_key=inp.parent_unit_key,
+        skip_if_completed=False,
     )
     data = dict(unit_res.data)
     data['skipped'] = unit_res.skipped

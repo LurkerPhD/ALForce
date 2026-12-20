@@ -2516,6 +2516,53 @@ public:
         return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) >= 0;
     }
 
+    // Compare with std::string (TRIM/ADJUSTL/REPEAT/concat results).
+    // Friends serve both `fstring_dyn op std::string` and
+    // `std::string op fstring_dyn` without converting std::string into a
+    // temporary fstring_dyn, using Fortran space-padded comparison
+    // (F2023 10.1.5.5.1).
+    friend bool operator==(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) == 0;
+    }
+    friend bool operator==(const std::string& a, const fstring_dyn& b) {
+        return b == a;
+    }
+    friend bool operator!=(const fstring_dyn& a, const std::string& b) {
+        return !(a == b);
+    }
+    friend bool operator!=(const std::string& a, const fstring_dyn& b) {
+        return !(b == a);
+    }
+    friend bool operator<(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) < 0;
+    }
+    friend bool operator<(const std::string& a, const fstring_dyn& b) {
+        return b > a;
+    }
+    friend bool operator<=(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) <= 0;
+    }
+    friend bool operator<=(const std::string& a, const fstring_dyn& b) {
+        return b >= a;
+    }
+    friend bool operator>(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) > 0;
+    }
+    friend bool operator>(const std::string& a, const fstring_dyn& b) {
+        return b < a;
+    }
+    friend bool operator>=(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) >= 0;
+    }
+    friend bool operator>=(const std::string& a, const fstring_dyn& b) {
+        return b <= a;
+    }
+
     // Compare with a SUBSTRING value (``s(lo:hi)`` — a substr_proxy over any
     // string class).  Fortran compares the two as space-padded CHARACTER
     // values, and the proxy exposes exactly that (its data()/size()); without
@@ -2535,11 +2582,45 @@ public:
                                    q.data(), q.size()) < 0;
     }
     template<typename Q>
-    bool operator<=(const substr_proxy<Q>& q) const { return !(q < *this); }
+    bool operator<=(const substr_proxy<Q>& q) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   q.data(), q.size()) <= 0;
+    }
     template<typename Q>
-    bool operator>(const substr_proxy<Q>& q) const { return q < *this; }
+    bool operator>(const substr_proxy<Q>& q) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   q.data(), q.size()) > 0;
+    }
     template<typename Q>
     bool operator>=(const substr_proxy<Q>& q) const { return !(*this < q); }
+    // Reverse order keeps `substr_proxy op fstring_dyn` exact instead of
+    // becoming ambiguous between substr_proxy's `operator std::string()`
+    // (with the std::string friends above) and fstring_dyn's
+    // `operator const char*()` (with substr_proxy's const char* overloads).
+    template<typename Q>
+    friend bool operator==(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d == q;
+    }
+    template<typename Q>
+    friend bool operator!=(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d != q;
+    }
+    template<typename Q>
+    friend bool operator<(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d > q;
+    }
+    template<typename Q>
+    friend bool operator<=(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d >= q;
+    }
+    template<typename Q>
+    friend bool operator>(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d < q;
+    }
+    template<typename Q>
+    friend bool operator>=(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d <= q;
+    }
 
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_.data(); }

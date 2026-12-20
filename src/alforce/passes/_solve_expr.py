@@ -264,29 +264,38 @@ def _solve_substring_fact(state: SemanticSolveState,
                 return None
     base_t: IntrinsicTypeExpr | None = None
     base_r = 0
+    is_local_shadow = False
     if base_name is not None:
-        ref_id = builder.ref_id_for_node(node_id)
-        bref = resolved_refs.get(ref_id) if ref_id is not None else None
-        if bref is not None and bref.targets.cases:
-            teid = next(
-                (
-                    tc.value for tc in bref.targets.cases
-                    if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
-                ),
-                None,
-            )
-            t_gv = entity_type_gvs.get(teid) if teid is not None else None
-            if t_gv is not None:
-                base_t = next(
+        lt_key = base_name.strip().lower()
+        lt_entry = local_types.get(lt_key) if (local_types is not None and lt_key) else None
+        if lt_entry is not None and isinstance(lt_entry, tuple):
+            is_local_shadow = True
+            if isinstance(lt_entry[0], IntrinsicTypeExpr):
+                base_t = lt_entry[0]
+            base_r = lt_entry[1]
+        else:
+            ref_id = builder.ref_id_for_node(node_id)
+            bref = resolved_refs.get(ref_id) if ref_id is not None else None
+            if bref is not None and bref.targets.cases:
+                teid = next(
                     (
-                        tc.value for tc in t_gv.cases
-                        if isinstance(tc.value, IntrinsicTypeExpr)
-                        and arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                        tc.value for tc in bref.targets.cases
+                        if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
                     ),
                     None,
                 )
-            if teid is not None:
-                base_r = _entity_rank_under_guard(teid, guard)
+                t_gv = entity_type_gvs.get(teid) if teid is not None else None
+                if t_gv is not None:
+                    base_t = next(
+                        (
+                            tc.value for tc in t_gv.cases
+                            if isinstance(tc.value, IntrinsicTypeExpr)
+                            and arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                        ),
+                        None,
+                    )
+                if teid is not None:
+                    base_r = _entity_rank_under_guard(teid, guard)
     elif base_target_id is not None:
         bf_t = solve_expr_fact(state, base_target_id, scope_id, local_types)
         if bf_t is not None:
@@ -301,14 +310,18 @@ def _solve_substring_fact(state: SemanticSolveState,
             node_id=node_id,
         )
         return None
-    scases = evaluator.infer_expr_type_under_guard(node_id, scope_id, guard)
-    res_sub = (
-        scases[0][1]
-        if scases
-        else make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None)
-    )
-    sub_const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
-    sub_const_val = unique_const_if_covered(arena, guard, sub_const_cases) if base_r == 0 else None
+    if is_local_shadow:
+        res_sub = make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None)
+        sub_const_val = None
+    else:
+        scases = evaluator.infer_expr_type_under_guard(node_id, scope_id, guard)
+        res_sub = (
+            scases[0][1]
+            if scases
+            else make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None)
+        )
+        sub_const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+        sub_const_val = unique_const_if_covered(arena, guard, sub_const_cases) if base_r == 0 else None
     builder.set_solved_expr(SolvedExprFact(node_id, guard, res_sub, sub_const_val, rank=base_r))
     return res_sub, base_r
 

@@ -1063,16 +1063,19 @@ def omp_constant_names_for_scope(
     program: "BoundProgram",
     scope_id: "ScopeID | None",
 ) -> frozenset[str]:
-    """C++ identifiers of named constants referenced in the unit of *scope_id*.
+    """C++ reference bases of named constants referenced in the unit of *scope_id*.
 
     A Fortran named constant is not a variable (F2018 8.5.13) and needs no
     data-sharing attribute.  The generated C++ may nevertheless materialize it
-    as a ``static`` variable (``_make_cpp_var_decl``), which g++ requires to be
-    named in a ``default(none)`` region.  This set is the authority those
-    names derive from: only entities whose role is PARAMETER throughout and
-    whose NamePlan emits a plain identifier (not a module-mangled symbol and
-    not folded at use sites) qualify; a name also emitted for a non-constant
-    entity in the same unit is excluded to keep shadowing safe.
+    as a ``static`` variable (``_make_cpp_var_decl``) or a module-mangled
+    global (``F2C_ABI_MODULE(mod, name)`` for cross-file module PARAMETER
+    arrays), which g++ requires to be named in a ``default(none)`` region.
+    This set is the authority those names derive from: only entities whose
+    role is PARAMETER throughout qualify; module-mangled symbols use
+    ``DEFAULT_TARGET.module_symbol(...)`` to match
+    ``CppNamedBase.reference_base()``, while plain identifiers are lowercased;
+    a reference base also emitted for a non-constant entity in the same unit
+    is excluded to keep shadowing safe.
     """
     if scope_id is None:
         return frozenset()
@@ -1084,6 +1087,7 @@ def omp_constant_names_for_scope(
     if cached is not None:
         return cached
 
+    from alforce.abi.target import DEFAULT_TARGET
     from alforce.hir.bound_program import MissingBoundRecord
     from alforce.hir.semantic_values import EntityKind
     from alforce.lowering._expr_helpers import local_mod_param_array_eids
@@ -1124,11 +1128,14 @@ def omp_constant_names_for_scope(
             except MissingBoundRecord:
                 continue
             for plan in plans:
+                if not plan.emitted_name:
+                    continue
                 if plan.module_name and eid not in local_mpa:
-                    continue
-                name = plan.emitted_name.lower()
-                if not name:
-                    continue
+                    name = DEFAULT_TARGET.module_symbol(
+                        plan.module_name, plan.emitted_name,
+                    )
+                else:
+                    name = plan.emitted_name.lower()
                 if is_param:
                     param_names.add(name)
                 else:
@@ -1277,12 +1284,44 @@ def omp_private_entity_ids(
     return frozen
 
 
+def _split_top_level_comma_items(content: str) -> list[str]:
+    """Split a comma-separated clause list at parenthesis depth 0."""
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(content):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(content[start:idx])
+            start = idx + 1
+    items.append(content[start:])
+    return items
+
+
 def _explicit_omp_data_sharing_names(payload: str) -> set[str]:
-    """Identifiers already given an explicit data-sharing attribute in *payload*."""
+    """Items already given an explicit data-sharing attribute in *payload*."""
     names: set[str] = set()
-    for _kw, op, cl in _iter_clause_spans(payload, _OMP_DATA_SHARING_CLAUSES):
-        for tok in re.findall(r"[A-Za-z_]\w*", payload[op + 1:cl]):
-            names.add(tok.lower())
+    for kw, op, cl in _iter_clause_spans(payload, _OMP_DATA_SHARING_CLAUSES):
+        content = payload[op + 1:cl]
+        if kw in _REDUCTION_CLAUSE_KEYWORDS:
+            parsed = _parse_reduction_clause_items(content)
+            if parsed is None:
+                continue
+            for token, _a, _b in parsed:
+                names.add(" ".join(token.split()))
+            continue
+        if kw == "defaultmap":
+            continue
+        for raw in _split_top_level_comma_items(content):
+            item = raw.strip()
+            if not item:
+                continue
+            if kw == "linear":
+                item = item.split(":", 1)[0].strip()
+            names.add(" ".join(item.split()).lower())
     return names
 
 

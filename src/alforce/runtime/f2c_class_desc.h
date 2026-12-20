@@ -1788,6 +1788,23 @@ struct poly {
         clear_tag();
     }
 
+    // ALLOCATE(type-spec :: x) — the type-spec IS the dynamic type
+    // (F2018 9.7.1.2 p4).  Allocate fresh storage through the tag's own
+    // ``create`` callback before releasing any previous allocation.
+    int resize_as(const poly_type* raw_tag) {
+        const poly_type* tag = resolve_poly_tag(raw_tag);
+        if (tag == nullptr || tag->create == nullptr) return 1;
+        void* fresh = tag->create();
+        if (fresh == nullptr) return 1;
+        const poly_type* old_tag = resolved_tag();
+        if (data != nullptr && old_tag != nullptr) {
+            old_tag->destroy(data, stretch());
+        }
+        data = fresh;
+        set_tag(tag);
+        return 0;
+    }
+
     // Pointer association (``p => target``): shares the target, deallocates
     // nothing.  The tag is the target's own type, which is what the
     // association's dynamic type is (F2018 10.2.2).

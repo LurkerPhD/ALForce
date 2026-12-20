@@ -21,7 +21,7 @@ from alforce.cpp_ir.emitter import emit_type
 from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
                                     CppStaticCast, CppTemplateInstantiation, CppUnaryOp, CppVariableRef)
-from alforce.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel, CppParam,
+from alforce.cpp_ir.nodes import (CppCompound, CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel, CppParam,
                               CppPreprocDirective, CppPreprocessorChoice, CppPreprocessorParamArm,
                               CppReturn, CppStatement, CppVarDecl)
 from alforce.hir.bound_program import BoundProgram
@@ -1704,15 +1704,26 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                 )
             if item.phase is not SourceUnitBodyPhase.SPECIFICATION or is_spec_data_assign:
                 if not exit_cleanup_computed:
-                    state.exit_cleanup_stmts = emit_scope_exit_cleanup(
-                        program,
-                        arena,
-                        active_plan.owner,
-                        list(emitted),
-                        int_width,
-                        real_width,
-                        hoisted_save_entities=set(hoisted_save_entities or ()),
+                    has_exit_cleanup = bool(
+                        emit_scope_exit_cleanup(
+                            program,
+                            arena,
+                            active_plan.owner,
+                            list(emitted),
+                            int_width,
+                            real_width,
+                            hoisted_save_entities=set(hoisted_save_entities or ()),
+                        )
                     )
+                    if has_exit_cleanup:
+                        base_exit = "_f2c_proc_exit"
+                        cand = base_exit
+                        suffix = 1
+                        while cand.lower() in state.reserved_exit_labels:
+                            cand = f"{base_exit}_{suffix}"
+                            suffix += 1
+                        state.exit_cleanup_label = cand
+                        state.reserved_exit_labels.add(cand.lower())
                     exit_cleanup_computed = True
                 execution.extend(dest)
             elif (dest and all(isinstance(stmt, CppPreprocDirective)
@@ -1778,23 +1789,62 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             parent_optional=optional, finit_local_zero=finit_local_zero,
         )
     )
-    if not execution or not isinstance(execution[-1], CppReturn):
-        execution.extend(
-            emit_scope_exit_cleanup(
-                program,
-                arena,
-                active_plan.owner,
-                list(emitted),
-                int_width,
-                real_width,
-                hoisted_save_entities=set(hoisted_save_entities or ()),
-                counter=state.res_tmp_counter,
-            )
+    if state.exit_cleanup_used[0]:
+        alt_ret_decl: list[CppStatement] = (
+            [
+                CppVarDecl(
+                    name=state.exit_cleanup_alt_ret_var,
+                    type=CppFundamentalType(default_int_type_name(4), 4),
+                    init_expr=CppLiteral(value="0", lit_type="INTEGER"),
+                )
+            ]
+            if active_plan.alternate_return_count
+            else []
         )
-    if return_name is not None:
-        execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
-    elif active_plan.alternate_return_count:
-        execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
+        epilogue_cleanup = emit_scope_exit_cleanup(
+            program,
+            arena,
+            active_plan.owner,
+            list(emitted),
+            int_width,
+            real_width,
+            hoisted_save_entities=set(hoisted_save_entities or ()),
+            counter=state.res_tmp_counter,
+        )
+        if return_name is not None:
+            epilogue_ret = CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name))
+        elif active_plan.alternate_return_count:
+            epilogue_ret = CppReturn(
+                value=state.exit_cleanup_alt_ret_var,
+                value_expr=CppVariableRef(name=state.exit_cleanup_alt_ret_var),
+            )
+        else:
+            epilogue_ret = CppReturn(value="")
+        execution = [
+            *alt_ret_decl,
+            CppCompound(stmts=execution),
+            CppLabel(name=state.exit_cleanup_label),
+            *epilogue_cleanup,
+            epilogue_ret,
+        ]
+    else:
+        if not execution or not isinstance(execution[-1], CppReturn):
+            execution.extend(
+                emit_scope_exit_cleanup(
+                    program,
+                    arena,
+                    active_plan.owner,
+                    list(emitted),
+                    int_width,
+                    real_width,
+                    hoisted_save_entities=set(hoisted_save_entities or ()),
+                    counter=state.res_tmp_counter,
+                )
+            )
+        if return_name is not None:
+            execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
+        elif active_plan.alternate_return_count:
+            execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
     from alforce.lowering.bound_stmt import _is_entity_saved_at_guard
     saved_assign_vars: set[str] = (
         {

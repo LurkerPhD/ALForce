@@ -219,7 +219,9 @@ class BoundLoweringState:
     assoc_entities: frozenset[str] = frozenset()
     assoc_conform_entities: frozenset[str] = frozenset()
     finit_local_zero: bool = False
-    exit_cleanup_stmts: list[CppStatement] = field(default_factory=list)
+    exit_cleanup_label: str = ""
+    exit_cleanup_used: list[bool] = field(default_factory=lambda: [False])
+    exit_cleanup_alt_ret_var: str = "_f2c_alt_ret"
     res_tmp_counter: list[int] = field(default_factory=lambda: [0])
     omp_tmp_counter: int = 0
     scope_id: ScopeID | None = None
@@ -1939,13 +1941,13 @@ def _lower_bound_stmt_body(
     elif tag == "Return":
         alt_index = source_scalar_int(syntax, "alternate_index", 0)
         alt_var = source_scalar_str(syntax, "alternate_var").strip()
+        alt_ret_expr: CppExpression | None = None
         if alt_index:
-            stmts = (
-                [CppReturn(value_expr=CppStaticCast(
-                    target_type=default_int_type_name(4), inner=CppLiteral(value=str(alt_index))))]
-                if active_state.has_alternate_returns
-                else [CppReturn(value="")]
-            )
+            if active_state.has_alternate_returns:
+                alt_ret_expr = CppStaticCast(
+                    target_type=default_int_type_name(4),
+                    inner=CppLiteral(value=str(alt_index)),
+                )
         elif alt_var:
             refs = bnode.records if isinstance(bnode.records, tuple) else ()
             ref = next((program.reference(r) for r in refs if isinstance(r, ReferenceID)
@@ -1954,21 +1956,40 @@ def _lower_bound_stmt_body(
                 raise ValueError("alternate RETURN variable has no bound reference")
             alt_eid = guarded_case_value(ref.targets, bnode.source_guard, program.guard_arena())
             name = program.single_name_for(alt_eid).emitted_name
-            stmts = (
-                [CppReturn(value_expr=CppStaticCast(
-                    target_type=default_int_type_name(4), inner=CppVariableRef(name=name)))]
-                if active_state.has_alternate_returns
-                else [CppReturn(value="")]
-            )
+            if active_state.has_alternate_returns:
+                alt_ret_expr = CppStaticCast(
+                    target_type=default_int_type_name(4),
+                    inner=CppVariableRef(name=name),
+                )
         elif active_state.has_alternate_returns:
-            stmts = [CppReturn(value_expr=CppLiteral(value="0", lit_type="INTEGER"))]
+            alt_ret_expr = CppLiteral(value="0", lit_type="INTEGER")
+
+        if active_state.exit_cleanup_label:
+            # Jump to the procedure-level exit epilogue so cleanup always runs in
+            # the procedure scope, never against a shadowing construct entity
+            # (e.g. SELECT TYPE / ASSOCIATE / SELECT RANK / BLOCK).
+            active_state.exit_cleanup_used[0] = True
+            exit_goto: CppStatement = CppGoto(name=active_state.exit_cleanup_label)
+            if alt_ret_expr is not None:
+                stmts = [
+                    CppExprStmt(
+                        expr_obj=CppBinaryOp(
+                            left=CppVariableRef(name=active_state.exit_cleanup_alt_ret_var),
+                            op=" = ",
+                            right=alt_ret_expr,
+                        )
+                    ),
+                    exit_goto,
+                ]
+            else:
+                stmts = [exit_goto]
+        elif alt_ret_expr is not None:
+            stmts = [CppReturn(value_expr=alt_ret_expr)]
         elif active_state.return_var_name:
             ret_name = active_state.return_var_name
             stmts = [CppReturn(value=ret_name, value_expr=CppVariableRef(name=ret_name))]
         else:
             stmts = [CppReturn(value="")]
-        if active_state.exit_cleanup_stmts:
-            stmts = [CppCompound(stmts=list(active_state.exit_cleanup_stmts)), *stmts]
 
     elif tag == "Allocate":
         stmts = _lower_allocate(program, node_id, syntax, int_width, real_width, active_state)
@@ -2140,7 +2161,14 @@ def lower_bound_stmt(
             active_state,
         )
     if res_scope is not None and (res_scope.pre_stmts or res_scope.post_stmts):
-        if stmts and isinstance(stmts[-1], CppReturn):
+        if stmts and (
+            isinstance(stmts[-1], CppReturn)
+            or (
+                active_state.exit_cleanup_label
+                and isinstance(stmts[-1], CppGoto)
+                and stmts[-1].name == active_state.exit_cleanup_label
+            )
+        ):
             stmts = [*res_scope.pre_stmts, *stmts[:-1], *res_scope.post_stmts, stmts[-1]]
         else:
             stmts = [*res_scope.pre_stmts, *stmts, *res_scope.post_stmts]

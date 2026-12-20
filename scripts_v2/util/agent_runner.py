@@ -269,10 +269,19 @@ def describe_agent_profile(profile: dict) -> dict[str, str]:
 
     model = ''
     effort = ''
+    settings_raw = ''
     i = 1
     while i < len(args):
         tok = args[i]
         nxt = args[i + 1] if i + 1 < len(args) else ''
+        if tok == '--settings' and nxt:
+            settings_raw = nxt
+            i += 2
+            continue
+        if tok.startswith('--settings='):
+            settings_raw = tok.split('=', 1)[1]
+            i += 1
+            continue
         if tok in ('--model', '-m') and nxt:
             model = nxt
             i += 2
@@ -303,6 +312,34 @@ def describe_agent_profile(profile: dict) -> dict[str, str]:
             i += 2
             continue
         i += 1
+
+    if client == 'agy':
+        orch: dict = {}
+        if settings_raw:
+            try:
+                parsed = json.loads(settings_raw)
+            except (json.JSONDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict) and isinstance(parsed.get('orchestrator'), dict):
+                orch = parsed['orchestrator']
+        planner = str(orch.get('planner') or '').strip()
+        executor = str(orch.get('executor') or '').strip()
+        if planner or executor:
+            pair = ' + '.join(x for x in (planner, executor) if x)
+            model = f'{model} ({pair})' if model else f'orchestrator ({pair})'
+            if not effort:
+                effs = []
+                for label in (planner, executor):
+                    m_lvl = re.search(r'\((xhigh|high|medium|low|none)\)\s*$', label, re.IGNORECASE)
+                    if m_lvl:
+                        effs.append(m_lvl.group(1).lower())
+                if effs:
+                    effort = effs[0] if len(set(effs)) == 1 else '/'.join(effs)
+        elif not effort and model:
+            m_agy_eff = re.match(r'^(.+?)-(xhigh|high|medium|low|none)$', model, re.IGNORECASE)
+            if m_agy_eff:
+                model = m_agy_eff.group(1)
+                effort = m_agy_eff.group(2).lower()
 
     if client == 'codex' and (not model or not effort):
         cfg_model, cfg_effort = _read_codex_config_defaults()

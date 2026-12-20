@@ -207,6 +207,13 @@ def test_config_json_enables_streaming_json_for_all_three_backends() -> None:
     codex = ar.load_agent_config("codex", config_path=default_cfg)
     assert "--json" in codex["args"]
 
+    for name in ("agy-neon-high", "agy-orch-neon-helium-high"):
+        prof = ar.load_agent_config(name, config_path=default_cfg)
+        assert prof["name"] == name
+        assert "--output-format" in prof["args"]
+        assert "stream-json" in prof["args"]
+        assert ar._probe_command(prof["args"])
+
 
 def test_heartbeat_tracks_in_flight_tool_state_and_idle_reset() -> None:
     """Heartbeat reports running_tool while tool_call awaits tool_result, then resets to waiting_model."""

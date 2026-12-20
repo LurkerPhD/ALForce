@@ -273,6 +273,34 @@
       ]
     },
     {
+      "name": "agy-neon-high",
+      "args": [
+        "agy",
+        "--dangerously-skip-permissions",
+        "--model",
+        "gemini-4-neon-high",
+        "-p",
+        "{prompt}",
+        "--output-format",
+        "stream-json"
+      ]
+    },
+    {
+      "name": "agy-orch-neon-helium-high",
+      "args": [
+        "agy",
+        "--dangerously-skip-permissions",
+        "--model",
+        "gemini-pro-orchestrator-neon",
+        "--settings",
+        "{\"orchestrator\":{\"planner\":\"Gemini Neon (High)\",\"executor\":\"Gemini Helium (High)\"}}",
+        "-p",
+        "{prompt}",
+        "--output-format",
+        "stream-json"
+      ]
+    },
+    {
       "name": "codex",
       "args": [
         "codex",

@@ -130,6 +130,33 @@ def test_describe_agent_profile_extracts_client_model_effort(tmp_path, monkeypat
         'effort': 'high',
     }
 
+    neon_meta = agent_runner.describe_agent_profile({
+        'name': 'agy-neon-high',
+        'args': ['agy', '--model', 'gemini-4-neon-high', '-p', '{prompt}'],
+    })
+    assert neon_meta == {
+        'profile': 'agy-neon-high',
+        'client': 'agy',
+        'model': 'gemini-4-neon',
+        'effort': 'high',
+    }
+
+    orch_meta = agent_runner.describe_agent_profile({
+        'name': 'agy-orch-neon-helium-high',
+        'args': [
+            'agy', '--model', 'gemini-pro-orchestrator-neon',
+            '--settings',
+            '{"orchestrator":{"planner":"Gemini Neon (High)","executor":"Gemini Helium (High)"}}',
+            '-p', '{prompt}',
+        ],
+    })
+    assert orch_meta == {
+        'profile': 'agy-orch-neon-helium-high',
+        'client': 'agy',
+        'model': 'gemini-pro-orchestrator-neon (Gemini Neon (High) + Gemini Helium (High))',
+        'effort': 'high',
+    }
+
     codex_explicit = agent_runner.describe_agent_profile({
         'name': 'codex-astra-6.3-medium',
         'args': [

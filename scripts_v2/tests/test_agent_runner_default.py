@@ -135,3 +135,118 @@ def test_missing_or_invalid_config_raises_runtime_error(tmp_path: Path) -> None:
         load_agent_config(config_path=str(empty))
     with pytest.raises(RuntimeError):
         list_agent_names(config_path=str(empty))
+
+
+def test_default_config_structured_profiles_compile_expected_args() -> None:
+    """Built-in structured profiles in default_config.json compile to canonical CLI argv."""
+    cfg = str(_DEFAULT_CONFIG)
+    assert load_agent_config("claude", config_path=cfg)["args"] == [
+        "claude", "-p", "{prompt}", "--dangerously-skip-permissions",
+        "--output-format", "stream-json", "--verbose",
+    ]
+    assert load_agent_config("agy", config_path=cfg)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-helium-medium",
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+    assert load_agent_config("agy-neon-high", config_path=cfg)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high",
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+    assert load_agent_config("agy-orch-neon-helium-high", config_path=cfg)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-pro-orchestrator-neon",
+        "--settings", '{"orchestrator":{"planner":"Gemini Neon (High)","executor":"Gemini Helium (High)"}}',
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+    assert load_agent_config("codex", config_path=cfg)["args"] == [
+        "codex", "exec", "{prompt}", "--json", "--sandbox", "workspace-write",
+    ]
+    assert load_agent_config("codex-astra-6.3-medium", config_path=cfg)["args"] == [
+        "codex", "exec", "-m", "gpt-6.3-astra",
+        "--config", 'model_reasoning_effort="medium"',
+        "{prompt}", "--json", "--sandbox", "workspace-write",
+    ]
+
+
+def test_structured_profile_single_field_sparse_overrides(tmp_path: Path) -> None:
+    """Field-level overrides in config.json merge into named profiles without duplicating args."""
+    import shutil
+
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir(parents=True)
+    shutil.copy2(_DEFAULT_CONFIG, cfg_dir / "default_config.json")
+    local_cfg = cfg_dir / "config.json"
+
+    # Single-field effort override on agy.
+    local_cfg.write_text(
+        json.dumps({"agent": [{"name": "agy", "effort": "high"}]}),
+        encoding="utf-8",
+    )
+    assert load_agent_config("agy", repo_root=tmp_path)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-helium-high",
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+
+    # Base model override keeps inherited effort.
+    local_cfg.write_text(
+        json.dumps({"agent": [{"name": "agy", "model": "gemini-4-neon"}]}),
+        encoding="utf-8",
+    )
+    assert load_agent_config("agy", repo_root=tmp_path)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-medium",
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+
+    # Suffixed model override clears inherited effort instead of downgrading.
+    local_cfg.write_text(
+        json.dumps({"agent": [{"name": "agy", "model": "gemini-4-neon-xhigh"}]}),
+        encoding="utf-8",
+    )
+    assert load_agent_config("agy", repo_root=tmp_path)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-xhigh",
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+
+    # Nested orchestrator.executor override preserves planner.
+    local_cfg.write_text(
+        json.dumps({
+            "agent": [{
+                "name": "agy-orch-neon-helium-high",
+                "orchestrator": {"executor": "Gemini Hydrogen (High)"},
+            }]
+        }),
+        encoding="utf-8",
+    )
+    assert load_agent_config("agy-orch-neon-helium-high", repo_root=tmp_path)["args"] == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-pro-orchestrator-neon",
+        "--settings", '{"orchestrator":{"planner":"Gemini Neon (High)","executor":"Gemini Hydrogen (High)"}}',
+        "-p", "{prompt}", "--output-format", "stream-json",
+    ]
+
+    # Codex model/effort/config override.
+    local_cfg.write_text(
+        json.dumps({
+            "agent": [{
+                "name": "codex",
+                "model": "gpt-6.3-astra",
+                "effort": "high",
+                "config": {"web_search": False},
+            }]
+        }),
+        encoding="utf-8",
+    )
+    assert load_agent_config("codex", repo_root=tmp_path)["args"] == [
+        "codex", "exec", "-m", "gpt-6.3-astra",
+        "--config", 'model_reasoning_effort="high"',
+        "--config", "web_search=false",
+        "{prompt}", "--json", "--sandbox", "workspace-write",
+    ]
+
+    # Legacy raw args override atop structured default profile still wins.
+    local_cfg.write_text(
+        json.dumps({"agent": [{"name": "agy", "args": ["agy", "--custom", "{prompt}"]}]}),
+        encoding="utf-8",
+    )
+    assert load_agent_config("agy", repo_root=tmp_path)["args"] == [
+        "agy", "--custom", "{prompt}",
+    ]
+

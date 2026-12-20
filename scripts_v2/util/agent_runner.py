@@ -81,6 +81,10 @@ class HeartbeatInfo:
 
 
 AGENT_ROLES = ("default", "error_to_test", "tdd", "repair_test_case", "codereview")
+SUPPORTED_CLIENTS = ('claude', 'agy', 'codex')
+_AGY_SUFFIX_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+_AGY_MODEL_EFFORT_RE = re.compile(r'^(.+?)-(xhigh|high|medium|low|none)$', re.IGNORECASE)
+_PROFILE_DICT_FIELDS = ('orchestrator', 'settings', 'config')
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -110,6 +114,37 @@ def _resolve_config_path(config_path: Optional[str] = None,
     return _resolve_root_config(_ROOT)
 
 
+def _merge_agent_profile(base: dict, override: dict) -> dict:
+    """Merge a sparse agent profile *override* onto *base* by field."""
+    if 'args' in override:
+        return dict(override)
+    merged = dict(base)
+    for k, v in override.items():
+        if k in _PROFILE_DICT_FIELDS and isinstance(v, dict) and isinstance(merged.get(k), dict):
+            if not v:
+                merged[k] = {}
+            else:
+                merged[k] = _deep_merge_config(merged[k], v)
+        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_config(merged[k], v)
+        else:
+            merged[k] = v
+    if 'client' in override and 'args' in merged:
+        merged.pop('args', None)
+    if (
+        'model' in override
+        and 'effort' not in override
+        and str(merged.get('client') or '').strip() == 'agy'
+    ):
+        ov_model = str(override.get('model') or '').strip()
+        if ov_model and (
+            _AGY_MODEL_EFFORT_RE.match(ov_model)
+            or 'orchestrator' in ov_model.lower()
+        ):
+            merged['effort'] = ''
+    return merged
+
+
 def _deep_merge_config(base: dict, override: dict) -> dict:
     """Deep-merge sparse *override* onto *base* (keeps ``util`` independent of ``edd``)."""
     merged = dict(base)
@@ -127,7 +162,7 @@ def _deep_merge_config(base: dict, override: dict) -> dict:
                 if isinstance(ov_item, dict) and ov_item.get('name'):
                     nm = str(ov_item['name'])
                     if nm in by_idx:
-                        out_agents[by_idx[nm]] = dict(ov_item)
+                        out_agents[by_idx[nm]] = _merge_agent_profile(out_agents[by_idx[nm]], ov_item)
                     else:
                         by_idx[nm] = len(out_agents)
                         out_agents.append(dict(ov_item))
@@ -139,6 +174,181 @@ def _deep_merge_config(base: dict, override: dict) -> dict:
         else:
             merged[k] = v
     return merged
+
+
+deep_merge_config = _deep_merge_config
+
+
+def _format_toml_value(value: Any) -> str:
+    """Format a Python scalar/list as a TOML literal for ``codex --config``."""
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return '[' + ', '.join(_format_toml_value(x) for x in value) + ']'
+    raise ValueError(f'unsupported codex config value type: {type(value).__name__}')
+
+
+def resolve_profile_args(profile: dict) -> list[str]:
+    """Compile a structured or raw-``args`` agent profile into a CLI argv list."""
+    if 'args' in profile and profile['args'] is not None:
+        raw_args = profile['args']
+        if not isinstance(raw_args, list) or not raw_args:
+            raise ValueError('args must be a non-empty list of non-empty strings')
+        out: list[str] = []
+        for tok in raw_args:
+            if not isinstance(tok, str) or not tok:
+                raise ValueError('args must be a non-empty list of non-empty strings')
+            out.append(tok)
+        return out
+
+    client = str(profile.get('client') or '').strip()
+    if client not in SUPPORTED_CLIENTS:
+        raise ValueError(
+            f'unsupported agent client {client!r} '
+            f'(expected one of {SUPPORTED_CLIENTS} or explicit args)'
+        )
+
+    executable = str(profile.get('executable') or client).strip()
+    if not executable:
+        raise ValueError('executable must be a non-empty string')
+
+    extra_raw = profile.get('extra_args')
+    if extra_raw is None:
+        extra_args: list[str] = []
+    elif (
+        isinstance(extra_raw, list)
+        and all(isinstance(tok, str) and bool(tok) for tok in extra_raw)
+    ):
+        extra_args = list(extra_raw)
+    else:
+        raise ValueError('extra_args must be a list of non-empty strings')
+
+    model = str(profile.get('model') or '').strip()
+    effort = str(profile.get('effort') or '').strip()
+
+    if client == 'claude':
+        skip_perm = profile.get('dangerously_skip_permissions', True)
+        if not isinstance(skip_perm, bool):
+            raise ValueError('dangerously_skip_permissions must be a bool')
+        cmd = [executable, '-p', '{prompt}']
+        if skip_perm:
+            cmd.append('--dangerously-skip-permissions')
+        if model:
+            cmd.extend(['--model', model])
+        if effort:
+            cmd.extend(['--effort', effort])
+        perm_mode = str(profile.get('permission_mode') or '').strip()
+        if perm_mode:
+            cmd.extend(['--permission-mode', perm_mode])
+        cmd.extend(['--output-format', 'stream-json', '--verbose'])
+        cmd.extend(extra_args)
+        return cmd
+
+    if client == 'agy':
+        skip_perm = profile.get('dangerously_skip_permissions', True)
+        if not isinstance(skip_perm, bool):
+            raise ValueError('dangerously_skip_permissions must be a bool')
+        settings_raw = profile.get('settings')
+        if settings_raw is None:
+            settings: dict[str, Any] = {}
+        elif isinstance(settings_raw, dict):
+            settings = dict(settings_raw)
+        else:
+            raise ValueError('settings must be a JSON object')
+        orch_raw = profile.get('orchestrator')
+        if orch_raw is None:
+            orch_clean: dict[str, str] = {}
+        elif isinstance(orch_raw, dict):
+            orch_clean = {
+                str(k): str(v).strip()
+                for k, v in orch_raw.items()
+                if v is not None and str(v).strip()
+            }
+        else:
+            raise ValueError('orchestrator must be a JSON object')
+        if orch_clean:
+            base_orch = (
+                dict(settings['orchestrator'])
+                if isinstance(settings.get('orchestrator'), dict)
+                else {}
+            )
+            base_orch.update(orch_clean)
+            settings['orchestrator'] = base_orch
+
+        cmd = [executable]
+        if skip_perm:
+            cmd.append('--dangerously-skip-permissions')
+        is_orch = bool(settings.get('orchestrator')) or ('orchestrator' in model.lower())
+        if is_orch:
+            cmd.extend(['--model', model or 'gemini-pro-orchestrator-neon'])
+        elif model and effort:
+            eff_l = effort.lower()
+            m_suf = _AGY_MODEL_EFFORT_RE.match(model)
+            base_model = m_suf.group(1) if m_suf else model
+            if eff_l in _AGY_SUFFIX_EFFORTS:
+                cmd.extend(['--model', f'{base_model}-{eff_l}'])
+            else:
+                cmd.extend(['--model', base_model, '--effort', effort])
+        elif model:
+            cmd.extend(['--model', model])
+        elif effort:
+            cmd.extend(['--effort', effort])
+        if settings:
+            cmd.extend([
+                '--settings',
+                json.dumps(settings, separators=(',', ':'), ensure_ascii=False),
+            ])
+        cmd.extend(['-p', '{prompt}', '--output-format', 'stream-json'])
+        cmd.extend(extra_args)
+        return cmd
+
+    # client == 'codex'
+    cfg_raw = profile.get('config')
+    if cfg_raw is None:
+        cfg_map: dict[str, Any] = {}
+    elif isinstance(cfg_raw, dict):
+        cfg_map = cfg_raw
+    else:
+        raise ValueError('config must be a JSON object')
+    sandbox = profile.get('sandbox', 'workspace-write')
+    if sandbox is not None and not isinstance(sandbox, str):
+        raise ValueError('sandbox must be a string or null')
+
+    cmd = [executable, 'exec']
+    if model:
+        cmd.extend(['-m', model])
+    if effort:
+        cmd.extend(['--config', f'model_reasoning_effort="{effort}"'])
+    for k, v in cfg_map.items():
+        cmd.extend(['--config', f'{k}={_format_toml_value(v)}'])
+    cmd.extend(['{prompt}', '--json'])
+    if sandbox and sandbox.strip():
+        cmd.extend(['--sandbox', sandbox.strip()])
+    cmd.extend(extra_args)
+    return cmd
+
+
+def validate_agent_profile(profile: Any) -> Optional[str]:
+    """Return an error message if *profile* is invalid, otherwise ``None``."""
+    if not isinstance(profile, dict):
+        return 'profile must be a JSON object'
+    name = profile.get('name')
+    if not isinstance(name, str) or not name.strip():
+        return 'missing non-empty name'
+    try:
+        resolve_profile_args(profile)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _materialize_profile(profile: dict) -> dict:
+    """Return a copy of *profile* with compiled ``args`` populated."""
+    return {**profile, 'args': resolve_profile_args(profile)}
 
 
 def _read_config_agents(config_path: Optional[str] = None,
@@ -195,27 +405,54 @@ def load_agent_config(name: Optional[str] = None,
     """
     path, cfg, agents = _read_config_agents(config_path, repo_root=repo_root)
     by_name: dict[str, dict] = {}
+    errors_by_name: dict[str, str] = {}
     for profile in agents:
-        if isinstance(profile, dict) and profile.get('name') and profile.get('args'):
-            by_name.setdefault(str(profile['name']), profile)
-    if name is not None and name in by_name:
-        return by_name[name]
+        if not isinstance(profile, dict) or not isinstance(profile.get('name'), str) or not profile['name'].strip():
+            continue
+        nm = str(profile['name'])
+        if nm in by_name or nm in errors_by_name:
+            continue
+        err = validate_agent_profile(profile)
+        if err is not None:
+            errors_by_name[nm] = err
+            continue
+        by_name[nm] = _materialize_profile(profile)
+    if name is not None:
+        if name in by_name:
+            return by_name[name]
+        if name in errors_by_name:
+            raise RuntimeError(
+                f'Failed to load agent config from {path}: '
+                f'invalid agent profile {name!r} ({errors_by_name[name]})'
+            )
     if name is None:
         roles = cfg.get('agent_roles')
         if isinstance(roles, dict):
             target = roles.get(role) if (role and role in roles) else roles.get('default')
             if target is not None:
-                if not isinstance(target, str) or target not in by_name:
+                if not isinstance(target, str):
                     role_label = role if (role and role in roles) else 'default'
                     raise RuntimeError(
                         f'Failed to load agent config from {path}: '
                         f'agent_roles[{role_label!r}] references unknown profile {target!r}'
                     )
-                return by_name[target]
+                if target in by_name:
+                    return by_name[target]
+                if target in errors_by_name:
+                    raise RuntimeError(
+                        f'Failed to load agent config from {path}: '
+                        f'invalid agent profile {target!r} ({errors_by_name[target]})'
+                    )
+                role_label = role if (role and role in roles) else 'default'
+                raise RuntimeError(
+                    f'Failed to load agent config from {path}: '
+                    f'agent_roles[{role_label!r}] references unknown profile {target!r}'
+                )
     first = agents[0]
-    if not isinstance(first, dict) or not first.get('name') or not first.get('args'):
-        raise RuntimeError(f'Failed to load agent config from {path}: invalid agent profile entry')
-    return first
+    first_err = validate_agent_profile(first)
+    if first_err is not None:
+        raise RuntimeError(f'Failed to load agent config from {path}: invalid agent profile entry ({first_err})')
+    return _materialize_profile(first)
 
 
 def list_agent_names(config_path: Optional[str] = None,
@@ -259,13 +496,24 @@ def _read_codex_config_defaults() -> tuple[str, str]:
 def describe_agent_profile(profile: dict) -> dict[str, str]:
     """Extract normalized ``profile``, ``client``, ``model``, and ``effort`` metadata."""
     profile_name = str(profile.get('name') or '')
-    args = [str(a) for a in (profile.get('args') or [])]
-    client = profile_name
-    for tok in args:
-        if tok == 'env' or ('=' in tok and not tok.startswith('-')):
-            continue
-        client = Path(tok).name
-        break
+    raw_args = profile.get('args')
+    if not raw_args and profile.get('client'):
+        try:
+            args = resolve_profile_args(profile)
+        except ValueError:
+            args = []
+    else:
+        args = [str(a) for a in (raw_args or [])]
+    explicit_client = str(profile.get('client') or '').strip()
+    if explicit_client:
+        client = explicit_client
+    else:
+        client = profile_name
+        for tok in args:
+            if tok == 'env' or ('=' in tok and not tok.startswith('-')):
+                continue
+            client = Path(tok).name
+            break
 
     model = ''
     effort = ''

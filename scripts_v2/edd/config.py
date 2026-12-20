@@ -76,35 +76,10 @@ def fix_attempt_budget(override: int | None = None) -> int:
     return override
 
 
-def deep_merge_config(base: dict, override: dict) -> dict:
-    """Deep-merge sparse *override* onto *base* (``default_config`` -> ``config``)."""
-    merged = dict(base)
-    for k, v in override.items():
-        if k == 'agent' and isinstance(v, list) and isinstance(merged.get(k), list):
-            if not v:
-                merged[k] = []
-                continue
-            by_idx: dict[str, int] = {}
-            out_agents = [dict(p) if isinstance(p, dict) else p for p in merged[k]]
-            for idx, item in enumerate(out_agents):
-                if isinstance(item, dict) and item.get('name'):
-                    by_idx[str(item['name'])] = idx
-            for ov_item in v:
-                if isinstance(ov_item, dict) and ov_item.get('name'):
-                    nm = str(ov_item['name'])
-                    if nm in by_idx:
-                        out_agents[by_idx[nm]] = dict(ov_item)
-                    else:
-                        by_idx[nm] = len(out_agents)
-                        out_agents.append(dict(ov_item))
-                else:
-                    out_agents.append(ov_item)
-            merged[k] = out_agents
-        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
-            merged[k] = deep_merge_config(merged[k], v)
-        else:
-            merged[k] = v
-    return merged
+try:
+    from util.agent_runner import deep_merge_config
+except ImportError:
+    from agent_runner import deep_merge_config  # type: ignore[no-redef]
 
 
 def root_config_layers(root: Path = PROJECT_ROOT) -> list[Path]:

@@ -247,84 +247,48 @@
   "agent": [
     {
       "name": "claude",
-      "args": [
-        "claude",
-        "-p",
-        "{prompt}",
-        "--dangerously-skip-permissions",
-        "--output-format",
-        "stream-json",
-        "--verbose"
-      ]
+      "client": "claude",
+      "model": "",
+      "effort": "",
+      "dangerously_skip_permissions": true
     },
     {
       "name": "agy",
-      "args": [
-        "agy",
-        "--dangerously-skip-permissions",
-        "--model",
-        "gemini-helium",
-        "--effort",
-        "medium",
-        "-p",
-        "{prompt}",
-        "--output-format",
-        "stream-json"
-      ]
+      "client": "agy",
+      "model": "gemini-helium",
+      "effort": "medium",
+      "dangerously_skip_permissions": true
     },
     {
       "name": "agy-neon-high",
-      "args": [
-        "agy",
-        "--dangerously-skip-permissions",
-        "--model",
-        "gemini-4-neon-high",
-        "-p",
-        "{prompt}",
-        "--output-format",
-        "stream-json"
-      ]
+      "client": "agy",
+      "model": "gemini-4-neon",
+      "effort": "high",
+      "dangerously_skip_permissions": true
     },
     {
       "name": "agy-orch-neon-helium-high",
-      "args": [
-        "agy",
-        "--dangerously-skip-permissions",
-        "--model",
-        "gemini-pro-orchestrator-neon",
-        "--settings",
-        "{\"orchestrator\":{\"planner\":\"Gemini Neon (High)\",\"executor\":\"Gemini Helium (High)\"}}",
-        "-p",
-        "{prompt}",
-        "--output-format",
-        "stream-json"
-      ]
+      "client": "agy",
+      "model": "gemini-pro-orchestrator-neon",
+      "orchestrator": {
+        "planner": "Gemini Neon (High)",
+        "executor": "Gemini Helium (High)"
+      },
+      "dangerously_skip_permissions": true
     },
     {
       "name": "codex",
-      "args": [
-        "codex",
-        "exec",
-        "{prompt}",
-        "--json",
-        "--sandbox",
-        "workspace-write"
-      ]
+      "client": "codex",
+      "model": "",
+      "effort": "",
+      "sandbox": "workspace-write"
     },
     {
       "name": "codex-astra-6.3-medium",
-      "args": [
-        "codex",
-        "exec",
-        "-m",
-        "gpt-6.3-astra",
-        "--config",
-        "model_reasoning_effort=\"medium\"",
-        "{prompt}",
-        "--json",
-        "--sandbox",
-        "workspace-write"
-      ]
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "sandbox": "workspace-write"
     }
   ],
   "agent_roles": {

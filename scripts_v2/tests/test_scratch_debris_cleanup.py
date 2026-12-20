@@ -191,3 +191,55 @@ def test_describe_agent_profile_extracts_client_model_effort(tmp_path, monkeypat
         'model': 'gpt-5.4',
         'effort': 'xhigh',
     }
+
+
+def test_describe_agent_profile_handles_structured_profiles_without_args(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'empty_codex'))
+    assert agent_runner.describe_agent_profile({
+        'name': 'agy',
+        'client': 'agy',
+        'model': 'gemini-helium',
+        'effort': 'medium',
+    }) == {
+        'profile': 'agy',
+        'client': 'agy',
+        'model': 'gemini-helium',
+        'effort': 'medium',
+    }
+    assert agent_runner.describe_agent_profile({
+        'name': 'agy-orch',
+        'client': 'agy',
+        'model': 'gemini-pro-orchestrator-neon',
+        'orchestrator': {
+            'planner': 'Gemini Neon (High)',
+            'executor': 'Gemini Helium (High)',
+        },
+    }) == {
+        'profile': 'agy-orch',
+        'client': 'agy',
+        'model': 'gemini-pro-orchestrator-neon (Gemini Neon (High) + Gemini Helium (High))',
+        'effort': 'high',
+    }
+    assert agent_runner.describe_agent_profile({
+        'name': 'codex-custom',
+        'client': 'codex',
+        'executable': '/opt/bin/my-codex',
+        'model': 'gpt-6.3-astra',
+        'effort': 'medium',
+    }) == {
+        'profile': 'codex-custom',
+        'client': 'codex',
+        'model': 'gpt-6.3-astra',
+        'effort': 'medium',
+    }
+    assert agent_runner.describe_agent_profile({
+        'name': 'claude-sonnet',
+        'client': 'claude',
+        'model': 'sonnet',
+        'effort': 'high',
+    }) == {
+        'profile': 'claude-sonnet',
+        'client': 'claude',
+        'model': 'sonnet',
+        'effort': 'high',
+    }

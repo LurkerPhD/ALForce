@@ -282,3 +282,18 @@ def test_sparse_config_overlay_validates_against_default_config(tmp_path: Path) 
     assert any('configs/config.json' in e and 'unknown profile' in e for e in errs)
     assert any('configs/config.json' in e and 'flow.edd.runtime_mode' in e for e in errs)
 
+    # Single-field sparse profile override validates cleanly against structured defaults.
+    (cfg_dir / 'config.json').write_text(
+        json.dumps({'agent': [{'name': 'agy', 'effort': 'high'}]}),
+        encoding='utf-8',
+    )
+    assert gate.check_resources(tmp_path) == []
+
+    # Invalid client name is rejected.
+    (cfg_dir / 'config.json').write_text(
+        json.dumps({'agent': [{'name': 'bad', 'client': 'unknown'}]}),
+        encoding='utf-8',
+    )
+    errs = gate.check_resources(tmp_path)
+    assert any('configs/config.json' in e and 'unsupported agent client' in e for e in errs)
+

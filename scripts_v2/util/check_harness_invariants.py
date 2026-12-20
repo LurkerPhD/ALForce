@@ -364,14 +364,9 @@ def _validate_effective_config(cfg: dict, rel_cfg: str) -> list[str]:
         errors.append(f'{rel_cfg}:1: config-json: agent must be a non-empty list')
     else:
         for i, item in enumerate(agents):
-            if (
-                not isinstance(item, dict)
-                or not isinstance(item.get('name'), str)
-                or not item['name'].strip()
-                or not isinstance(item.get('args'), list)
-                or not item['args']
-            ):
-                errors.append(f'{rel_cfg}:1: config-json: invalid agent profile at index {i}')
+            err = _validate_agent_profile(item)
+            if err is not None:
+                errors.append(f'{rel_cfg}:1: config-json: invalid agent profile at index {i} ({err})')
             else:
                 profile_names.add(item['name'])
     roles = cfg.get('agent_roles')
@@ -424,6 +419,14 @@ def _validate_effective_config(cfg: dict, rel_cfg: str) -> list[str]:
             if not isinstance(rm, str) or rm not in ('bisect', 'stem'):
                 errors.append(f'{rel_cfg}:1: config-json: flow.edd.runtime_mode must be bisect or stem')
     return errors
+
+
+def _validate_agent_profile(profile: object) -> str | None:
+    scripts_v2 = str(Path(__file__).resolve().parents[1])
+    if scripts_v2 not in sys.path:
+        sys.path.insert(0, scripts_v2)
+    from util.agent_runner import validate_agent_profile
+    return validate_agent_profile(profile)
 
 
 def _merge_config_overlay(base: dict, override: dict) -> dict:

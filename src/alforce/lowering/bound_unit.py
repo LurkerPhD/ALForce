@@ -1987,7 +1987,7 @@ def _lower_bound_program_impl(
                 for sd in ext_structs.get(ext_fid, ()):
                     if sd.name not in seen_struct_names:
                         seen_struct_names.add(sd.name)
-                        prepended_structs.append(sd)
+                        prepended_structs.append(replace(sd, is_ext_module_stub=True))
                 for gv in ext_globals.get(ext_fid, ()):
                     key = (gv.module_name, gv.name)
                     if not gv.name or key not in seen_gv_keys:

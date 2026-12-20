@@ -88,6 +88,11 @@ class CppStructDef:
     #: this order; empty means the reference order was not available and the
     #: runtime falls back to parent-vtable address matching.
     gfortran_vtab_order: List[str] = field(default_factory=list)
+    #: True when this struct definition is a stub copied from an unconverted
+    #: external module (.mod). Multiple consumer headers can carry the same
+    #: stub, so the emitter wraps both the definition and its poly_* trait
+    #: specializations in per-type include guards.
+    is_ext_module_stub: bool = False
 
 
 @dataclass

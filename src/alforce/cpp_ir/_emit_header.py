@@ -352,6 +352,14 @@ def _qualify_self_named_type(type_text: str, member: str,
     return type_text
 
 
+def _ext_struct_guard_name(sd: CppStructDef, prefix: str) -> str:
+    """Include-guard macro for an external-module derived-type stub."""
+    mod = safe_ident(sd.module.lower()) if sd.module else ""
+    if mod:
+        return f"{prefix}_{mod}_{sd.name}"
+    return f"{prefix}_{sd.name}"
+
+
 def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
@@ -370,6 +378,14 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name};")
     for sd in tu.struct_defs:
+        ext_guard = (
+            _ext_struct_guard_name(sd, "F2C_EXT_STRUCT")
+            if sd.is_ext_module_stub
+            else ""
+        )
+        if ext_guard:
+            lines.append(f"#ifndef {ext_guard}")
+            lines.append(f"#define {ext_guard}")
         lines.append(f"struct {sd.name}" + " {")
         # Every name the class has declared so far — the injected EXTENDS
         # parent component included — hides an enclosing-scope name of the
@@ -496,6 +512,8 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
         _emit_component_copy_assign(sd, lines)
         _emit_structure_ctor(sd, lines)
         lines.append("};")
+        if ext_guard:
+            lines.append(f"#endif // {ext_guard}")
         lines.append("")
     _emit_poly_parents(tu, lines)
 
@@ -528,6 +546,7 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
         _sd.name.lower(): _sd for _sd in tu.struct_defs}
     poly_lines: List[str] = []
     for sd in tu.struct_defs:
+        sd_poly_lines: List[str] = []
         flat: List[str] = []
         for b in sd.bindings:
             if not b.name or b.generics:
@@ -555,14 +574,14 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                 "        static const f2c::poly_binding _t[] = {\n"
                 + "".join(f"            {e},\n" for e in flat)
                 + "        };\n")
-            poly_lines.append(
+            sd_poly_lines.append(
                 f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
                 f"static const poly_binding* table(size_t& n) {{\n"
                 f"{entries}        n = sizeof(_t) / sizeof(_t[0]); return _t; }} }}; }}")
         has_scalar_fin = _poly_final_has(sd, by_name)
         has_array_fin = _poly_final_array_has(sd, by_name)
         if has_scalar_fin or has_array_fin:
-            poly_lines.append(
+            sd_poly_lines.append(
                 f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
                 f"static void scalar(void* p) "
                 f"{{ {_poly_final_body(sd, by_name)} }} "
@@ -575,7 +594,7 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             gfortran_type_name = DEFAULT_TARGET.gfortran_unique_type_string(
                 sd.module, ft_name)
             ifort_name = DEFAULT_TARGET.ifort_dyntype_name(sd.module, ft_name)
-            poly_lines.extend([
+            sd_poly_lines.extend([
                 "#ifdef F2C_ABI_IFORT",
                 f'namespace f2c {{ template<> struct poly_ifort_type_name<::{sd.name}> '
                 f'{{ static const char* value() {{ return "{ifort_name}"; }} }}; }}',
@@ -588,17 +607,26 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             ])
             if flat and sd.gfortran_vtab_order:
                 names = ", ".join(f'"{n}"' for n in sd.gfortran_vtab_order)
-                poly_lines.append(
+                sd_poly_lines.append(
                     f"namespace f2c {{ template<> struct poly_gfortran_binding_order<::{sd.name}> "
                     f"{{ static const char* const* names(size_t& n) {{ "
                     f"static const char* const _n[] = {{{names}}}; "
                     f"n = sizeof(_n) / sizeof(_n[0]); return _n; }} }}; }}")
-            poly_lines.append("#endif")
-        if not sd.extends:
+            sd_poly_lines.append("#endif")
+        if sd.extends:
+            sd_poly_lines.append(
+                f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
+                f"{{ using type = ::{sd.extends}; }}; }}")
+        if not sd_poly_lines:
             continue
-        poly_lines.append(
-            f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
-            f"{{ using type = ::{sd.extends}; }}; }}")
+        if sd.is_ext_module_stub:
+            poly_guard = _ext_struct_guard_name(sd, "F2C_EXT_POLY")
+            poly_lines.append(f"#ifndef {poly_guard}")
+            poly_lines.append(f"#define {poly_guard}")
+            poly_lines.extend(sd_poly_lines)
+            poly_lines.append(f"#endif // {poly_guard}")
+        else:
+            poly_lines.extend(sd_poly_lines)
     native_types = list(dict.fromkeys(
         sd.name for sd in tu.struct_defs if sd.module))
     if native_types:

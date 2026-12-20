@@ -898,10 +898,11 @@ def _plan_calls(state: OperationPlanState) -> None:
                                                 continue
                                             parenthesized = bool(actual_opt and actual_opt.parenthesized) or bool(
                                                 actual_syntax and source_scalar_bool(actual_syntax, "parenthesized", False))
+                                            formal_is_opt = (formal is not None and formal.optional) or iface_is_opt
                                             optional_source: EntityID | NoOptionalSource = (
                                                 entity if entity and role and role.optional
                                                 and actual_tag == "Identifier" and not parenthesized
-                                                and formal is not None and formal.optional
+                                                and formal_is_opt
                                                 else NoOptionalSource()
                                             )
                                             binding = ActualBinding(
@@ -927,7 +928,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                                             )
                                             presence = (PresenceRule.ABSENT_ACTUAL if (actual_node is None or is_bare_null_optional) else
                                                         PresenceRule.OPTIONAL_FORWARD if isinstance(optional_source, EntityID) else
-                                                        PresenceRule.OPTIONAL_PRESENCE if formal and formal.optional else
+                                                        PresenceRule.OPTIONAL_PRESENCE if formal_is_opt else
                                                         PresenceRule.REQUIRED)
                                             conversion = (ConversionKind.NUMERIC if sf_target is not None
                                                           and guarded_actual_type != guarded_dummy_type else ConversionKind.NONE)

@@ -59,6 +59,10 @@
 
 namespace f2c {
 
+// Forward declaration for derived-type part references (defined in part_ref.h,
+// which is included after this header).
+template<typename Base, typename Acc> struct part_ref_view;
+
 // ── Forward declarations of the CHARACTER-length helper used below ──
 // ``_slen`` is defined in fortran_string.h, which is included AFTER this
 // header (common.h) because it needs ``arr``; a template here that assigns a
@@ -1263,6 +1267,27 @@ public:
         return *this;
     }
 
+    // Intrinsic assignment to a pointer object (mirror of
+    // ``ptr_array<T>::assign_elements``): when the pointer is already
+    // associated and holds the same number of elements as the source, write
+    // into the target's existing storage in place (preserving association,
+    // bounds, and strides).  Otherwise allocate fresh storage and copy the
+    // source's shape and values.
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value,
+                                        int> = 0>
+    void assign_elements(const A& other) {
+        auto av = other.to_arr();
+        if (_data_ptr() != nullptr
+            && size() == static_cast<ptrdiff_t>(av.capacity())) {
+            _store_arr_values(av, /*conform=*/true);
+        } else if constexpr (_has_extent_lbound<std::decay_t<A>>::value) {
+            _assign_arr_like(other, av);
+        } else {
+            _assign_arr_like(av, av);
+        }
+    }
+
     // Copy assignment for a DESCRIPTOR source.  The compiler-generated one
     // would be a memberwise copy of the descriptor FIELDS — i.e. the two
     // objects would share one buffer, so ``b = a`` then ``a = 0`` would
@@ -1390,6 +1415,64 @@ public:
             lbs[k] = 1;
         }
         _rebind_from(from_contiguous(target.data(), extents, lbs));
+    }
+    // Derived-type component part reference (``p => a%comp``): the projected
+    // elements sit at a constant stride inside the base array, and the view
+    // is commonly passed as an rvalue from ``f2c::part_ref(...)``.  Defined in
+    // part_ref.h where ``part_ref_view`` is complete.
+    template <typename Base, typename Acc>
+    void bind_to(const part_ref_view<Base, Acc>& target);
+    // Pointer array target (including rvalue returns from pointer-valued
+    // functions): preserves lower bounds and per-dimension strides.
+    void bind_to(const ptr_array<T>& target) {
+        if (!target.assoc_) {
+            _rebind_from(fortran_array{});
+            return;
+        }
+        ptrdiff_t extents[Rank];
+        ptrdiff_t lbs[Rank];
+        ptrdiff_t steps[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            extents[k] = target.extent(k);
+            lbs[k] = target.lbound(k);
+            steps[k] = target.elem_stride(k);
+        }
+        _rebind_from(from_strides(
+            const_cast<T*>(target.data()), extents, lbs, steps));
+    }
+    void bind_to(ptr_array<T>& target) {
+        bind_to(static_cast<const ptr_array<T>&>(target));
+    }
+    // Native Fortran descriptor target of the same rank: rebind directly to
+    // the target's storage, preserving lower bounds, strides, and element
+    // length.  A packed CHARACTER pointer (fstring<0>) also binds to any
+    // fixed-length CHARACTER descriptor (fstring<M>) of the same rank.
+    void bind_to(const fortran_array& target) {
+        _rebind_from(target);
+    }
+    void bind_to(fortran_array& target) {
+        _rebind_from(target);
+    }
+    template <size_t M,
+              typename Self = fortran_array,
+              std::enable_if_t<Self::_is_char_marker && (M > 0), int> = 0>
+    void bind_to(const fortran_array<fstring<M>, Rank>& target) {
+        if (target._data_ptr() == nullptr) {
+            _rebind_from(fortran_array{});
+            return;
+        }
+        ptrdiff_t extents[Rank];
+        ptrdiff_t lbs[Rank];
+        ptrdiff_t steps[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            extents[k] = target.extent(k);
+            lbs[k] = target.lbound(k);
+            steps[k] = target.elem_stride(k);
+        }
+        const size_t w = static_cast<size_t>(target.elem_len_bytes());
+        _rebind_from(from_strides(
+            reinterpret_cast<T*>(const_cast<void*>(target._data_ptr())),
+            extents, lbs, steps, w));
     }
 
     auto to_arr() const {
@@ -3302,6 +3385,12 @@ private:
         for (int k = 0; k < Rank; ++k) dim[k] = src.dim[k];
     }
 
+public:
+    // Public pointer-association rebind used by free-function pointer binders
+    // (e.g. ptr_array_bind_section).  Separate from operator= (deep copy).
+    void rebind_from(const fortran_array& src) { _rebind_from(src); }
+private:
+
     // Deep-copy an operand that was already materialized into a contiguous
     // 1-based ``arr`` (column-major): take its SHAPE, then its element
     // values.  Shape-taking is the allocatable intrinsic-assignment rule —
@@ -3867,6 +3956,32 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
         p.steps_[k] = static_cast<int>(s.assoc_step(k));
 }
 
+// Mirror of ptr_array_bind_section (array_v2.h) for a native-Fortran pointer
+// array descriptor component (``p => a(lo:hi:st)``).  The descriptor records
+// the section's base pointer, extent, lower bound 1, and stride directly.
+template <typename T>
+inline void ptr_array_bind_section(
+        fortran_array<T, 1>& p, typename arr<T, 1>::slice_proxy target) {
+    ptrdiff_t extents[1] = {static_cast<ptrdiff_t>(target._count)};
+    ptrdiff_t lbs[1] = {1};
+    ptrdiff_t steps[1] = {static_cast<ptrdiff_t>(target._stride)};
+    p.rebind_from(fortran_array<T, 1>::from_strides(
+        target._start, extents, lbs, steps));
+}
+
+template <typename T, int N>
+inline void ptr_array_bind_section(
+        fortran_array<T, N>& p, const arr<T, N>& target) {
+    ptrdiff_t extents[N];
+    ptrdiff_t lbs[N];
+    for (int k = 0; k < N; ++k) {
+        extents[k] = static_cast<ptrdiff_t>(target.extent(k));
+        lbs[k] = 1;
+    }
+    p.rebind_from(fortran_array<T, N>::from_contiguous(
+        const_cast<T*>(target.data()), extents, lbs));
+}
+
 // ── DOT_PRODUCT over a native-Fortran descriptor slice view ──
 // A slice of a deferred-shape array (a(i,:) → slice_view) is a writeable
 // view, not an f2c::arr, so the generic f2c::dot_product(const arr<T,N>&, ...)
@@ -3912,6 +4027,45 @@ inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 #else
     return f2c_l4(a.data != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 #endif
+}
+
+// ── ASSOCIATED intrinsic for a native-Fortran pointer array descriptor ──
+// Mirror of associated(const ptr_array<T>&) in intrinsics.h for derived-type
+// POINTER array components stored in native descriptor layout.
+template<typename T, int Rank>
+inline f2c_l4 associated(const fortran_array<T, Rank>& p) {
+    return f2c_l4(p._data_ptr() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// Extract the element base pointer from an array-shaped target without
+// requiring intrinsics.h to be included before this header.
+template<typename A, typename = void>
+struct _desc_assoc_elems {
+    template<typename B, typename = void>
+    struct pick { static const void* get(const B& b) { return b.data(); } };
+    template<typename B>
+    struct pick<B, std::void_t<decltype(std::declval<const B&>().first_elem())>> {
+        static const void* get(const B& b) { return b.first_elem(); }
+    };
+    static const void* get(const A& a) { return pick<A>::get(a); }
+};
+template<typename A>
+struct _desc_assoc_elems<A, std::void_t<decltype(std::declval<const A&>().base())>> {
+    static const void* get(const A& a) { return a.base(); }
+};
+
+template<typename T, int Rank, typename A,
+         typename = decltype(_desc_assoc_elems<A>::get(std::declval<const A&>()))>
+inline f2c_l4 associated(const fortran_array<T, Rank>& p, const A& target) {
+    // F2018 16.9.160 case (ii): with TARGET present, a zero-sized or
+    // disassociated pointer answers FALSE.
+    const void* pt = p._data_ptr();
+    if (pt == nullptr || p.size() == 0) return f2c_l4(0);
+    if constexpr (fortran_array<T, Rank>::_is_char_marker) {
+        if (p.elem_len_bytes() == 0) return f2c_l4(0);
+    }
+    const void* tt = _desc_assoc_elems<A>::get(target);
+    return f2c_l4(pt == tt ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── SIZE intrinsic for a native-Fortran array descriptor ──

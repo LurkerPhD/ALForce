@@ -1097,6 +1097,7 @@ def _slot_parts(
     from alforce.lowering.bound_guards import uniform_guarded_value_or_none as _ugvon_pa
 
     act_is_ptr_var = False
+    act_is_comp_ptr_var = False
     _act_recs_pa = program.node(binding.actual).records
     _act_tag_pa = (
         str(act_syntax_src.node_id.structural_path[1])
@@ -1142,6 +1143,7 @@ def _slot_parts(
                                 return True
                         return False
                     act_is_ptr_var = _find_ptr_member(_rec_t_pa.type_id)
+                    act_is_comp_ptr_var = act_is_ptr_var
     if not act_is_ptr_var and not arg.actual_is_section:
         from alforce.hir.semantic_plans import ResultProtocol as _RP_pa
         _act_cp_pa = program.call_plan_for_node(binding.actual)
@@ -1385,6 +1387,49 @@ def _slot_parts(
                 return before, CppUnaryOp(op="&", operand=CppVariableRef(name=np_name)), flag, length, after, None
             return before, CppLiteral(value="nullptr"), flag, length, after, None
         if act_is_ptr_var:
+            if formal_is_ptr_arr and act_is_comp_ptr_var:
+                from alforce.type_mapping import ptr_array_type_name as _patn_cpa
+
+                _cpa_name = slot + "_comp_ptr"
+                _cpa_elem = (
+                    fstring_type_name(0)
+                    if arg.actual_is_char_array
+                    else emit_type(_cpp_type(eff_dummy_t, int_width, real_width, program=program))
+                )
+                _cpa_type = _patn_cpa(_cpa_elem)
+                before.append(
+                    CppVarDecl(
+                        name=_cpa_name,
+                        type=CppNamedType(name=_cpa_type),
+                        init_expr=CppInitializerList(elements=[]),
+                    )
+                )
+                before.append(
+                    CppExprStmt(
+                        expr_obj=CppMethodCall(
+                            target=CppVariableRef(name=_cpa_name),
+                            method="bind_to",
+                            args=[expr],
+                        )
+                    )
+                )
+                if arg.dummy_intent is not IntentMode.IN and arg.actual_is_definable:
+                    after.append(
+                        CppExprStmt(
+                            expr_obj=CppMethodCall(
+                                target=expr,
+                                method="bind_to",
+                                args=[CppVariableRef(name=_cpa_name)],
+                            )
+                        )
+                    )
+                return before, CppConstCast(
+                    target_type="void*",
+                    inner=CppStaticCast(
+                        target_type="const void*",
+                        inner=CppUnaryOp(op="&", operand=CppVariableRef(name=_cpa_name)),
+                    ),
+                ), flag, length, after, None
             _act_tag_rval = (
                 str(act_syntax_src.node_id.structural_path[1])
                 if len(act_syntax_src.node_id.structural_path) > 1

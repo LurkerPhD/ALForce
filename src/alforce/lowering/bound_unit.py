@@ -1548,7 +1548,10 @@ def _lower_bound_program_impl(
                             init_expr = lower_proc_target_expr(
                                 program, init_val.source_nodes[0], int_width, real_width,
                             )
-                elif is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
+                elif (
+                    is_comp_alloc
+                    or (is_comp_ptr and getattr(m_cpp_type, "owning_descriptor", False))
+                ) and isinstance(m_cpp_type, CppArrayType):
                     init_str = "{}"
                 elif (
                     is_comp_ptr

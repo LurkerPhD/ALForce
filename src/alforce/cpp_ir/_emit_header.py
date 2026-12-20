@@ -811,8 +811,13 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
 
     all_members = _iter_members(sd.members)
     desc_members = [m for m in all_members
-                    if isinstance(m.type, CppArrayType)
+                    if m.is_allocatable
+                    and isinstance(m.type, CppArrayType)
                     and m.type.owning_descriptor and not m.array_extents]
+    ptr_desc_members = [m for m in all_members
+                        if not m.is_allocatable
+                        and isinstance(m.type, CppArrayType)
+                        and m.type.owning_descriptor and not m.array_extents]
     ptr_members = [m for m in all_members
                    if not m.is_allocatable
                    and isinstance(m.type, CppTemplateType)
@@ -821,7 +826,7 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
     char_comp_members = [m for m in all_members
                          if isinstance(m.type, CppStringType)
                          and getattr(m.type, 'component_storage', False)]
-    if not desc_members and not ptr_members and not char_comp_members:
+    if not desc_members and not ptr_desc_members and not ptr_members and not char_comp_members:
         return
     parent = safe_ident(sd.extends) if sd.extends else ""
     lines.append(f"    {sd.name}& operator=(const {sd.name}& _f2c_rhs) {{")
@@ -829,6 +834,7 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
     if parent:
         lines.append(f"        {parent} = _f2c_rhs.{parent};")
     desc_names = {m.name for m in desc_members}
+    ptr_desc_names = {m.name for m in ptr_desc_members}
     ptr_names = {m.name for m in ptr_members}
     char_comp_names = {m.name for m in char_comp_members}
 
@@ -844,6 +850,9 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
         if m.name in desc_names:
             lines.append(
                 f"        {mname}.assign_component(_f2c_rhs.{mname});")
+        elif m.name in ptr_desc_names:
+            lines.append(
+                f"        {mname}.rebind_from(_f2c_rhs.{mname});")
         elif m.name in ptr_names:
             lines.append(f"        {mname}.bind_ptr(_f2c_rhs.{mname});")
         elif m.name in char_comp_names:
@@ -973,10 +982,13 @@ def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
         # `x = struct_(ia(:))` with `x%ib` allocated -1:2 (measured:
         # gap_dg_alloc_comp_bounds_1's STOP 5) — and `operator=` states the
         # variable's rule.
-        _assign = (f"{safe_ident(m.name)}.assign_component(_f2c_v{i})"
-                   if (isinstance(m.type, CppArrayType)
-                       and m.type.owning_descriptor)
-                   else f"{safe_ident(m.name)} = _f2c_v{i}")
+        if isinstance(m.type, CppArrayType) and m.type.owning_descriptor:
+            if m.is_allocatable:
+                _assign = f"{safe_ident(m.name)}.assign_component(_f2c_v{i})"
+            else:
+                _assign = f"{safe_ident(m.name)}.bind_to(_f2c_v{i})"
+        else:
+            _assign = f"{safe_ident(m.name)} = _f2c_v{i}"
         _char_comp = (isinstance(m.type, CppStringType)
                       and getattr(m.type, 'component_storage', False))
         lines.append(f"        if constexpr (!std::is_same_v<_T{i}, "

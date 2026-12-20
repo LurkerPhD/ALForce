@@ -335,6 +335,32 @@ def decl_cpp_type(
                 extents=["0"] * rank,
             )
         if is_ptr:
+            if role and role.component:
+                # Derived-type POINTER array components share the native
+                # Fortran array descriptor layout with ALLOCATABLE array
+                # components (gfortran 40 + 24*rank B, ifx 48 + 24*rank B).
+                # Using f2c::ptr_array (136 B internal layout) misaligns both
+                # the descriptor fields and any trailing components across a
+                # mixed-build ABI boundary.
+                exts_ptr = ["0"] * rank
+                if isinstance(elem_cpp, CppStringType) and elem_cpp.deferred:
+                    packed = CppStringType(
+                        length=0,
+                        deferred=True,
+                        allocatable=False,
+                        pointer_view=False,
+                        char_kind=elem_cpp.char_kind,
+                    )
+                    return CppArrayType(
+                        element_type=packed,
+                        extents=exts_ptr,
+                        owning_descriptor=True,
+                    )
+                return CppArrayType(
+                    element_type=elem_cpp,
+                    extents=exts_ptr,
+                    owning_descriptor=True,
+                )
             len_def = ptr_array_element_char_len_deferred(elem_cpp)
             p_elem = ptr_array_element_type(elem_cpp)
             return CppTemplateType(

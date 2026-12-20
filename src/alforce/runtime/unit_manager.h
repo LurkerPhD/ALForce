@@ -827,12 +827,17 @@ public:
         // connection close+reopen) must NOT truncate a file that now
         // holds C++-side data (gap_open_fortran_read: the REWIND-triggered
         // reopen with STATUS='REPLACE' truncated the 11-byte file to 0 →
-        // Fortran READ hit EOF).  SCRATCH is skipped: the gfortran
-        // runtime forbids a FILE specifier with SCRATCH and the C++ side
-        // already owns the anonymous temp file.
-        if (strcasecmp(status, "SCRATCH") == 0) return;
+        // Fortran READ hit EOF).  SCRATCH maps the same way: open_unit
+        // already created a private temporary file (info.filename) and
+        // retains info.status == "SCRATCH" for auto-delete on CLOSE,
+        // while the gfortran runtime forbids a FILE specifier with
+        // STATUS='SCRATCH'.  Connecting the runtime to the same temp
+        // file with UNKNOWN keeps C++ and Fortran I/O on one file
+        // instead of letting Fortran implicitly open fort.<unit>.
         const char* reg_status =
-            (strcasecmp(status, "NEW") == 0 || strcasecmp(status, "REPLACE") == 0)
+            (strcasecmp(status, "NEW") == 0
+             || strcasecmp(status, "REPLACE") == 0
+             || strcasecmp(status, "SCRATCH") == 0)
                 ? "UNKNOWN" : status;
         if (_gfortran_st_open) {
             F2cGfcStParameterOpen op;
@@ -1700,6 +1705,46 @@ public:
         // pre-rewind offset (mirror of the adopted path's delegate_rewind,
         // which hands the same reposition to the runtime).
         sync_position_to_fortran(unit, 0);
+#if !defined(F2C_MIXED_BUILD)
+        // A converted PROGRAM linked with native-Fortran subroutines
+        // omits F2C_MIXED_BUILD, so sync_position_to_fortran() is a
+        // no-op above (perf gate 02ea79219 for per-write/per-read I/O).
+        // open_unit()/close_unit() still bridge via weak symbols, so
+        // an explicit REWIND must reposition the runtime connection too.
+        if (_gfortran_st_rewind) {
+            F2cGfcStParameterCommon fpp;
+            memset(&fpp, 0, sizeof(fpp));
+            fpp.flags = 0;
+            fpp.unit = unit;
+            static const char kF2cName[] = "f2c";
+            fpp.filename = kF2cName;
+            fpp.line = 0;
+            _gfortran_st_rewind(&fpp);
+        } else if (_gfortran_fseek_sub) {
+            int whence = 0;
+            int64_t off = 0;
+            int iostat = 0;
+            _gfortran_fseek_sub(&unit, &off, &whence, &iostat);
+            (void)iostat;
+        } else if (__msportlib_d_fseek_i8) {
+            __msportlib_d_fseek_i8((int64_t)unit, 0, 0);
+        } else if (for_close && for_open && !info.filename.empty()) {
+            // Static libifcore.a does not pull __msportlib_d_fseek_i8 for
+            // a weak reference when F2C_MIXED_BUILD is undefined, whereas
+            // for_open/for_close are already linked by native Fortran I/O.
+            // Reopening the runtime connection resets its position to BOF
+            // without deleting the file or touching C++ info.status.
+            uint32_t litpack[2] = {1, 0};  // terminator (default KEEP)
+            alignas(8) int64_t params[8] = {0};
+            alignas(8) int64_t zone[2] = {0, 0};
+            for_close(params, unit, 0x1208384ff00ULL, litpack, zone);
+            register_with_fortran_runtime(unit, info.filename.c_str(),
+                                          info.access.c_str(),
+                                          info.form.c_str(),
+                                          info.status.c_str(),
+                                          info.recl);
+        }
+#endif
         return true;
     }
 
@@ -2619,14 +2664,13 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
     // through it.  Flag the connection so unformatted writes stay
     // per-record-visible instead of buffering (flush_unf_buf has no
     // hook into the Fortran runtime's I/O).  Pure-C++ programs link
-    // no runtime → no registration; SCRATCH files are never registered.
+    // no runtime → no registration.
     // A fully-converted executable (PROGRAM converted → no F2C_MIXED_
     // BUILD) has no native-Fortran I/O that could touch a C++-opened
     // unit, so the dual-connection registration (and its per-statement
     // FTELL pull) is dead weight — skip it.
 #if defined(F2C_MIXED_BUILD)
-    if ((_gfortran_st_open || for_open) &&
-        strcasecmp(info.status.c_str(), "SCRATCH") != 0)
+    if (_gfortran_st_open || for_open)
         units_[unit].registered_with_fortran = true;
 #else
     units_[unit].registered_with_fortran = false;

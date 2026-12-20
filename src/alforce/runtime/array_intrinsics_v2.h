@@ -4883,6 +4883,36 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask, S field) {
 template<typename T, typename U>
 using _pow_scalar_t = decltype(f2c::pow(std::declval<T>(), std::declval<U>()));
 
+template<typename X>
+inline constexpr bool _is_pow_array_v =
+    _has_to_arr<std::decay_t<X>>::value || is_array_operand_v<X>;
+
+template<typename T, int R>
+inline arr<T, R> _pow_materialize(const arrs_section<T, R>& a) {
+    // arrs_section::to_arr() flattens to rank 1 for 1-D fused writes, so
+    // reshape to the section's true rank R before elementwise pow so outer
+    // reductions like sum(pow(sim(:, 1:n), 2), 1) preserve rank R.
+    arr<T, R> shaped;
+    for (int d = 0; d < R; ++d) shaped._dims[d] = a.extent(d);
+    arr<T, 1> flat = a.to_arr();
+    shaped._data = std::move(flat._data);
+    shaped._p = shaped._data.data();
+    return shaped;
+}
+
+template<typename T, int N>
+inline const arr<T, N>& _pow_materialize(const arr<T, N>& a) {
+    return a;
+}
+
+template<typename A,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                          && !_is_arr_type<std::decay_t<A>>::value, int> = 0>
+inline auto _pow_materialize(const A& a) {
+    constexpr int R = _arr_rank_of<std::decay_t<A>>::value;
+    return _cmp_operand<R>(a);
+}
+
 // Integer exponent: Fortran keeps the base's type here, and the scalar call
 // agrees.  ``pow_int`` stays the shared body (repeated multiplication, which
 // is what the standard's INTEGER**INTEGER means).
@@ -4893,7 +4923,8 @@ inline arr<T, N> pow(const arr<T, N>& a, I m) {
 }
 
 template<typename T, int N, typename U,
-         typename std::enable_if_t<!std::is_integral_v<U>, int> = 0>
+         typename std::enable_if_t<!std::is_integral_v<std::decay_t<U>>
+                                   && !_is_pow_array_v<U>, int> = 0>
 inline arr<_pow_scalar_t<T, U>, N> pow(const arr<T, N>& a, U y) {
     using R = _pow_scalar_t<T, U>;
     int n = a.capacity(); auto* d = a.data();
@@ -4908,6 +4939,39 @@ inline arr<_pow_scalar_t<T, U>, N> pow(const arr<T, N>& a, U y) {
     // imaginary part.
     for (int i = 0; i < n; i++) r._data.data()[i] = f2c::pow(d[i], y);
     return r;
+}
+
+// Element-wise array ** array (F2018 7.1.5 / 10.1.5): delegates each element
+// pair to scalar ``f2c::pow``, so the result element type and arithmetic
+// follow the single scalar authority (``_pow_scalar_t``).
+template<typename T, typename U, int N, int M,
+         std::enable_if_t<N == M || N == 1 || M == 1, int> = 0>
+inline auto pow(const arr<T, N>& a, const arr<U, M>& b)
+    -> arr<_pow_scalar_t<T, U>, (N == 1 && M > 1) ? M : N> {
+    using R = _pow_scalar_t<T, U>;
+    constexpr int OutR = (N == 1 && M > 1) ? M : N;
+    arr<R, OutR> r = [&]() {
+        if constexpr (N == 1 && M > 1)
+            return arr<R, OutR>(typename arr<R, OutR>::_uninit_tag{}, b.dims());
+        else
+            return arr<R, OutR>(typename arr<R, OutR>::_uninit_tag{}, a.dims());
+    }();
+    const int n = a.capacity();
+    const T* ap = a.data();
+    const U* bp = b.data();
+    R* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = f2c::pow(ap[i], bp[i]);
+    return r;
+}
+
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                          && _has_to_arr<std::decay_t<B>>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto pow(const A& a, const B& b) {
+    return f2c::pow(_pow_materialize(a), _pow_materialize(b));
 }
 
 // ── POW_INT (element-wise integer power for arrays) ───────────
@@ -4956,23 +5020,17 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
     return r;
 }
 
-template<typename T, int R, typename S>
+template<typename T, int R, typename S,
+         std::enable_if_t<!_is_pow_array_v<S>, int> = 0>
 inline auto pow(const arrs_section<T, R>& a, S y) {
-    // arrs_section::to_arr() flattens to rank 1 for 1-D fused writes, so
-    // reshape to the section's true rank R before elementwise pow so outer
-    // reductions like sum(pow(sim(:, 1:n), 2), 1) preserve rank R.
-    arr<T, R> shaped;
-    for (int d = 0; d < R; ++d) shaped._dims[d] = a.extent(d);
-    arr<T, 1> flat = a.to_arr();
-    shaped._data = std::move(flat._data);
-    shaped._p = shaped._data.data();
-    return f2c::pow(shaped, y);
+    return f2c::pow(_pow_materialize(a), y);
 }
 
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
                           && !_is_arr_type<std::decay_t<A>>::value
-                          && !is_abi_descriptor<std::decay_t<A>>::value, int> = 0>
+                          && !is_abi_descriptor<std::decay_t<A>>::value
+                          && !_is_pow_array_v<S>, int> = 0>
 inline auto pow(const A& a, S y) {
     return f2c::pow(a.to_arr(), y);
 }

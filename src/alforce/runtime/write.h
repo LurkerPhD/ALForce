@@ -6641,6 +6641,11 @@ struct sprintf_builder {
     int colon_spec = -1;
     bool colon_satisfied = false;
     int colon_trailing_len = 0;
+    // Unlimited format item `*(...)` reversion state (F2018 13.4 para 8):
+    // mirrors write_builder's fields stored in ParsedFmt.
+    bool has_unlimited_group = false;
+    int data_spec_start = 0;
+    std::string _outer_prefix;
     std::vector<std::string> specs;
     // Literal text before each specifier, and after the last one.  Kept
     // separate from the spec itself (mirroring write_builder::write_one_fmt)
@@ -6913,6 +6918,9 @@ struct sprintf_builder {
             trailing = _cached_fmt->trailing;
             colon_spec = _cached_fmt->colon_spec;
             colon_trailing_len = _cached_fmt->colon_trailing_len;
+            has_unlimited_group = _cached_fmt->has_unlimited_group;
+            data_spec_start = _cached_fmt->data_spec_start;
+            _outer_prefix = _cached_fmt->_outer_prefix;
             trailing_colon = _cached_fmt->trailing_colon;
             fmt_invalid = _cached_fmt->invalid;
             return;
@@ -6926,12 +6934,15 @@ struct sprintf_builder {
             trailing = std::move(_pf.trailing);
             colon_spec = _pf.colon_spec;
             colon_trailing_len = _pf.colon_trailing_len;
+            has_unlimited_group = _pf.has_unlimited_group;
+            data_spec_start = _pf.data_spec_start;
+            _outer_prefix = std::move(_pf._outer_prefix);
             trailing_colon = _pf.trailing_colon;
             fmt_invalid = _pf.invalid;
             return;
         }
         bool _fmt_invalid = false;
-        std::string pf = fortran_format_to_printf(fmt, nullptr, &_fmt_invalid);
+        std::string pf = fortran_format_to_printf(fmt, &has_unlimited_group, &_fmt_invalid);
         // A format with no '/' edit descriptor produces exactly ONE record
         // (F2018 12.6.2.2) — but fortran_format_to_printf always ends its
         // translation with a record break, appending a SYNTHETIC one when
@@ -6967,9 +6978,18 @@ struct sprintf_builder {
         // ``spec_prefix_colons``: a repeated group repeats its colon, so
         // every iteration needs its own answer.
         int prefix_colon = -1;
-        while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+        while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x02 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
         while (*s) {
-            if (static_cast<unsigned char>(*s) == 0x05) {
+            if (static_cast<unsigned char>(*s) == 0x02) {
+                // Top-level repeated / unlimited group start: record reversion
+                // point and the outer prefix that precedes the group so an
+                // unlimited group's reversion emits `trailing` and restarts
+                // inside `*(...)` without repeating the outer prefix.
+                s++;
+                data_spec_start = nspec;
+                _outer_prefix = prefix;
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x02 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+            } else if (static_cast<unsigned char>(*s) == 0x05) {
                 // Colon: no output of its own.  It marks the position at
                 // which format control terminates when the I/O list has no
                 // more items (see the member docs), so the spec index that
@@ -6981,7 +7001,7 @@ struct sprintf_builder {
                     colon_trailing_len = (int)prefix.size();
                 }
                 if (prefix_colon < 0) prefix_colon = (int)prefix.size();
-                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x02 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
             } else if (*s == '%') {
                 if (*(s + 1) == '%') {
                     // Escaped literal '%' (printf %%): text, not a spec.
@@ -6989,7 +7009,7 @@ struct sprintf_builder {
                     prefix += '%';
                     s += 2;
                     // Collect any literal text after the escaped '%'
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x02 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
                 } else {
                     const char* start = s;
                     s++;
@@ -7004,7 +7024,7 @@ struct sprintf_builder {
                     prefix.clear();
                     prefix_colon = -1;
                     // Collect any literal text after this spec
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x02 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
                 }
             } else if (static_cast<unsigned char>(*s) == 0x01) {
                 // Custom Fortran E/D/G/Z marker: \x01<type><w>.<d>[,<scale>]
@@ -7029,7 +7049,7 @@ struct sprintf_builder {
                 prefix.clear();
                 prefix_colon = -1;
                 // Collect any literal text after this spec
-                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x02 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
             } else {
                 prefix += *s;
                 s++;
@@ -7043,9 +7063,10 @@ struct sprintf_builder {
         trailing_colon = prefix_colon;
         fmt_invalid = _fmt_invalid;
         fmt_parse_cache_store(_mode, fmt, ParsedFmt{
-            pf, specs, spec_prefixes, trailing, "", "", nspec,
-            -1, 0, -1, colon_spec, 0, false, colon_trailing_len, false,
-            spec_prefix_colons, trailing_colon, _fmt_invalid});
+            pf, specs, spec_prefixes, trailing, _outer_prefix, "", nspec,
+            -1, 0, -1, colon_spec, data_spec_start, false, colon_trailing_len,
+            has_unlimited_group, spec_prefix_colons, trailing_colon,
+            _fmt_invalid});
     }
 
     // ── Format a single value (consumes one specifier) ──
@@ -7096,10 +7117,23 @@ struct sprintf_builder {
         const char* spec = nullptr;
         int used_idx = 0;
         const auto& _spc_sf = _specs();
+        bool _reverted = false;
         if (spec_idx < nspec) {
             used_idx = spec_idx;
             spec = _spc_sf[spec_idx].c_str();
             spec_idx++;
+        } else if (has_unlimited_group) {
+            // F2018 13.4 para 8: when format control hits the end of an
+            // unlimited format item `*(...)` with another item remaining, emit
+            // the group's trailing text (past any colon) and revert to its
+            // leftmost parenthesis on the SAME record.
+            if (!trailing.empty()) _emit_sf_text(trailing.c_str());
+            const int _restart = (data_spec_start >= 0 && data_spec_start < nspec)
+                ? data_spec_start : 0;
+            used_idx = _restart;
+            spec = _spc_sf[_restart].c_str();
+            spec_idx = _restart + 1;
+            _reverted = true;
         } else {
             // Format reversion (F2018 13.8.1: the format is exhausted while
             // items remain, so format control returns to the left parenthesis
@@ -7118,7 +7152,13 @@ struct sprintf_builder {
         // dispatch below always sees a pure conversion / marker.
         const auto& _pref_sf = _prefixes();
         if (used_idx < (int)_pref_sf.size() && !_pref_sf[used_idx].empty()) {
-            _emit_sf_text(_pref_sf[used_idx].c_str());
+            if (_reverted && !_outer_prefix.empty() &&
+                _pref_sf[used_idx].rfind(_outer_prefix, 0) == 0) {
+                const std::string _intra = _pref_sf[used_idx].substr(_outer_prefix.size());
+                if (!_intra.empty()) _emit_sf_text(_intra.c_str());
+            } else {
+                _emit_sf_text(_pref_sf[used_idx].c_str());
+            }
         }
         // This item is editing at or after the colon, so the text that follows
         // the colon is part of the record (see the member docs).  The flag is

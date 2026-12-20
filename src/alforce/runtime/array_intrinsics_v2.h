@@ -6178,17 +6178,24 @@ merge_operands(const A&, const B&, const M&) -> merge_operands<A, B, M>;
 // The operands are handed on exactly as a direct call would hand them: an
 // ARRAY-typed argument decays to a pointer (a CHARACTER literal is the
 // common case, and ``merge(const char*, const char*, L)`` in fortran_string.h
-// is the overload it selects), everything else is passed by reference so an
+// is the overload it selects), a scalar ALLOCATABLE/POINTER descriptor
+// (``scalar_ptr<T>``) unwraps to its pointee's value (F2018 10.1.4.1 /
+// 16.9.129 — template argument deduction does not apply
+// ``operator const T&()``), and everything else is passed by reference so an
 // array VALUE is not copied.
 template<typename A>
 inline const A& _merge_operand(const A& v) { return v; }
 template<size_t N>
 inline const char* _merge_operand(const char (&v)[N]) { return v; }
+template<typename T>
+inline const T& _merge_operand(const scalar_ptr<T>& v) {
+    return static_cast<const T&>(v);
+}
 
 template<typename A, typename B, typename M>
 inline decltype(auto) merge_ordered(const merge_operands<A, B, M>& o) {
     return merge(_merge_operand(o.tsource), _merge_operand(o.fsource),
-                 o.mask);
+                 _merge_operand(o.mask));
 }
 
 } // namespace f2c

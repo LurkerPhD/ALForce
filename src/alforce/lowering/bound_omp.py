@@ -1493,6 +1493,23 @@ def _hoist_collapsed_loop_preludes(
     return hoisted
 
 
+def _directive_with_prelude_shared(
+    stmt: CppOmpDirective,
+    prelude: Sequence[CppStatement],
+    region: Sequence[CppStatement],
+) -> CppOmpDirective:
+    """Add hoisted ``_do_*`` prelude decls referenced in *region* to ``shared(...)``."""
+    prelude_do_names = _do_prelude_decl_names(prelude)
+    if not prelude_do_names or not _stmt_has_default_none(stmt):
+        return stmt
+    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+    needed = sorted(collect_cpp_reference_bases(list(region)) & prelude_do_names)
+    if not needed:
+        return stmt
+    return _directive_with_constant_shared(stmt, needed)
+
+
 def _inject_region_shared(
     pending: list[CppStatement],
     target: CppStatement,
@@ -1793,14 +1810,22 @@ def _wrap_omp_blocks(
                     d = updated
                 dst = frames[-1][2] if frames else result
                 loop_insert_at = _find_single_loop_insert_idx(body)
-                if len(body) == 1 and isinstance(body[0], CppCompound) and _find_single_loop_insert_idx(body[0].stmts) is not None:
-                    placed = _insert_before_last_loop([d], body[0])
+                if len(body) == 1 and isinstance(body[0], CppCompound) and (
+                    inner_insert_at := _find_single_loop_insert_idx(body[0].stmts)
+                ) is not None:
+                    hoisted_d = _directive_with_prelude_shared(
+                        d, body[0].stmts[:inner_insert_at], body[0].stmts[inner_insert_at:],
+                    )
+                    placed = _insert_before_last_loop([hoisted_d], body[0])
                     if placed is not None:
                         dst.extend(placed)
                     else:
                         dst.append(d)
                         dst.extend(body)
                 elif loop_insert_at is not None:
+                    d = _directive_with_prelude_shared(
+                        d, body[:loop_insert_at], body[loop_insert_at:],
+                    )
                     dst.extend(body[:loop_insert_at])
                     dst.append(d)
                     dst.extend(body[loop_insert_at:])

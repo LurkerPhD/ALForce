@@ -2328,7 +2328,10 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
             input_ids=(ref.reference_id, eid),
         )
-        is_type_guard_ref = bool(ref.reference_id.field_path and ref.reference_id.field_path[0] == "guard")
+        is_type_guard_ref = bool(
+            ref.reference_id.field_path
+            and ref.reference_id.field_path[0] in ("guard", "alloc_type")
+        )
         access_plan_id = PlanID(
             OperationID(ref.node_id, OperationKind.EXPRESSION, 0),
             PlanFamily.ACCESS,

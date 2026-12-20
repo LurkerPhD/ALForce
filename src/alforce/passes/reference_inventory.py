@@ -556,6 +556,8 @@ def _collect_refs_recursive(
     elif tag in ("Allocate", "Deallocate"):
         next_in_ac = False
         next_local = local_vars
+        seen_alloc_types: set[str] = set()
+        alloc_node_guard = builder.node_guard(node_id)
         for idx_a, item in enumerate(source_field(node, "allocations")):
             if isinstance(item, SourceMappingValue):
                 entries = {e.key: e.value for e in item.entries}
@@ -576,12 +578,40 @@ def _collect_refs_recursive(
                                     scope_id=scope_id,
                                     node_id=node_id,
                                     name=aname,
-                                    guard=builder.node_guard(node_id),
+                                    guard=alloc_node_guard,
                                     origin=node.origin,
                                     is_write=True,
                                 )
                             )
                             builder.associate_node_record(node_id, ref_id)
+                if tag == "Allocate":
+                    at_v = entries.get("alloc_type")
+                    if isinstance(at_v, SourceScalarValue) and isinstance(at_v.value, str):
+                        at_low = at_v.value.strip().lower()
+                        if at_low and at_low not in seen_alloc_types:
+                            res_at = builder.resolve_name_in_scope(scope_id, at_low, alloc_node_guard)
+                            if any(
+                                builder.derived_type_for_entity(rc.entity_id) is not None
+                                for rc in res_at.cases
+                            ):
+                                seen_alloc_types.add(at_low)
+                                at_ref_id = ReferenceID(
+                                    owner=scope_id,
+                                    node_id=node_id,
+                                    field_path=("alloc_type", at_low),
+                                )
+                                builder.add_ref_record(
+                                    CollectedRefRecord(
+                                        reference_id=at_ref_id,
+                                        scope_id=scope_id,
+                                        node_id=node_id,
+                                        name=at_low,
+                                        guard=alloc_node_guard,
+                                        origin=node.origin,
+                                        is_write=False,
+                                    )
+                                )
+                                builder.associate_node_record(node_id, at_ref_id)
         for fname in ("stat_var", "errmsg"):
             sval = source_scalar_str(node, fname).strip().lower()
             if sval and sval not in local_vars:

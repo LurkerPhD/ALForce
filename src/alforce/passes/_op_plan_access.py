@@ -45,7 +45,7 @@ def plan_accesses(state: OperationPlanState) -> None:
     true_entity_info_cache = state.true_entity_info_cache
 
     for ref in builder.ref_records():
-        if ref.reference_id.field_path and ref.reference_id.field_path[0] == "guard":
+        if ref.reference_id.field_path and ref.reference_id.field_path[0] in ("guard", "alloc_type"):
             continue
         bref = references.get(ref.reference_id)
         if bref is None or not bref.targets.cases:

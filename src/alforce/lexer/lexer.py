@@ -1082,24 +1082,31 @@ class FortranLexer:
         self.tokens.append(Token(TokenKind.STRING_LIT, str_val, line, col, self.source_file))
         return j + 1
 
+    def _after_type_star_spec(self) -> bool:
+        """True when preceding tokens end with a ``<type-spec> *`` prefix."""
+        toks = self.tokens
+        if (len(toks) < 2
+                or toks[-1].kind is not TokenKind.OPERATOR
+                or toks[-1].value != "*"
+                or toks[-2].kind is not TokenKind.KEYWORD):
+            return False
+        kw = toks[-2].value
+        return kw != "DOUBLE" and kw in _FIXED_TYPE_DECL_KEYWORDS
+
     def _lex_hollerith(self, text: str, i: int, line: int, col: int) -> Optional[int]:
         """Lex an nH... Hollerith constant; returns next index or None."""
         if not text[i].isdigit():
+            return None
+        if self._after_type_star_spec():
             return None
         j = i
         while j < len(text) and text[j].isdigit():
             j += 1
         # Fixed-form Fortran treats blanks as insignificant between the
         # digit count and the H descriptor ("4 HRCOV" == "4HRCOV").
-        # But do not treat "CHARACTER*3 hols" as Hollerith: the digit
-        # follows a '*' (kind/length suffix), so what follows is a
-        # variable name, not Hollerith content.
-        if i > 0 and text[i - 1] == '*':
-            k = j
-        else:
-            k = j
-            while k < len(text) and text[k] in ' \t':
-                k += 1
+        k = j
+        while k < len(text) and text[k] in ' \t':
+            k += 1
         if k < len(text) and text[k].upper() == "H":
             count = int(text[i:j])
             h_start = k + 1

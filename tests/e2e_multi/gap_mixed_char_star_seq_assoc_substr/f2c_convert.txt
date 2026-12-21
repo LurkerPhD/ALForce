@@ -1,0 +1,5 @@
+# gap_mixed_char_star_seq_assoc_substr — convert list
+# Mirrors the nceplibs-w3emc mixed bisect build: the callee (src/mkfldsep.f)
+# is converted to C++, while the caller (tests/test_mkfldsep.F90) stays native
+# Fortran and passes CHARACTER*1 buf(80) with hidden element length 1.
+sub.f

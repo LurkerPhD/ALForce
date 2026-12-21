@@ -181,3 +181,80 @@ def test_ensure_db_initialized_stamps_history_base_only_for_fresh_db(
     non_git_db = non_git / '.alforce' / 'state.db'
     orch_cli._ensure_db_initialized(non_git, non_git_db)
     assert not non_git_db.exists()
+
+
+def test_systemd_scope_prefix_sets_oom_policy_continue_when_supported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import subprocess
+
+    bus = tmp_path / 'bus'
+    bus.touch()
+    monkeypatch.delenv('ALFORCE_NO_SYSTEMD_SCOPE', raising=False)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    monkeypatch.setattr(daemon, '_SYSTEMD_OK_CACHE', None)
+    monkeypatch.setattr(daemon, '_SYSTEMD_OOM_CONTINUE_CACHE', None)
+    monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/systemd-run')
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    assert daemon._systemd_scope_prefix('alforce-worker') == [
+        'systemd-run',
+        '--user',
+        '--scope',
+        '--quiet',
+        '-p',
+        'OOMPolicy=continue',
+        '--unit=alforce-worker',
+    ]
+    assert calls == [
+        [
+            'systemd-run',
+            '--user',
+            '--scope',
+            '--quiet',
+            '-p',
+            'OOMPolicy=continue',
+            'true',
+        ]
+    ]
+
+
+def test_systemd_scope_prefix_falls_back_when_oom_policy_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import subprocess
+
+    bus = tmp_path / 'bus'
+    bus.touch()
+    monkeypatch.delenv('ALFORCE_NO_SYSTEMD_SCOPE', raising=False)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    monkeypatch.setattr(daemon, '_SYSTEMD_OK_CACHE', None)
+    monkeypatch.setattr(daemon, '_SYSTEMD_OOM_CONTINUE_CACHE', None)
+    monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/systemd-run')
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        rc = 1 if 'OOMPolicy=continue' in cmd else 0
+        return subprocess.CompletedProcess(cmd, rc)
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    assert daemon._systemd_scope_prefix() == [
+        'systemd-run',
+        '--user',
+        '--scope',
+        '--quiet',
+    ]
+    assert len(calls) == 2
+

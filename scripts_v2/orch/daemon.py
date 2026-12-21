@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 _SYSTEMD_OK_CACHE: bool | None = None
+_SYSTEMD_OOM_CONTINUE_CACHE: bool | None = None
 
 
 def pid_is_alive(pid: int) -> bool:
@@ -87,8 +88,13 @@ def acquire_pid_lock(pid_path: Path) -> Iterator[int]:
 
 
 def _systemd_scope_prefix(unit_name: str = '') -> list[str]:
-    """Return ``systemd-run --user --scope`` prefix when usable, else ``[]``."""
-    global _SYSTEMD_OK_CACHE
+    """Return ``systemd-run --user --scope`` prefix when usable, else ``[]``.
+
+    Sets ``-p OOMPolicy=continue`` when supported so an OOM-kill of a child
+    test binary inside the daemon scope does not cause systemd's default
+    ``OOMPolicy=stop`` to SIGTERM the worker itself.
+    """
+    global _SYSTEMD_OK_CACHE, _SYSTEMD_OOM_CONTINUE_CACHE
     if os.environ.get('ALFORCE_NO_SYSTEMD_SCOPE', '').strip() == '1':
         return []
     if shutil.which('systemd-run') is None:
@@ -99,19 +105,43 @@ def _systemd_scope_prefix(unit_name: str = '') -> list[str]:
     if _SYSTEMD_OK_CACHE is None:
         try:
             probe = subprocess.run(
-                ['systemd-run', '--user', '--scope', '--quiet', 'true'],
+                [
+                    'systemd-run',
+                    '--user',
+                    '--scope',
+                    '--quiet',
+                    '-p',
+                    'OOMPolicy=continue',
+                    'true',
+                ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=3.0,
                 check=False,
             )
-            _SYSTEMD_OK_CACHE = probe.returncode == 0
+            if probe.returncode == 0:
+                _SYSTEMD_OK_CACHE = True
+                _SYSTEMD_OOM_CONTINUE_CACHE = True
+            else:
+                fallback = subprocess.run(
+                    ['systemd-run', '--user', '--scope', '--quiet', 'true'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+                _SYSTEMD_OK_CACHE = fallback.returncode == 0
+                _SYSTEMD_OOM_CONTINUE_CACHE = False
         except (OSError, subprocess.SubprocessError):
             _SYSTEMD_OK_CACHE = False
+            _SYSTEMD_OOM_CONTINUE_CACHE = False
     if not _SYSTEMD_OK_CACHE:
         return []
     cmd = ['systemd-run', '--user', '--scope', '--quiet']
+    if _SYSTEMD_OOM_CONTINUE_CACHE:
+        cmd.extend(['-p', 'OOMPolicy=continue'])
     if unit_name:
         cmd.append(f'--unit={unit_name}')
     return cmd

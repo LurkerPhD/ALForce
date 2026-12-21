@@ -137,6 +137,52 @@ def _at_statement_start(toks: List["Token"], idx: int) -> bool:
     return False
 
 
+def _at_do_statement_start(toks: List["Token"], idx: int) -> bool:
+    """True when ``toks[idx]`` starts a DO statement (optionally labelled/named)."""
+    if _at_statement_start(toks, idx):
+        return True
+    if (idx >= 2
+            and toks[idx - 1].kind is TokenKind.DELIMITER
+            and toks[idx - 1].value == ":"
+            and toks[idx - 2].kind is TokenKind.IDENTIFIER
+            and _at_statement_start(toks, idx - 2)):
+        return True
+    return False
+
+
+def _has_balanced_dowhile_condition(toks: List["Token"], idx: int) -> bool:
+    """True when ``toks[idx+1:]`` has the shape ``( <expr> ) <stmt-end>``.
+
+    ``DOWHILE`` is a legal variable/array name in Fortran, so only a statement
+    whose entire tail is a single non-empty parenthesised condition followed by
+    EOL, EOF, or ``;`` is rewritten as ``DO`` + ``WHILE`` (``DOWHILE(1) = 5``
+    and ``INTEGER DOWHILE(10)`` stay identifiers).
+    """
+    open_idx = idx + 1
+    if open_idx >= len(toks):
+        return False
+    first = toks[open_idx]
+    if first.kind is not TokenKind.DELIMITER or first.value != "(":
+        return False
+    depth = 0
+    for k in range(open_idx, len(toks)):
+        cur = toks[k]
+        if cur.kind in (TokenKind.EOL, TokenKind.EOF):
+            return False
+        if cur.kind is TokenKind.DELIMITER:
+            if cur.value == ";":
+                return False
+            if cur.value == "(":
+                depth += 1
+            elif cur.value == ")":
+                depth -= 1
+                if depth == 0:
+                    if k == open_idx + 1:
+                        return False
+                    return k + 1 >= len(toks) or ends_statement(toks[k + 1])
+    return False
+
+
 def _only_optional_name_follows(toks: List["Token"], idx: int) -> bool:
     """Does only the END statement's optional construct NAME follow?
 
@@ -474,6 +520,7 @@ class FortranLexer:
 
         self.tokens.append(Token(TokenKind.EOF, "", self.line, self.col, self.source_file))
         self._split_compound_end_statements()
+        self._split_fixed_dowhile_statements()
         return self.tokens
 
     def _split_compound_end_statements(self) -> None:
@@ -534,6 +581,45 @@ class FortranLexer:
                 out.append(Token(TokenKind.KEYWORD, word, tok.line,
                                  tok.col + 3 + k * (len(word) + 1),
                                  tok.source_file))
+        self.tokens = out
+
+    def _split_fixed_dowhile_statements(self) -> None:
+        """Rewrite fixed-form ``DOWHILE(...)`` statements as ``DO`` + ``WHILE``.
+
+        In fixed source form, blanks are insignificant outside character
+        contexts (F2018 6.3.3.1), so ``DOWHILE(cond)`` is the same statement
+        as ``DO WHILE (cond)``.  Free source form does not permit omitting the
+        blank between ``DO`` and ``WHILE`` (F2018 Table 6.2), so this pass is
+        strictly fixed-form only.
+
+        ``DOWHILE`` is also a legal identifier (F2018 5.5.2), so the rewrite
+        requires statement-start position (allowing a label and/or construct
+        name) and a balanced non-empty ``(...)`` tail ending the statement.
+        """
+        if self.free_format:
+            return
+        toks = self.tokens
+        if not any(
+                tok.kind is TokenKind.IDENTIFIER
+                and len(tok.value) == 7
+                and tok.value[0] in "dD"
+                and tok.value.upper() == "DOWHILE"
+                for tok in toks):
+            return
+        out: List[Token] = []
+        for idx, tok in enumerate(toks):
+            if (tok.kind is TokenKind.IDENTIFIER
+                    and len(tok.value) == 7
+                    and tok.value[0] in "dD"
+                    and tok.value.upper() == "DOWHILE"
+                    and _at_do_statement_start(toks, idx)
+                    and _has_balanced_dowhile_condition(toks, idx)):
+                out.append(Token(TokenKind.KEYWORD, "DO", tok.line, tok.col,
+                                 tok.source_file))
+                out.append(Token(TokenKind.KEYWORD, "WHILE", tok.line,
+                                 tok.col + 2, tok.source_file))
+                continue
+            out.append(tok)
         self.tokens = out
 
     # ── Fixed format tokenization ──────────────────────────────

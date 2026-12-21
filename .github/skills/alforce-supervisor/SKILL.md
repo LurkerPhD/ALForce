@@ -25,7 +25,7 @@ user-invocable: true
 | 健康检查正常，工作流正在推进、或局部定位收敛中 | 继续观察；必要时 `ack_alert` 记结论 | 擅自 `stop` / `abort` / 改代码 |
 | 需要暂停主流程、用户要求“停下主流程”、或方法低效/跑偏需带 `--supervisor-hint` 重拉 | **干净停止**：`stop_workflow` / `alforce_cli.py stop`（等当前 unit 收尾） | 擅自 `abort_workflow` |
 | 用户明确要求「强行停止/强行终止」，或**已取证确认卡死/应急止损**（§3A/§3C） | **应急中止**：`abort_workflow` / `alforce_cli.py abort` | 未取证就直接 `kill -9` |
-| 语料全部 `PASS` 且经通关门禁实测验证（§5） | 按仓库规则（经授权/计划）合并 `master`、删旧分支、切新语料 | 在有活跃 `et_agent`/`tdd_agent_fix` 时改 `HEAD` 或重启 `worker` |
+| 语料全部 `PASS` 且经通关门禁实测验证（§5） | 按仓库规则合入 `master`、删旧分支后，立即按 §5.4 自动切出下一语料分支并启动（禁止停下来反问用户） | 在有活跃 `et_agent`/`tdd_agent_fix` 时改 `HEAD` 或重启 `worker` |
 
 各告警分类的详细取证与处置步骤见下文第 3 节。
 
@@ -48,6 +48,7 @@ user-invocable: true
    - 严禁跳过/屏蔽失败用例；
    - 同一时间**只运行一个语料的主流程**，避免并发写 `src/`、`tests/` 或竞争 git 工作区；
    - **一语料一分支铁律**：每个语料必须使用独立分支（如 `fix/<corpus>`）；严禁把新语料继续叠在上一语料的分支上。上一个语料通关并按仓库规则合入 `master`（并删除旧分支）后，再从 `master` 切出新分支推进下一个语料；
+   - **语料队列自动续接铁律**：一个语料通过 §5 全部通关门禁、合入 `master` 并删除旧分支后，**严禁停下来反问用户“下一个跑哪个语料”**；立即按 §5.4 自动选定并启动下一个就绪的 PDD 语料，直到所有就绪语料全部通关或用户显式喊停；
    - **主干准线性增长铁律**：所有有价值的改动最终都必须合回 `master`，`master` 保持准线性：单提交的功能直接生长在 `master` 上（快进 / cherry-pick）；多提交的功能分支先 `rebase` 到最新 `master`，再 `git merge --no-ff` 合回 `master`。重构分支与语料分支一律从最新 `master` 切出，合入后删除；严禁让有价值的改动长期滞留在未合并的分支上；
    - **停止语义铁律**：除非用户明确说「强行停止」或「强行终止」，否则用户说「停止 / 停下主流程」一律指**干净停止**（调用 `stop_workflow` / `alforce_cli.py stop` 等待当前活跃单元自然收尾），禁止擅自 `abort_workflow` 强停；
    - **代理路由铁律（配置驱动）**：CLI 已移除 `--agent` 参数；所有工作流从 `configs/config.json`（不存在时回退 `configs/default_config.json`）的 `agent_roles` 读取各角色（`default` / `error_to_test` / `tdd` / `repair_test_case`）绑定至 `agent[]` 方案；严禁私自改写配置来切换模型或绕过用户指定的配置；
@@ -139,4 +140,11 @@ user-invocable: true
    - `state.db` 中该语料所有 stem 均为 `PASS`（0 个 `TODO`/`WIP`/`F2C_FAIL`/`BUILD_FAIL`/`DIFF`/`CRASHED`/`TIMEOUT`）；
    - 独立运行 `alforce_cli.py run edd --config configs/f2c_<name>.json --action allcpp --wait` 退出码为 0（纯 C++ 全量构建 + 100% PASS）；
    - `Todo: open == 0 且 pending == 0` 且全量 4 配置回归全绿；
-   - 确认已获得仓库/任务授权前提（无未提交脏工作树、全量门禁已实证全绿），再按仓库规则合入 `master`（多提交分支 `git merge --no-ff`，单提交快进；禁止未经要求执行 `git push`），删除已合入的旧语料分支（`git branch -d`），从最新 `master` 切出下一个语料的新分支并续跑下一语料，直到全部完成或用户喊停。
+   - 确认已获得仓库/任务授权前提（无未提交脏工作树、全量门禁已实证全绿），再按仓库规则合入 `master`（多提交分支 `git merge --no-ff`，单提交快进；禁止未经要求执行 `git push`），删除已合入的旧语料分支（`git branch -d`）。
+4. **通关后自动切入下一语料（禁止反问用户）**：
+   - 旧分支删除后，严禁暂停反问用户“下一个要推进哪个语料”；立即按以下确定性顺序自动选型并拉起下一语料：
+     1. 扫描 `configs/f2c_*.json` 中已准入 PDD 且尚未在 `state.db` / `progress_graph.json` 中全量 `PASS` 的语料；
+     2. 校验合并协议（`merge_variants` + `merged.problems()`）：跳过仍存在未决 `ProtocolError`（如 `.c` 与 `.F90` 同 stem 冲突）的语料，并在简报中写明跳过原因；
+     3. 在其余零冲突就绪语料中，按 Batch 优先级（Batch 1 → 2 → 3）和 Fortran 代码行数 / 编译单元数从小到大选取最小的一个；
+     4. 核实 `master` 工作树干净、`Todo: open == 0 && pending == 0`、`healthy: true`、`open_alerts == 0` 后，从 `master` 切出 `fix/<next_corpus>`，不带 `--wait` 启动 `EddWorkflow`（`alforce_cli.py run edd -c configs/f2c_<next>.json --fix --keep-going --runtime-mode bisect --max-fix-attempts 100`）；
+     5. 向用户发出简明语料启动简报（无需等待确认），随即进入 8–10 分钟巡检闭环，直至全部就绪语料通关或用户喊停。

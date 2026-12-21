@@ -207,7 +207,32 @@ set(F2C_PROJ_ROOT  "${PROJ}"             CACHE INTERNAL "" FORCE)
 set(F2C_BINARY_DIR "${CMAKE_BINARY_DIR}")
 set(F2C_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}" CACHE INTERNAL "")
 set(F2C_PIPELINE_DEPS "${PIPELINE_DEPS}")
-file(GLOB_RECURSE F2C_RUNTIME_HDRS CONFIGURE_DEPENDS ${PROJ}/src/alforce/runtime/*.h)
+# Mirror runtime headers by content into the build tree so branch switches /
+# merges that touch unchanged headers never trigger spurious full C++ rebuilds.
+set(F2C_RUNTIME_ROOT "${CMAKE_BINARY_DIR}/_runtime_mirror")
+get_property(_flow_rt_synced GLOBAL PROPERTY _flow_runtime_synced)
+if(NOT _flow_rt_synced)
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} ${HELPERS}/runtime_sync.py
+                "${PROJ}/src/alforce/runtime" "${F2C_RUNTIME_ROOT}"
+        RESULT_VARIABLE _sync_rc)
+    if(NOT _sync_rc EQUAL 0)
+        message(FATAL_ERROR "runtime_sync.py failed (rc=${_sync_rc})")
+    endif()
+    set_property(GLOBAL PROPERTY _flow_runtime_synced TRUE)
+endif()
+# Put the mirror ahead of any ${F2C_PROJ_ROOT}/src/alforce include path added
+# by e2e_multi subdirectories so every target resolves runtime/*.h here.
+include_directories(BEFORE "${F2C_RUNTIME_ROOT}")
+file(GLOB_RECURSE F2C_RUNTIME_HDRS CONFIGURE_DEPENDS ${F2C_RUNTIME_ROOT}/runtime/*.h)
+
+# Define compiler/ABI runtime macros outside the target guard so every
+# directory scope passes matching definitions when reusing f2c_runtime_pch.
+if(FC_COMPILER MATCHES "ifort")
+    set(F2C_RT_DEFS F2C_COMPILER_IFORT F2C_ABI_IFORT)
+else()
+    set(F2C_RT_DEFS F2C_COMPILER_GFORTRAN F2C_ABI_GFORTRAN F2C_FC_GFORTRAN)
+endif()
 
 enable_testing()
 
@@ -222,21 +247,19 @@ endif()
 
 if(NOT TARGET f2c_runtime_lib)
     add_library(f2c_runtime_lib STATIC ${HELPERS}/f2c_runtime_impl.cpp)
-    target_include_directories(f2c_runtime_lib PRIVATE ${PROJ}/src/alforce)
-    if(FC_COMPILER MATCHES "ifort")
-        set(_f2c_rt_defs F2C_COMPILER_IFORT F2C_ABI_IFORT)
-    else()
-        set(_f2c_rt_defs F2C_COMPILER_GFORTRAN F2C_ABI_GFORTRAN F2C_FC_GFORTRAN)
-    endif()
-    target_compile_definitions(f2c_runtime_lib PRIVATE ${_f2c_rt_defs} ${F2C_BLAS_DEFS})
+    target_include_directories(f2c_runtime_lib PRIVATE ${F2C_RUNTIME_ROOT})
+    target_compile_definitions(f2c_runtime_lib PRIVATE ${F2C_RT_DEFS} ${F2C_BLAS_DEFS})
 
-    add_library(f2c_stdlib_pch STATIC ${HELPERS}/f2c_pch_stub.cpp)
-    target_compile_definitions(f2c_stdlib_pch PRIVATE ${F2C_BLAS_DEFS} F2C_RUNTIME_EXTERN)
-    target_precompile_headers(f2c_stdlib_pch PRIVATE
+    add_library(f2c_runtime_pch STATIC ${HELPERS}/f2c_pch_stub.cpp)
+    target_include_directories(f2c_runtime_pch PRIVATE ${F2C_RUNTIME_ROOT})
+    target_compile_definitions(f2c_runtime_pch PRIVATE ${F2C_RT_DEFS} ${F2C_BLAS_DEFS} F2C_RUNTIME_EXTERN)
+    target_precompile_headers(f2c_runtime_pch PRIVATE
         <cstdint> <cstddef> <cstdio> <cstdlib> <cerrno> <cmath> <limits>
         <cstring> <cstdarg> <type_traits> <vector> <algorithm> <functional>
         <string> <complex> <memory> <array> <unordered_map> <unordered_set>
-        <map> <sstream> <iostream> <iomanip> <tuple> <utility> <mutex>)
+        <map> <sstream> <iostream> <iomanip> <tuple> <utility> <mutex>
+        "${F2C_RUNTIME_ROOT}/runtime/common.h"
+        "${F2C_RUNTIME_ROOT}/runtime/abi_mangle.h")
 endif()
 
 # The transpiler's include path, shared by every conversion site (flow_convert
@@ -522,14 +545,14 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     # NOT ${G}: a quoted include resolves against the .cpp's own dir, so the
     # generated <name>.h is found without putting gen/ on the -I path — which
     # would let a test called "errno" shadow the system <errno.h>.
-    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
+    target_include_directories(f2c_${NAME}_cpp PRIVATE ${F2C_RUNTIME_ROOT})
     if(_native)
         target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
         target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
     else()
         target_link_libraries(f2c_${NAME}_cpp PRIVATE f2c_runtime_lib m stdc++ ${F2C_BLAS_LINK_FLAGS} ${F2C_IFORT_RUNTIME_LINK})
-        target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS} F2C_RUNTIME_EXTERN)
-        target_precompile_headers(f2c_${NAME}_cpp REUSE_FROM f2c_stdlib_pch)
+        target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_RT_DEFS} ${F2C_BLAS_DEFS} F2C_RUNTIME_EXTERN)
+        target_precompile_headers(f2c_${NAME}_cpp REUSE_FROM f2c_runtime_pch)
     endif()
 
     # Optional branch-aware macro matrix.  The transpiler output above is
@@ -601,7 +624,7 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
                 RUNTIME_OUTPUT_DIRECTORY "${G}"
                 Fortran_MODULE_DIRECTORY "${G}/modules/cpp_${_label}"
                 LINKER_LANGUAGE Fortran)
-            target_include_directories(${_cpp_target} PRIVATE ${PROJ}/src/alforce)
+            target_include_directories(${_cpp_target} PRIVATE ${F2C_RUNTIME_ROOT})
             target_link_libraries(${_cpp_target} PRIVATE
                 m stdc++ ${F2C_BLAS_LINK_FLAGS})
             target_compile_definitions(${_cpp_target} PRIVATE ${F2C_BLAS_DEFS})
@@ -681,7 +704,7 @@ function(flow_add_runtime NAME SRC)
     set(G ${GEN}/${NAME})
     add_executable(f2c_${NAME}_cpp "${SRC}")
     set_target_properties(f2c_${NAME}_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${G})
-    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
+    target_include_directories(f2c_${NAME}_cpp PRIVATE ${F2C_RUNTIME_ROOT})
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
     target_compile_options(f2c_${NAME}_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -810,7 +833,7 @@ function(flow_add_gen NAME GEN_SCRIPT)
             LINKER_LANGUAGE CXX)
     endif()
     target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
-    target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src/alforce)
+    target_include_directories(f2c_${NAME}_cpp PRIVATE ${F2C_RUNTIME_ROOT})
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
     add_custom_command(

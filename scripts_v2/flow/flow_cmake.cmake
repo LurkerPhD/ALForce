@@ -258,7 +258,8 @@ if(NOT TARGET f2c_runtime_lib)
         <cstring> <cstdarg> <type_traits> <vector> <algorithm> <functional>
         <string> <complex> <memory> <array> <unordered_map> <unordered_set>
         <map> <sstream> <iostream> <iomanip> <tuple> <utility> <mutex>
-        "runtime/common.h" "runtime/abi_mangle.h")
+        "${F2C_RUNTIME_ROOT}/runtime/common.h"
+        "${F2C_RUNTIME_ROOT}/runtime/abi_mangle.h")
 endif()
 
 # The transpiler's include path, shared by every conversion site (flow_convert

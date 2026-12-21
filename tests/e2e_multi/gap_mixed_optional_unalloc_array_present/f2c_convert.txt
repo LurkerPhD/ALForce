@@ -1,0 +1,5 @@
+# gap_mixed_optional_unalloc_array_present — convert list
+# Mirrors the tblite mixed bisect build: the caller (disp.f90) stays native
+# Fortran and passes an unallocated allocatable array to an optional
+# assumed-shape dummy argument in the C++-converted callee (z.f90).
+callee.f90

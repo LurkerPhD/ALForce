@@ -5666,7 +5666,21 @@ F2C_RT_INLINE write_builder::~write_builder() {
         // READ "Non-existing record number").  Re-register the
         // connection so a subsequent Fortran INQUIRE/READ sees the real
         // file size.  Weak-symbol gated; no-op for pure-C++/ifort.
-        if (rec_num != 0) U.sync_fortran_runtime_connection(unit_num);
+        if (rec_num != 0) {
+            U.sync_fortran_runtime_connection(unit_num);
+        }
+#if defined(F2C_MIXED_BUILD)
+        else {
+            // Mixed build: unbuffered unformatted writes (STREAM and
+            // unbuffered SEQUENTIAL) bypass the buffered-sequential
+            // publish path above.  Publish the post-write position to
+            // the Fortran runtime so the next statement's pull does
+            // not rewind to the runtime's stale offset and overwrite
+            // what was just written (gap_mixed_stream_write_overwrite).
+            long _pos = ftell(fp);
+            if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
+        }
+#endif
         return;
     }
     if (rec_num != 0) {

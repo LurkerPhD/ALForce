@@ -1684,3 +1684,38 @@ def test_generic_builder_align_policy_applies_to_fortran_only_not_cxx_defines(
     assert '-falign-functions=64' not in out.compilation[1].command
 
 
+def test_generic_builder_align_policy_keeps_native_c_merge_clean(
+    tmp_path: Path,
+) -> None:
+    """Native .c units carried through both protocols must stay identical so
+    merge_variants deduplicates them instead of raising ProtocolError."""
+    from alcorpora.private_protocol import CompileEntry, Protocol
+    from edd.generic_builder import CorpusLayout, GenericBuilder
+    from protocol_variant import merge_variants
+
+    layout = CorpusLayout(
+        target_dir=tmp_path,
+        protocol_fortran='protocol.json',
+        runtime_include='src/alforce',
+        policy_flags=('-falign-functions=64', '-DF2C_NO_BLAS'),
+    )
+    builder = GenericBuilder(layout)
+    native_c = CompileEntry(
+        directory='${TREE}/build',
+        file='${CORPUS}/src/summary.c',
+        command='/usr/bin/x86_64-linux-gnu-gcc-15 -O3 -c summary.c -o summary.c.o',
+        output='src/summary.c.o',
+        stem='src/summary',
+        language='cpp',
+    )
+    fortran = Protocol(compilation=[native_c])
+    cpp = Protocol(compilation=[native_c])
+    merged = merge_variants(
+        builder._with_align_policy(fortran),
+        builder._with_align_policy(cpp),
+    )
+    assert merged.problems() == []
+    assert len(merged.compilation) == 1
+    assert '-falign-functions=64' in merged.compilation[0].command
+
+

@@ -423,6 +423,7 @@ class GenericBuilder:
         fortran = self._with_openmp(fortran)
         cpp = self._with_openmp(cpp)
         fortran = self._with_align_policy(fortran)
+        cpp = self._with_align_policy(cpp)
         merged = merge_variants(fortran, cpp)
         # The MERGED protocol is what the flat generator replays, and nothing
         # upstream validates it: `fortran.problems()` and `cpp.problems()`

@@ -1859,14 +1859,14 @@ F2C_RT_INLINE std::string fortran_format_to_printf(const char* fmt,
                         if (!w_given) invalid = true;
                         if (d > 0 && w != 0 && d > w) invalid = true;
                         for (int r = 0; r < repeat; r++) {
-                            if (w == 0) {
-                                // I0: minimum width - just enough digits with no padding
-                                if (d >= 0) result += "%." + std::to_string(d) + "d";
-                                else result += "%" + std::string(sign_plus ? "+" : "") + "d";
-                            } else {
-                                if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
-                                else result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "d";
-                            }
+                            // I0: minimum width - just enough digits with no padding.
+                            // SP sign control applies to Iw.m / I0.m as well as Iw / I0.
+                            std::string spec = "%";
+                            if (sign_plus) spec += "+";
+                            if (w > 0) spec += std::to_string(w);
+                            if (d >= 0) spec += "." + std::to_string(d);
+                            spec += "d";
+                            result += spec;
                         }
                         break;
                     }

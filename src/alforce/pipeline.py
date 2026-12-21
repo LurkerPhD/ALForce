@@ -103,6 +103,7 @@ def run_step(step_name: str, script: str, work_dir: str,
              tree_roots: Optional[List[str]] = None,
              compile_commands_tree_root: Optional[str] = None,
              compile_commands_corpus_root: Optional[str] = None,
+             abi: Optional[Tuple[int, int]] = None,
              quiet: bool = False, inplace: bool = False,
              stop_after: Optional[str] = None,
              pass_filter: Optional[str] = None,
@@ -129,6 +130,8 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["compile_commands"] = compile_commands
             kwargs["compile_commands_tree_root"] = compile_commands_tree_root
             kwargs["compile_commands_corpus_root"] = compile_commands_corpus_root
+            if abi is not None:
+                kwargs["abi"] = abi
             kwargs["force"] = force
         elif step_name == "survey":
             kwargs["paths"] = paths
@@ -643,6 +646,7 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                     tree_roots=args.tree_root,
                     compile_commands_tree_root=args.compile_commands_tree_root,
                     compile_commands_corpus_root=args.compile_commands_corpus_root,
+                    abi=getattr(args, "abi", None) if step_name == "discover" else None,
                     quiet=args.quiet,
                     inplace=args.inplace,
                     stop_after=args.stop_after,
@@ -691,22 +695,27 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
         print()
         print("Pipeline complete.")
 
-def _split_paths_by_abi_group(
+def _split_paths_by_abi_group_with_overlap(
     args: argparse.Namespace,
     paths: List[str],
     start_idx: int,
     end_idx: int,
-) -> List[tuple[tuple[int, int], List[str]]]:
-    """Split *paths* into independent ``(int_width, real_width)`` ABI sessions."""
+) -> Tuple[List[tuple[tuple[int, int], List[str]]], bool]:
+    """Split *paths* into ``(int_width, real_width)`` ABI sessions.
+
+    Returns ``(groups, has_dual_abi_source)``, where ``has_dual_abi_source`` is
+    ``True`` when at least one input source declares multiple distinct ABIs in
+    ``compile_commands.json`` (so shard outputs must be isolated per ABI).
+    """
     default_abi = (8 if args.int8 else 4, 8 if args.real8 else 4)
     if (
         not getattr(args, "compile_commands", None)
         or start_idx != 0
         or end_idx < STEP_INDEX["transpile"]
         or getattr(args, "step", None)
-        or len(paths) <= 1
+        or not paths
     ):
-        return [(default_abi, paths)]
+        return [(default_abi, paths)], False
 
     from pathlib import Path
     from alforce.compile_commands import parse_compile_commands
@@ -716,16 +725,25 @@ def _split_paths_by_abi_group(
         tree_root=args.compile_commands_tree_root,
         corpus_root=args.compile_commands_corpus_root,
     )
-    by_path = {
-        os.path.normpath(str(c.file)): (c.flags.int_width, c.flags.real_width)
-        for c in entries
-    }
+    abis_by_path: dict[str, list[tuple[int, int]]] = {}
+    for c in entries:
+        key = os.path.normpath(str(c.file))
+        abi = (c.flags.int_width, c.flags.real_width)
+        bucket = abis_by_path.setdefault(key, [])
+        if abi not in bucket:
+            bucket.append(abi)
     groups: dict[tuple[int, int], List[str]] = {}
+    has_dual_abi_source = False
     for p in paths:
-        abi = by_path.get(os.path.normpath(p), default_abi)
-        groups.setdefault(abi, []).append(p)
+        abis = abis_by_path.get(os.path.normpath(p), [default_abi])
+        if len(abis) > 1:
+            has_dual_abi_source = True
+        for abi in abis:
+            group = groups.setdefault(abi, [])
+            if p not in group:
+                group.append(p)
     if len(groups) <= 1:
-        return [(default_abi, paths)]
+        return [(default_abi, paths)], False
 
     import re
 
@@ -772,7 +790,18 @@ def _split_paths_by_abi_group(
                     local_mods.update(file_defs.get(prov, ()))
                     worklist.append(prov)
 
-    return list(groups.items())
+    return list(groups.items()), has_dual_abi_source
+
+
+def _split_paths_by_abi_group(
+    args: argparse.Namespace,
+    paths: List[str],
+    start_idx: int,
+    end_idx: int,
+) -> List[tuple[tuple[int, int], List[str]]]:
+    """Split *paths* into independent ``(int_width, real_width)`` ABI sessions."""
+    groups, _ = _split_paths_by_abi_group_with_overlap(args, paths, start_idx, end_idx)
+    return groups
 
 
 def _effective_batch_size(
@@ -1004,6 +1033,7 @@ def _run_batched_pipeline(
         compile_commands=shard_args.compile_commands,
         compile_commands_tree_root=shard_args.compile_commands_tree_root,
         compile_commands_corpus_root=shard_args.compile_commands_corpus_root,
+        abi=getattr(shard_args, "abi", None),
         force=True,
         quiet=shard_args.quiet,
     )
@@ -1284,7 +1314,9 @@ def main() -> None:
         return
 
     # Run steps (sharding by incompatible ABI width groups when present)
-    abi_groups = _split_paths_by_abi_group(args, paths, start_idx, end_idx)
+    abi_groups, has_dual_abi_source = _split_paths_by_abi_group_with_overlap(
+        args, paths, start_idx, end_idx
+    )
     if len(abi_groups) <= 1:
         batch_size = _effective_batch_size(args, len(paths), start_idx, end_idx)
         if batch_size is not None and len(paths) > batch_size:
@@ -1301,6 +1333,12 @@ def main() -> None:
                 print(f"[ABI-SHARD] i{iw}_r{rw}: {len(group_paths)} file(s)", flush=True)
             shard_args = copy.copy(args)
             shard_args.work_dir = os.path.join(args.work_dir, f"_abi_i{iw}_r{rw}")
+            if has_dual_abi_source and not args.inplace:
+                shard_args.output_dir = os.path.join(args.output_dir, f"_abi_i{iw}_r{rw}")
+                os.makedirs(shard_args.output_dir, exist_ok=True)
+            shard_args.int8 = iw == 8
+            shard_args.real8 = rw == 8
+            shard_args.abi = (iw, rw)
             os.makedirs(shard_args.work_dir, exist_ok=True)
             proc = mp_ctx.Process(
                 target=_run_abi_shard_entry,

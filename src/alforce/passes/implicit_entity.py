@@ -1002,6 +1002,7 @@ class ImplicitEntityPass(Pass):
                     and (
                         builder.resolve_procedure_unit(call_scope, name) is not None
                         or bool(builder.resolve_name_in_scope(call_scope, name.lower(), builder.node_guard(nid)).cases)
+                        or bool(builder.visible_generics_in_scope(call_scope, name))
                     )
                 )
                 is_builtin_sub = (

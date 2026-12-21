@@ -1963,4 +1963,174 @@ def test_full_regression_failed_cache_does_not_skip_across_workflows(tmp_path, m
     assert calls['n'] == 2
 
 
+def test_select_entry_captures_baseline_open_clean_vs_dirty(tmp_path):
+    from orch import tdd_activities
+
+    repo = _init_tdd_repo(tmp_path / 'sel_base')
+    db = tmp_path / 'sel_base.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_focus', status='open', kind='unit'),
+            todo_v2.Entry(
+                id='gap_preexisting', status='open', kind='e2e_single',
+                fail_type='DIFF', configs=['i8_ifort', 'i4_gfortran'],
+            ),
+            todo_v2.Entry(id='gap_done', status='done', kind='unit'),
+        ], updated='t0')
+
+    # Clean src/ records the open snapshot.
+    res_clean = tdd_activities.u_tdd_select_entry(TddSelectInput(
+        repo_root=str(repo),
+        db_path=str(db),
+        focus_entry_id='gap_focus',
+        iteration=1,
+        run_key='rk-clean',
+    ))
+    assert res_clean.has_entry is True
+    assert res_clean.baseline_open_captured is True
+    assert res_clean.baseline_open == {
+        'gap_focus': [[], 'OTHER'],
+        'gap_preexisting': [['i4_gfortran', 'i8_ifort'], 'DIFF'],
+    }
+
+    # Dirty src/ refuses to trust current todo open entries as baseline.
+    src_file = repo / 'src' / 'foo.py'
+    src_file.parent.mkdir(parents=True, exist_ok=True)
+    src_file.write_text('x = 2\n')
+    res_dirty = tdd_activities.u_tdd_select_entry(TddSelectInput(
+        repo_root=str(repo),
+        db_path=str(db),
+        focus_entry_id='gap_focus',
+        iteration=2,
+        run_key='rk-dirty',
+    ))
+    assert res_dirty.has_entry is True
+    assert res_dirty.baseline_open_captured is True
+    assert res_dirty.baseline_open == {}
+
+
+def test_full_regression_uses_pinned_baseline_open_to_catch_dirty_sync(
+    tmp_path, monkeypatch,
+):
+    from orch import tdd_activities
+
+    repo = _init_tdd_repo(tmp_path / 'pinned_base')
+    db = tmp_path / 'pinned_base.db'
+    all_cfgs = ['i4_gfortran', 'i4_ifort', 'i8_gfortran', 'i8_ifort']
+    # Simulate an agent running `test.py run gap_regressed` on dirty src/,
+    # which already wrote all 4 failing configs into todo as open.
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_focus', status='open', kind='e2e_multi', fail_type='OTHER'),
+            todo_v2.Entry(
+                id='gap_regressed', status='open', kind='e2e_single',
+                fail_type='DIFF', configs=all_cfgs,
+            ),
+        ], updated='t1')
+
+    abort_flags: list[bool] = []
+
+    def _fake_fullreg(
+        *, jobs=16, todo_path=None, stop_after_config=None,
+        keep_open_ids=None, passed_ids=None, **_kw,
+    ):
+        assert stop_after_config is not None
+        abort = bool(stop_after_config([
+            runner_mod.RunResult('gap_focus', 'ifort', False, runner_mod.PASS),
+            runner_mod.RunResult('gap_regressed', 'ifort', False, runner_mod.DIFF),
+        ]))
+        abort_flags.append(abort)
+        if passed_ids is not None:
+            passed_ids.add('gap_focus')
+        return not abort
+
+    monkeypatch.setattr(verify, 'run_full_regression', _fake_fullreg)
+    res = tdd_activities.u_tdd_full_regression(TddFullRegInput(
+        repo_root=str(repo),
+        entry_id='gap_focus',
+        entry_kind='e2e_multi',
+        src_worktree_hash='s1',
+        tests_worktree_hash='t1',
+        db_path=str(db),
+        baseline_open={'gap_focus': [[], 'OTHER']},
+    ))
+    assert abort_flags == [True]
+    assert res.passed is False
+    assert res.outcome == 'retry'
+    assert 'gap_regressed' in res.reason
+
+
+def test_tdd_workflow_preserves_baseline_open_across_attempts(temporal_server):
+    """Attempt 1 baseline_open stays pinned on Attempt 2 even if todo is polluted."""
+    seen_baselines: list[dict | None] = []
+    attempt_no = {'n': 0}
+
+    @activity.defn(name=ACT_TDD_SELECT_ENTRY)
+    def sel(inp: TddSelectInput) -> TddSelectResult:
+        attempt_no['n'] += 1
+        if attempt_no['n'] > 2:
+            return TddSelectResult(has_entry=False, outcome='exit')
+        if attempt_no['n'] == 1:
+            return TddSelectResult(
+                has_entry=True, outcome='next', entry_id='gap_focus',
+                entry_kind='e2e_multi', test_name='gap_focus', head_before='h1',
+                baseline_open={'gap_focus': [[], 'OTHER']},
+                baseline_open_captured=True,
+            )
+        # Attempt 2 sees polluted todo on disk.
+        return TddSelectResult(
+            has_entry=True, outcome='next', entry_id='gap_focus',
+            entry_kind='e2e_multi', test_name='gap_focus', head_before='h1',
+            baseline_open={
+                'gap_focus': [[], 'OTHER'],
+                'gap_regressed': [['i4_gfortran', 'i4_ifort', 'i8_gfortran', 'i8_ifort'], 'DIFF'],
+            },
+            baseline_open_captured=True,
+        )
+
+    @activity.defn(name=ACT_TDD_AGENT_FIX)
+    def fix(inp: TddFixInput) -> TddFixResult:
+        return TddFixResult(
+            outcome='next', head_before='h1',
+            src_worktree_hash=f's{inp.attempt}', tests_worktree_hash='t1',
+        )
+
+    @activity.defn(name=ACT_TDD_GIT_GUARD)
+    def guard(inp: TddGitGuardInput) -> TddGitGuardResult:
+        return TddGitGuardResult(passed=True, outcome='next')
+
+    @activity.defn(name=ACT_TDD_TARGETED_VERIFY)
+    def tgt(inp: TddTargetedVerifyInput) -> TddVerifyResult:
+        return TddVerifyResult(passed=True, outcome='next')
+
+    @activity.defn(name=ACT_TDD_FULL_REGRESSION)
+    def full(inp: TddFullRegInput) -> TddVerifyResult:
+        seen_baselines.append(inp.baseline_open)
+        if len(seen_baselines) == 1:
+            return TddVerifyResult(passed=False, outcome='retry', reason='broke gap_regressed')
+        # Gate only passes once baseline check sees no regression.
+        assert inp.baseline_open == {'gap_focus': [[], 'OTHER']}
+        return TddVerifyResult(passed=True, outcome='next')
+
+    @activity.defn(name=ACT_TDD_COMMIT_SRC)
+    def commit(inp: TddCommitInput) -> TddCommitResult:
+        return TddCommitResult(committed=True, marked_done=True)
+
+    res = asyncio.run(
+        _run_wf(
+            temporal_server,
+            TddWorkflowInput(max_iterations=5, focus_entry_id='gap_focus'),
+            [sel, fix, guard, tgt, full, commit],
+            wf_id=f'test-tdd-baseline-{int(time.time() * 1000)}',
+            task_queue=f'tq-tdd-baseline-{os.getpid()}',
+        )
+    )
+    assert res.exit_code == 0
+    assert seen_baselines == [
+        {'gap_focus': [[], 'OTHER']},
+        {'gap_focus': [[], 'OTHER']},
+    ]
+
+
+
 

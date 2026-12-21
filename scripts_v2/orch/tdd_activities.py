@@ -249,6 +249,22 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
         ekind = 'unit' if entry.kind in ('unit', 'unit_test') else 'default'
         ftype = getattr(entry.fail_type, 'value', str(entry.fail_type))
         policy = edd_config.load_tdd_flow_policy(root)
+        src_dirty = False
+        if (root / '.git').exists():
+            gs_sel = git_status_all(root)
+            src_dirty = any(
+                gs_sel['by_type'][k]['src']['all']
+                for k in ('modified', 'untracked', 'deleted', 'staged')
+            )
+        baseline_open = (
+            {}
+            if src_dirty
+            else {
+                e.id: [sorted(e.configs), getattr(e.fail_type, 'value', str(e.fail_type))]
+                for e in entries
+                if e.status == 'open'
+            }
+        )
         res = TddSelectResult(
             has_entry=True,
             outcome='next',
@@ -261,6 +277,8 @@ def u_tdd_select_entry(inp: TddSelectInput) -> TddSelectResult:
             codereview_enabled=bool(policy['codereview_enabled']),
             codereview_max_rejects=int(policy['codereview_max_rejects']),
             repair_test_case_enabled=bool(policy['repair_test_case_enabled']),
+            baseline_open=baseline_open,
+            baseline_open_captured=True,
         )
         events.emit_unit_finish(sink, unit_key, status='completed', result=asdict(res))
         return res
@@ -1145,11 +1163,18 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
         # newly failing configs cannot disguise a regression as "already open",
         # while pre-existing open(configs=[], fail_type='DIFF') entries stay ignored
         # if focused regression did not touch them.
-        before_open = {
-            e.id: (set(e.configs), e.fail_type)
-            for e in s.todo.list_all()
-            if e.status == 'open'
-        }
+        if inp.baseline_open is not None:
+            before_open = {
+                str(eid): (set(spec[0]), str(spec[1]))
+                for eid, spec in inp.baseline_open.items()
+                if isinstance(spec, (list, tuple)) and len(spec) == 2
+            }
+        else:
+            before_open = {
+                e.id: (set(e.configs), e.fail_type)
+                for e in s.todo.list_all()
+                if e.status == 'open'
+            }
         ignored_open = set(inp.ignored_open_ids)
         def _rejects_fix(cfg_results) -> bool:
             # A finished configuration already decides the gate when the

@@ -45,6 +45,7 @@ class TddWorkflowInput:
     stage: str = ''
     supervisor_hint: str = ''
     ignored_open_ids: list[str] = field(default_factory=list)
+    baseline_open: dict[str, list[Any]] | None = None
 
 
 @dataclass
@@ -86,6 +87,8 @@ class TddSelectResult:
     codereview_enabled: bool = False
     codereview_max_rejects: int = 2
     repair_test_case_enabled: bool = True
+    baseline_open: dict[str, list[Any]] = field(default_factory=dict)
+    baseline_open_captured: bool = False
 
 
 # ── Activity 2: u_tdd_agent_fix ──────────────────────────────────────────
@@ -244,6 +247,7 @@ class TddFullRegInput:
     corpus: str = ''
     stage: str = ''
     ignored_open_ids: list[str] = field(default_factory=list)
+    baseline_open: dict[str, list[Any]] | None = None
 
 
 @dataclass

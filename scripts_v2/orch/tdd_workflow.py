@@ -226,6 +226,7 @@ class TddWorkflow:
         attempts_by_entry: dict[str, int] = {}
         retry_reasons_by_entry: dict[str, str] = {}
         review_rejects_by_entry: dict[str, int] = {}
+        baseline_open_by_entry: dict[str, dict[str, list[Any]]] = {}
         sticky_entry_id = ''
         det_attempts = max(1, int(inp.deterministic_max_attempts))
         agent_timeout = float(inp.agent_timeout) if inp.agent_timeout > 0 else 7200.0
@@ -308,6 +309,8 @@ class TddWorkflow:
 
                 entry_id = sel.entry_id
                 self._current_entry = entry_id
+                if sel.baseline_open_captured and entry_id not in baseline_open_by_entry:
+                    baseline_open_by_entry[entry_id] = dict(sel.baseline_open)
                 attempt = attempts_by_entry.get(entry_id, int(inp.attempt_offset)) + 1
                 attempts_by_entry[entry_id] = attempt
 
@@ -572,6 +575,7 @@ class TddWorkflow:
                         corpus=inp.corpus,
                         stage=inp.stage,
                         ignored_open_ids=active_ignored,
+                        baseline_open=baseline_open_by_entry.get(entry_id),
                     ),
                     TddVerifyResult,
                     start_to_close_s=verify_timeout,
@@ -613,6 +617,7 @@ class TddWorkflow:
                     sticky_entry_id = ''
                     retry_reasons_by_entry.pop(entry_id, None)
                     review_rejects_by_entry.pop(entry_id, None)
+                    baseline_open_by_entry.pop(entry_id, None)
                     self._completed_entries.append(entry_id)
                 else:
                     sticky_entry_id = entry_id

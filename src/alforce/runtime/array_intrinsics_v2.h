@@ -2049,7 +2049,9 @@ inline auto product(const A& a) {
 // (see the note on reduce_gt).  The zero-length ARRAY keeps the identity
 // because no element is ever selected, which is the one case the flag cannot
 // express — hence the test before the loop.
-template<typename A, typename = array_like_rank1<A>>
+template<typename A,
+         typename = std::enable_if_t<
+             is_array_like<A>::value && !is_array_section<std::decay_t<A>>::value>>
 inline auto maxval(const A& a) {
     using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
     if (a.capacity() <= 0) {
@@ -2064,7 +2066,9 @@ inline auto maxval(const A& a) {
     }
     T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_gt(a.data()[i], m)) m = a.data()[i]; return m;
 }
-template<typename A, typename = array_like_rank1<A>>
+template<typename A,
+         typename = std::enable_if_t<
+             is_array_like<A>::value && !is_array_section<std::decay_t<A>>::value>>
 inline auto minval(const A& a) {
     using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
     if (a.capacity() <= 0) {
@@ -2075,13 +2079,15 @@ inline auto minval(const A& a) {
 }
 template<typename A,
          std::enable_if_t<_has_to_arr<A>::value
-                          && !is_array_like<std::decay_t<A>>::value
+                          && (!is_array_like<std::decay_t<A>>::value
+                              || is_array_section<std::decay_t<A>>::value)
                           && !is_abi_descriptor<std::decay_t<A>>::value, int> = 0>
 inline auto maxval(const A& a) { return maxval(a.to_arr()); }
 
 template<typename A,
          std::enable_if_t<_has_to_arr<A>::value
-                          && !is_array_like<std::decay_t<A>>::value
+                          && (!is_array_like<std::decay_t<A>>::value
+                              || is_array_section<std::decay_t<A>>::value)
                           && !is_abi_descriptor<std::decay_t<A>>::value, int> = 0>
 inline auto minval(const A& a) { return minval(a.to_arr()); }
 

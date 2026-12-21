@@ -62,7 +62,7 @@ inline int fortran_str_compare(const char* a, size_t alen,
 // which exists once per class only because a braced-init-list is not
 // deduced (the same reason arr writes out one overload per arity).
 inline void substr_bounds(std::initializer_list<int> il, size_t cap,
-                          size_t& lo, size_t& hi) {
+                          size_t& lo, size_t& hi, bool clamp_hi = true) {
     auto it = il.begin();
     if (il.size() == 0) { lo = 1; hi = 0; return; }          // s() → empty
     lo = (size_t)(it[0] < 1 ? 1 : it[0]);
@@ -70,7 +70,7 @@ inline void substr_bounds(std::initializer_list<int> il, size_t cap,
     // 0 and any negative value are REAL bounds: s(1:0) and s(1:-1) are
     // empty, not "to the end" — the cap clamp below must not revive them.
     hi = (h < 0) ? 0 : (size_t)h;
-    if (hi > cap) hi = cap;
+    if (clamp_hi && hi > cap) hi = cap;
     if (hi < lo) hi = lo - 1;                                 // empty
 }
 
@@ -1139,12 +1139,17 @@ public:
     }
 
     // Section notation s({lo, hi}) — the Fortran s(lo:hi), read+write.
+    // Do not clamp explicit upper bounds to len_: a non-owning view may wrap
+    // a sequence-associated buffer whose actual extent exceeds the hidden
+    // element length (e.g. CHARACTER*1 arr(N) passed to CHARACTER*(*)), and
+    // gfortran/ifort emit explicit substring accesses without clamping.
+    // Open upper bounds s(lo:) are already lowered to s.len() by the emitter.
     substr_proxy<fstring_view> operator()(std::initializer_list<int> il) {
-        size_t lo, hi; substr_bounds(il, len_, lo, hi);
+        size_t lo, hi; substr_bounds(il, len_, lo, hi, false);
         return substr_proxy<fstring_view>(*this, lo, hi);
     }
     substr_proxy<const fstring_view> operator()(std::initializer_list<int> il) const {
-        size_t lo, hi; substr_bounds(il, len_, lo, hi);
+        size_t lo, hi; substr_bounds(il, len_, lo, hi, false);
         return substr_proxy<const fstring_view>(*this, lo, hi);
     }
 
@@ -1339,9 +1344,10 @@ public:
     }
 
     // write_substr(lo, hi, "literal", len) — char literal
+    // Explicit upper bounds are not clamped to len_ (same sequence-association
+    // rule as operator() above: a non-owning view may alias a larger buffer).
     void write_substr(size_t lo, size_t hi, const char* s, size_t n) {
         if (lo < 1) lo = 1;
-        if (hi > len_) hi = len_;
         if (lo > hi || !s) return;
         size_t start = lo - 1;
         size_t count = hi - lo + 1;
@@ -1356,7 +1362,6 @@ public:
     // write_substr(lo, hi, char) — single char
     void write_substr(size_t lo, size_t hi, char c) {
         if (lo < 1) lo = 1;
-        if (hi > len_) hi = len_;
         if (lo > hi) return;
         size_t start = lo - 1;
         size_t count = hi - lo + 1;

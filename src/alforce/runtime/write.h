@@ -7782,11 +7782,15 @@ struct sprintf_builder {
         bool overflow = false;
         if (is_range) {
             // Substring mode: only overwrite target[_range_lo.._range_hi].
-            // The RECORD is that range, clamped into the target exactly as
-            // write_substr clamps it below.
+            // For owning strings, clamp the record to target.capacity(), as
+            // their write_substr does.  For non-owning fstring_view, keep the
+            // explicit bounds (legacy sequence-associated buffers may be
+            // larger than the hidden element length).
             size_t rlo = _range_lo < 1 ? 1 : _range_lo;
-            size_t rhi = _range_hi > target.capacity() ? target.capacity()
-                                                       : _range_hi;
+            size_t rhi = _range_hi;
+            if constexpr (!std::is_same_v<std::decay_t<Target>, fstring_view>) {
+                if (rhi > target.capacity()) rhi = target.capacity();
+            }
             overflow = internal_write_iostat(iostat_ptr, extent,
                                              rhi >= rlo ? rhi - rlo + 1 : 0);
             target.write_substr(_range_lo, _range_hi, _buf, extent);

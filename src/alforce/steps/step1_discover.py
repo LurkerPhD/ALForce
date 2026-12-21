@@ -24,6 +24,7 @@ def run_discover(
     compile_commands: str | None = None,
     compile_commands_tree_root: str | None = None,
     compile_commands_corpus_root: str | None = None,
+    abi: tuple[int, int] | None = None,
     force: bool = False,
 ) -> dict:
     """Discover Fortran files and write manifest.json."""
@@ -35,6 +36,7 @@ def run_discover(
         compile_commands=compile_commands,
         compile_commands_tree_root=compile_commands_tree_root,
         compile_commands_corpus_root=compile_commands_corpus_root,
+        abi=abi,
         force=force,
     )
     config = _load_config(ns)
@@ -127,10 +129,18 @@ def _build_manifest(paths: list, args: argparse.Namespace,
     cc_map: Dict[str, FileCompileFlags]
     macro_candidates: Dict[str, tuple[dict[str, object], ...]]
     if args.compile_commands:
-        cc_map, macro_candidates = compile_command_maps(
-            Path(args.compile_commands),
-            tree_root=getattr(args, 'compile_commands_tree_root', None),
-            corpus_root=getattr(args, 'compile_commands_corpus_root', None))
+        abi = getattr(args, "abi", None)
+        if abi is not None:
+            cc_map, macro_candidates = compile_command_maps(
+                Path(args.compile_commands),
+                tree_root=getattr(args, 'compile_commands_tree_root', None),
+                corpus_root=getattr(args, 'compile_commands_corpus_root', None),
+                abi=abi)
+        else:
+            cc_map, macro_candidates = compile_command_maps(
+                Path(args.compile_commands),
+                tree_root=getattr(args, 'compile_commands_tree_root', None),
+                corpus_root=getattr(args, 'compile_commands_corpus_root', None))
     else:
         cc_map, macro_candidates = {}, {}
     for i, fpath in enumerate(files):

@@ -5107,20 +5107,43 @@ inline arr<T, N> operator-(const arr<T,N>& a) {
 // so applying it to a LOGICAL array yields a LOGICAL array of the same shape
 // and an array EXPRESSION's bounds are 1 (9.5.3.2)).  The scalar ``!`` has no
 // container counterpart, so ``any(.not. called)`` over a LOGICAL array had no
-// candidate (measured: gap_dg_merge_1, "no match for 'operator!'").  The
-// result stays in the element's own LOGICAL representation — the same
-// canonical true pattern the relational operators above produce — so a
-// subsequent LOGICAL assignment or test reads it as Fortran does.
+// candidate (measured: gap_dg_merge_1, "no match for 'operator!'").  Gated on
+// ``_is_logical_array_elem_v`` (the same trait ``operator&&``/``operator||``
+// above use) rather than ``is_f2c_logical``, because ``f2c_l1``/``f2c_l2``
+// alias ``int8_t``/``int16_t`` and are intentionally excluded from
+// ``is_f2c_logical`` (changing that would misclassify ``INTEGER*1/2``).
+// The result stays in the element's own LOGICAL representation — using each
+// wrapper's ``operator!`` for ``f2c_l4``/``f2c_l8`` (preserving the width's
+// canonical true pattern) and ``F2C_LOGICAL_TRUE_4`` for ``f2c_l1``/``f2c_l2``.
 template<typename T, int N,
-         std::enable_if_t<is_f2c_logical<T>::value, int> = 0>
+         std::enable_if_t<_is_logical_array_elem_v<T>, int> = 0>
 inline arr<T, N> operator!(const arr<T,N>& a) {
     arr<T, N> r(a.dims());
     const int n = a.capacity();
     const T* __restrict ap = a.data();
     T* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i)
-        rp[i] = T(ap[i].val == 0 ? F2C_LOGICAL_TRUE_4 : 0);
+    for (int i = 0; i < n; ++i) {
+        if constexpr (is_f2c_logical<T>::value) {
+            rp[i] = !ap[i];
+        } else {
+            rp[i] = static_cast<bool>(ap[i]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+        }
+    }
     return r;
+}
+
+// Generic elemental ``.NOT.`` over any non-``arr`` array representation
+// exposing ``to_arr()`` (e.g. ``farrs_view``, ``farrs``, sections), mirroring
+// the ``_has_to_arr`` rule used by the arithmetic/comparison operators above.
+// ``arr`` itself is excluded to avoid recursion; ``fortran_array`` and
+// ``part_ref_view`` keep their more-specialized overloads via partial ordering.
+template<typename A,
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arr_type<std::decay_t<A>>::value
+                          && _is_logical_array_elem_v<_to_arr_elem_t<std::decay_t<A>>>,
+                          int> = 0>
+inline auto operator!(const A& a) {
+    return !a.to_arr();
 }
 
 // ── Vector subscript: gather elements at positions from idx array ──

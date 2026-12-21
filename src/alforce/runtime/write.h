@@ -1859,14 +1859,14 @@ F2C_RT_INLINE std::string fortran_format_to_printf(const char* fmt,
                         if (!w_given) invalid = true;
                         if (d > 0 && w != 0 && d > w) invalid = true;
                         for (int r = 0; r < repeat; r++) {
-                            if (w == 0) {
-                                // I0: minimum width - just enough digits with no padding
-                                if (d >= 0) result += "%." + std::to_string(d) + "d";
-                                else result += "%" + std::string(sign_plus ? "+" : "") + "d";
-                            } else {
-                                if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
-                                else result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "d";
-                            }
+                            // I0: minimum width - just enough digits with no padding.
+                            // SP sign control applies to Iw.m / I0.m as well as Iw / I0.
+                            std::string spec = "%";
+                            if (sign_plus) spec += "+";
+                            if (w > 0) spec += std::to_string(w);
+                            if (d >= 0) spec += "." + std::to_string(d);
+                            spec += "d";
+                            result += spec;
                         }
                         break;
                     }
@@ -7782,11 +7782,15 @@ struct sprintf_builder {
         bool overflow = false;
         if (is_range) {
             // Substring mode: only overwrite target[_range_lo.._range_hi].
-            // The RECORD is that range, clamped into the target exactly as
-            // write_substr clamps it below.
+            // For owning strings, clamp the record to target.capacity(), as
+            // their write_substr does.  For non-owning fstring_view, keep the
+            // explicit bounds (legacy sequence-associated buffers may be
+            // larger than the hidden element length).
             size_t rlo = _range_lo < 1 ? 1 : _range_lo;
-            size_t rhi = _range_hi > target.capacity() ? target.capacity()
-                                                       : _range_hi;
+            size_t rhi = _range_hi;
+            if constexpr (!std::is_same_v<std::decay_t<Target>, fstring_view>) {
+                if (rhi > target.capacity()) rhi = target.capacity();
+            }
             overflow = internal_write_iostat(iostat_ptr, extent,
                                              rhi >= rlo ? rhi - rlo + 1 : 0);
             target.write_substr(_range_lo, _range_hi, _buf, extent);

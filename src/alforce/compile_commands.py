@@ -307,11 +307,16 @@ def compile_command_map(path: Path, *,
 def compile_command_maps(
     path: Path, *, tree_root: Path | str | None = None,
     corpus_root: Path | str | None = None,
+    abi: tuple[int, int] | None = None,
 ) -> tuple[dict[str, FileCompileFlags], dict[str, tuple[dict[str, object], ...]]]:
     """Read per-file legacy flags and every declared macro candidate set.
 
     The flag map retains its historical one-entry-per-file behavior for the
-    legacy pipeline. The candidate map is separate source input: it preserves
+    legacy pipeline when *abi* is ``None``.  When *abi* is given as
+    ``(int_width, real_width)``, entries matching that ABI take precedence for
+    each file so dual-ABI shards keep their own per-file flags (files with no
+    entry for *abi*, such as cross-shard ``USE`` providers, fall back to their
+    declared entry).  The candidate map is separate source input: it preserves
     every distinct macro operation set declared for that source file and
     never selects the current compile command as the source variant.
     """
@@ -319,10 +324,19 @@ def compile_command_maps(
         path, tree_root=tree_root, corpus_root=corpus_root)
     source_digest = hashlib.sha256(path.read_bytes()).hexdigest()
     flags_by_path: dict[str, FileCompileFlags] = {}
+    matched_abi: set[str] = set()
     candidate_ops: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
     for command in commands:
         file_key = str(command.file)
-        flags_by_path[file_key] = command.flags
+        matches_abi = (
+            abi is not None
+            and (command.flags.int_width, command.flags.real_width) == abi
+        )
+        if matches_abi:
+            flags_by_path[file_key] = command.flags
+            matched_abi.add(file_key)
+        elif file_key not in matched_abi:
+            flags_by_path[file_key] = command.flags
         candidate_ops.setdefault(file_key, set()).add(
             (command.flags.compiler, tuple(command.flags.defines)))
     candidates_by_path: dict[str, tuple[dict[str, object], ...]] = {}

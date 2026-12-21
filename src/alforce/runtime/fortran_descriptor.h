@@ -1334,15 +1334,29 @@ public:
             if (cur_span != static_cast<ptrdiff_t>(w)) _restripe(w);
             else set_elem_len(w);
             const ptrdiff_t total = size();
-            if (total > 0 && w > 0)
-                std::memcpy(static_cast<void*>(_data_ptr()),
-                            static_cast<const void*>(other._data_ptr()),
-                            static_cast<size_t>(total) * w);
+            if (total > 0 && w > 0) {
+                if (contiguous() && other.contiguous()) {
+                    std::memcpy(static_cast<void*>(_data_ptr()),
+                                static_cast<const void*>(other._data_ptr()),
+                                static_cast<size_t>(total) * w);
+                } else {
+                    const ptrdiff_t ws = static_cast<ptrdiff_t>(w);
+                    for (ptrdiff_t i = 0; i < total; ++i)
+                        std::memcpy(static_cast<char*>(_data_ptr()) + _flat_off(i) * ws,
+                                    static_cast<const char*>(other._data_ptr()) + other._flat_off(i) * ws,
+                                    w);
+                }
+            }
             return *this;
         } else {
             ptrdiff_t n = size();
-            for (ptrdiff_t i = 0; i < n; ++i)
-                *_elem_ptr(i) = *other._elem_ptr(i);
+            if (contiguous() && other.contiguous()) {
+                for (ptrdiff_t i = 0; i < n; ++i)
+                    *_elem_ptr(i) = *other._elem_ptr(i);
+            } else {
+                for (ptrdiff_t i = 0; i < n; ++i)
+                    *_flat_elem_ptr(i) = *other._flat_elem_ptr(i);
+            }
             return *this;
         }
     }

@@ -53,6 +53,7 @@ from alforce.cpp_ir.expressions import (
     CppInitializerList,
     CppLambdaExpr,
     CppLiteral,
+    CppMemberAccess,
     CppMethodCall,
     CppParenExpr,
     CppReinterpretCast,
@@ -1494,8 +1495,10 @@ def _materialize_section_if_needed(
     expr: CppExpression,
     rank: int | None = None,
 ) -> CppExpression:
-    if isinstance(expr, CppSliceRef) or (
-        isinstance(expr, CppMethodCall) and expr.method in ("slice", "slice_stride")
+    if (
+        isinstance(expr, CppSliceRef)
+        or (isinstance(expr, CppMemberAccess) and expr.is_section)
+        or (isinstance(expr, CppMethodCall) and expr.method in ("slice", "slice_stride"))
     ):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)
         if rk > 1:

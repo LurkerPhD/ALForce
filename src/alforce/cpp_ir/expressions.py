@@ -709,6 +709,7 @@ class CppMemberAccess(CppExpression):
     member: str = ""
     indices: List[CppExpression] = field(default_factory=list)
     via_pointer: bool = False
+    is_section: bool = False
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"

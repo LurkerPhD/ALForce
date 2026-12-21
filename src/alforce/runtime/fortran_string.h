@@ -572,6 +572,13 @@ public:
     // ``elem = static_cast<T>(d[i])`` in the constructor's element walk).
     fstring& operator=(const fstring_dyn& other);
 
+    // Assign from a deferred-length CHARACTER descriptor (fortran_char and
+    // its derived view adapter char_component_ref).  Without this overload,
+    // C++ falls through fortran_char's implicit operator const char*() to
+    // operator=(const char*), which calls std::strlen on a non-NUL-terminated
+    // descriptor buffer.
+    fstring& operator=(const fortran_char& other);
+
     fstring& operator=(const char* s) {
         std::memset(data_, ' ', N);
         if (s) {
@@ -4047,6 +4054,13 @@ inline fstring<N>& fstring<N>::operator=(const fstring_dyn& v) {
     std::memset(data_, ' ', N);
     size_t copy = v.len() < N ? v.len() : N;
     if (copy) std::memcpy(data_, v.data(), copy);
+    return *this;
+}
+template<size_t N>
+inline fstring<N>& fstring<N>::operator=(const fortran_char& other) {
+    std::memset(data_, ' ', N);
+    size_t copy = other.len() < N ? other.len() : N;
+    if (copy > 0 && other.data()) std::memcpy(data_, other.data(), copy);
     return *this;
 }
 inline void fstring_view::bind_to(const fstring_dyn& t) {

@@ -324,6 +324,7 @@ class Mapping:
     protocol: Protocol
     dropped: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    object_map: dict[str, str] = field(default_factory=dict)
 
 
 # ── the mandatory flag set ────────────────────────────────────
@@ -339,7 +340,8 @@ def openmp_flags_for(pair: str) -> tuple[str, str]:
     return table['openmp_src'], table['openmp_tgt']
 
 
-def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict) -> list[str]:
+def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict,
+                  *, cpp_root_override: str = '') -> list[str]:
     """The flags EVERY converted translation unit of this corpus needs.
 
     Split out from the command rewrite so it can be asserted directly: this
@@ -357,7 +359,7 @@ def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict) -> list[st
               # Ours before the corpus's, so `runtime/common.h` and a
               # callee's `<dir>/<stem>.h` resolve against the directories
               # this mapping just named.
-              f'-I{cfg.runtime_include}', f'-I{cfg.cpp_root}']
+              f'-I{cfg.runtime_include}', f'-I{cpp_root_override or cfg.cpp_root}']
     if cfg.openmp:
         # DERIVED, not chosen: a unit the build compiles contains an OpenMP
         # sentinel, so the directive has to be in force for the converted
@@ -477,7 +479,8 @@ def _protocol_roots(protocol_path: str,
 
 
 def converted_source_for(fortran_source: str, cfg: Deployment,
-                         directory: str = TREE) -> str:
+                         directory: str = TREE,
+                         *, abi_subdir: str = '') -> str:
     """Where the converted ``.cpp`` of *fortran_source* lives.
 
     The rule is the conversion pipeline's own — the source's path relative
@@ -511,6 +514,8 @@ def converted_source_for(fortran_source: str, cfg: Deployment,
     sub = assign_dirs([Path(src)], roots)[Path(src)]
     stem = canonical_stem(PurePosixPath(src).name)
     base = PurePosixPath(expand_tree(cfg.cpp_root, cfg.tree))
+    if abi_subdir:
+        base = base / abi_subdir
     path = base / sub / f'{stem}.cpp' if sub else base / f'{stem}.cpp'
     return in_tree_space(str(path), cfg)
 
@@ -686,9 +691,33 @@ def _merge_defines(kept: list[str], extra: list[str]) -> list[str]:
     return [*kept, *add]
 
 
+def _entry_abi(entry: CompileEntry) -> tuple[int, int]:
+    """Return ``(int_width, real_width)`` implied by *entry*'s command line.
+
+    Matches ``alforce.compile_commands`` semantics: later flags win.
+    """
+    int_width = 4
+    real_width = 4
+    try:
+        tokens = shlex.split(entry.command_line())
+    except ValueError:
+        tokens = entry.command_line().split()
+    for arg in tokens:
+        if arg in ('-i8', '-fdefault-integer-8'):
+            int_width = 8
+        elif arg in ('-i4', '-fdefault-integer-4'):
+            int_width = 4
+        elif arg in ('-r8', '-fdefault-real-8'):
+            real_width = 8
+        elif arg in ('-r4', '-fdefault-real-4'):
+            real_width = 4
+    return int_width, real_width
+
+
 def _rewrite_command(fortran_command: str, cpp_source: str, cpp_output: str,
                      cfg: Deployment, table: dict,
                      extra_defines: list[str] | None = None,
+                     *, cpp_root_override: str = '',
                      ) -> tuple[str, list[str]]:
     """The C++ command for one converted unit.
 
@@ -715,7 +744,9 @@ def _rewrite_command(fortran_command: str, cpp_source: str, cpp_output: str,
     # scan in front of it, so those defines have to be spelled into the C++
     # command or the generated code sees a different program.
     kept = _merge_defines(kept, extra_defines or [])
-    parts = [table['to'], *kept, *cpp_flags_for(fortran_command, cfg, table),
+    parts = [table['to'], *kept,
+             *cpp_flags_for(fortran_command, cfg, table,
+                            cpp_root_override=cpp_root_override),
              '-c', cpp_source, '-o', cpp_output]
     return shlex.join(parts), dropped
 
@@ -760,6 +791,15 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
                       if p.shared for ident in (p.object_ids or ())}
     #: Converted object identity -> the index in `compilation` holding it.
     placed: dict[str, int] = {}
+    object_map: dict[str, str] = {}
+    capture = cfg.capture_tree or str(cfg.tree)
+    abis_by_file: dict[str, set[tuple[int, int]]] = {}
+    for entry in proto.compilation:
+        if entry.language in ('', 'fortran'):
+            abs_src = _abs_source(entry.file, entry.directory, cfg, tree=capture)
+            abis_by_file.setdefault(os.path.normpath(abs_src), set()).add(
+                _entry_abi(entry))
+    has_dual_abi = any(len(abis) > 1 for abis in abis_by_file.values())
 
     for entry in proto.compilation:
         if entry.language not in ('', 'fortran'):
@@ -770,11 +810,19 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
             compilation.append(entry)
             continue
 
-        cpp_source = converted_source_for(entry.file, cfg, entry.directory)
+        abi_subdir = ''
+        cpp_root_eff = ''
+        if has_dual_abi:
+            iw, rw = _entry_abi(entry)
+            abi_subdir = f'_abi_i{iw}_r{rw}'
+            cpp_root_eff = f'{cfg.cpp_root.rstrip("/")}/{abi_subdir}'
+        cpp_source = converted_source_for(
+            entry.file, cfg, entry.directory, abi_subdir=abi_subdir)
         cpp_output = object_path_for(cpp_source, cfg)
         command, dropped_here = _rewrite_command(
             entry.command_line(), cpp_source, cpp_output, cfg, table,
-            extra_defines=_defines_of(entry.preprocess))
+            extra_defines=_defines_of(entry.preprocess),
+            cpp_root_override=cpp_root_eff)
         dropped.extend(dropped_here)
 
         converted = replace(
@@ -796,20 +844,28 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
             # into the C++ command's flag set instead.
             preprocess='',
         )
+        src_ident = os.path.normpath(entry.object_identity()) if entry.object_identity() else ''
         key = converted.object_identity()
+        dst_ident = os.path.normpath(key) if key else ''
         at = placed.get(key) if key else None
         if at is None:
             if key:
                 placed[key] = len(compilation)
             compilation.append(converted)
+            if src_ident and dst_ident:
+                object_map[src_ident] = dst_ident
             continue
         if (entry.object_identity() in shared_objects
                 and compilation[at].object_identity() not in shared_objects):
             compilation[at] = converted
+            if src_ident and dst_ident:
+                object_map[src_ident] = dst_ident
             notes.append(f'{entry.stem}: the unit a shared product links '
                          f'replaces the build it was first converted from; '
                          f'the C++ side has one object per source')
         else:
+            if src_ident and dst_ident:
+                object_map[src_ident] = dst_ident
             notes.append(
                 f'{entry.stem}: another build of this source converts to the '
                 f'same object ({cpp_output}) and is dropped')
@@ -844,6 +900,7 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
                           comment=f'pure C++ variant of: {proto.comment}'.strip()),
         dropped=sorted(set(dropped)),
         notes=notes,
+        object_map=object_map,
     )
 
 

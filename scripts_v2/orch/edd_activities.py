@@ -307,11 +307,12 @@ def _compute_candidate_fp(
     h.update(f'key={key}\0'.encode('utf-8'))
     pass_wip = sorted(ctx.pass_wip_set())
     h.update(('pass_wip=' + ','.join(pass_wip) + '\0').encode('utf-8'))
-    sub, fname = key.split('/', 1) if '/' in key else ('', key)
-    cpp_path = ctx.cpp_candidates / sub / f'{Path(fname).stem}.cpp'
-    if cpp_path.is_file():
-        h.update(b'cpp\0')
-        h.update(cpp_path.read_bytes())
+    from edd import f2c as edd_f2c
+    for cpp_path in edd_f2c.candidate_cpp_paths(ctx.cpp_candidates, key):
+        if cpp_path.is_file():
+            rel = cpp_path.relative_to(ctx.cpp_candidates).as_posix()
+            h.update(f'cpp:{rel}\0'.encode('utf-8'))
+            h.update(cpp_path.read_bytes())
     return h.hexdigest()[:16]
 
 

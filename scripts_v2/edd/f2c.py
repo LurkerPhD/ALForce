@@ -155,6 +155,26 @@ def _stem_in_failures(failed: set[str], stem: str) -> bool:
     return any(f.endswith(suffix) for f in failed)
 
 
+def candidate_cpp_paths(cpp_candidates: Path, key: str) -> list[Path]:
+    """Return existing generated ``.cpp`` path(s) for *key*.
+
+    Single-ABI conversions place outputs directly at ``<cpp_candidates>/<sub>/<stem>.cpp``.
+    Dual-ABI conversions place outputs under ``<cpp_candidates>/_abi_i*_r*/<sub>/<stem>.cpp``.
+    """
+    sub, name = key.rsplit('/', 1) if '/' in key else ('', key)
+    rel = Path(sub) / f'{Path(name).stem}.cpp'
+    direct = cpp_candidates / rel
+    if direct.exists():
+        return [direct]
+    if not cpp_candidates.is_dir():
+        return []
+    return [
+        d / rel
+        for d in sorted(cpp_candidates.glob('_abi_i*_r*'))
+        if d.is_dir() and (d / rel).exists()
+    ]
+
+
 def translated(cpp_candidates: Path, key: str) -> bool:
     """Whether *key*'s stem has a conversion product ON DISK right now.
 
@@ -176,9 +196,8 @@ def translated(cpp_candidates: Path, key: str) -> bool:
     it — 019-mystran reported 1964 of 1964 stems untranslated and 014-lapack
     4847, both after a conversion that had written every `.cpp`.
     """
-    sub, name = key.rsplit('/', 1) if '/' in key else ('', key)
-    cpp_path = cpp_candidates / sub / f'{Path(name).stem}.cpp'
-    return cpp_path.exists() and not _is_fallback_stub(cpp_path)
+    paths = candidate_cpp_paths(cpp_candidates, key)
+    return bool(paths) and all(not _is_fallback_stub(p) for p in paths)
 
 
 def conversion_failed(cpp_candidates: Path, key: str) -> bool:
@@ -923,8 +942,8 @@ def run(ctx, reset: bool = False, force: bool = False,
         if _stem_in_failures(pipeline_failed, stem_no_ext):
             categorize.append(src)
             continue
-        cpp_path = cpp_candidates / sub / (src.stem + '.cpp')
-        if not cpp_path.exists() or _is_fallback_stub(cpp_path):
+        rel_key = f'{sub}/{src.name}' if sub else src.name
+        if not translated(cpp_candidates, rel_key):
             categorize.append(src)
 
     if not targets:

@@ -196,7 +196,8 @@ class Selection:
     entries: list[CompileEntry] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
 
-    def as_protocol(self, source: Protocol) -> Protocol:
+    def as_protocol(self, source: Protocol,
+                    *, object_map: dict[str, str] | None = None) -> Protocol:
         """*source* narrowed to the chosen units, with products kept true.
 
         A product records, per member STEM, WHICH object it links
@@ -232,6 +233,10 @@ class Selection:
             ident = e.object_identity()
             if ident:
                 source_stem.setdefault(ident, e.stem)
+        obj_map = {
+            _object_key(k): _object_key(v)
+            for k, v in (object_map or {}).items()
+        }
 
         def _remapped(prod: Product) -> Product:
             if not prod.object_ids:
@@ -247,8 +252,12 @@ class Selection:
                 ident = _object_key(raw)
                 stem = source_stem.get(ident)
                 chosen = chosen_objects.get(stem, set()) if stem else set()
+                mapped = obj_map.get(ident)
                 if ident in chosen:
                     new_ids.append(ident)
+                elif mapped and mapped in chosen:
+                    new_ids.append(mapped)
+                    changed = True
                 elif len(chosen) == 1:
                     new_ids.append(next(iter(chosen)))
                     changed = True

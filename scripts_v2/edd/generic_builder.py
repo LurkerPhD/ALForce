@@ -415,8 +415,11 @@ class GenericBuilder:
         fortran = self.layout.load_fortran()
         # The C++ protocol is DERIVED unless one was declared by hand.
         cpp = self.layout.load_cpp()
+        object_map: dict[str, str] = {}
         if not cpp.compilation:
-            cpp = self._derive_cpp(build_dir, fortran)
+            mapping = self._derive_cpp_mapping(build_dir, fortran)
+            cpp = mapping.protocol
+            object_map = mapping.object_map
         # OpenMP is a fact about the SOURCES, so it is expressed once on each
         # whole protocol — before they are merged — rather than per language:
         # a flip's build must carry the flag whichever form a stem is in.
@@ -455,7 +458,7 @@ class GenericBuilder:
         from dataclasses import replace as _dc_replace
         from scripts_v2.protocol_variant import cpp_driver
         import shlex as _shlex
-        proto_out = selection.as_protocol(merged)
+        proto_out = selection.as_protocol(merged, object_map=object_map)
         known_outputs = {p.output for p in proto_out.products}
         patched_products = []
         changed_products = False
@@ -494,7 +497,11 @@ class GenericBuilder:
             txt = cmake_path.read_text(encoding='utf-8')
             new_txt = txt
             for d in (cpp_inc_link, cpp_inc_dir):
-                new_txt = new_txt.replace(f'"-I{d}"', f'"-iquote" "{d}"')
+                new_txt = re.sub(
+                    rf'"-I({re.escape(d)}(?:/_abi_i\d+_r\d+)?)"',
+                    r'"-iquote" "\1"',
+                    new_txt,
+                )
             if new_txt != txt:
                 cmake_path.write_text(new_txt, encoding='utf-8')
         return cmake_path, selection
@@ -736,12 +743,15 @@ class GenericBuilder:
             return True
         return max(o.stat().st_mtime for o in objs) >= src.stat().st_mtime
 
+    def _derive_cpp_mapping(self, build_dir: Path, fortran: Protocol):
+        """Derive the C++ protocol mapping (including Fortran->C++ object_map)."""
+        from scripts_v2.protocol_variant import to_cpp
+        return to_cpp(fortran, self.layout.driver_pair,
+                      self.layout.deployment(build_dir))
+
     def _derive_cpp(self, build_dir: Path, fortran: Protocol) -> Protocol:
         """The C++ protocol of the same build, through the declared pair."""
-        from scripts_v2.protocol_variant import to_cpp
-        mapping = to_cpp(fortran, self.layout.driver_pair,
-                         self.layout.deployment(build_dir))
-        return mapping.protocol
+        return self._derive_cpp_mapping(build_dir, fortran).protocol
 
     # ── OpenMP: a source fact turns the flag on, on BOTH sides ──
     def _with_openmp(self, protocol: Protocol) -> Protocol:

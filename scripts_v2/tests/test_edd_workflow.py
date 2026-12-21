@@ -1605,3 +1605,82 @@ def test_sweep_build_does_not_replay_cached_failure(
     assert res2.skipped is False
     assert len(builder.mixed_calls) == 2
 
+
+def test_u_edd_load_state_allcpp_and_dry_run_do_not_mutate_store(tmp_path: Path) -> None:
+    from orch.edd_activities import u_edd_load_state
+    from orch.edd_types import EddLoadStateInput
+
+    stems = ['sub/a.f']
+    repo, cfg_path, db_path = _init_edd_repo(tmp_path / 'repo', stems=stems)
+    target_dir = repo / 'build_demo'
+    _materialize_cpp_candidates(target_dir, stems)
+
+    with Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(target_dir))
+        s.stems.replace_all('demo', {'sub/a.f': st.STATE_DIFF})
+
+    res_allcpp = u_edd_load_state(EddLoadStateInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='allcpp',
+    ))
+    assert res_allcpp.ok is True
+    assert res_allcpp.is_baseline is True
+    assert res_allcpp.done_stems == 0
+    with Store(db_path) as s:
+        assert s.stems.get_all('demo')['sub/a.f'] == st.STATE_DIFF
+
+    res_dry = u_edd_load_state(EddLoadStateInput(
+        config_path=str(cfg_path),
+        repo_root=str(repo),
+        db_path=str(db_path),
+        corpus='demo',
+        action='reset',
+        dry_run=True,
+    ))
+    assert res_dry.ok is True
+    with Store(db_path) as s:
+        assert s.stems.get_all('demo')['sub/a.f'] == st.STATE_DIFF
+
+
+def test_generic_builder_align_policy_applies_to_fortran_only_not_cxx_defines(
+    tmp_path: Path,
+) -> None:
+    from alcorpora.private_protocol import CompileEntry, Protocol
+    from edd.generic_builder import CorpusLayout, GenericBuilder
+
+    layout = CorpusLayout(
+        target_dir=tmp_path,
+        protocol_fortran='protocol.json',
+        runtime_include='src/alforce',
+        policy_flags=('-falign-functions=64', '-DF2C_NO_BLAS'),
+    )
+    builder = GenericBuilder(layout)
+    proto = Protocol(
+        compilation=[
+            CompileEntry(
+                directory='${TREE}/build',
+                file='${CORPUS}/a.f90',
+                command='gfortran -O2 -c a.f90 -o a.f90.o',
+                output='a.f90.o',
+                stem='a',
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                file='${CORPUS}/b.c',
+                command='ar qc lib.a b.o',
+                output='lib.a',
+                stem='b',
+                language='cpp',
+            ),
+        ]
+    )
+    out = builder._with_align_policy(proto)
+    assert '-falign-functions=64' in out.compilation[0].command
+    assert '-DF2C_NO_BLAS' not in out.compilation[0].command
+    assert '-falign-functions=64' not in out.compilation[1].command
+
+

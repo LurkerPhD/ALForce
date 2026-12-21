@@ -76,7 +76,7 @@ python3 scripts_v2/alforce_cli.py watch
 | `--fix` | Auto-fix single-stem failures (`et_agent` → verify → `tdd_loop` → reconvert) |
 | `--keep-going` | Continue after stem failures |
 | `-m`, `--mode` | Build mode: `debug` or `release` |
-| `--runtime-mode` | Phase 3 runtime verification strategy: `bisect` (default) or `stem` |
+| `--runtime-mode` | Phase 3 runtime verification strategy: `bisect` (default) or `stem` (overridden when `flow.edd.runtime_mode` is set in `configs/config.json` / `configs/default_config.json`) |
 
 ## Prod Loop Layout
 

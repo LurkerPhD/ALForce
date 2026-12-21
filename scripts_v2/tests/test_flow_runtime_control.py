@@ -264,11 +264,12 @@ def test_u_tdd_code_review_approve_reject_and_readonly_guard(tmp_path: Path, mon
         TddCodeReviewInput(repo_root=str(repo), entry_id='gap_r', attempt=2, src_worktree_hash='h2', db_path=str(db_path)),
     )
     assert res_dirty.approved is False
-    assert res_dirty.outcome == 'retry'
+    assert res_dirty.outcome == 'agent_failed'
     assert res_dirty.agent == 'claude'
     assert 'read-only' in res_dirty.reason
+    assert 'halted without destructive rollback' in res_dirty.reason
 
-    # Rejected review must NOT lock out future retries of the same (entry, attempt, src_worktree_hash).
+    # Rejected/violating review must NOT lock out future retries of the same (entry, attempt, src_worktree_hash).
     res_retry = u_tdd_code_review(
         TddCodeReviewInput(repo_root=str(repo), entry_id='gap_r', attempt=2, src_worktree_hash='h2', db_path=str(db_path)),
     )
@@ -396,10 +397,10 @@ def test_tdd_workflow_pauses_when_repair_test_case_disabled(tmp_path: Path, temp
     assert 'repair_test_case.enabled=false' in res.reason
 
 
-def test_u_tdd_code_review_restores_dirty_src_and_removes_stray_tests_on_violation(
+def test_u_tdd_code_review_halts_non_destructively_and_saves_diff_on_violation(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """When codereview modifies src/ or tests/, restore exact pre-review dirty state."""
+    """When codereview modifies src/ or tests/, halt and save diff without destructive rollback."""
     repo = _init_repo(tmp_path / 'repo')
     db_path = tmp_path / 'state.db'
     with store_mod.Store(db_path) as s:
@@ -411,7 +412,6 @@ def test_u_tdd_code_review_restores_dirty_src_and_removes_stray_tests_on_violati
     untracked_src.write_text('HELPER = 1\n', encoding='utf-8')
 
     def _corrupting_review(prompt, label, root, agent=None, role=None, **kw):
-        # Simulate overwriting modified src file back to HEAD or new garbage, plus stray file under tests/
         tracked_src.write_text('pass\n', encoding='utf-8')
         untracked_src.unlink()
         (Path(root) / 'src' / 'passes' / 'stray.py').write_text('junk\n', encoding='utf-8')
@@ -423,9 +423,10 @@ def test_u_tdd_code_review_restores_dirty_src_and_removes_stray_tests_on_violati
         TddCodeReviewInput(repo_root=str(repo), entry_id='gap_r', attempt=1, src_worktree_hash='h1', db_path=str(db_path)),
     )
     assert res.approved is False
-    assert res.outcome == 'retry'
+    assert res.outcome == 'agent_failed'
     assert 'read-only' in res.reason
-    assert tracked_src.read_text(encoding='utf-8') == '# pre-review fix\nX = 42\n'
-    assert untracked_src.read_text(encoding='utf-8') == 'HELPER = 1\n'
-    assert not (repo / 'src' / 'passes' / 'stray.py').exists()
-    assert not (repo / 'tests' / 'unit' / 'stray_probe.f90').exists()
+    assert 'halted without destructive rollback' in res.reason
+    # Non-destructive: no reset/checkout/unlink ran, diff saved under tdd_log/.
+    assert (repo / 'src' / 'passes' / 'stray.py').exists()
+    assert (repo / 'tests' / 'unit' / 'stray_probe.f90').exists()
+    assert list((repo / 'tdd_log').glob('codereview_violation_gap_r_*.diff'))

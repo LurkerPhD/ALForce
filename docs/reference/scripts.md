@@ -53,7 +53,7 @@ gate 里 status-only。详见 [`../performance.md`](../performance.md) §2。
 ## 3. TDD
 
 ### `scripts_v2/tdd_loop.py`
-flag：`--agent` / `--entry` / `--commit` / `--reopen` / `--max-iterations`（默认 100）。
+flag：`--entry` / `--commit` / `--reopen` / `--max-iterations`（默认 100）。agent 由 `configs/config.json` → `configs/default_config.json` 的 `agent_roles` 决定（已移除 `--agent` CLI 参数）。
 详见 [`../tdd.md`](../tdd.md) §2。
 
 ### `scripts_v2/util/agent_runner.py`
@@ -67,14 +67,14 @@ flag：`--agent` / `--entry` / `--commit` / `--reopen` / `--max-iterations`（�
 
 ### `scripts_v2/edd_loop.py`
 `<start> -c <cfg> [options]`，`start ∈ {resume, reset, retry, allcpp}`。
-flag：`-c/--config`、`--fresh`、`-k/--keep-going`、`--fix`、`--agent`、
-`-i/--incremental`、`-s/--strategy`、`-m/--mode`、`--advance N`。
+flag：`-c/--config`、`--fresh`、`-k/--keep-going`、`--fix`、
+`-i/--incremental`、`-s/--strategy`、`-m/--mode`、`--advance N`（agent 由 `configs/config.json` → `configs/default_config.json` 的 `agent_roles` 决定，已移除 `--agent`）。
 详见 [`../edd.md`](../edd.md) §1。
 
 ### `scripts_v2/find_bad_apples.py`
 大批量转换后**二分定位**破坏构建/基准的 stem。
 flag：`-c/--config`、`--batches N`、`--target STATE…`、`--all-cpp`、`--resume`、
-`--fix`、`--agent`、`-j`、`-m`。流程伪代码见
+`--fix`、`-j`、`-m`（agent 由 `configs/config.json` → `configs/default_config.json` 的 `agent_roles` 决定，已移除 `--agent`）。流程伪代码见
 [`../../docs/project/workflows.md`](../project/workflows.md) §4。
 
 ### `scripts_v2/build_plan.py`

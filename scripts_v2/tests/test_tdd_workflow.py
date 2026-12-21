@@ -2132,5 +2132,72 @@ def test_tdd_workflow_preserves_baseline_open_across_attempts(temporal_server):
     ]
 
 
+def test_codereview_rejects_approve_with_blocking_issues(tmp_path: Path) -> None:
+    from orch.tdd_activities import _validate_codereview_report
+
+    rep_path = tmp_path / 'gap_x_review.json'
+    rep_path.write_text(json.dumps({
+        'schema_version': 1,
+        'id': 'gap_x',
+        'verdict': 'approve',
+        'blocking_issues': ['src/foo.py:1: real defect'],
+        'summary': 'looks good',
+    }), encoding='utf-8')
+    rep, err = _validate_codereview_report(rep_path, 'gap_x')
+    assert rep is None
+    assert 'empty blocking_issues' in err
+
+
+def test_codereview_violation_halts_non_destructively(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from orch import tdd_activities
+    from orch.tdd_types import TddCodeReviewInput
+
+    repo = _init_tdd_repo(tmp_path / 'cr_ro')
+    db = tmp_path / 'cr_ro.db'
+    with Store(db) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_ro', status='open', kind='unit')])
+
+    def _mutating_agent(*_a, **_kw):
+        p = repo / 'tests' / 'parallel.f90'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('program p\nend program p\n', encoding='utf-8')
+        sc = repo / 'scripts_v2' / 'touched.py'
+        sc.parent.mkdir(parents=True, exist_ok=True)
+        sc.write_text('x = 1\n', encoding='utf-8')
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', _mutating_agent)
+    res = tdd_activities.u_tdd_code_review(TddCodeReviewInput(
+        repo_root=str(repo),
+        db_path=str(db),
+        entry_id='gap_ro',
+        attempt=1,
+        src_worktree_hash='s1',
+    ))
+    assert res.approved is False
+    assert res.outcome == 'agent_failed'
+    assert 'halted without destructive rollback' in res.reason
+    # Parallel / agent-created files MUST survive intact (no reset/checkout/unlink).
+    assert (repo / 'tests' / 'parallel.f90').is_file()
+    assert (repo / 'scripts_v2' / 'touched.py').is_file()
+    assert list((repo / 'tdd_log').glob('codereview_violation_gap_ro_*.diff'))
+
+
+def test_default_config_diagnostic_test_runs_use_no_sync() -> None:
+    import re
+
+    cfg_path = Path(__file__).resolve().parents[2] / 'configs' / 'default_config.json'
+    raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+    for key in ('tdd', 'error_to_test', 'error_to_test_baseline'):
+        for line in raw['prompt'][key]:
+            if 'test.py run' in line:
+                assert re.search(r'test\.py\s+run\s+--no-sync\b', line), (
+                    f'{key} missing --no-sync: {line}'
+                )
+
+
+
 
 

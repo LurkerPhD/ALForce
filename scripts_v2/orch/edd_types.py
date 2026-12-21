@@ -283,6 +283,7 @@ class EddLoadStateInput:
     mode: str = 'debug'
     strategy: str = 'overwrite'
     jobs: int = 16
+    dry_run: bool = False
 
 
 @dataclass
@@ -307,6 +308,7 @@ class BaselineBuildInput:
     strategy: str = 'overwrite'
     jobs: int = 16
     dry_run: bool = False
+    action: str = 'resume'
 
 
 @dataclass
@@ -332,6 +334,7 @@ class BaselineBenchApplyInput:
     build_ok: bool = False
     log_path: str = ''
     dry_run: bool = False
+    action: str = 'resume'
 
 
 @dataclass

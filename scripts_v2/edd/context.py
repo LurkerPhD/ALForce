@@ -148,6 +148,8 @@ class EddContext:
         st.save_state(self.state_path, self.stem_status)
 
     def is_baseline(self) -> bool:
+        if getattr(self.args, 'all_cpp', False):
+            return True
         return not any(v == st.STATE_WIP for v in self.stem_status.values())
 
     def stats_line(self) -> str:

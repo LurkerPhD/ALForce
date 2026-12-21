@@ -451,19 +451,14 @@ def edd_fix_build_failures(ctx) -> str:
 def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
     _prune_units_the_corpus_does_not_own(ctx)
-    if ctx.args.all_cpp:
-        # mode=allcpp: a quick pure-C++ regression check.  Assume every stem
-        # is already converted (all PASS) so the baseline build+bench
-        # exercises the WHOLE tree as C++ and answers "does the full-C++
-        # state hold" in one build instead of the 1-by-1 EDD loop.  A green
-        # baseline is the pass signal; the loop then naturally exits (all
-        # PASS — no TODO stem for advance_next to pick).  A failing baseline
-        # follows the existing baseline-abort path.  Mirrors find_bad_apples'
-        # --all-cpp probe.
-        for k in list(ctx.stem_status):
-            ctx.stem_status[k] = st.STATE_PASS
-        log.action(f"mode=allcpp: all {len(ctx.stem_status)} stems → PASS "
-                   f"(full-C++ baseline)", action=Action.INFO)
+    is_allcpp = bool(ctx.args.all_cpp)
+    is_dry_run = bool(getattr(ctx.args, 'dry_run', False))
+    if is_allcpp:
+        # mode=allcpp: a read-only full-C++ probe. Keep persisted stem_status
+        # intact so Store never records fabricated PASS before build+bench run.
+        ctx.all_cpp_probe = True
+        log.action(f"mode=allcpp: probing all {len(ctx.stem_status)} stems as "
+                   f"PASS in memory (persisted state unchanged)", action=Action.INFO)
     elif ctx.args.reset:
         n = st.reset_all(ctx.stem_status)
         log.action(f"mode=reset: all {n} stems → TODO", action=Action.INFO)
@@ -504,7 +499,8 @@ def edd_load_state(ctx) -> str:
     # dep_order, and f2c_state.json is written in this order, so a reader of
     # the file sees the same sequence the loop works in.
     ctx.stem_status = {k: ctx.stem_status[k] for k in ctx.dep_order}
-    ctx.save()
+    if not is_allcpp and not is_dry_run:
+        ctx.save()
     # Publish the progress page once, here: the artifacts (graph, page) are
     # static per run and the event stream is truncated by this call, so it
     # must not run per stem.  Failure to publish must never stop a run — the
@@ -528,7 +524,12 @@ def edd_ensure_origin(ctx) -> str:
 # ── baseline iteration ────────────────────────────────────────
 @register
 def bl_setup(ctx) -> str:
-    n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
+    is_allcpp = bool(getattr(getattr(ctx, 'args', None), 'all_cpp', False))
+    n_pass = (
+        len(ctx.stem_status)
+        if is_allcpp
+        else sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
+    )
     log.step_header(st.color_status('baseline'))
     log.raw(f"    {ctx.stats_line()} stems")
     log.reset_step_ts()
@@ -544,9 +545,22 @@ def bl_setup(ctx) -> str:
     return NEXT
 
 
+def _build_and_bench_allcpp(ctx, selection: dict):
+    orig = ctx.stem_status
+    ctx.stem_status = selection
+    try:
+        return build.build_and_bench(ctx)
+    finally:
+        ctx.stem_status = orig
+
+
 @register
 def bl_build_bench(ctx) -> str:
-    if ctx.bl_n_pass == 0:
+    if getattr(getattr(ctx, 'args', None), 'all_cpp', False) and ctx.bl_n_pass > 0:
+        selection = {k: st.STATE_PASS for k in ctx.stem_status}
+        ctx.bl_ok, ctx.bl_output, ctx.bl_fail_details, _b = \
+            _build_and_bench_allcpp(ctx, selection)
+    elif ctx.bl_n_pass == 0:
         ctx.bl_ok, fort_out = ctx.builder._build_fort(
             ctx.build_curr, ctx.args.jobs, ctx.fflags, clean=True)
         if ctx.bl_ok:
@@ -605,6 +619,15 @@ def bl_apply(ctx) -> str:
         log.action(f"{C['red']}Baseline {st.color_status(status)} — "
                    f"aborting{C['reset']}", action=Action.INFO)
         return ABORT
+
+    if getattr(getattr(ctx, 'args', None), 'all_cpp', False):
+        # allcpp verified EVERY stem cleanly in build+bench — NOW persist PASS.
+        for k in list(ctx.stem_status):
+            ctx.stem_status[k] = st.STATE_PASS
+        if not getattr(getattr(ctx, 'args', None), 'dry_run', False):
+            ctx.save()
+        log.action("allcpp baseline PASS — exiting", action=Action.INFO)
+        return EXIT
 
     # baseline PASS
     if ctx.advance == 0:

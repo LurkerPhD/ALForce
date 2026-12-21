@@ -299,8 +299,7 @@ AGY 使用 JSON 回复，其他 profile 检查标准输出的纯文本。这个�
       start=retry   (非 PASS stem → TODO 再继续)
       start=allcpp  (假定全 stem 已转, 只做纯 C++ 回归基线)
       -k/--keep-going (失败后继续)
-      --fix     (FAIL/DIFF/TIMEOUT 时自动修复单 stem)
-      --agent <profile>
+      --fix     (FAIL/DIFF/TIMEOUT 时自动修复单 stem；agent 由 configs/config.json agent_roles 决定)
       -i/--incremental (保留 .o)
       -s/--strategy clean|overwrite|rotate (默认 overwrite)
       -m/--mode debug|release (默认 debug)
@@ -485,7 +484,7 @@ e2e_multi    tests/e2e_multi/<name>/…           test.py FAIL + Fortran 二进�
       --all-cpp (先测全部 stem 为 C++, 失败再二分)
       --resume (从检查点继续)
       --fix (隔离出的坏苹果走 EDD fix 流程)
-      --agent <profile>, -j N, -m debug|release (默认 release)
+      -j N, -m debug|release (默认 release；agent 由 configs/config.json agent_roles 决定)
 
 cfg = load_config(config)
 log.install_tee(target_dir/find_bad_apples.log)

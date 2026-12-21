@@ -927,58 +927,43 @@ def _validate_codereview_report(review_path: Path, entry_id: str) -> tuple[dict[
         return None, 'codereview blocking_issues must be a list of non-empty strings'
     if verdict == 'reject' and not issues:
         return None, 'codereview verdict=reject requires non-empty blocking_issues'
+    if verdict == 'approve' and issues:
+        return None, 'codereview verdict=approve requires empty blocking_issues'
     return raw, ''
 
 
-def _git_z_paths(root: Path, *args: str) -> list[str]:
-    r = subprocess.run(
-        ['git', '-C', str(root), *args],
-        capture_output=True,
-        check=False,
-    )
-    if r.returncode != 0:
-        return []
-    return [p.decode('utf-8', errors='replace') for p in r.stdout.split(b'\0') if p]
+_CODEREVIEW_RO_SCOPES = ('src', 'tests', 'scripts_v2', 'configs')
 
 
-def _snapshot_scope_dirty(root: Path, scopes: tuple[str, ...]) -> dict[str, bytes | None]:
-    """Capture dirty/untracked files under *scopes* before a read-only agent runs."""
+def _snapshot_ro_scopes(root: Path, scopes: tuple[str, ...]) -> dict[str, str]:
+    """Record non-destructive content hashes per read-only scope."""
     if not (root / '.git').exists():
         return {}
-    dirty: set[str] = set()
-    dirty.update(_git_z_paths(root, 'diff', '--name-only', '-z', 'HEAD', '--', *scopes))
-    dirty.update(_git_z_paths(root, 'diff', '--cached', '--name-only', '-z', 'HEAD', '--', *scopes))
-    dirty.update(_git_z_paths(root, 'ls-files', '--others', '--exclude-standard', '-z', '--', *scopes))
-    snap: dict[str, bytes | None] = {}
-    for rel in sorted(dirty):
-        p = root / rel
-        if p.is_file() and not p.is_symlink():
-            snap[rel] = p.read_bytes()
-        elif not p.exists():
-            snap[rel] = None
-    return snap
+    return {sc: worktree_hash(root, sc) for sc in scopes}
 
 
-def _restore_scope_dirty(
+def _save_codereview_violation_diff(
     root: Path,
+    entry_id: str,
     scopes: tuple[str, ...],
-    snap: dict[str, bytes | None],
-) -> None:
-    """Restore *scopes* to *snap* after a read-only agent violated git boundaries."""
-    if not (root / '.git').exists():
-        return
-    subprocess.run(['git', '-C', str(root), 'reset', '-q', 'HEAD', '--', *scopes], check=False)
-    subprocess.run(['git', '-C', str(root), 'checkout', 'HEAD', '--', *scopes], check=False)
-    for rel in _git_z_paths(root, 'ls-files', '--others', '--exclude-standard', '-z', '--', *scopes):
-        if rel not in snap:
-            (root / rel).unlink(missing_ok=True)
-    for rel, data in snap.items():
-        p = root / rel
-        if data is None:
-            p.unlink(missing_ok=True)
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
+) -> Path:
+    """Persist workspace status and diff without resetting or deleting files."""
+    out_dir = root / 'tdd_log'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    diff_path = out_dir / f'codereview_violation_{entry_id}_{log.file_ts()}.diff'
+    status_r = subprocess.run(
+        ['git', '-C', str(root), 'status', '--porcelain', '--', *scopes],
+        capture_output=True, text=True, check=False,
+    )
+    diff_r = subprocess.run(
+        ['git', '-C', str(root), 'diff', 'HEAD', '--', *scopes],
+        capture_output=True, text=True, check=False,
+    )
+    diff_path.write_text(
+        f'# status\n{status_r.stdout}\n# diff HEAD\n{diff_r.stdout}',
+        encoding='utf-8',
+    )
+    return diff_path
 
 
 @activity.defn(name=ACT_TDD_CODE_REVIEW)
@@ -1009,13 +994,19 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
         if review_path.exists():
             review_path.unlink(missing_ok=True)
         git_exists = (root / '.git').exists()
-        src_before = worktree_hash(root, 'src') if git_exists else None
-        tests_before = worktree_hash(root, 'tests') if git_exists else None
-        scope_snap = _snapshot_scope_dirty(root, ('src', 'tests')) if git_exists else {}
+        ro_before = _snapshot_ro_scopes(root, _CODEREVIEW_RO_SCOPES) if git_exists else {}
 
         hb_bridge = _make_hb_bridge(handle)
         log_path = root / 'tdd_log' / f'tdd_{log.file_ts()}_review_{inp.entry_id}.log'
         prompt = _load_codereview_prompt(root, entry_id=inp.entry_id, report=inp.report)
+
+        def _changed_ro_scopes() -> list[str]:
+            if not git_exists:
+                return []
+            return [
+                sc for sc, old_h in ro_before.items()
+                if worktree_hash(root, sc) != old_h
+            ]
 
         with events.use_sink(sink):
             try:
@@ -1037,31 +1028,45 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                     **rev_kwargs,
                 )
             except agent_mod.AgentCallFailed as exc:
-                if git_exists and (
-                    worktree_hash(root, 'src') != src_before
-                    or worktree_hash(root, 'tests') != tests_before
-                ):
-                    _restore_scope_dirty(root, ('src', 'tests'), scope_snap)
+                changed = _changed_ro_scopes()
+                reason = str(exc)
+                if changed:
+                    diff_path = _save_codereview_violation_diff(
+                        root, inp.entry_id, _CODEREVIEW_RO_SCOPES,
+                    )
+                    reason = (
+                        f'read-only codereview violated workspace boundaries '
+                        f'({", ".join(changed)}); diff saved to {diff_path}; '
+                        f'halted without destructive rollback ({exc})'
+                    )
                 review_path.unlink(missing_ok=True)
                 _reopen_entry(s, inp.entry_id)
                 res = TddCodeReviewResult(
-                    approved=False, outcome='agent_failed', agent=review_agent, reason=str(exc),
+                    approved=False, outcome='agent_failed', agent=review_agent, reason=reason,
                 )
                 out = asdict(res)
                 events.emit_unit_finish(sink, unit_key, status='failed', result=out)
                 return out
 
         try:
-            violated_ro = bool(
-                git_exists
-                and (
-                    worktree_hash(root, 'src') != src_before
-                    or worktree_hash(root, 'tests') != tests_before
+            changed = _changed_ro_scopes()
+            if changed:
+                diff_path = _save_codereview_violation_diff(
+                    root, inp.entry_id, _CODEREVIEW_RO_SCOPES,
                 )
-            )
-            if violated_ro:
-                _restore_scope_dirty(root, ('src', 'tests'), scope_snap)
-            if rc != 0 and not violated_ro:
+                _reopen_entry(s, inp.entry_id)
+                res = TddCodeReviewResult(
+                    approved=False,
+                    outcome='agent_failed',
+                    verdict='reject',
+                    agent=review_agent,
+                    reason=(
+                        f'read-only codereview violated workspace boundaries '
+                        f'({", ".join(changed)}); diff saved to {diff_path}; '
+                        f'halted without destructive rollback'
+                    ),
+                )
+            elif rc != 0:
                 _reopen_entry(s, inp.entry_id)
                 res = TddCodeReviewResult(
                     approved=False,
@@ -1069,15 +1074,6 @@ def u_tdd_code_review(inp: TddCodeReviewInput) -> TddCodeReviewResult:
                     verdict='reject',
                     agent=review_agent,
                     reason=f'codereview agent rc={rc}',
-                )
-            elif violated_ro:
-                _reopen_entry(s, inp.entry_id)
-                res = TddCodeReviewResult(
-                    approved=False,
-                    outcome='retry',
-                    verdict='reject',
-                    agent=review_agent,
-                    reason='codereview agent modified src/ or tests/ (read-only contract violated)',
                 )
             else:
                 rep, err = _validate_codereview_report(review_path, inp.entry_id)

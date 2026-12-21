@@ -51,7 +51,7 @@ flag → add the marker. Verify the suite's actual flags by reading
 final FAIL check for a new case must run through the same entry the suite uses:
 
 ```bash
-python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
+python3 scripts_v2/test.py run --no-sync --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
 If the suite shows PASS (or an irreproducible DIFF), re-check the markers
@@ -124,7 +124,7 @@ Validity criteria are **format-specific**. Pick the format per the ladder in
 |---|-----------|-------|
 | 1 | Fortran compiles and runs under **all 4 suite configs** | `gfortran`/`ifort` × `i4`/`i8` each compile+run: exit 0, self-check PASS, **empty stderr** |
 | 2 | Output visually indicates correctness | stdout includes a self-check: compare computed result against expected value, then print `"OK"`/`"FAIL"` or actual vs reference |
-| 3 | alforce fails somewhere | `python3 scripts_v2/test.py run --filter <name>` shows FAIL or DIFF |
+| 3 | alforce fails somewhere | `python3 scripts_v2/test.py run --no-sync --filter <name>` shows FAIL or DIFF |
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
 | 5 | Delivery | Automated mode: leave **untracked** under `tests/`; orchestration (`u_et_commit_gap`) commits. Agent runs NO git write command |
 
@@ -134,7 +134,7 @@ Validity criteria are **format-specific**. Pick the format per the ladder in
 |---|-----------|-------|
 | 1 | Declares `C CODEGEN_CHECK` | marker comment in the `.f` header |
 | 2 | Encodes the EXPECTED behavior | at least one `C CHECK: <pattern>` that the **current** pipeline violates |
-| 3 | alforce fails the check now | `python3 scripts_v2/test.py run --filter <name>` shows FAIL |
+| 3 | alforce fails the check now | `python3 scripts_v2/test.py run --no-sync --filter <name>` shows FAIL |
 | 4 | Provenance + root-cause comment | header traces back to the real source file |
 | 5 | Delivery | Automated mode: leave **untracked**; orchestration commits. Agent runs NO git write command |
 

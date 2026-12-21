@@ -97,3 +97,22 @@ def test_parse_bench_out_and_ctest_cost_data_with_ratio(tmp_path: Path) -> None:
     snap = watch_mod.collect_snapshot(db)
     txt = watch_mod.render_status_text(snap)
     assert 'bench[baseline]=2/2 PASS 65.0s (1.30x)' in txt
+
+
+def test_parse_bench_metrics_flags_ctest_count_mismatch(tmp_path: Path) -> None:
+    build_dir = tmp_path / 'curr'
+    cd = build_dir / 'build' / 'Testing' / 'Temporary'
+    cd.mkdir(parents=True)
+    # Only 1 test recorded in CTestCostData.txt while bench_out claims 2/2.
+    (cd / 'CTestCostData.txt').write_text('Test01 1 12.0\n', encoding='utf-8')
+    bench_out = (
+        'PASS Test01 (12.0s)\n'
+        'PASS Test02 (53.0s)\n'
+        'PASS: 2, FAIL: 0, TOTAL: 2\n'
+    )
+    metrics = bench_metrics.parse_bench_metrics(bench_out, build_dir)
+    assert metrics['total'] == 2
+    assert metrics['ctest_cases_count'] == 1
+    assert metrics['count_mismatch'] is True
+    assert metrics['cases'] == {'Test01': 12.0, 'Test02': 53.0}
+

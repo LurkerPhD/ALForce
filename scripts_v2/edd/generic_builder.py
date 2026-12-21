@@ -422,6 +422,7 @@ class GenericBuilder:
         # a flip's build must carry the flag whichever form a stem is in.
         fortran = self._with_openmp(fortran)
         cpp = self._with_openmp(cpp)
+        fortran = self._with_align_policy(fortran)
         merged = merge_variants(fortran, cpp)
         # The MERGED protocol is what the flat generator replays, and nothing
         # upstream validates it: `fortran.problems()` and `cpp.problems()`
@@ -887,6 +888,79 @@ class GenericBuilder:
                                                 else src_flag)))
 
         return replace(protocol, compilation=compilation, products=products)
+
+    def _with_align_policy(self, protocol: Protocol) -> Protocol:
+        """Apply ``-falign-functions=...`` policy flags to pure-Fortran compiles too.
+
+        Only alignment flags are mirrored onto the reference build; C++-only
+        flags such as ``-DF2C_NO_BLAS`` remain scoped to converted C++ units.
+        """
+        align_flags = [
+            f for f in (self.layout.policy_flags or ())
+            if str(f).startswith('-falign-functions=')
+        ]
+        if not align_flags:
+            return protocol
+        from scripts_v2.protocol_variant import driver_family
+
+        _TOOLCHAINS = ('gfortran', 'ifort', 'g++', 'clang++', 'icpc', 'gcc',
+                       'c++')
+
+        def family(name: str) -> str:
+            base = Path(name).name
+            try:
+                return driver_family(base)['name']
+            except ProtocolError:
+                pass
+            for part in base.split('-'):
+                try:
+                    return driver_family(part)['name']
+                except ProtocolError:
+                    continue
+            return ''
+
+        def driver_token(command: str) -> Optional[Tuple[int, str]]:
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                return None
+            for i, tok in enumerate(argv):
+                if family(tok) in _TOOLCHAINS:
+                    return i, tok
+            return None
+
+        def add(command: str, flag: str) -> str:
+            if not command or re.search(rf'(^|\s){re.escape(flag)}(\s|$)', command):
+                return command
+            found = driver_token(command)
+            if found is None:
+                return command
+            _, token = found
+            match = re.search(rf'(?<![\'"]){re.escape(token)}(?![\'"])', command)
+            if match is None:
+                return command
+            return f'{command[:match.end()]} {flag}{command[match.end():]}'
+
+        def add_to_arguments(args: Tuple[str, ...], flag: str) -> Tuple[str, ...]:
+            if not args or flag in args:
+                return args
+            for i, tok in enumerate(args):
+                if family(tok) in _TOOLCHAINS:
+                    return (*args[:i + 1], flag, *args[i + 1:])
+            return args
+
+        compilation = []
+        for entry in protocol.compilation:
+            cur_cmd = entry.command
+            cur_args = entry.arguments
+            if driver_token(entry.command_line()) is not None:
+                for flag in align_flags:
+                    if cur_cmd:
+                        cur_cmd = add(cur_cmd, flag)
+                    else:
+                        cur_args = add_to_arguments(cur_args, flag)
+            compilation.append(replace(entry, command=cur_cmd, arguments=cur_args))
+        return replace(protocol, compilation=compilation)
 
     @staticmethod
     def _stem_is_cpp(protocol: Protocol, stem: str) -> bool:

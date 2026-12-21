@@ -1010,19 +1010,23 @@ def u_edd_load_state(inp: EddLoadStateInput) -> EddLoadStateResult:
         strategy=inp.strategy,
         jobs=inp.jobs,
         action=inp.action,
+        dry_run=inp.dry_run,
         resolve_plan=True,
     )
+    read_only = bool(inp.dry_run) or inp.action == 'allcpp'
     # Ensure ctx.state_path reflects Store(db_path) before edd_load_state reads it.
     stems = _load_stems_from_store_or_file(ctx, db_path, corpus)
     if stems:
         ctx.stem_status = stems
-        _save_stems_to_store(ctx, db_path, corpus)
+        if not read_only:
+            _save_stems_to_store(ctx, db_path, corpus)
 
     sig = edd_mods.edd_load_state(ctx)
     if sig == edd_mods.ABORT:
         return EddLoadStateResult(ok=False, reason='edd_load_state aborted')
 
-    _save_stems_to_store(ctx, db_path, corpus)
+    if not read_only:
+        _save_stems_to_store(ctx, db_path, corpus)
     total = len(ctx.stem_status)
     done = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
     edd_policy = edd_config.load_edd_flow_policy(_root)
@@ -1048,11 +1052,13 @@ def u_baseline_build(inp: BaselineBuildInput) -> BaselineBuildResult:
         mode=inp.mode,
         strategy=inp.strategy,
         jobs=inp.jobs,
+        action=inp.action,
         dry_run=inp.dry_run,
         resolve_plan=True,
         load_deps=True,
     )
     edd_mods.bl_setup(ctx)
+    is_allcpp = inp.action == 'allcpp'
     n_pass = int(getattr(ctx, 'bl_n_pass', 0))
     src_hash = src_tree_hash(_root, 'src') or 'nosrc'
     unit_key = f'edd:baseline_build:{corpus}:{src_hash}:{n_pass}'
@@ -1068,9 +1074,14 @@ def u_baseline_build(inp: BaselineBuildInput) -> BaselineBuildResult:
         else:
             reconcile_mod.ensure_current(ctx)
             build_mod._purge_stale_module_files(ctx)
+            selection = (
+                {k: st.STATE_PASS for k in ctx.stem_status}
+                if is_allcpp
+                else ctx.stem_status
+            )
             build_ok, build_out = ctx.builder._build_mixed(
                 ctx.build_curr,
-                {'stem_status': ctx.stem_status},
+                {'stem_status': selection},
                 ctx.args.jobs,
                 ctx.fflags,
                 ctx.cxxflags,
@@ -1130,10 +1141,12 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
         mode=inp.mode,
         strategy=inp.strategy,
         advance=inp.advance,
+        action=inp.action,
         dry_run=inp.dry_run,
         resolve_plan=True,
         load_deps=True,
     )
+    is_allcpp = inp.action == 'allcpp'
     log_path = Path(inp.log_path) if inp.log_path else (ctx.log_dir / 'baseline.log')
     build_out = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
     src_hash = src_tree_hash(_root, 'src') or 'nosrc'
@@ -1155,9 +1168,13 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
             ctx.bl_fail_details = bench.extract_fail_details(bench_out, bench_ok)
             log.write_log(log_path, ctx.bl_output)
             n_total = len(ctx.stem_status)
-            n_cpp = sum(
-                1 for v in ctx.stem_status.values()
-                if v in (st.STATE_PASS, st.STATE_WIP)
+            n_cpp = (
+                n_total
+                if is_allcpp
+                else sum(
+                    1 for v in ctx.stem_status.values()
+                    if v in (st.STATE_PASS, st.STATE_WIP)
+                )
             )
             side = 'cpp' if (n_total > 0 and n_cpp == n_total) else 'mixed'
             wf_id, r_id, _ = _activity_meta()
@@ -1183,21 +1200,28 @@ def u_baseline_bench_apply(inp: BaselineBenchApplyInput) -> BaselineBenchApplyRe
 
         ctx.bl_ok = bool(inp.build_ok)
         edd_mods.bl_classify(ctx)
-        sig = edd_mods.bl_apply(ctx)
-        bl_status = _state_str(getattr(ctx, 'bl_status', ''))
+        if is_allcpp:
+            bl_status = _state_str(getattr(ctx, 'bl_status', ''))
+            ok = getattr(ctx, 'bl_status', None) == st.STATE_PASS
+            done = ok
+        else:
+            sig = edd_mods.bl_apply(ctx)
+            bl_status = _state_str(getattr(ctx, 'bl_status', ''))
+            ok = sig != edd_mods.ABORT
+            done = sig == edd_mods.EXIT
 
         with store_mod.Store(db_path) as s:
             _make_sink(s, unit_key).emit(
                 'edd.baseline_apply',
-                {'corpus': corpus, 'bl_status': bl_status, 'done': sig == edd_mods.EXIT},
+                {'corpus': corpus, 'bl_status': bl_status, 'done': done},
             )
 
         return asdict(
             BaselineBenchApplyResult(
                 bl_status=bl_status,
-                ok=sig != edd_mods.ABORT,
-                done=sig == edd_mods.EXIT,
-                reason='' if sig != edd_mods.ABORT else f'baseline {bl_status}',
+                ok=ok,
+                done=done,
+                reason='' if ok else f'baseline {bl_status}',
             )
         )
 

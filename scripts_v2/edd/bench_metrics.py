@@ -85,11 +85,25 @@ def parse_bench_metrics(
 
     # CTestCostData.txt carries exact per-test timings (e.g. NJOY2016's 87
     # tests) whereas suite-level PASS lines often report shared suite wall time.
+    # Only adopt CTest timings when they match the run's reported case set 1-to-1;
+    # never let a stale or partial CTestCostData.txt mask missing results.
     ctest_cases = parse_ctest_cost_data(build_dir)
-    cases = ctest_cases if ctest_cases else line_cases
+    if ctest_cases and line_cases:
+        if len(ctest_cases) == len(line_cases) and set(ctest_cases) == set(line_cases):
+            cases = ctest_cases
+        else:
+            cases = line_cases
+    elif ctest_cases:
+        cases = ctest_cases
+    else:
+        cases = line_cases
     case_sum_seconds = round(sum(cases.values()), 4) if cases else None
-    if total == 0 and ctest_cases:
+    if total == 0 and ctest_cases and not line_cases:
         total = len(ctest_cases)
+    count_mismatch = bool(
+        (total > 0 and line_cases and len(line_cases) != total)
+        or (total > 0 and ctest_cases and len(ctest_cases) != total)
+    )
 
     return {
         'passed': passed,
@@ -99,6 +113,8 @@ def parse_bench_metrics(
         'wall_seconds': (round(wall_seconds, 4) if wall_seconds is not None else None),
         'case_sum_seconds': case_sum_seconds,
         'cases': cases,
+        'ctest_cases_count': len(ctest_cases),
+        'count_mismatch': count_mismatch,
     }
 
 

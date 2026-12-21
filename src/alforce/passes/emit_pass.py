@@ -29,7 +29,13 @@ class EmitPass(Pass):
     description = "Emit CppIR → .cpp/.h source text"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"_cpp_units", "mixed_build", "source_flag_ids_by_path"}
+    requires: Set[str] = {
+        "_cpp_units",
+        "mixed_build",
+        "source_flag_ids_by_path",
+        "external_module_file_ids",
+        "f2cmod_file_headers",
+    }
     produces: Set[str] = {"_emitted"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -48,6 +54,9 @@ class EmitPass(Pass):
         # HIR units — the single authority, inverted here (a mixed session has
         # no converted PROGRAM).
         session_has_program = not ctx.mixed_build
+        ext_fids = getattr(ctx, "external_module_file_ids", None) or frozenset()
+        f2cmod_headers = getattr(ctx, "f2cmod_file_headers", None) or {}
+        has_native_external_modules = any(fid not in f2cmod_headers for fid in ext_fids)
 
         for tu in cpp_units:
             sp = tu.source_path
@@ -59,6 +68,7 @@ class EmitPass(Pass):
                 real_width=file_flags.real_width,
                 source_map=ctx.source_map,
                 session_has_program=session_has_program,
+                has_native_external_modules=has_native_external_modules,
             )
             emitted[sp] = {
                 "cpp": cpp_src,

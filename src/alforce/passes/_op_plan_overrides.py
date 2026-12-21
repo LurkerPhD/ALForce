@@ -244,6 +244,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     if raw_pt:
                         parsed_pt = interface_type_str_to_expr(
                             raw_pt,
+                            char_len=ov.iface_proc.param_lengths.get(fn_k, 0),
                             builder=builder,
                             scope_id=ov.iface_proc.scope_id,
                             guard=ov_guard,

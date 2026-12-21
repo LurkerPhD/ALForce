@@ -3185,6 +3185,8 @@ inline void char_array_unflat(fortran_array<fstring_dyn, Rank>& dst,
 // ALLOCATE, space-padded/truncated assignment, TRIM/LEN_TRIM), so lowering
 // emits the same method calls (``.resize`` / ``.deallocate`` / assignment /
 // ``f2c::len`` / ...) for both; the type differs only in storage layout.
+class char_component_ref;
+
 class fortran_char {
 public:
 #ifdef F2C_ABI_IFORT
@@ -3229,6 +3231,14 @@ public:
         rhs.data_ = nullptr;
         rhs.len_ = 0;
     }
+
+    // ``char_component_ref`` derives from ``fortran_char`` as a non-owning
+    // view adapter over split derived-type record fields, committing changes
+    // back on destruction.  A prvalue adapter (``char_component_ref(r.c,
+    // r._c_length)``) must therefore deep-copy rather than bind to
+    // ``fortran_char&&`` and steal the record's storage.
+    fortran_char(const char_component_ref& rhs);
+    fortran_char(char_component_ref&& rhs);
 
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  Content
     // is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM() behave
@@ -3449,6 +3459,11 @@ public:
         }
         return *this;
     }
+
+    // Deep-copy rather than move-steal from a ``char_component_ref`` view
+    // adapter (see the matching constructors above).
+    fortran_char& operator=(const char_component_ref& rhs);
+    fortran_char& operator=(char_component_ref&& rhs);
 
     template<typename S>
     fortran_char& operator=(const substr_proxy<S>& rhs) {
@@ -3983,6 +3998,24 @@ private:
     const void* snap_data_ = nullptr;
     size_t snap_len_ = 0;
 };
+
+// Out-of-line definitions for ``fortran_char``'s ``char_component_ref``
+// overloads (deferred until the adapter is complete so the derived-to-base
+// cast is valid).  Always route through the deep-copying ``const
+// fortran_char&`` path so a prvalue adapter never steals the record's buffer.
+inline fortran_char::fortran_char(const char_component_ref& rhs)
+    : fortran_char(static_cast<const fortran_char&>(rhs)) {}
+
+inline fortran_char::fortran_char(char_component_ref&& rhs)
+    : fortran_char(static_cast<const fortran_char&>(rhs)) {}
+
+inline fortran_char& fortran_char::operator=(const char_component_ref& rhs) {
+    return operator=(static_cast<const fortran_char&>(rhs));
+}
+
+inline fortran_char& fortran_char::operator=(char_component_ref&& rhs) {
+    return operator=(static_cast<const fortran_char&>(rhs));
+}
 
 // ``resize_like`` for a component: the free function the ALLOCATE(f, MOLD=)
 // path spells.  A member forwarder cannot be inherited by value (the adapter

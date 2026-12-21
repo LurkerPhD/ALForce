@@ -14,8 +14,8 @@ from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dumm
                            alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
                            array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
-                           farrs_view_type_name, poly_array_shaped_fn_name, poly_array_type_name,
-                           proc_scope_type_name)
+                           desc_present_fn_name, farrs_view_type_name, poly_array_shaped_fn_name,
+                           poly_array_type_name, proc_scope_type_name)
 from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
 from alforce.cpp_ir.emitter import emit_type
 from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
@@ -846,6 +846,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             ptr = param_void_ptr_name(param)
             entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             absent_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
+            present_entries: list[tuple[GuardID, list[CppStatement]]] = []
             alloc_char_bind_cases: list[tuple[GuardID, list[CppStatement]]] = []
             init: CppExpression
             is_proc_dummy = bool(
@@ -1117,10 +1118,24 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 desc_type = fortran_descriptor_type_name(fstring_type_name(0), desc_rank)
                                 desc_ref: CppExpression = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
                                 if slot.optional:
+                                    pres_cond_name = ptr
+                                    if not is_dyn_dummy and not is_proc_dummy:
+                                        flag_name = hidden_present_param_name(name)
+                                        optional.optional_value_flags[slot.dummy_entity] = flag_name
+                                        present_entries.append((guard, [CppVarDecl(
+                                            name=flag_name,
+                                            type=CppFundamentalType('bool', 1),
+                                            init_expr=CppTemplateInstantiation(
+                                                template_name=desc_present_fn_name(),
+                                                template_args=[desc_type],
+                                                ctor_args=[CppVariableRef(name=ptr)],
+                                            ),
+                                        )]))
+                                        pres_cond_name = flag_name
                                     absent = f'_f2c_absent_{name}'
                                     absent_entries.append((guard, CppNamedType(name=desc_type),
                                                            CppInitializerList(elements=[]), False))
-                                    desc_ref = CppConditional(condition=CppVariableRef(name=ptr),
+                                    desc_ref = CppConditional(condition=CppVariableRef(name=pres_cond_name),
                                                               when_true=desc_ref,
                                                               when_false=CppVariableRef(name=absent))
                                 char_lbs: list[CppExpression] = [CppStaticCast(target_type='ptrdiff_t', inner=lb) for lb in lbs]
@@ -1143,11 +1158,25 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 for dim in shape.dimensions
                             )
                             init = deref
+                            pres_cond_name = ptr
                             if slot.optional:
+                                if not is_dyn_dummy and not is_proc_dummy:
+                                    flag_name = hidden_present_param_name(name)
+                                    optional.optional_value_flags[slot.dummy_entity] = flag_name
+                                    present_entries.append((guard, [CppVarDecl(
+                                        name=flag_name,
+                                        type=CppFundamentalType('bool', 1),
+                                        init_expr=CppTemplateInstantiation(
+                                            template_name=desc_present_fn_name(),
+                                            template_args=[desc_type],
+                                            ctor_args=[CppVariableRef(name=ptr)],
+                                        ),
+                                    )]))
+                                    pres_cond_name = flag_name
                                 absent = f'_f2c_absent_{name}'
                                 absent_entries.append((guard, CppNamedType(name=desc_type),
                                                        CppInitializerList(elements=[]), False))
-                                init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
+                                init = CppConditional(condition=CppVariableRef(name=pres_cond_name), when_true=deref,
                                                       when_false=CppVariableRef(name=absent))
                             typ = CppNamedType(name=desc_type) if has_lower else CppReferenceType(
                                 pointee_type=CppNamedType(name=desc_type))
@@ -1157,7 +1186,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                            method='set_lbound', args=[CppLiteral(value=str(i)), lb]))
                                           for i, lb in enumerate(lbs)]
                                 if slot.optional:
-                                    post_case.append(CppIf(cond_obj=CppVariableRef(name=ptr), then_body=rebase))
+                                    post_case.append(CppIf(cond_obj=CppVariableRef(name=pres_cond_name), then_body=rebase))
                                 else:
                                     post_case.extend(rebase)
                         elif view_spec is not None:
@@ -1346,6 +1375,8 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 counter=proc_res_tmp_counter,
                             )
                         )
+            if present_entries:
+                slot_bindings.extend(guarded_statements(program, arena, formal_guard, present_entries))
             if absent_entries:
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, [
                     (guard, [CppVarDecl(name=f'_f2c_absent_{name}', type=typ, init_expr=init)])
@@ -1367,10 +1398,12 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, alloc_char_bind_cases))
             if any(statements for _, statements in post_cases):
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, post_cases))
-        if slot.optional and slot.representation is not PassingKind.BY_VALUE and any(
+        if (slot.optional and slot.representation is not PassingKind.BY_VALUE
+                and slot.dummy_entity not in optional.optional_value_flags
+                and any(
                 candidate.value.optional and candidate.value.value_mode
                 for group in proc_plan.formal_slots for candidate in group.cases
-                if candidate.value.dummy_entity == slot.dummy_entity):
+                if candidate.value.dummy_entity == slot.dummy_entity)):
             # Keep PRESENT's name valid in either ABI arm.  The by-value arm
             # receives this name as its hidden flag parameter.
             flag_name = hidden_present_param_name(name)

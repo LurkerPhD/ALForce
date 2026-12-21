@@ -4043,6 +4043,15 @@ inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 #endif
 }
 
+// F2018 15.5.2.12: an optional dummy argument that is neither ALLOCATABLE
+// nor POINTER is NOT present when associated with an unallocated allocatable
+// or disassociated pointer actual argument.  In mixed builds gfortran passes
+// a non-null descriptor with a null data pointer; ifort passes nullptr.
+template<typename Desc>
+inline bool desc_present(const void* p) {
+    return p != nullptr && static_cast<const Desc*>(p)->_data_ptr() != nullptr;
+}
+
 // ── ASSOCIATED intrinsic for a native-Fortran pointer array descriptor ──
 // Mirror of associated(const ptr_array<T>&) in intrinsics.h for derived-type
 // POINTER array components stored in native descriptor layout.

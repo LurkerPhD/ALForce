@@ -498,6 +498,17 @@ def null_descriptor_slot_fn_name() -> str:
     return "f2c::null_descriptor_slot"
 
 
+def desc_present_fn_name() -> str:
+    """C++ name of the runtime helper that checks presence of an optional
+    non-allocatable, non-pointer assumed-shape/assumed-rank descriptor dummy.
+
+    Per F2018 15.5.2.12, an unallocated allocatable or disassociated pointer
+    actual makes such a dummy NOT present.  gfortran passes a non-null
+    descriptor whose data pointer is null; ifort passes nullptr.
+    """
+    return "f2c::desc_present"
+
+
 def target_value_fn_name() -> str:
     """C++ name of the runtime adapter that yields a descriptor actual's
     designated VALUE (the pointee, copied out).

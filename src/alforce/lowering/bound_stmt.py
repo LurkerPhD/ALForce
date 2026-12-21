@@ -575,6 +575,9 @@ def _optional_presence_cond(
     if not ref.targets.cases:
         return None
     eid = guarded_case_value(ref.targets, bnode.source_guard, arena)
+    flag_name = active_state.optional_bindings.optional_value_flags.get(eid)
+    if flag_name is not None:
+        return CppVariableRef(name=flag_name)
     ptr_name = active_state.optional_bindings.optional_ptr_names.get(eid)
     if ptr_name is not None:
         return CppBinaryOp(
@@ -582,9 +585,6 @@ def _optional_presence_cond(
             op=" != ",
             right=CppLiteral(value="nullptr"),
         )
-    flag_name = active_state.optional_bindings.optional_value_flags.get(eid)
-    if flag_name is not None:
-        return CppVariableRef(name=flag_name)
     return None
 
 

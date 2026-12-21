@@ -1119,6 +1119,7 @@ class CppCloseStmt(CppStatement):
     status: str = ""
     status_expr: Optional['CppExpression'] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
     err_label: Optional[int] = None
 
 

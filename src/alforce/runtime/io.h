@@ -587,6 +587,9 @@ struct close_builder {
     int unit;
     std::string status_;
     mutable iostat_var iostat_ptr_;
+    iomsg_var iomsg_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     explicit close_builder(int u) : unit(u) {}
     close_builder(const close_builder&) = delete;
@@ -618,9 +621,35 @@ struct close_builder {
     template<typename T>
     close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
-    ~close_builder() {
+    template<typename S>
+    close_builder& iomsg(S& s) {
+        iomsg_ptr_.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        // F2018 12.5.6: a negative unit number is only valid when assigned
+        // by NEWUNIT= (open_newunit assigns positive units, though a mixed-
+        // build unit could theoretically be connected).  Reject unconnected
+        // negative units instead of reporting IOSTAT=0 (gap_dg_pr119502).
+        if (unit < 0 && !units().is_connected(unit)) {
+            iostat_ptr_.assign(5002);
+            iomsg_ptr_.assign("Bad unit number in CLOSE statement");
+            _ok = false;
+            return false;
+        }
         units().close_unit(unit, status_.empty() ? nullptr : status_.c_str());
         iostat_ptr_.assign(0);
+        _ok = true;
+        return _ok;
+    }
+
+    ~close_builder() {
+        if (!_executed) {
+            exec();
+        }
     }
 };
 

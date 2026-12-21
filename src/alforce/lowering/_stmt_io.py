@@ -620,6 +620,7 @@ def _lower_io_statement(
                 status=close_status_s,
                 status_expr=close_status_e,
                 iostat_var=iostat_val,
+                iomsg_var=iomsg_val if isinstance(iomsg_val, str) else iomsg_val.render(),
                 err_label=err_lbl,
             )
         ]

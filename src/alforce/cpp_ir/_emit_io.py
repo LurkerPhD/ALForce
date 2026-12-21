@@ -900,12 +900,19 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
 def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int) -> None:
     """Emit a CLOSE statement."""
     ind = "    " * indent
+    parts = [f"{_RN('close')}({stmt.unit})"]
     if stmt.status_expr:
-        lines.append(ind + f'{_RN('close')}({stmt.unit}).status({stmt.status_expr.render()});')
+        parts.append(f".status({stmt.status_expr.render()})")
     elif stmt.status:
-        lines.append(ind + f'{_RN('close')}({stmt.unit}).status("{stmt.status}");')
+        parts.append(f'.status("{stmt.status}")')
+    if stmt.iostat_var:
+        parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")
+    if stmt.iomsg_var:
+        parts.append(f".iomsg({stmt.iomsg_var})")
+    if stmt.err_label:
+        lines.append(ind + f"if (!{''.join(parts)}.exec()) goto label_{stmt.err_label};")
     else:
-        lines.append(ind + f"{_RN('close')}({stmt.unit});")
+        lines.append(ind + "".join(parts) + ";")
 
 
 def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int) -> None:

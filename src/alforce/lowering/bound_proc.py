@@ -1361,6 +1361,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                             bind_type = (
                                 cpp_type
                                 if slot.intent is IntentMode.IN
+                                and isinstance(cpp_type, CppFundamentalType)
                                 and not slot.optional
                                 and not guard_loc_dummy
                                 and not is_entry_null

@@ -69,7 +69,7 @@ def gfortran_vtype_components(text: str, unique_name: str) -> tuple[str, ...] | 
     pat = re.compile(
         r"(?:\(\s*)?\d+\s+'__vtype_" + re.escape(unique_name)
         + r"'\s+'(?:[^']*)'\s+''\s+\d+\s+"
-        r"\(\(DERIVED\b[^()]*VTYPE\)",
+        r"\(\s*\(\s*DERIVED\b[^()]*VTYPE\s*\)",
     )
     m = pat.search(text)
     if m is None:

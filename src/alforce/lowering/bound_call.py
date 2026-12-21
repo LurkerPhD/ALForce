@@ -424,6 +424,8 @@ def _hoist_non_trivial_arg_for_intent_out(
         CppF2CArg,
         CppFunctionCall,
         CppLiteral,
+        CppMemberAccess,
+        CppParenExpr,
         CppStringLiteral,
         CppVariableRef,
     )
@@ -453,10 +455,14 @@ def _hoist_non_trivial_arg_for_intent_out(
         if widened is None or isinstance(widened, simple):
             return arg_expr
         val_name = f"_f2c_io_val_{idx}"
-        before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=widened))
+        # Parenthesize member access so decltype(auto) preserves lvalue reference
+        # semantics instead of deducing the member's value type and copying it.
+        init_expr: CppExpression = CppParenExpr(inner=widened) if isinstance(widened, CppMemberAccess) else widened
+        before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=init_expr))
         return CppF2CArg(inner=CppVariableRef(name=val_name), int_width=int_width, real_width=real_width)
     val_name = f"_f2c_io_val_{idx}"
-    before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=arg_expr))
+    init_expr = CppParenExpr(inner=arg_expr) if isinstance(arg_expr, CppMemberAccess) else arg_expr
+    before.append(CppVarDecl(name=val_name, type=CppFundamentalType("decltype(auto)", 0), init_expr=init_expr))
     return CppVariableRef(name=val_name)
 
 

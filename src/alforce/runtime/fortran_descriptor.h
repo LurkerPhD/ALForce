@@ -1182,11 +1182,11 @@ public:
                 // object's own width, and the assignment pads/truncates —
                 // the ``,assign`` rule the ``fstring_dyn`` arm below states,
                 // without a per-element width.
-                _marker_elem(i) = val;
+                _marker_elem(_flat_off(i)) = val;
             } else if constexpr (std::is_same_v<T, fstring_dyn>) {
-                _elem_ptr(i)->assign(_sptr(val), _slen(val));
+                _flat_elem_ptr(i)->assign(_sptr(val), _slen(val));
             } else {
-                *_elem_ptr(i) = static_cast<T>(val);
+                *_flat_elem_ptr(i) = static_cast<T>(val);
             }
         }
         return *this;

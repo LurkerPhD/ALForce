@@ -5253,25 +5253,6 @@ inline long long _vs_elem_count(const A& a) {
         return static_cast<long long>(a.size());
 }
 
-// The distance between consecutive elements of dimension 0, for an operand
-// whose elements are not adjacent — a typed view over a strided association
-// (``poly_array::view`` over ``cptr(1:3) => tgt%der%r``).  Every other
-// representation here is dense by construction and answers 1, which is why
-// the plain ``_vs_elem_ptr(a)[off]`` below is still the right walk for them.
-template<typename A, typename = void>
-struct _vs_states_step : std::false_type {};
-template<typename A>
-struct _vs_states_step<A, std::void_t<decltype(
-    std::declval<const A&>().elem_step())>> : std::true_type {};
-
-template<typename A>
-inline long long _vs_elem_step(const A& a) {
-    if constexpr (_vs_states_step<A>::value)
-        return static_cast<long long>(a.elem_step());
-    else
-        return 1;
-}
-
 template<typename A>
 struct vector_subscript_proxy {
     using T = std::decay_t<decltype(_vs_elem_ptr(std::declval<A&>())[0])>;
@@ -5280,25 +5261,21 @@ struct vector_subscript_proxy {
     std::array<std::vector<int>, N> lists_;
     long long total_ = 0;
 
-    // The linear (0-based) offset of the k-th selected element, parsed from
-    // the odometer position — derived from the same lists the gather walks,
-    // so the two agree about which elements an index list names.
+    template<size_t... Is>
+    T& _call(const std::array<int, N>& idx, std::index_sequence<Is...>) const {
+        return a_(idx[Is]...);
+    }
+
+    // Element access goes through the target's own 1-based ``operator()``
+    // (the same accessor ``vector_subscript`` reads through), so strided
+    // descriptors, strided views, and non-unit lower bounds are all honoured
+    // without assuming contiguous column-major layout.
     T& _at(long long k, std::vector<int>& pick) const {
-        int idx[N];
+        std::array<int, N> idx{};
         for (int d = 0; d < N; ++d)
             idx[d] = lists_[d][static_cast<size_t>(pick[d])];
-        long long off = 0;
-        long long stride = 1;
-        for (int d = 0; d < N; ++d) {
-            off += static_cast<long long>(idx[d] - a_.lbound(d)) * stride;
-            stride *= a_.extent(d);
-        }
         (void)k;
-        // The offset is counted in ELEMENTS of the object, so a strided
-        // association's step scales it the same way its own accessor does —
-        // otherwise the gather reads the elements between the ones the index
-        // list names (measured: gap_dg_pointer_array_8's ``cptr([2,3,1])``).
-        return _vs_elem_ptr(a_)[off * _vs_elem_step(a_)];
+        return _call(idx, std::make_index_sequence<N>{});
     }
 
     // The k-th SELECTED element (1-based), in the section's own order.  An

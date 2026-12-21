@@ -1019,6 +1019,11 @@ def omp_private_array_type_name(elem_name: str, rank: int) -> str:
     return f"f2c::omp_private_array<{elem_name}, {rank}>"
 
 
+def omp_private_auto_array_type_name(elem_name: str, rank: int) -> str:
+    """C++ helper type for an OpenMP-private automatic array's per-thread copy."""
+    return f"f2c::omp_private_auto_array<{elem_name}, {rank}>"
+
+
 def ext_fn_name() -> str:
     """Return the C++ helper clamping dynamic array bounds to [0, INT32_MAX]."""
     return "f2c::clamp_ext"

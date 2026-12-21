@@ -454,21 +454,27 @@ def resolve_omp_array_reductions(
     return tuple(result)
 
 
-def _private_allocatable_array_type(
+def _private_array_cpp_type(
     program: "BoundProgram",
     entity_id: "EntityID",
     arena: "GuardArena",
     guard: "GuardID",
     int_width: int,
     real_width: int,
-) -> "CppArrayType | None":
-    """The owning-descriptor type of *entity_id* when it is a local allocatable array."""
+) -> "tuple[CppArrayType, bool] | None":
+    """Return ``(cpp_type, is_allocatable)`` for a local private array needing a helper.
+
+    Covers:
+    - local ALLOCATABLE arrays (``fortran_array`` descriptors, ``is_allocatable=True``), and
+    - local runtime-sized automatic arrays (``f2c::arr``, ``is_allocatable=False``).
+    """
     from alforce.cpp_ir.cpp_types import CppArrayType
     from alforce.hir.guards import Proof
     from alforce.hir.semantic_plans import ShapeForm, ShapeSpec
     from alforce.hir.semantic_values import EntityKind
     from alforce.lowering.bound_array import decl_cpp_type
     from alforce.lowering.bound_guards import guarded_case_value_or_none
+    from alforce.type_mapping import _array_shape_is_compile_time
 
     if entity_id.kind is not EntityKind.DATA:
         return None
@@ -479,13 +485,13 @@ def _private_allocatable_array_type(
         return None
     decl = decls[0]
     role = None
+    is_alloc: bool | None = None
     for rc in decl.role.cases:
         if arena.satisfiable(arena.and_(guard, rc.guard)) is Proof.NO:
             continue
         rc_role = rc.value
         if (
-            not rc_role.allocatable
-            or rc_role.pointer
+            rc_role.pointer
             or rc_role.parameter
             or rc_role.component
             or rc_role.dummy
@@ -495,24 +501,49 @@ def _private_allocatable_array_type(
             or rc_role.intrinsic
         ):
             return None
+        if is_alloc is None:
+            is_alloc = bool(rc_role.allocatable)
+        elif is_alloc != bool(rc_role.allocatable):
+            return None
         if role is None:
             role = rc_role
-    if role is None:
+    if role is None or is_alloc is None:
         return None
     shape = guarded_case_value_or_none(decl.shape, guard, arena)
     if not isinstance(shape, ShapeSpec) or not shape.dimensions:
         return None
-    if not any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in shape.form.cases):
-        return None
     if any(fc.value is ShapeForm.ASSUMED_RANK for fc in shape.form.cases):
         return None
+    if is_alloc:
+        if not any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in shape.form.cases):
+            return None
+    else:
+        if not shape.form.cases or any(
+            fc.value is not ShapeForm.EXPLICIT_SHAPE for fc in shape.form.cases
+        ):
+            return None
     type_expr = guarded_case_value_or_none(decl.type, guard, arena) if decl.type.cases else None
     if type_expr is None:
         return None
     cpp_t = decl_cpp_type(type_expr, shape, role, int_width, real_width, program=program)
-    if isinstance(cpp_t, CppArrayType) and cpp_t.owning_descriptor:
-        return cpp_t
-    return None
+    if not isinstance(cpp_t, CppArrayType):
+        return None
+    if is_alloc:
+        if cpp_t.owning_descriptor:
+            return (cpp_t, True)
+        return None
+    if (
+        cpp_t.owning_descriptor
+        or cpp_t.is_c_array
+        or cpp_t.is_assumed_size
+        or cpp_t.is_assumed_shape
+        or cpp_t.is_assumed_rank
+        or cpp_t.is_cray_pointee
+        or cpp_t.view_base
+        or _array_shape_is_compile_time(cpp_t)
+    ):
+        return None
+    return (cpp_t, False)
 
 
 def resolve_omp_private_arrays(
@@ -524,16 +555,17 @@ def resolve_omp_private_arrays(
     int_width: int,
     real_width: int,
 ) -> tuple[CppOmpPrivateArray, ...]:
-    """Resolve allocatable array items in *payload*'s ``private(...)`` clauses.
+    """Resolve local array items in *payload*'s ``private(...)`` clauses.
 
     OpenMP Fortran semantics for a private list item: the construct creates
     a new list item per implicit task; an ALLOCATABLE item that is allocated
     on entry is allocated in the new item with the same bounds (the value is
-    undefined), and an unallocated one stays unallocated (OpenMP 5.2
-    §2.21.3.5).  A generated ``fortran_array`` descriptor cannot express
-    that from its default constructor alone, so the lowering wraps each such
-    item in a ``firstprivate`` helper whose per-thread copy allocates the
-    storage with the prototype's bounds.
+    undefined), an unallocated one stays unallocated (OpenMP 5.2 §2.21.3.5),
+    and a runtime-sized automatic array preserves its entry-time bounds.
+    Default-constructing either a ``fortran_array`` descriptor or an
+    ``f2c::arr`` leaves it empty, so the lowering wraps each such item in a
+    ``firstprivate`` helper whose per-thread copy allocates fresh storage
+    with the prototype's bounds.
     """
     words = _omp_construct_words(payload)
     if "end" in words:
@@ -562,23 +594,32 @@ def resolve_omp_private_arrays(
             name = _entity_declared_name(program, eid)
             if name not in wanted or name in found or name in local_vars:
                 continue
-            cpp_t = _private_allocatable_array_type(
+            spec = _private_array_cpp_type(
                 program, eid, arena, guard, int_width, real_width,
             )
-            if cpp_t is None:
+            if spec is None:
                 continue
+            cpp_t, is_alloc = spec
             np = _resolve_entity_name_plan(program, eid, guard, arena)
             if np is None or np.module_name:
                 continue
             var_name = np.emitted_name
             if not var_name or not _IDENTIFIER_RE.match(var_name):
                 continue
-            from alforce.abi.names import omp_private_array_type_name
+            from alforce.abi.names import (
+                omp_private_array_type_name,
+                omp_private_auto_array_type_name,
+            )
             from alforce.abi.types import descriptor_element_name
 
+            type_name_fn = (
+                omp_private_array_type_name
+                if is_alloc
+                else omp_private_auto_array_type_name
+            )
             found[name] = (
                 var_name,
-                omp_private_array_type_name(
+                type_name_fn(
                     descriptor_element_name(cpp_t), len(cpp_t.extents),
                 ),
             )

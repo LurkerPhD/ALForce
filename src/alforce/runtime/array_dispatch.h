@@ -309,4 +309,28 @@ private:
     ptrdiff_t lbs_[Rank] = {};
 };
 
+// OpenMP private automatic (runtime-sized explicit-shape) arrays.
+// Mirrors ``omp_private_array`` for ``arr<T, Rank>``: the prototype
+// snapshots only the shape and lower bounds, each thread's copy allocates
+// fresh storage with those exact bounds (values undefined), and the
+// destructor releases it when the implicit task ends.
+template<typename T, int Rank>
+class omp_private_auto_array {
+public:
+    omp_private_auto_array() = default;
+    omp_private_auto_array(const arr<T, Rank>& proto)
+        : dims_(proto._dims), lbs_(proto._lb) {}
+    omp_private_auto_array(const omp_private_auto_array& o)
+        : desc_(o.dims_, o.lbs_), dims_(o.dims_), lbs_(o.lbs_) {}
+    omp_private_auto_array& operator=(const omp_private_auto_array&) = delete;
+    omp_private_auto_array& operator=(omp_private_auto_array&&) = delete;
+    ~omp_private_auto_array() = default;
+    arr<T, Rank>& get() { return desc_; }
+    const arr<T, Rank>& get() const { return desc_; }
+private:
+    arr<T, Rank> desc_{};
+    std::array<int, Rank> dims_{};
+    std::array<int, Rank> lbs_{};
+};
+
 }  // namespace f2c

@@ -656,8 +656,27 @@ public:
     // index math (data[offset + Σ(idx−lbound)·stride]).  Non-contiguous
     // actuals must NOT use this path — they pack into a contiguous
     // temporary first (Fortran copy-in semantics).
+    static T* _zero_size_sentinel() noexcept {
+        alignas(std::max_align_t) static unsigned char sentinel[1] = {};
+        return static_cast<T*>(static_cast<void*>(sentinel));
+    }
+
     static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank],
                                          const ptrdiff_t (&lbs)[Rank]) {
+        // In gfortran/ifort ABI, a non-null data pointer distinguishes a
+        // present/allocated zero-sized array from an unallocated/disassociated
+        // descriptor (cf. _resize_impl).  Empty backing buffers (e.g. from
+        // reshape(..., {0}) or empty array constructors) may pass nullptr.
+        if (elems == nullptr) {
+            if constexpr (Rank > 0) {
+                for (int k = 0; k < Rank; ++k) {
+                    if (extents[k] == 0) {
+                        elems = _zero_size_sentinel();
+                        break;
+                    }
+                }
+            }
+        }
         fortran_array d{};
 #ifdef F2C_ABI_IFORT
         d.base_addr = elems;
@@ -815,6 +834,7 @@ public:
     static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank],
                                       const ptrdiff_t (&lbs)[Rank],
                                       const ptrdiff_t (&steps)[Rank], size_t elem_len) {
+        if (elems == nullptr && elem_len == 0) elems = _zero_size_sentinel();
         fortran_array d = from_strides(elems, extents, lbs, steps);
         d.set_elem_len(elem_len);
 #ifdef F2C_ABI_IFORT
@@ -848,6 +868,7 @@ public:
     static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank],
                                          const ptrdiff_t (&lbs)[Rank],
                                          size_t elem_len) {
+        if (elems == nullptr && elem_len == 0) elems = _zero_size_sentinel();
         fortran_array d = from_contiguous(elems, extents, lbs);
         d.set_elem_len(elem_len);
 #ifdef F2C_ABI_IFORT

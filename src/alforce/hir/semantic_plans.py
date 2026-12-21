@@ -46,9 +46,9 @@ def is_deferred_alloc_char_dummy(
     bind_c: bool,
     rank: int = 0,
 ) -> bool:
-    """The single authority for the deferred-length ALLOCATABLE CHARACTER dummy ABI.
+    """The single authority for the deferred-length ALLOCATABLE/POINTER CHARACTER dummy ABI.
 
-    A scalar, non-POINTER, non-VALUE, non-BIND(C) deferred-length ALLOCATABLE
+    A scalar, non-VALUE, non-BIND(C) deferred-length ALLOCATABLE or POINTER
     CHARACTER dummy (including OPTIONAL) travels as a ``void*`` data slot plus
     a trailing hidden ``f2c_len_t*`` length-pointer slot on gfortran (with
     ``pstr == nullptr`` and ``plen`` pointing to ``0`` when absent), and as a
@@ -62,8 +62,7 @@ def is_deferred_alloc_char_dummy(
         not bind_c
         and not by_value
         and rank == 0
-        and allocatable
-        and not pointer
+        and (allocatable or pointer)
         and is_deferred_alloc_char_type(type_expr)
     )
 

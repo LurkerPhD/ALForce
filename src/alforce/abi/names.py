@@ -1138,3 +1138,8 @@ def alloc_char_dummy_arg_type_name() -> str:
 def alloc_char_dummy_scope_type_name() -> str:
     """Return the C++ RAII scope binding a deferred-length ALLOCATABLE CHARACTER dummy."""
     return "f2c::alloc_char_dummy_scope"
+
+
+def ptr_char_dummy_scope_type_name() -> str:
+    """Return the C++ RAII scope binding a deferred-length POINTER CHARACTER dummy."""
+    return "f2c::ptr_char_dummy_scope"

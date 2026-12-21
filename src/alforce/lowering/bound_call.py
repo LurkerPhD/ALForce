@@ -555,7 +555,10 @@ def _apply_intent_out_deallocs(
                     before.append(
                         CppVarDecl(
                             name=ref_name,
-                            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                            type=CppReferenceType(
+                                pointee_type=CppFundamentalType("auto", 0),
+                                is_rvalue=True,
+                            ),
                             init_expr=d.target,
                         )
                     )

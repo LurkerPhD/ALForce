@@ -760,7 +760,7 @@ def _slot_parts(
                 optional_guard_ptr=ptr_name,
                 alloc_char_adapter=opt_alloc_char_obj,
                 do_dealloc=needs_intent_out_dealloc,
-                alloc_char_read_only=arg.dummy_intent is IntentMode.IN,
+                alloc_char_read_only=arg.dummy_intent is IntentMode.IN or not arg.actual_is_definable,
             )
             if opt_alloc_char_handled and ptr_name
             else _IntentOutDealloc(
@@ -2252,7 +2252,7 @@ def _slot_parts(
             is_poly=False,
             alloc_char_adapter=alloc_char_obj_name,
             do_dealloc=needs_intent_out_dealloc,
-            alloc_char_read_only=arg.dummy_intent is IntentMode.IN,
+            alloc_char_read_only=arg.dummy_intent is IntentMode.IN or not arg.actual_is_definable,
         )
     elif needs_intent_out_dealloc:
         if poly_ar_target is not None:

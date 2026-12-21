@@ -11,6 +11,7 @@ from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
 from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dummy_scope_type_name,
+                               ptr_char_dummy_scope_type_name,
                            alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
                            array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
@@ -891,15 +892,26 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                         bind_name = f"_f2c_bind_{name}"
                         intent_out = slot.intent is IntentMode.OUT
                         intent_in = slot.intent is IntentMode.IN
+                        is_ptr_char_case = bool(slot_role.pointer and not slot_role.allocatable)
+                        scope_type_name = (
+                            ptr_char_dummy_scope_type_name()
+                            if is_ptr_char_case
+                            else alloc_char_dummy_scope_type_name()
+                        )
+                        ref_type_name = (
+                            fstring_view_type_name()
+                            if is_ptr_char_case
+                            else fortran_char_type_name()
+                        )
                         alloc_char_bind_cases.append(
                             (
                                 guard,
                                 [
                                     CppVarDecl(
                                         name=bind_name,
-                                        type=CppNamedType(name=alloc_char_dummy_scope_type_name()),
+                                        type=CppNamedType(name=scope_type_name),
                                         init_expr=CppFunctionCall(
-                                            name=alloc_char_dummy_scope_type_name(),
+                                            name=scope_type_name,
                                             args=[
                                                 CppFunctionCall(
                                                     name=alloc_char_dummy_args_macro_name(),
@@ -917,7 +929,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                     CppVarDecl(
                                         name=name,
                                         type=CppReferenceType(
-                                            pointee_type=CppNamedType(name=fortran_char_type_name())
+                                            pointee_type=CppNamedType(name=ref_type_name)
                                         ),
                                         init_expr=CppMethodCall(
                                             target=CppVariableRef(name=bind_name),
@@ -928,7 +940,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 ],
                             )
                         )
-                        if intent_out:
+                        if intent_out and not is_ptr_char_case:
                             from alforce.lowering.bound_final import emit_intent_out_reset
 
                             post_case.extend(

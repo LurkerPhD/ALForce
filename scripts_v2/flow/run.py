@@ -44,6 +44,10 @@ except ImportError:
         cleanup_new_root_debris,
         snapshot_root_debris,
     )
+try:
+    from .runtime_sync import sync_runtime_headers
+except ImportError:
+    from runtime_sync import sync_runtime_headers  # type: ignore[no-redef]
 
 _kind = runner.classify_test
 
@@ -496,6 +500,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         else build_dir(fc, int8, root)
     )
     bd.mkdir(parents=True, exist_ok=True)
+    sync_runtime_headers(PROJ / 'src' / 'alforce' / 'runtime', bd / '_runtime_mirror')
     bl = _blacklist()
     # The blacklist is keyed by COMPILER (``gfortran`` / ``ifort``), by BUILD
     # WIDTH (``i4`` / ``i8``), and by ``common`` for every configuration.
@@ -669,6 +674,7 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
             except OSError:
                 shutil.rmtree(bd, ignore_errors=True)
             bd.mkdir(parents=True, exist_ok=True)
+            sync_runtime_headers(PROJ / 'src' / 'alforce' / 'runtime', bd / '_runtime_mirror')
             cfg = _run(['cmake', '-GNinja', '-S', str(HERE), '-B', str(bd),
                         *cfg_args], env=env)
             if cfg.returncode != 0:

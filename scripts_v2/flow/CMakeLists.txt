@@ -28,6 +28,26 @@ foreach(g ${GEN_SCRIPTS})
     endif()
 endforeach()
 
+# ── e2e_multi: registered immediately after e2e_gen so Ninja schedules long ──
+# multi-file/custom tests (e.g. bound_pipeline_runtime, gap_unf_fortran_open)
+# at t=0 instead of at the idle tail of the build.  Each dir has its own
+# CMakeLists which include(../../cmake/alforce_test.cmake) and call its
+# alforce_add_convert API (the same flow_cmake.cmake module this top level uses).
+file(WRITE "${CMAKE_BINARY_DIR}/f2c_not_applicable.txt" "")
+option(FLOW_MULTI "register e2e_multi" ON)
+if(FLOW_MULTI)
+file(GLOB MULTI_DIRS CONFIGURE_DEPENDS LIST_DIRECTORIES true ${TESTS}/e2e_multi/*)
+foreach(d ${MULTI_DIRS})
+    if(IS_DIRECTORY "${d}" AND EXISTS "${d}/CMakeLists.txt")
+        get_filename_component(n "${d}" NAME)
+        flow_wanted(${n} W)
+        if(W)
+            add_subdirectory("${d}" "cmake/${n}")
+        endif()
+    endif()
+endforeach()
+endif()
+
 # e2e_single
 file(GLOB SINGLE CONFIGURE_DEPENDS
      ${TESTS}/e2e_single/*.f ${TESTS}/e2e_single/*.f90
@@ -128,26 +148,3 @@ endforeach()
 # in edd.runner.run_all — never as a build target, which a warm Ninja graph
 # would prune into a held-over verdict.  See tests/unit/CMakeLists? (none) and
 # the "unit tests are never cached" rule.
-
-# e2e_multi — each dir has its own CMakeLists which include(../../cmake/
-# alforce_test.cmake) and call its alforce_add_convert API.  That file
-# includes the same flow_cmake.cmake module this top level does, so the dirs
-# are registered unchanged and run on the same engine.
-file(WRITE "${CMAKE_BINARY_DIR}/f2c_not_applicable.txt" "")
-option(FLOW_MULTI "register e2e_multi" ON)
-if(FLOW_MULTI)
-# each dir has its own CMakeLists (add_subdirectory keeps them
-# working unchanged; they never carried the fingerprint machinery).
-file(GLOB MULTI_DIRS CONFIGURE_DEPENDS LIST_DIRECTORIES true ${TESTS}/e2e_multi/*)
-foreach(d ${MULTI_DIRS})
-    if(IS_DIRECTORY "${d}" AND EXISTS "${d}/CMakeLists.txt")
-        get_filename_component(n "${d}" NAME)
-        flow_wanted(${n} W)
-        if(W)
-            add_subdirectory("${d}" "cmake/${n}")
-        endif()
-    endif()
-endforeach()
-
-
-endif()

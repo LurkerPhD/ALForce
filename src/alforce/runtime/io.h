@@ -3494,7 +3494,27 @@ struct read_builder {
             }
             size_t _want = sizeof(T) * n;
             size_t _got = 0;
-            if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
+            if constexpr (is_fstring_dyn<std::decay_t<T>>::value) {
+                // Dynamic-length CHARACTER elements (e.g. fstring_dyn, which
+                // owns a std::string) do not store their characters inline in
+                // the array buffer: bulk-reading sizeof(T) * n bytes into
+                // arr.data() overwrites the string objects themselves and
+                // corrupts the heap.  Transfer each element's character
+                // buffer via data()/capacity(), matching the scalar branch
+                // below.
+                _want = 0;
+                for (size_t _i = 0; _i < n; ++_i) {
+                    _want += arr.flat_elem(static_cast<int>(_i)).capacity();
+                }
+                if (_want == 0) return *this;
+                for (size_t _i = 0; _i < n; ++_i) {
+                    auto& _el = arr.flat_elem(static_cast<int>(_i));
+                    const size_t _ew = _el.capacity();
+                    size_t _one = _unf_seq_read(_el.data(), _ew);
+                    _got += _one;
+                    if (_one < _ew) break;
+                }
+            } else if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
                 // An OWNING (or whole-array view) operand: its elements are
                 // one contiguous run, so the record transfers in one read.
                 _got = _unf_seq_read(arr.data(), _want);

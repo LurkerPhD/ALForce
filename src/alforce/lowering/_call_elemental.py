@@ -113,10 +113,7 @@ def _lower_elemental_loop_call(
     elif hasattr(variant.target, "linkage"):
         target_is_bind_c = variant.target.linkage is LinkageKind.BIND_C
 
-    from alforce.lowering.bound_call import _called_via_object_node
-
     setup: list[CppStatement] = []
-    passed_obj_nid_cv = _called_via_object_node(program, plan) if plan.called_via_subscripts else None
     has_writable_arr = (
         not is_function
         and any(
@@ -710,8 +707,7 @@ def _lower_elemental_loop_call(
         from alforce.lowering.bound_call import _build_dynamic_binding_fn_ptr
         dyn_fn_expr = _build_dynamic_binding_fn_ptr(
             program, arena, plan, variant, domain, int_width, real_width,
-            local_vars, optional, non_ptr_shadows, len(flag_exprs), len(len_exprs),
-            passed_obj_nid_cv=passed_obj_nid_cv,
+            local_vars, optional, non_ptr_shadows, len(flag_exprs),
         )
         setup.append(
             CppVarDecl(

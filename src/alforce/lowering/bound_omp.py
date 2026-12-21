@@ -157,7 +157,10 @@ def _translate_reduction_operators(tail: str) -> str:
     return _OMP_REDUCTION_OP_RE.sub(_replace, tail)
 
 
-def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
+def omp_payload_to_c(
+    payload: str,
+    name_map: Mapping[str, str] | None = None,
+) -> tuple[str | None, bool]:
     """Translate a Fortran OpenMP directive payload into ``(c_payload, mapped)``."""
     text = " ".join(payload.split()).lower()
     if text:
@@ -168,14 +171,20 @@ def omp_payload_to_c(payload: str) -> tuple[str | None, bool]:
             else:
                 break
         head, tail = text[:name_end], text[name_end:]
+        tail = _translate_reduction_operators(tail)
+        op_spans = tuple(m.span("op") for m in _OMP_REDUCTION_OP_RE.finditer(tail))
 
         def _mangle(match: re.Match[str]) -> str:
             word = match.group(0)
+            start = match.start()
+            if any(a <= start < b for a, b in op_spans):
+                return word
             if word in _OMP_CLAUSE_KEYWORDS:
                 return word
+            if name_map is not None and word in name_map:
+                return name_map[word]
             return _safe_ident(word)
 
-        tail = _translate_reduction_operators(tail)
         text = head + re.sub(r"[A-Za-z_]\w*", _mangle, tail)
     if not text:
         return None, True
@@ -445,21 +454,27 @@ def resolve_omp_array_reductions(
     return tuple(result)
 
 
-def _private_allocatable_array_type(
+def _private_array_cpp_type(
     program: "BoundProgram",
     entity_id: "EntityID",
     arena: "GuardArena",
     guard: "GuardID",
     int_width: int,
     real_width: int,
-) -> "CppArrayType | None":
-    """The owning-descriptor type of *entity_id* when it is a local allocatable array."""
+) -> "tuple[CppArrayType, bool] | None":
+    """Return ``(cpp_type, is_allocatable)`` for a local private array needing a helper.
+
+    Covers:
+    - local ALLOCATABLE arrays (``fortran_array`` descriptors, ``is_allocatable=True``), and
+    - local runtime-sized automatic arrays (``f2c::arr``, ``is_allocatable=False``).
+    """
     from alforce.cpp_ir.cpp_types import CppArrayType
     from alforce.hir.guards import Proof
     from alforce.hir.semantic_plans import ShapeForm, ShapeSpec
     from alforce.hir.semantic_values import EntityKind
     from alforce.lowering.bound_array import decl_cpp_type
     from alforce.lowering.bound_guards import guarded_case_value_or_none
+    from alforce.type_mapping import _array_shape_is_compile_time
 
     if entity_id.kind is not EntityKind.DATA:
         return None
@@ -470,13 +485,13 @@ def _private_allocatable_array_type(
         return None
     decl = decls[0]
     role = None
+    is_alloc: bool | None = None
     for rc in decl.role.cases:
         if arena.satisfiable(arena.and_(guard, rc.guard)) is Proof.NO:
             continue
         rc_role = rc.value
         if (
-            not rc_role.allocatable
-            or rc_role.pointer
+            rc_role.pointer
             or rc_role.parameter
             or rc_role.component
             or rc_role.dummy
@@ -486,24 +501,49 @@ def _private_allocatable_array_type(
             or rc_role.intrinsic
         ):
             return None
+        if is_alloc is None:
+            is_alloc = bool(rc_role.allocatable)
+        elif is_alloc != bool(rc_role.allocatable):
+            return None
         if role is None:
             role = rc_role
-    if role is None:
+    if role is None or is_alloc is None:
         return None
     shape = guarded_case_value_or_none(decl.shape, guard, arena)
     if not isinstance(shape, ShapeSpec) or not shape.dimensions:
         return None
-    if not any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in shape.form.cases):
-        return None
     if any(fc.value is ShapeForm.ASSUMED_RANK for fc in shape.form.cases):
         return None
+    if is_alloc:
+        if not any(fc.value is ShapeForm.DEFERRED_SHAPE for fc in shape.form.cases):
+            return None
+    else:
+        if not shape.form.cases or any(
+            fc.value is not ShapeForm.EXPLICIT_SHAPE for fc in shape.form.cases
+        ):
+            return None
     type_expr = guarded_case_value_or_none(decl.type, guard, arena) if decl.type.cases else None
     if type_expr is None:
         return None
     cpp_t = decl_cpp_type(type_expr, shape, role, int_width, real_width, program=program)
-    if isinstance(cpp_t, CppArrayType) and cpp_t.owning_descriptor:
-        return cpp_t
-    return None
+    if not isinstance(cpp_t, CppArrayType):
+        return None
+    if is_alloc:
+        if cpp_t.owning_descriptor:
+            return (cpp_t, True)
+        return None
+    if (
+        cpp_t.owning_descriptor
+        or cpp_t.is_c_array
+        or cpp_t.is_assumed_size
+        or cpp_t.is_assumed_shape
+        or cpp_t.is_assumed_rank
+        or cpp_t.is_cray_pointee
+        or cpp_t.view_base
+        or _array_shape_is_compile_time(cpp_t)
+    ):
+        return None
+    return (cpp_t, False)
 
 
 def resolve_omp_private_arrays(
@@ -515,16 +555,17 @@ def resolve_omp_private_arrays(
     int_width: int,
     real_width: int,
 ) -> tuple[CppOmpPrivateArray, ...]:
-    """Resolve allocatable array items in *payload*'s ``private(...)`` clauses.
+    """Resolve local array items in *payload*'s ``private(...)`` clauses.
 
     OpenMP Fortran semantics for a private list item: the construct creates
     a new list item per implicit task; an ALLOCATABLE item that is allocated
     on entry is allocated in the new item with the same bounds (the value is
-    undefined), and an unallocated one stays unallocated (OpenMP 5.2
-    §2.21.3.5).  A generated ``fortran_array`` descriptor cannot express
-    that from its default constructor alone, so the lowering wraps each such
-    item in a ``firstprivate`` helper whose per-thread copy allocates the
-    storage with the prototype's bounds.
+    undefined), an unallocated one stays unallocated (OpenMP 5.2 §2.21.3.5),
+    and a runtime-sized automatic array preserves its entry-time bounds.
+    Default-constructing either a ``fortran_array`` descriptor or an
+    ``f2c::arr`` leaves it empty, so the lowering wraps each such item in a
+    ``firstprivate`` helper whose per-thread copy allocates fresh storage
+    with the prototype's bounds.
     """
     words = _omp_construct_words(payload)
     if "end" in words:
@@ -553,23 +594,32 @@ def resolve_omp_private_arrays(
             name = _entity_declared_name(program, eid)
             if name not in wanted or name in found or name in local_vars:
                 continue
-            cpp_t = _private_allocatable_array_type(
+            spec = _private_array_cpp_type(
                 program, eid, arena, guard, int_width, real_width,
             )
-            if cpp_t is None:
+            if spec is None:
                 continue
+            cpp_t, is_alloc = spec
             np = _resolve_entity_name_plan(program, eid, guard, arena)
             if np is None or np.module_name:
                 continue
             var_name = np.emitted_name
             if not var_name or not _IDENTIFIER_RE.match(var_name):
                 continue
-            from alforce.abi.names import omp_private_array_type_name
+            from alforce.abi.names import (
+                omp_private_array_type_name,
+                omp_private_auto_array_type_name,
+            )
             from alforce.abi.types import descriptor_element_name
 
+            type_name_fn = (
+                omp_private_array_type_name
+                if is_alloc
+                else omp_private_auto_array_type_name
+            )
             found[name] = (
                 var_name,
-                omp_private_array_type_name(
+                type_name_fn(
                     descriptor_element_name(cpp_t), len(cpp_t.extents),
                 ),
             )
@@ -868,10 +918,54 @@ def _expand_omp_private_arrays(stmts: list[CppStatement]) -> list[CppStatement]:
     return result
 
 
+def resolve_omp_scope_names(
+    program: "BoundProgram",
+    arena: "GuardArena",
+    node_id: "NodeID",
+    state: "BoundLoweringState",
+) -> dict[str, str]:
+    """Build a lowercase Fortran-name -> emitted C++ identifier map for OMP clauses.
+
+    Consults ``NamePlan.emitted_name`` for ``DATA`` entities visible in the
+    enclosing scope chain (so intrinsic-name escaping and unique-suffix
+    disambiguation match the procedure body) and layers ``state.local_vars``
+    shadows on top.
+    """
+    from alforce.hir.semantic_values import EntityKind
+
+    names: dict[str, str] = {}
+    scope = state.scope_id
+    if scope is not None:
+        guard = program.node(node_id).source_guard
+        cur: ScopeID | None = scope
+        while cur is not None:
+            for ent in program.entities_in_scope(cur):
+                eid = ent.entity_id
+                if eid.kind is not EntityKind.DATA:
+                    continue
+                name = _entity_declared_name(program, eid)
+                if not name or name in names:
+                    continue
+                np = _resolve_entity_name_plan(program, eid, guard, arena)
+                if np is None or np.module_name:
+                    continue
+                emitted = np.emitted_name
+                if emitted and _IDENTIFIER_RE.match(emitted):
+                    names[name] = emitted
+            cur = cur.parent
+    if state.local_vars:
+        for raw, mapped in state.local_vars.items():
+            key = raw.lower()
+            if mapped and _IDENTIFIER_RE.match(mapped):
+                names[key] = mapped
+    return names
+
+
 def lower_omp_directive(
     payload: str,
     array_reductions: Sequence[CppOmpArrayReduction] = (),
     private_arrays: Sequence[CppOmpPrivateArray] = (),
+    name_map: Mapping[str, str] | None = None,
 ) -> list[CppStatement]:
     """Lower an OpenMP sentinel directive payload into ``CppOmpDirective`` nodes."""
     words = _omp_construct_words(payload)
@@ -880,7 +974,7 @@ def lower_omp_directive(
         if not (set(end_words) & _OMP_LOOP_NAMES):
             return [_CppOmpEndMarker(construct=end_words)]
         return []
-    c_payload, mapped = omp_payload_to_c(payload)
+    c_payload, mapped = omp_payload_to_c(payload, name_map=name_map)
     if c_payload is None:
         return []
     return [CppOmpDirective(
@@ -1010,16 +1104,19 @@ def omp_constant_names_for_scope(
     program: "BoundProgram",
     scope_id: "ScopeID | None",
 ) -> frozenset[str]:
-    """C++ identifiers of named constants referenced in the unit of *scope_id*.
+    """C++ reference bases of named constants referenced in the unit of *scope_id*.
 
     A Fortran named constant is not a variable (F2018 8.5.13) and needs no
     data-sharing attribute.  The generated C++ may nevertheless materialize it
-    as a ``static`` variable (``_make_cpp_var_decl``), which g++ requires to be
-    named in a ``default(none)`` region.  This set is the authority those
-    names derive from: only entities whose role is PARAMETER throughout and
-    whose NamePlan emits a plain identifier (not a module-mangled symbol and
-    not folded at use sites) qualify; a name also emitted for a non-constant
-    entity in the same unit is excluded to keep shadowing safe.
+    as a ``static`` variable (``_make_cpp_var_decl``) or a module-mangled
+    global (``F2C_ABI_MODULE(mod, name)`` for cross-file module PARAMETER
+    arrays), which g++ requires to be named in a ``default(none)`` region.
+    This set is the authority those names derive from: only entities whose
+    role is PARAMETER throughout qualify; module-mangled symbols use
+    ``DEFAULT_TARGET.module_symbol(...)`` to match
+    ``CppNamedBase.reference_base()``, while plain identifiers are lowercased;
+    a reference base also emitted for a non-constant entity in the same unit
+    is excluded to keep shadowing safe.
     """
     if scope_id is None:
         return frozenset()
@@ -1031,6 +1128,7 @@ def omp_constant_names_for_scope(
     if cached is not None:
         return cached
 
+    from alforce.abi.target import DEFAULT_TARGET
     from alforce.hir.bound_program import MissingBoundRecord
     from alforce.hir.semantic_values import EntityKind
     from alforce.lowering._expr_helpers import local_mod_param_array_eids
@@ -1071,11 +1169,14 @@ def omp_constant_names_for_scope(
             except MissingBoundRecord:
                 continue
             for plan in plans:
+                if not plan.emitted_name:
+                    continue
                 if plan.module_name and eid not in local_mpa:
-                    continue
-                name = plan.emitted_name.lower()
-                if not name:
-                    continue
+                    name = DEFAULT_TARGET.module_symbol(
+                        plan.module_name, plan.emitted_name,
+                    )
+                else:
+                    name = plan.emitted_name.lower()
                 if is_param:
                     param_names.add(name)
                 else:
@@ -1224,12 +1325,44 @@ def omp_private_entity_ids(
     return frozen
 
 
+def _split_top_level_comma_items(content: str) -> list[str]:
+    """Split a comma-separated clause list at parenthesis depth 0."""
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(content):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(content[start:idx])
+            start = idx + 1
+    items.append(content[start:])
+    return items
+
+
 def _explicit_omp_data_sharing_names(payload: str) -> set[str]:
-    """Identifiers already given an explicit data-sharing attribute in *payload*."""
+    """Items already given an explicit data-sharing attribute in *payload*."""
     names: set[str] = set()
-    for _kw, op, cl in _iter_clause_spans(payload, _OMP_DATA_SHARING_CLAUSES):
-        for tok in re.findall(r"[A-Za-z_]\w*", payload[op + 1:cl]):
-            names.add(tok.lower())
+    for kw, op, cl in _iter_clause_spans(payload, _OMP_DATA_SHARING_CLAUSES):
+        content = payload[op + 1:cl]
+        if kw in _REDUCTION_CLAUSE_KEYWORDS:
+            parsed = _parse_reduction_clause_items(content)
+            if parsed is None:
+                continue
+            for token, _a, _b in parsed:
+                names.add(" ".join(token.split()))
+            continue
+        if kw == "defaultmap":
+            continue
+        for raw in _split_top_level_comma_items(content):
+            item = raw.strip()
+            if not item:
+                continue
+            if kw == "linear":
+                item = item.split(":", 1)[0].strip()
+            names.add(" ".join(item.split()).lower())
     return names
 
 
@@ -1399,6 +1532,23 @@ def _hoist_collapsed_loop_preludes(
         cur = inner
         rem -= 1
     return hoisted
+
+
+def _directive_with_prelude_shared(
+    stmt: CppOmpDirective,
+    prelude: Sequence[CppStatement],
+    region: Sequence[CppStatement],
+) -> CppOmpDirective:
+    """Add hoisted ``_do_*`` prelude decls referenced in *region* to ``shared(...)``."""
+    prelude_do_names = _do_prelude_decl_names(prelude)
+    if not prelude_do_names or not _stmt_has_default_none(stmt):
+        return stmt
+    from alforce.cpp_ir.analysis import collect_cpp_reference_bases
+
+    needed = sorted(collect_cpp_reference_bases(list(region)) & prelude_do_names)
+    if not needed:
+        return stmt
+    return _directive_with_constant_shared(stmt, needed)
 
 
 def _inject_region_shared(
@@ -1701,14 +1851,22 @@ def _wrap_omp_blocks(
                     d = updated
                 dst = frames[-1][2] if frames else result
                 loop_insert_at = _find_single_loop_insert_idx(body)
-                if len(body) == 1 and isinstance(body[0], CppCompound) and _find_single_loop_insert_idx(body[0].stmts) is not None:
-                    placed = _insert_before_last_loop([d], body[0])
+                if len(body) == 1 and isinstance(body[0], CppCompound) and (
+                    inner_insert_at := _find_single_loop_insert_idx(body[0].stmts)
+                ) is not None:
+                    hoisted_d = _directive_with_prelude_shared(
+                        d, body[0].stmts[:inner_insert_at], body[0].stmts[inner_insert_at:],
+                    )
+                    placed = _insert_before_last_loop([hoisted_d], body[0])
                     if placed is not None:
                         dst.extend(placed)
                     else:
                         dst.append(d)
                         dst.extend(body)
                 elif loop_insert_at is not None:
+                    d = _directive_with_prelude_shared(
+                        d, body[:loop_insert_at], body[loop_insert_at:],
+                    )
                     dst.extend(body[:loop_insert_at])
                     dst.append(d)
                     dst.extend(body[loop_insert_at:])

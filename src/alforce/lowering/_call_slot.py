@@ -237,6 +237,44 @@ def _length(
     return CppStaticCast(target_type=f2c_len_type_name(), inner=CppFunctionCall(name=get_length, args=[expr]))
 
 
+def _wrap_gfortran_len_arg(expr: CppExpression) -> CppExpression:
+    """Emit *expr* as a trailing ABI argument only on gfortran targets."""
+    from alforce.cpp_ir.expressions import CppPreprocessorArgArm, CppPreprocessorArgChoice
+
+    return CppPreprocessorArgChoice(
+        arms=[
+            CppPreprocessorArgArm(directive="#ifndef F2C_ABI_IFORT", expr=expr),
+            CppPreprocessorArgArm(directive="#else", expr=None),
+        ]
+    )
+
+
+def _emit_zero_len_var(before: list[CppStatement], slot: str, f2c_len_type: str) -> CppExpression:
+    """Declare a zero-initialized ``f2c_len_t`` slot on gfortran and return its address."""
+    from alforce.cpp_ir.cpp_types import CppNamedType
+    from alforce.cpp_ir.expressions import CppLiteral, CppVariableRef
+    from alforce.cpp_ir.nodes import CppPreprocessorArm, CppPreprocessorChoice, CppVarDecl
+
+    zero_name = slot + "_zero_len"
+    before.append(
+        CppPreprocessorChoice(
+            arms=[
+                CppPreprocessorArm(
+                    directive="#ifndef F2C_ABI_IFORT",
+                    body=[
+                        CppVarDecl(
+                            name=zero_name,
+                            type=CppNamedType(name=f2c_len_type),
+                            init_expr=CppLiteral(value="0"),
+                        )
+                    ],
+                )
+            ]
+        )
+    )
+    return CppUnaryOp(op="&", operand=CppVariableRef(name=zero_name))
+
+
 def _absent_by_value_expr(dummy_cpp: CppType) -> CppExpression:
     from alforce.cpp_ir.cpp_types import CppStringType
     from alforce.cpp_ir.emitter import emit_type
@@ -328,13 +366,16 @@ def _actual_is_alloc_or_ptr(program: BoundProgram, binding: object, arg: object)
 
 @dataclass(frozen=True, slots=True)
 class _IntentOutDealloc:
-    """Caller-side deallocation metadata for an ALLOCATABLE, INTENT(OUT) argument."""
+    """Caller-side post-evaluation deallocation/adapter-binding metadata for a call slot."""
 
     target: CppExpression
     actual_type: TypeExpr | NoTypeExpr
     rank: int
     is_poly: bool
     optional_guard_ptr: str | None = None
+    alloc_char_adapter: str | None = None
+    do_dealloc: bool = True
+    alloc_char_read_only: bool = False
 
 
 def _slot_parts(
@@ -348,8 +389,6 @@ def _slot_parts(
     *,
     target_is_bind_c: bool = False,
     non_ptr_shadows: frozenset[str] = frozenset(),
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = (),
-    called_via_node: object | None = None,
     bind_c_formal_type: object | None = None,
     inline_value: bool = False,
     is_subroutine_call: bool = False,
@@ -393,6 +432,18 @@ def _slot_parts(
     eff_dummy_t = arg.dummy_type if not isinstance(arg.dummy_type, NoTypeExpr) else arg.actual_type
     dummy_type = _cpp_type(eff_dummy_t, int_width, real_width, program=program)
     if isinstance(binding.actual, AbsentActual):
+        if arg.dummy_is_deferred_alloc_char and not target_is_bind_c:
+            from alforce.abi.names import abi_len_type_name
+
+            zero_ptr = _emit_zero_len_var(before, slot, abi_len_type_name())
+            return (
+                before,
+                CppLiteral(value="nullptr"),
+                CppLiteral(value="false") if arg.hidden_presence_needed else None,
+                _wrap_gfortran_len_arg(zero_ptr),
+                after,
+                None,
+            )
         empty = (
             _absent_by_value_expr(dummy_type)
             if arg.representation is PassingKind.BY_VALUE
@@ -492,27 +543,11 @@ def _slot_parts(
             h_target_t,
         )
     else:
-        if (
-            called_via_subscripts
-            and called_via_node is not None
-            and binding.actual == called_via_node
-        ):
-            expression = _lower_called_via_expr(
-                program,
-                binding.actual,
-                called_via_subscripts,
-                int_width,
-                real_width,
-                local_vars,
-                optional_bindings=optional,
-                non_ptr_shadows=non_ptr_shadows,
-            )
-        else:
-            expression = lower_bound_expr(
-                program, binding.actual, int_width, real_width, local_vars,
-                optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
-                arena=arena, active_guard=active_guard,
-            )
+        expression = lower_bound_expr(
+            program, binding.actual, int_width, real_width, local_vars,
+            optional_bindings=optional, non_ptr_shadows=non_ptr_shadows,
+            arena=arena, active_guard=active_guard,
+        )
     expr = expression
     actual_is_non_ptr_shadow = (
         bool(non_ptr_shadows)
@@ -565,6 +600,7 @@ def _slot_parts(
         condition = CppVariableRef(name=ptr_name or value_flag or "")
         if not ptr_name and not value_flag:
             raise ValueError("optional forwarding has no sealed ABI slot")
+        opt_alloc_char_handled = False
         if arg.representation is PassingKind.BY_VALUE:
             value = (CppPtrDeref(ptr_name=ptr_name, target_type=emit_type(dummy_type))
                      if ptr_name else _cast_by_value_expr(dummy_type, expr, arg.actual_type))
@@ -653,16 +689,81 @@ def _slot_parts(
                 ]))
             actual_value = CppVariableRef(name=fwd_name)
         else:
-            value = CppVariableRef(name=ptr_name) if ptr_name else CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
-            actual_value = CppConditional(condition=condition, when_true=value,
-                                          when_false=CppLiteral(value="nullptr"))
+            opt_alloc_char_handled = False
+            opt_alloc_char_obj: str | None = None
+            if arg.dummy_is_deferred_alloc_char and not target_is_bind_c and ptr_name:
+                from alforce.abi.names import (
+                    abi_len_type_name,
+                    alloc_char_dummy_arg_type_name,
+                    alloc_char_dummy_ptr_arg_macro_name,
+                )
+
+                obj_name = slot + "_alloc_char"
+                opt_alloc_char_obj = obj_name
+                # Default-construct the adapter here without touching ``expr``.
+                # Both INTENT(OUT) deallocation and ``bind(expr)`` (which clears
+                # ``expr.data_``/``expr.len_`` on gfortran) are deferred until
+                # after all actual argument expressions have been evaluated.
+                before.append(
+                    CppVarDecl(
+                        name=obj_name,
+                        type=CppNamedType(name=alloc_char_dummy_arg_type_name()),
+                    )
+                )
+                obj_ref = CppVariableRef(name=obj_name)
+                actual_value = CppConditional(
+                    condition=condition,
+                    when_true=CppFunctionCall(
+                        name=alloc_char_dummy_ptr_arg_macro_name(),
+                        args=[obj_ref],
+                        is_intrinsic=True,
+                    ),
+                    when_false=CppLiteral(value="nullptr"),
+                )
+                zero_ptr = _emit_zero_len_var(before, slot, abi_len_type_name())
+                length = _wrap_gfortran_len_arg(
+                    CppConditional(
+                        condition=condition,
+                        when_true=CppMethodCall(target=obj_ref, method="abi_plen", args=[]),
+                        when_false=zero_ptr,
+                    )
+                )
+                opt_alloc_char_handled = True
+            else:
+                if ptr_name:
+                    value = CppVariableRef(name=ptr_name)
+                    if (
+                        not target_is_bind_c
+                        and optional is not None
+                        and isinstance(source, EntityID)
+                        and source in optional.optional_const_ptrs
+                    ):
+                        value = CppConstCast(
+                            target_type="void*",
+                            inner=CppStaticCast(target_type="const void*", inner=value),
+                        )
+                else:
+                    value = CppF2CArg(inner=expr, int_width=int_width, real_width=real_width)
+                actual_value = CppConditional(condition=condition, when_true=value,
+                                              when_false=CppLiteral(value="nullptr"))
         if arg.hidden_presence_needed:
             flag = condition
-        if length is not None:
+        if not opt_alloc_char_handled and length is not None:
             length = CppConditional(condition=condition, when_true=length,
                                     when_false=CppLiteral(value="0"))  # type: ignore[arg-type]
         opt_dealloc = (
             _IntentOutDealloc(
+                target=expr,
+                actual_type=eff_dealloc_type,
+                rank=eff_dealloc_rank,
+                is_poly=False,
+                optional_guard_ptr=ptr_name,
+                alloc_char_adapter=opt_alloc_char_obj,
+                do_dealloc=needs_intent_out_dealloc,
+                alloc_char_read_only=arg.dummy_intent is IntentMode.IN or not arg.actual_is_definable,
+            )
+            if opt_alloc_char_handled and ptr_name
+            else _IntentOutDealloc(
                 target=expr,
                 actual_type=eff_dealloc_type,
                 rank=eff_dealloc_rank,
@@ -996,6 +1097,7 @@ def _slot_parts(
     from alforce.lowering.bound_guards import uniform_guarded_value_or_none as _ugvon_pa
 
     act_is_ptr_var = False
+    act_is_comp_ptr_var = False
     _act_recs_pa = program.node(binding.actual).records
     _act_tag_pa = (
         str(act_syntax_src.node_id.structural_path[1])
@@ -1041,6 +1143,7 @@ def _slot_parts(
                                 return True
                         return False
                     act_is_ptr_var = _find_ptr_member(_rec_t_pa.type_id)
+                    act_is_comp_ptr_var = act_is_ptr_var
     if not act_is_ptr_var and not arg.actual_is_section:
         from alforce.hir.semantic_plans import ResultProtocol as _RP_pa
         _act_cp_pa = program.call_plan_for_node(binding.actual)
@@ -1284,6 +1387,49 @@ def _slot_parts(
                 return before, CppUnaryOp(op="&", operand=CppVariableRef(name=np_name)), flag, length, after, None
             return before, CppLiteral(value="nullptr"), flag, length, after, None
         if act_is_ptr_var:
+            if formal_is_ptr_arr and act_is_comp_ptr_var:
+                from alforce.type_mapping import ptr_array_type_name as _patn_cpa
+
+                _cpa_name = slot + "_comp_ptr"
+                _cpa_elem = (
+                    fstring_type_name(0)
+                    if arg.actual_is_char_array
+                    else emit_type(_cpp_type(eff_dummy_t, int_width, real_width, program=program))
+                )
+                _cpa_type = _patn_cpa(_cpa_elem)
+                before.append(
+                    CppVarDecl(
+                        name=_cpa_name,
+                        type=CppNamedType(name=_cpa_type),
+                        init_expr=CppInitializerList(elements=[]),
+                    )
+                )
+                before.append(
+                    CppExprStmt(
+                        expr_obj=CppMethodCall(
+                            target=CppVariableRef(name=_cpa_name),
+                            method="bind_to",
+                            args=[expr],
+                        )
+                    )
+                )
+                if arg.dummy_intent is not IntentMode.IN and arg.actual_is_definable:
+                    after.append(
+                        CppExprStmt(
+                            expr_obj=CppMethodCall(
+                                target=expr,
+                                method="bind_to",
+                                args=[CppVariableRef(name=_cpa_name)],
+                            )
+                        )
+                    )
+                return before, CppConstCast(
+                    target_type="void*",
+                    inner=CppStaticCast(
+                        target_type="const void*",
+                        inner=CppUnaryOp(op="&", operand=CppVariableRef(name=_cpa_name)),
+                    ),
+                ), flag, length, after, None
             _act_tag_rval = (
                 str(act_syntax_src.node_id.structural_path[1])
                 if len(act_syntax_src.node_id.structural_path) > 1
@@ -1448,9 +1594,10 @@ def _slot_parts(
             length = _length(expr, arg)
     out_arg: CppExpression
     alloc_char_abi = arg.dummy_is_deferred_alloc_char and not target_is_bind_c
+    alloc_char_obj_name: str | None = None
     if alloc_char_abi:
-        from alforce.abi.names import (alloc_char_dummy_arg_macro_name,
-                                       alloc_char_dummy_arg_type_name)
+        from alforce.abi.names import (alloc_char_dummy_arg_type_name,
+                                       alloc_char_dummy_ptr_arg_macro_name)
         if is_char_component_access_expr(expr):
             # A deferred-length component access is the ``char_component_ref``
             # ADAPTER — a prvalue whose destructor commits mutations back to
@@ -1468,42 +1615,26 @@ def _slot_parts(
                 )
             )
             expr = CppVariableRef(name=_comp_ref_name)
-        if needs_intent_out_dealloc:
-            if isinstance(eff_dealloc_type, NoTypeExpr):
-                before.append(CppExprStmt(expr_obj=CppMethodCall(target=expr, method="deallocate", args=[])))
-            else:
-                from alforce.lowering.bound_final import emit_allocatable_intent_out_dealloc
-
-                before.extend(
-                    emit_allocatable_intent_out_dealloc(
-                        program,
-                        expr,
-                        eff_dealloc_type,
-                        eff_dealloc_rank,
-                        is_poly=False,
-                        optional_guard_ptr=None,
-                        guard=active_guard,
-                        int_width=int_width,
-                        real_width=real_width,
-                    )
-                )
         obj_name = slot + "_alloc_char"
+        alloc_char_obj_name = obj_name
+        # Default-construct the adapter without touching ``expr``; both
+        # INTENT(OUT) deallocation and ``bind(expr)`` (which clears
+        # ``expr.data_``/``expr.len_`` on gfortran) are deferred until after all
+        # actual argument expressions have been evaluated.
         before.append(
             CppVarDecl(
                 name=obj_name,
                 type=CppNamedType(name=alloc_char_dummy_arg_type_name()),
-                init_expr=CppFunctionCall(
-                    name=alloc_char_dummy_arg_type_name(),
-                    args=[expr],
-                ),
             )
         )
         out_arg = CppFunctionCall(
-            name=alloc_char_dummy_arg_macro_name(),
+            name=alloc_char_dummy_ptr_arg_macro_name(),
             args=[CppVariableRef(name=obj_name)],
             is_intrinsic=True,
         )
-        length = None
+        length = _wrap_gfortran_len_arg(
+            CppMethodCall(target=CppVariableRef(name=obj_name), method="abi_plen", args=[])
+        )
     elif target_is_bind_c:
         if arg.representation is PassingKind.BY_VALUE:
             out_arg = expr
@@ -2113,7 +2244,17 @@ def _slot_parts(
         if arg.hidden_presence_needed:
             flag = _opt_pres_ref
     dealloc_info: _IntentOutDealloc | None = None
-    if needs_intent_out_dealloc and not alloc_char_abi:
+    if alloc_char_abi:
+        dealloc_info = _IntentOutDealloc(
+            target=expr,
+            actual_type=eff_dealloc_type,
+            rank=eff_dealloc_rank,
+            is_poly=False,
+            alloc_char_adapter=alloc_char_obj_name,
+            do_dealloc=needs_intent_out_dealloc,
+            alloc_char_read_only=arg.dummy_intent is IntentMode.IN or not arg.actual_is_definable,
+        )
+    elif needs_intent_out_dealloc:
         if poly_ar_target is not None:
             dealloc_info = _IntentOutDealloc(
                 target=CppVariableRef(name=poly_ar_target),
@@ -2236,142 +2377,3 @@ def _lower_subscript_tokens(
         return CppLiteral(value=tk, lit_type="INTEGER")
 
     return _parse_expr()
-
-
-def _lower_called_via_expr(
-    program: BoundProgram,
-    expr_node_id: object,
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...],
-    int_width: int,
-    real_width: int,
-    local_vars: Mapping[str, str] | None,
-    *,
-    optional_bindings: OptionalBindings | None = None,
-    non_ptr_shadows: frozenset[str] = frozenset(),
-) -> CppExpression:
-    """Lower a ``called_via`` designator chain applying recovered step subscripts."""
-    from alforce.cpp_ir.expressions import CppFortranArrayRef, CppMemberAccess
-    from alforce.hir.semantic_builder import source_scalar_str, source_single_field
-    from alforce.hir.semantic_values import DerivedTypeExpr, NodeID, ReferenceID
-    from alforce.hir.source_model import SourceChild
-    from alforce.lowering.bound_array import expr_type_in_domain
-    from alforce.lowering.bound_expr import lower_bound_expr
-    from alforce.lowering.bound_guards import guarded_case_value_or_none
-
-    assert isinstance(expr_node_id, NodeID)
-    subs_map = dict(called_via_subscripts)
-    if not subs_map:
-        return lower_bound_expr(
-            program, expr_node_id, int_width, real_width, local_vars,
-            optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
-        )
-    chain: list[NodeID] = []
-    cur: NodeID | None = expr_node_id
-    while cur is not None:
-        chain.append(cur)
-        csn = program.node(cur).syntax.source
-        ctag = str(csn.node_id.structural_path[1]) if len(csn.node_id.structural_path) > 1 else ""
-        if ctag in ("MemberAccess", "MemberArrayRef"):
-            tf = source_single_field(csn, "target")
-            cur = tf.node_id if isinstance(tf, SourceChild) else None
-        else:
-            break
-    chain.reverse()
-
-    def _apply_step_indices(target_expr: CppExpression, indices: list[CppExpression]) -> CppExpression:
-        from dataclasses import replace as _dc_replace
-        from alforce.cpp_ir.expressions import CppVariableRef
-
-        if isinstance(target_expr, CppVariableRef):
-            return CppFortranArrayRef(
-                name=target_expr.name,
-                module_name=target_expr.module_name,
-                indices=indices,
-            )
-        if isinstance(target_expr, CppMemberAccess) and not target_expr.indices:
-            return _dc_replace(target_expr, indices=indices)
-        return CppIndirectCall(callee=target_expr, args=indices, parenthesize_callee=True)
-
-    root_id = chain[0]
-    root_expr = lower_bound_expr(
-        program, root_id, int_width, real_width, local_vars,
-        optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows,
-    )
-    cur_expr = root_expr
-    prev_indexed = False
-    if 0 in subs_map:
-        idx_exprs = [_lower_subscript_tokens(program, root_id, sg, local_vars) for sg in subs_map[0]]
-        cur_expr = _apply_step_indices(cur_expr, idx_exprs)
-        prev_indexed = all(":" not in sg for sg in subs_map[0])
-
-    for step_i in range(1, len(chain)):
-        prev_id = chain[step_i - 1]
-        step_id = chain[step_i]
-        step_bn = program.node(step_id)
-        step_sn = step_bn.syntax.source
-        mname = source_scalar_str(step_sn, "member").strip().lower()
-        prev_t = expr_type_in_domain(program, prev_id)
-        via_ptr = False
-        if isinstance(prev_t, DerivedTypeExpr):
-            if prev_t.polymorphic:
-                prev_tag = str(program.node(prev_id).syntax.source.node_id.structural_path[1])
-                via_ptr = not (
-                    not prev_indexed
-                    and prev_tag == "Identifier"
-                    and source_scalar_str(program.node(prev_id).syntax.source, "name").strip().lower() in non_ptr_shadows
-                )
-            elif not prev_indexed:
-                prev_bn = program.node(prev_id)
-                if isinstance(prev_bn.records, tuple):
-                    p_ref = next((r for r in prev_bn.records if isinstance(r, ReferenceID)), None)
-                    if p_ref is not None and program.reference(p_ref).targets.cases:
-                        p_eid = guarded_case_value_or_none(program.reference(p_ref).targets, prev_bn.source_guard, program.guard_arena())
-                        if p_eid is not None and program.has_entity(p_eid) and program.entity(p_eid).declarations:
-                            p_role = guarded_case_value_or_none(program.entity(p_eid).declarations[0].role, prev_bn.source_guard, program.guard_arena())
-                            if p_role is not None and (p_role.allocatable or p_role.pointer):
-                                via_ptr = True
-            layout = program.type_layout(prev_t.type_id)
-            cpp_member: str | None = None
-            for mgv in layout.members:
-                mc = guarded_case_value_or_none(mgv, step_bn.source_guard, program.guard_arena())
-                if mc is not None:
-                    mn = source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower()
-                    if mn == mname:
-                        cpp_member = program.single_name_for(mc.entity).emitted_name
-                        break
-            if cpp_member is None and layout.parent_types:
-                walk_expr = cur_expr
-                walk_via = via_ptr
-                for pgv in layout.parent_types:
-                    ptid = guarded_case_value_or_none(pgv, step_bn.source_guard, program.guard_arena())
-                    if ptid is None:
-                        continue
-                    pname = program.single_name_for(ptid.defining_entity).emitted_name
-                    walk_ly = program.type_layout(ptid)
-                    hit_mc = next(
-                        (
-                            mc
-                            for mgv in walk_ly.members
-                            for mc in (guarded_case_value_or_none(mgv, step_bn.source_guard, program.guard_arena()),)
-                            if mc is not None
-                            and source_scalar_str(program.node(mc.entity.declaration_node).syntax.source, "name").strip().lower() == mname
-                        ),
-                        None,
-                    )
-                    if hit_mc is not None:
-                        cur_expr = CppMemberAccess(target=walk_expr, member=pname, via_pointer=walk_via)
-                        via_ptr = False
-                        cpp_member = program.single_name_for(hit_mc.entity).emitted_name
-                        break
-                    walk_expr = CppMemberAccess(target=walk_expr, member=pname, via_pointer=walk_via)
-                    walk_via = False
-            cur_expr = CppMemberAccess(target=cur_expr, member=cpp_member or mname, via_pointer=via_ptr)
-        else:
-            cur_expr = CppMemberAccess(target=cur_expr, member=mname, via_pointer=False)
-        if step_i in subs_map:
-            idx_exprs = [_lower_subscript_tokens(program, step_id, sg, local_vars) for sg in subs_map[step_i]]
-            cur_expr = _apply_step_indices(cur_expr, idx_exprs)
-            prev_indexed = all(":" not in sg for sg in subs_map[step_i])
-        else:
-            prev_indexed = False
-    return cur_expr

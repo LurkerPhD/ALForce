@@ -1,0 +1,8 @@
+# gap_mixed_ptr_char_out_dummy_abi — convert list
+# Mirrors the tblite mixed bisect build: the caller (tomlf_ser) is converted
+# to C++, while tomlf_type_keyval::get_string (deferred-length CHARACTER
+# pointer intent(out) dummy) stays native Fortran.
+# native_mod.f90 is listed so the pipeline resolves the module interface, as
+# the corpus pipeline does for the whole tree.
+consumer.f90
+native_mod.f90

@@ -445,33 +445,111 @@ def _lower_select_type_stmt(
             else []
         )
         if g_kind in ("type_is", "class_is") and g_spec:
+            from alforce.hir.bound_program import MissingBoundRecord as _MBR_at
             from alforce.hir.semantic_builder import interface_type_str_to_expr
+            from alforce.hir.semantic_values import DefaultKind
             br_t = interface_type_str_to_expr(g_spec)
+            if (
+                isinstance(br_t, IntrinsicTypeExpr)
+                and isinstance(br_t.kind, DefaultKind)
+                and "(" in g_spec
+                and assoc_name
+                and b_val is not None
+            ):
+                from alforce.hir.semantic_builder import source_actual_nodes as _san_at
+                from alforce.hir.source_model import SourceActual as _SA_at
+                br_cat = br_t.category
+
+                def _find_assoc_type(v: object) -> IntrinsicTypeExpr | None:
+                    stack_at: list[object] = [v]
+                    seen_at: set[NodeID] = set()
+                    while stack_at:
+                        it_at = stack_at.pop()
+                        if isinstance(it_at, SourceChild):
+                            nid_at = it_at.node_id
+                            if nid_at in seen_at:
+                                continue
+                            seen_at.add(nid_at)
+                            try:
+                                sn_at = program.node(nid_at).syntax.source
+                            except _MBR_at:
+                                continue
+                            sp_at = sn_at.node_id.structural_path
+                            if (
+                                len(sp_at) > 1
+                                and str(sp_at[1]) == "Identifier"
+                                and source_scalar_str(sn_at, "name").strip().lower() == assoc_name
+                            ):
+                                cand_t = expr_type_in_domain(program, nid_at)
+                                if (
+                                    isinstance(cand_t, IntrinsicTypeExpr)
+                                    and cand_t.category is br_cat
+                                    and not isinstance(cand_t.kind, DefaultKind)
+                                ):
+                                    return cand_t
+                            for fld_at in sn_at.fields:
+                                stack_at.extend(fld_at.items)
+                        elif isinstance(it_at, _SA_at):
+                            for aid_at in _san_at(it_at):
+                                stack_at.append(SourceChild(aid_at))
+                        elif isinstance(it_at, SourceSequenceValue):
+                            stack_at.extend(it_at.items)
+                        elif isinstance(it_at, SourceChoice):
+                            for alt_at in it_at.alternatives:
+                                stack_at.extend(alt_at.items)
+                        elif isinstance(it_at, SourceMappingValue):
+                            for ent_at in it_at.entries:
+                                stack_at.append(ent_at.value)
+                    return None
+
+                solved_br_t = _find_assoc_type(b_val)
+                if solved_br_t is not None:
+                    br_t = solved_br_t
             br_cpp: CppType | None = None
             if br_t is not None:
                 br_cpp = type_expr_to_cpp(br_t, int_width, real_width, program=program)
             else:
                 from alforce.hir.bound_program import MissingBoundRecord as _MBR_st
                 best_ly = None
-                best_rank_ly = (2, 10**9)
-                for ly in program.layouts:
-                    emit_tname = program.single_name_for(ly.type_id.defining_entity).emitted_name.lower()
-                    try:
-                        td_src = program.node(ly.type_id.defining_entity.declaration_node).syntax.source
-                        raw_tname = source_scalar_str(td_src, "name").strip().lower()
-                    except _MBR_st:
-                        raw_tname = emit_tname
-                    if raw_tname == g_spec:
-                        name_tier = 0
-                    elif emit_tname == g_spec:
-                        name_tier = 1
-                    else:
-                        continue
-                    dist = scope_rank_st.get(ly.type_id.defining_entity.scope, 10**6)
-                    rank_ly = (name_tier, dist)
-                    if rank_ly < best_rank_ly:
-                        best_rank_ly = rank_ly
-                        best_ly = ly
+                try:
+                    st_records = program.node(syntax.node_id).records
+                except _MBR_st:
+                    st_records = ()
+                if isinstance(st_records, tuple):
+                    guard_rid = next(
+                        (
+                            r for r in st_records
+                            if isinstance(r, ReferenceID) and r.field_path == ("guard", g_spec)
+                        ),
+                        None,
+                    )
+                    if guard_rid is not None:
+                        guard_bref = program.reference(guard_rid)
+                        target_eids = {tc.value for tc in guard_bref.targets.cases}
+                        best_ly = next(
+                            (ly for ly in program.layouts if ly.type_id.defining_entity in target_eids),
+                            None,
+                        )
+                if best_ly is None:
+                    best_rank_ly = (2, 10**9)
+                    for ly in program.layouts:
+                        emit_tname = program.single_name_for(ly.type_id.defining_entity).emitted_name.lower()
+                        try:
+                            td_src = program.node(ly.type_id.defining_entity.declaration_node).syntax.source
+                            raw_tname = source_scalar_str(td_src, "name").strip().lower()
+                        except _MBR_st:
+                            raw_tname = emit_tname
+                        if raw_tname == g_spec:
+                            name_tier = 0
+                        elif emit_tname == g_spec:
+                            name_tier = 1
+                        else:
+                            continue
+                        dist = scope_rank_st.get(ly.type_id.defining_entity.scope, 10**6)
+                        rank_ly = (name_tier, dist)
+                        if rank_ly < best_rank_ly:
+                            best_rank_ly = rank_ly
+                            best_ly = ly
                 if best_ly is not None:
                     br_cpp = type_expr_to_cpp(
                         DerivedTypeExpr(type_id=best_ly.type_id, polymorphic=False, parameters=()),

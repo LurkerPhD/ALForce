@@ -69,11 +69,11 @@ def real_cast_type_name(width: int) -> str:
 
     ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_r8>``.  The
     kind-suffixed ABI real type names (``f2c_r<width>`` — ``f2c_r4`` /
-    ``f2c_r8`` in the runtime) are owned here; lowering builds the cast
-    call name from this single authority (Invariant 6c — never re-spell the
-    f2c_r width naming in lowering).
+    ``f2c_r8`` / ``f2c_r16`` in the runtime) are owned here; lowering builds
+    the cast call name from this single authority (Invariant 6c — never
+    re-spell the f2c_r width naming in lowering).
     """
-    return f"static_cast<f2c_r{width}>"
+    return f"static_cast<{default_real_type_name(width)}>"
 
 
 def complex_ctor_name(component_width: int) -> str:
@@ -100,7 +100,10 @@ def complex_ctor_name(component_width: int) -> str:
     the caller's own flags is what keeps the constructor and the type it is
     given from disagreeing.
     """
-    return f"f2c_c{component_width * 2}"
+    # gfortran x86_64 extended precision (kind=10) has 32-byte COMPLEX storage
+    # and maps to f2c_c32 (pair of long double) in runtime/common.h.
+    storage_component_width = 16 if component_width == 10 else component_width
+    return f"f2c_c{storage_component_width * 2}"
 
 
 def default_int_type_name(int_width: int) -> str:
@@ -118,7 +121,10 @@ def default_int_type_name(int_width: int) -> str:
 
 def default_real_type_name(real_width: int) -> str:
     """Explicit C++ name for a bare Fortran REAL at *real_width*."""
-    return f"f2c_r{real_width}"
+    # gfortran x86_64 extended precision (kind=10) has 16-byte storage and
+    # maps to f2c_r16 (long double) in runtime/common.h.
+    storage_width = 16 if real_width == 10 else real_width
+    return f"f2c_r{storage_width}"
 
 
 def default_logical_type_name(int_width: int) -> str:
@@ -492,6 +498,17 @@ def null_descriptor_slot_fn_name() -> str:
     return "f2c::null_descriptor_slot"
 
 
+def desc_present_fn_name() -> str:
+    """C++ name of the runtime helper that checks presence of an optional
+    non-allocatable, non-pointer assumed-shape/assumed-rank descriptor dummy.
+
+    Per F2018 15.5.2.12, an unallocated allocatable or disassociated pointer
+    actual makes such a dummy NOT present.  gfortran passes a non-null
+    descriptor whose data pointer is null; ifort passes nullptr.
+    """
+    return "f2c::desc_present"
+
+
 def target_value_fn_name() -> str:
     """C++ name of the runtime adapter that yields a descriptor actual's
     designated VALUE (the pointee, copied out).
@@ -724,7 +741,7 @@ _IO_RUNTIME_TOKENS = (
     "f2c::open", "f2c::close", "f2c::inquire", "f2c::rewind",
     "f2c::backspace", "f2c::endfile", "f2c::flush", "f2c::wait",
     "f2c::get_unit", "f2c::io_", "f2c::set_io", "f2c::find_unit",
-    "f2c::is_iostat", "f2c::internal_read",
+    "f2c::is_iostat", "f2c::internal_read", "f2c::fortran_isatty",
 )
 _WRITE_RUNTIME_TOKENS = (
     "f2c::write", "write_builder", "f2c::sprintf", "sprintf_builder",
@@ -1013,6 +1030,11 @@ def omp_private_array_type_name(elem_name: str, rank: int) -> str:
     return f"f2c::omp_private_array<{elem_name}, {rank}>"
 
 
+def omp_private_auto_array_type_name(elem_name: str, rank: int) -> str:
+    """C++ helper type for an OpenMP-private automatic array's per-thread copy."""
+    return f"f2c::omp_private_auto_array<{elem_name}, {rank}>"
+
+
 def ext_fn_name() -> str:
     """Return the C++ helper clamping dynamic array bounds to [0, INT32_MAX]."""
     return "f2c::clamp_ext"
@@ -1093,6 +1115,21 @@ def alloc_char_dummy_arg_macro_name() -> str:
     return "F2C_ABI_ALLOC_CHAR_DUMMY_ARG"
 
 
+def alloc_char_dummy_ptr_arg_macro_name() -> str:
+    """Return the ABI macro extracting the data/descriptor pointer slot from a dummy adapter."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_PTR_ARG"
+
+
+def alloc_char_dummy_len_type_tail_macro_name() -> str:
+    """Return the ABI macro appending a trailing hidden length-pointer type on gfortran."""
+    return "F2C_ABI_ALLOC_CHAR_DUMMY_LEN_TYPE_TAIL"
+
+
+def abi_len_type_name() -> str:
+    """Return the C++ ABI hidden character-length type (``std::size_t``)."""
+    return "f2c::f2c_len_t"
+
+
 def alloc_char_dummy_arg_type_name() -> str:
     """Return the C++ RAII adapter type passing a deferred-length ALLOCATABLE CHARACTER actual."""
     return "f2c::alloc_char_dummy_arg"
@@ -1101,3 +1138,8 @@ def alloc_char_dummy_arg_type_name() -> str:
 def alloc_char_dummy_scope_type_name() -> str:
     """Return the C++ RAII scope binding a deferred-length ALLOCATABLE CHARACTER dummy."""
     return "f2c::alloc_char_dummy_scope"
+
+
+def ptr_char_dummy_scope_type_name() -> str:
+    """Return the C++ RAII scope binding a deferred-length POINTER CHARACTER dummy."""
+    return "f2c::ptr_char_dummy_scope"

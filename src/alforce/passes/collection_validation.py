@@ -51,6 +51,17 @@ class CollectionValidationPass(Pass):
             if rec.status is ConfigDomainStatus.INPUT_MISSING:
                 input_missing_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
 
+        def _scope_has_missing_use(sc: ScopeID) -> bool:
+            cur: ScopeID | None = sc
+            while cur is not None:
+                if any(
+                    ur.node_id in missing_use_nodes
+                    for ur in builder.use_records(cur)
+                ):
+                    return True
+                cur = builder.parent_scope_of(cur) or cur.parent
+            return False
+
         def _scope_has_guarded_missing_use(sc: ScopeID) -> bool:
             cur: ScopeID | None = sc
             while cur is not None:
@@ -81,10 +92,7 @@ class CollectionValidationPass(Pass):
             unresolved_sat = arena.satisfiable(res.unresolved_guard)
             if unresolved_sat is not Proof.NO:
                 resolved_guard = arena.and_(ref.guard, arena.not_(res.unresolved_guard))
-                has_missing_use = any(
-                    ur.node_id in missing_use_nodes
-                    for ur in builder.use_records(ref.scope_id)
-                )
+                has_missing_use = _scope_has_missing_use(ref.scope_id)
                 imp_none_g = builder.implicit_none_guard(ref.scope_id, ref.name)
                 implicit_none_on_unresolved = (
                     arena.satisfiable(

@@ -975,6 +975,10 @@ class IoStatement(ASTNode):
     unformatted_var: Any = None  # INQUIRE(..., UNFORMATTED=var) — CHARACTER
     stream_var: Any = None  # INQUIRE(..., STREAM=var) — CHARACTER query
     iolength_expr: Any = None  # IOLENGTH(io-list) — INTEGER result expression
+    # OPEN(NEWUNIT=var) — scalar-int-variable output specifier (F2018 R904,
+    # 12.5.6.12). Holds the variable name for a plain identifier or the
+    # serialized expression dict for a designator (e.g. ``handle%unit``).
+    newunit_var: Any = ""
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.WRITE  # default, overridden by io_type

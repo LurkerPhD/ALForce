@@ -45,7 +45,9 @@ from alforce.hir.source_model import (
     SourceChoice,
     SourceEventBundle,
     SourceForm,
+    SourceFieldValueChoice,
     SourceMacroEnvironmentEvent,
+    SourceMappingValue,
     SourceNode,
     SourceNodeKind,
     SourceProgram,
@@ -825,6 +827,10 @@ def _collect_block_scopes(
             for sub in alt.items:
                 _collect_block_scopes(builder, file_id, enclosing_scope, sub)
         return
+    if isinstance(item, SourceFieldValueChoice):
+        for val_alt in item.alternatives:
+            _collect_block_scopes(builder, file_id, enclosing_scope, val_alt.value)
+        return
     if isinstance(item, SourceUnitBodySyntax):
         for body_item in item.source_order:
             _collect_block_scopes(builder, file_id, enclosing_scope, body_item.child)
@@ -832,6 +838,10 @@ def _collect_block_scopes(
     if isinstance(item, SourceSequenceValue):
         for sub in item.items:
             _collect_block_scopes(builder, file_id, enclosing_scope, sub)
+        return
+    if isinstance(item, SourceMappingValue):
+        for entry in item.entries:
+            _collect_block_scopes(builder, file_id, enclosing_scope, entry.value)
         return
 
 

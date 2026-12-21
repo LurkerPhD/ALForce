@@ -45,15 +45,26 @@ def _resolve_proc_in_dt_scope(
     scope_id: ScopeID,
     dt_rec: CollectedDerivedTypeRecord,
     proc_name: str,
+    *,
+    deferred: bool = False,
 ) -> tuple[CollectedUnitRecord | None, CollectedInterfaceProcedure | None]:
     builder = state.builder
+    if deferred:
+        ip = builder.find_interface_proc(dt_rec.scope_id, proc_name)
+        if ip is not None:
+            return None, ip
+        u = builder.resolve_contained_or_external_procedure(dt_rec.scope_id, proc_name)
+        return u, None
     u = builder.resolve_contained_or_external_procedure(dt_rec.scope_id, proc_name)
-    if u is None:
-        u = builder.resolve_contained_or_external_procedure(scope_id, proc_name)
-    ip = builder.find_interface_proc(dt_rec.scope_id, proc_name) if u is None else None
-    if u is None and ip is None:
-        ip = builder.find_interface_proc(scope_id, proc_name)
-    return u, ip
+    if u is not None:
+        return u, None
+    ip = builder.find_interface_proc(dt_rec.scope_id, proc_name)
+    if ip is not None:
+        return None, ip
+    u = builder.resolve_contained_or_external_procedure(scope_id, proc_name)
+    if u is not None:
+        return u, None
+    return None, builder.find_interface_proc(scope_id, proc_name)
 
 
 def _unit_result_type_rank(
@@ -305,7 +316,9 @@ def _resolve_tbp_target(
                 if spec_b.deferred and spec_b.iface
                 else (spec_b.target or spec_b.name)
             )
-            u, ip = _resolve_proc_in_dt_scope(state, scope_id, spec_dt, spec_lookup_name)
+            u, ip = _resolve_proc_in_dt_scope(
+                state, scope_id, spec_dt, spec_lookup_name, deferred=spec_b.deferred
+            )
             if u is None and ip is None:
                 continue
             pidx = _passed_dummy_index(spec_b, u, ip)
@@ -465,7 +478,9 @@ def _resolve_tbp_target(
         if binding.deferred and binding.iface
         else (binding.target or binding.name)
     )
-    u, ip = _resolve_proc_in_dt_scope(state, scope_id, dt_rec, proc_lookup_name)
+    u, ip = _resolve_proc_in_dt_scope(
+        state, scope_id, dt_rec, proc_lookup_name, deferred=binding.deferred
+    )
     return binding, dt_rec, u, ip
 
 def _resolve_defined_op_or_assign(

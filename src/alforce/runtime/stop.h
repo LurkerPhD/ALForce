@@ -50,6 +50,21 @@ namespace f2c {
     std::exit(0);
 }
 
+// STOP with owning/computed string message (concatenation, TRIM, substring, ...).
+// Mirrors common.h's fstring_view overload: print by length and exit 0.
+[[noreturn]] inline void stop(const std::string& msg) {
+    fprintf(stderr,
+#if defined(F2C_COMPILER_GFORTRAN)
+            "STOP %.*s\n",
+#else
+            "%.*s\n",
+#endif
+            static_cast<int>(msg.size()), msg.data());
+    fflush(stderr);
+    fflush(stdout);
+    std::exit(0);
+}
+
 // ── ERROR STOP (F2008) ──────────────────────────────────────────
 
 [[noreturn]] inline void fortran_error_stop(const char* msg = nullptr, int code = 1) {
@@ -61,6 +76,16 @@ namespace f2c {
     fflush(stderr);
     fflush(stdout);
     std::abort();  // ERROR STOP uses abort, not exit
+}
+
+// ERROR STOP with owning/computed string message (concatenation, TRIM, substring, ...).
+// Mirrors common.h's fstring_view overload: print by length and abort.
+[[noreturn]] inline void fortran_error_stop(const std::string& msg) {
+    fprintf(stderr, "ERROR STOP %.*s\n",
+            static_cast<int>(msg.size()), msg.data());
+    fflush(stderr);
+    fflush(stdout);
+    std::abort();
 }
 
 [[noreturn]] inline void fortran_error_stop(int code) {

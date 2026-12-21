@@ -1,0 +1,22 @@
+# gap_same_name_type_across_modules — two distinct Fortran modules define
+# derived types with the same name (`param_type`) and different layouts.
+# A third unit USEs both modules (via rename aliases), so its generated .cpp
+# includes both module headers. Because generated headers emit `struct <name>`
+# and `f2c::poly_*<::<name>>` specializations in global scope without module
+# qualification, g++ fails with redefinition errors.
+#
+# Mirror of tblite baseline BUILD_FAIL:
+#   - dftd4/cutoff.h vs dftd3/cutoff.h: struct realspace_cutoff
+#   - dftd4/partition.h vs dftd3/partition.h vs tblite/partition.h: struct work_partition
+#   - dftd4/damping.h vs dftd3/damping.h: struct damping_param
+#   - dftd4/damping/rational.h vs dftd3/damping/rational.h: struct rational_damping_param
+#   - mctc/env/error.h vs tomlf/error.h: struct enum_stat
+#   - mctc/io/utils.h vs tblite/io/numpy/load.h: struct token_type
+#   - mctc/wignerseitz.h vs tblite/wignerseitz.h: struct wignerseitz_cell
+#   - mctc/env/timer.h vs tblite/timer.h: struct time_record / struct timer_type
+#
+# Fortran: PASS (prints PASS)
+# alforce: FAIL (BUILD_FAIL — redefinition of struct param_type / poly_native_vtab / poly_gfortran_type_name)
+mod_alpha.f90
+mod_beta.f90
+main.f90

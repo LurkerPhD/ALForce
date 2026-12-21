@@ -46,13 +46,56 @@ class SemanticSealPass(Pass):
                 dc.error("E_CONFLICT", str(conf))
             for ub in builder.unbound_references():
                 dc.error("E_UNBOUND", str(ub))
+
+            # Per-file isolation: a batch converts every file that succeeded even
+            # if a sibling file was refused.  The refused files come from the
+            # builder's own fatal-record attribution; the seal drops their records
+            # (closed over cross-file references) and keeps the surviving files.
+            refused_files = set(builder.refused_file_ids())
+            external_files = set(builder.external_file_ids())
+            live_files = {
+                fid for fid, _path in builder.file_paths()
+                if fid not in external_files
+            }
+            unattributed_fatal = builder.has_unattributed_fatal()
+            compiler = str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran")
+            if refused_files and (live_files - refused_files) and not unattributed_fatal:
+                sealed_prog = validate_and_seal(
+                    builder,
+                    fortran_compiler=compiler,
+                    excluded_files=frozenset(refused_files),
+                )
+                sealed_live_paths = frozenset(
+                    path
+                    for fid, path in sealed_prog.file_paths
+                    if path and fid not in set(sealed_prog.external_file_ids)
+                )
+                if not sealed_live_paths:
+                    ctx.bound_program = None
+                    return PassResult.failure(dc, partial_output=input_data)
+                ctx.bound_program = sealed_prog
+                if ctx.mod_out_dir and ctx._pending_f2cmods:
+                    mod_out = Path(ctx.mod_out_dir)
+                    mod_out.mkdir(parents=True, exist_ok=True)
+                    for mname, art in ctx._pending_f2cmods:
+                        if art.source_path and art.source_path in sealed_live_paths:
+                            write_f2cmod(
+                                mod_out / f"{mname}.f2cmod",
+                                replace(art, artifact_stage="semantic_verified"),
+                            )
+                return PassResult.failure(
+                    dc,
+                    partial_output=input_data,
+                    published_outputs=self.produces,
+                    valid_files=sealed_live_paths,
+                )
             if dc.has_errors:
                 ctx.bound_program = None
                 return PassResult.failure(dc, partial_output=input_data)
 
             ctx.bound_program = validate_and_seal(
                 builder,
-                fortran_compiler=str(getattr(ctx, "fortran_compiler", "gfortran") or "gfortran"),
+                fortran_compiler=compiler,
             )
             if ctx.mod_out_dir and ctx._pending_f2cmods:
                 mod_out = Path(ctx.mod_out_dir)

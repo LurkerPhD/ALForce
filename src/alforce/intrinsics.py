@@ -1510,6 +1510,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "GETENV":      "f2c::getenv",
     "GET_ENVIRONMENT_VARIABLE": "f2c::get_environment_variable",
     "GET_COMMAND_ARGUMENT": "f2c::get_command_argument",
+    "EXECUTE_COMMAND_LINE": "f2c::execute_command_line",
     "RANDOM_NUMBER": "f2c::random_number",
     # RANDOM_INIT(REPEATABLE, IMAGE_DISTINCT) — F2018 16.9.156.  Both dummies
     # are default LOGICAL scalars, so the runtime takes them as values like
@@ -1546,6 +1547,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "FGETC":       "f2c::fortran_fgetc",
     "FPUTC":       "f2c::fortran_fputc",
     "FTELL":       "f2c::fortran_ftell",
+    "ISATTY":      "f2c::fortran_isatty",
     "UNLINK":      "f2c::unlink",
     "ABORT":       "f2c::abort",
     "MCLOCK":      "f2c::mclock",
@@ -2331,7 +2333,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "C_LOC", "C_FUNLOC", "C_ASSOCIATED", "C_SIZEOF",
     "SIZEOF", "STORAGE_SIZE", "TRANSFER", "LOC", "MALLOC", "MVBITS",
     "ALLOCATED", "ASSOCIATED", "NULL",
-    "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SYSTEM",
+    "FGETC", "FPUTC", "FTELL", "ISATTY", "UNLINK", "FSEEK", "SYSTEM",
 })
 
 INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({

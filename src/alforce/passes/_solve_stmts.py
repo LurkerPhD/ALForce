@@ -13,7 +13,6 @@ from alforce.hir.semantic_builder import (
     ProcedureActualType,
     ResolvedCallOverride,
     SolvedExprFact,
-    extract_call_via_step_subscripts_from_tokens,
     interface_type_str_to_expr,
     is_assignment_shaped_data_stmt,
     make_guarded_value,
@@ -53,6 +52,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     Role,
     ScopeID,
+    ScopeKind,
     TypeExpr,
     UnlimitedPolymorphicTypeExpr,
 )
@@ -269,8 +269,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                     act_solve_stack.extend(reversed(item.items))
             called_via_fld = source_single_field(stmt, "called_via")
             if isinstance(called_via_fld, SourceChild):
-                from alforce.passes.declaration_collect import _event_tokens_for_span as _etfs_cv
-                cv_subs = extract_call_via_step_subscripts_from_tokens(_etfs_cv(builder, stmt.origin))
                 sub_name = source_scalar_str(stmt, "name").strip().lower()
                 passed_nid = called_via_fld.node_id
                 if builder.has_source_node(passed_nid):
@@ -321,7 +319,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                                     arg_nodes=tuple(aid for _kw, aid in call_acts),
                                     keyword_args=tuple(call_acts),
                                     is_dynamic=bool(sp_b.deferred or via_f[0].polymorphic),
-                                    called_via_subscripts=cv_subs,
                                 )
                             )
                     else:
@@ -368,7 +365,6 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                                     is_dynamic=False,
                                     ppc_member=matched_ppc,
                                     ppc_expr_node=called_via_fld.node_id,
-                                    called_via_subscripts=cv_subs,
                                 )
                             )
         elif tag == "Assignment" or (tag == "DataStmt" and is_assignment_shaped_data_stmt(stmt)):
@@ -780,10 +776,16 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                         )
                         if g_kind in ("type_is", "class_is") and g_spec:
                             br_keeps_assumed_rank = sel_is_assumed_rank_st
-                            br_t: TypeExpr | None = interface_type_str_to_expr(g_spec)
+                            br_guard_st = builder.node_guard(child_id)
+                            br_t: TypeExpr | None = interface_type_str_to_expr(
+                                g_spec,
+                                builder=builder,
+                                scope_id=scope_id,
+                                guard=br_guard_st,
+                            )
                             if br_t is None:
                                 dt_br = builder.resolve_derived_type_in_scope(
-                                    scope_id, g_spec, builder.node_guard(child_id)
+                                    scope_id, g_spec, br_guard_st
                                 )
                                 if dt_br is not None:
                                     br_t = DerivedTypeExpr(
@@ -931,8 +933,18 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
     for _ent in builder.entities():
         if _ent.declarations:
             entities_by_scope.setdefault(_ent.entity_id.scope, []).append(_ent)
+    decl_scopes: list[ScopeID] = []
+    seen_decl_scopes: set[ScopeID] = set()
     for unit in builder.units():
-        for decl_ent in entities_by_scope.get(unit.unit_scope, ()):
+        if unit.unit_scope not in seen_decl_scopes:
+            seen_decl_scopes.add(unit.unit_scope)
+            decl_scopes.append(unit.unit_scope)
+    for scope_id in entities_by_scope:
+        if scope_id.kind is ScopeKind.BLOCK and scope_id not in seen_decl_scopes:
+            seen_decl_scopes.add(scope_id)
+            decl_scopes.append(scope_id)
+    for decl_scope in decl_scopes:
+        for decl_ent in entities_by_scope.get(decl_scope, ()):
             d0 = decl_ent.declarations[0]
             for tc in d0.type.cases:
                 if (
@@ -940,7 +952,7 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                     and tc.value.category is IntrinsicCategory.CHARACTER
                     and isinstance(tc.value.character_length, SpecificationCharacterLength)
                 ):
-                    solve_expr_fact(tc.value.character_length.expression_node, unit.unit_scope)
+                    solve_expr_fact(tc.value.character_length.expression_node, decl_scope)
             for sc in d0.shape.cases:
                 if isinstance(sc.value, ShapeSpec):
                     for dim in sc.value.dimensions:
@@ -951,7 +963,7 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                                     if hasattr(dim_b.source, "node_id")
                                     else dim_b.source
                                 )
-                                solve_expr_fact(b_nid, unit.unit_scope)
+                                solve_expr_fact(b_nid, decl_scope)
             if (
                 any(isinstance(tc.value, DerivedTypeExpr) for tc in d0.type.cases)
                 and any(rc.value.parameter for rc in d0.role.cases)
@@ -959,7 +971,7 @@ def solve_statements_and_finalize(state: SemanticSolveState) -> None:
                 for ic in d0.initializer.cases:
                     if isinstance(ic.value, Initializer):
                         for init_n in ic.value.source_nodes:
-                            solve_expr_fact(init_n, unit.unit_scope)
+                            solve_expr_fact(init_n, decl_scope)
 
     for sf in builder.stmt_funcs():
         result_types = entity_type_gvs.get(sf.entity_id)

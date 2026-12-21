@@ -2019,6 +2019,28 @@ def _is_associate_lvalue_target(program: BoundProgram, anode: SourceNode, tgt_id
         return True
     if ttag == "MemberAccess":
         return True
+    if ttag == "MemberArrayRef":
+        if program.call_plan_for_node(tgt_id) is not None:
+            return False
+        arr_parts = source_array_subscripts(tsyn)
+        if arr_parts is not None and any(
+            sub.is_range
+            or getattr(sub, "is_vector", False)
+            or (sub.expr_node is not None and expr_rank_in_domain(program, sub.expr_node) > 0)
+            for sub in arr_parts[1]
+        ):
+            return False
+        base_f = source_single_field(tsyn, "target")
+        if isinstance(base_f, SourceChild) and expr_rank_in_domain(program, base_f.node_id) > 0:
+            return False
+        if expr_rank_in_domain(program, tgt_id) != 0:
+            return False
+        tgt_t_ma = expr_type_in_domain(program, tgt_id)
+        if isinstance(tgt_t_ma, UnlimitedPolymorphicTypeExpr) or (
+            isinstance(tgt_t_ma, DerivedTypeExpr) and tgt_t_ma.polymorphic
+        ):
+            return False
+        return True
     if ttag == "ArrayRef":
         arr_parts = source_array_subscripts(tsyn)
         if arr_parts is not None and any(sub.is_range or getattr(sub, "is_vector", False) for sub in arr_parts[1]):

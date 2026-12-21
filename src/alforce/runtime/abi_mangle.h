@@ -71,18 +71,23 @@
 #endif
 
 // ── Deferred-length ALLOCATABLE CHARACTER scalar dummy argument ABI ──
-// gfortran passes two pointer params: (char** pstr_slot, size_t* plen_slot).
+// gfortran passes a void* char** slot at the dummy position and a trailing
+// hidden f2c::f2c_len_t* length-pointer slot after all explicit parameters.
 // ifort passes one pointer to a 48-byte rank-0 Intel descriptor.
 #ifdef F2C_ABI_IFORT
   #define F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS(pstr, plen) void* pstr
   #define F2C_ABI_ALLOC_CHAR_DUMMY_TYPES              void*
   #define F2C_ABI_ALLOC_CHAR_DUMMY_ARGS(pstr, plen)   (pstr)
-  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARG(obj)           (obj.abi_desc())
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARG(obj)           ((obj).abi_desc())
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_PTR_ARG(obj)       ((obj).abi_desc())
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_LEN_TYPE_TAIL
 #else
   #define F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS(pstr, plen) void* pstr, f2c::f2c_len_t* plen
   #define F2C_ABI_ALLOC_CHAR_DUMMY_TYPES              void*, f2c::f2c_len_t*
   #define F2C_ABI_ALLOC_CHAR_DUMMY_ARGS(pstr, plen)   (pstr), (plen)
-  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARG(obj)           (obj.abi_pstr()), (obj.abi_plen())
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_ARG(obj)           ((obj).abi_pstr()), ((obj).abi_plen())
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_PTR_ARG(obj)       ((obj).abi_pstr())
+  #define F2C_ABI_ALLOC_CHAR_DUMMY_LEN_TYPE_TAIL      , f2c::f2c_len_t*
 #endif
 
 // ── Canonical LOGICAL .TRUE. representation ────────────────────────

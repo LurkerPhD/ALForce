@@ -1,0 +1,7 @@
+# gap_mixed_deferred_tbp_alloc_char_out — convert list
+# Mirrors the tblite mixed bisect build: consumer.f90 (parser.f90) is converted
+# to C++, while concrete_lexer (lexer.f90) stays native Fortran.
+# abc_mod.f90 and lexer_mod.f90 are listed so the pipeline resolves interfaces.
+abc_mod.f90
+lexer_mod.f90
+consumer.f90

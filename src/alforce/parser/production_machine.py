@@ -174,6 +174,7 @@ class CallSiteID(Enum):
     ASSOCIATE_SELECTOR = "associate_selector"
     ASSOCIATE_BODY_STMT = "associate_body_stmt"
     CALL_ARGS = "call_args"
+    CALL_VIA_SUBSCRIPT = "call_via_subscript"
     GOTO_EXPR = "goto_expr"
     NULLIFY_TARGET = "nullify_target"
     DEALLOCATE_ITEM = "deallocate_item"
@@ -409,6 +410,7 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.ASSOCIATE_SELECTOR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.ASSOCIATE_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.CALL_ARGS: ReturnPortID.LIST_ITEM,
+    CallSiteID.CALL_VIA_SUBSCRIPT: ReturnPortID.LIST_ITEM,
     CallSiteID.GOTO_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.NULLIFY_TARGET: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.DEALLOCATE_ITEM: ReturnPortID.EXPRESSION_PRIMARY,
@@ -1608,6 +1610,7 @@ class AssociateConstructFrame(_EvolvableFrame):
 class CallStmtPhase(Enum):
     ENTER = "enter"
     WAIT_NAME = "wait_name"
+    WAIT_SUBSCRIPT = "wait_subscript"
     WAIT_ARGS = "wait_args"
     WAIT_ALT_LABEL = "wait_alt_label"
     RETURN = "return"
@@ -1625,6 +1628,8 @@ class CallStmtFrame(_EvolvableFrame):
     pending_kw: str = ""
     called_via: SyntaxBuildValue | None = None
     name_token: SyntaxTokenValue | None = None
+    via_subscript_open: SyntaxTokenValue | None = None
+    via_member_token: SyntaxTokenValue | None = None
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_CALL_STMT:
@@ -1635,6 +1640,9 @@ class CallStmtFrame(_EvolvableFrame):
             raise TypeError("call-stmt metadata must be scalar")
         if self.args is not None and type(self.args) not in _SYNTAX_VALUE_TYPES:
             raise TypeError("call-stmt args must retain typed syntax")
+        for tok in (self.via_subscript_open, self.via_member_token):
+            if tok is not None and type(tok) is not SyntaxTokenValue:
+                raise TypeError("call-stmt designator delimiters must retain typed source tokens")
 
 
 class DeclarationPhase(Enum):

@@ -776,6 +776,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             "IS_CONTIGUOUS",
             "IS_IOSTAT_END",
             "IS_IOSTAT_EOR",
+            "ISATTY",
             "PARITY",
         ):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]

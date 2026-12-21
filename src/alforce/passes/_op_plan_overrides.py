@@ -244,6 +244,7 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     if raw_pt:
                         parsed_pt = interface_type_str_to_expr(
                             raw_pt,
+                            char_len=ov.iface_proc.param_lengths.get(fn_k, 0),
                             builder=builder,
                             scope_id=ov.iface_proc.scope_id,
                             guard=ov_guard,
@@ -312,26 +313,12 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 None,
             )
             a_par_ov = bool(a_syn_ov is not None and source_scalar_bool(a_syn_ov, "parenthesized", False))
-            has_elem_via_subs = bool(
-                ov.called_via_subscripts
-                and act_nid == ov.passed_obj_node
-                and all(":" not in sg for _si, sgs in ov.called_via_subscripts for sg in sgs)
-            )
-            base_arr_indexed = bool(
-                has_elem_via_subs
-                and any(si == 0 for si, _ in ov.called_via_subscripts)
-                and a_tag_ov == "Identifier"
-            )
-            eff_a_rank = (
-                0
-                if has_elem_via_subs
-                else (
-                    len(a_shape.dimensions)
-                    if a_tag_ov == "Identifier" and isinstance(a_shape, ShapeSpec)
-                    else a_rank
-                )
-            )
             is_passed_obj_slot = act_nid is not None and act_nid == ov.passed_obj_node
+            eff_a_rank = (
+                len(a_shape.dimensions)
+                if a_tag_ov == "Identifier" and isinstance(a_shape, ShapeSpec)
+                else a_rank
+            )
             d_decls = builder.bound_declarations(d_ent) if isinstance(d_ent, EntityID) else ()
             if (
                 any(
@@ -496,8 +483,6 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                         proc_actual=ov_proc_actual,
                         has_iface_dummy_type=ov_has_iface_dtype,
                         is_passed_object=is_passed_obj_slot,
-                        has_elem_via_subs=has_elem_via_subs,
-                        base_arr_indexed=base_arr_indexed,
                     )
                     ov_arg_cases.append(GuardedCase(cg, ov_arg_plan, (ov_node.origin,)))
             rem_guard = (
@@ -550,8 +535,6 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                             proc_actual=ov_proc_actual,
                             has_iface_dummy_type=ov_has_iface_dtype,
                             is_passed_object=is_passed_obj_slot,
-                            has_elem_via_subs=has_elem_via_subs,
-                            base_arr_indexed=base_arr_indexed,
                         ),
                         (ov_node.origin,),
                     )
@@ -723,7 +706,6 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
             ),
             tuple(ov_slots),
-            called_via_subscripts=ov.called_via_subscripts,
         )
         pending_call_plans.append((ov_call_id, ov_plan, ov.node_id))
 

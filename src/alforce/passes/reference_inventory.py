@@ -20,6 +20,7 @@ from alforce.hir.semantic_builder import (
     source_substring_parts,
 )
 from alforce.hir.semantic_values import EntityID, NodeID, ReferenceID, ScopeID
+from alforce.intrinsics import INTRINSIC_FUNCTION_NAMES
 from alforce.hir.source_model import (
     SourceActual,
     SourceChild,
@@ -83,6 +84,8 @@ def _collect_refs_recursive(
         branch_local = local_vars | {assoc_name} if assoc_name else local_vars
 
         from alforce.hir.source_model import SOURCE_CONSTRUCT_BODY_FIELDS
+        seen_guards: set[str] = set()
+        sel_node_guard = builder.node_guard(node_id)
         sel_stack: list[object] = [
             b_item
             for fld_name in reversed(SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"])
@@ -106,6 +109,40 @@ def _collect_refs_recursive(
                 for e in reversed(item.entries):
                     if e.key == "body":
                         sel_stack.append(e.value)
+                    elif e.key == "guard" and isinstance(e.value, SourceMappingValue):
+                        g_entries = {ge.key: ge.value for ge in e.value.entries}
+                        kv = g_entries.get("kind")
+                        sv = g_entries.get("spec")
+                        g_kind = str(kv.value).strip().lower() if isinstance(kv, SourceScalarValue) else ""
+                        g_spec = (
+                            str(sv.value).strip().lower()
+                            if isinstance(sv, SourceScalarValue) and sv.value
+                            else ""
+                        )
+                        if g_kind in ("type_is", "class_is") and g_spec and g_spec not in seen_guards:
+                            res_guard = builder.resolve_name_in_scope(scope_id, g_spec, sel_node_guard)
+                            if any(
+                                builder.derived_type_for_entity(rc.entity_id) is not None
+                                for rc in res_guard.cases
+                            ):
+                                seen_guards.add(g_spec)
+                                guard_ref_id = ReferenceID(
+                                    owner=scope_id,
+                                    node_id=node_id,
+                                    field_path=("guard", g_spec),
+                                )
+                                builder.add_ref_record(
+                                    CollectedRefRecord(
+                                        reference_id=guard_ref_id,
+                                        scope_id=scope_id,
+                                        node_id=node_id,
+                                        name=g_spec,
+                                        guard=sel_node_guard,
+                                        origin=node.origin,
+                                        is_write=False,
+                                    )
+                                )
+                                builder.associate_node_record(node_id, guard_ref_id)
         return
 
     if tag == "DoLoop":
@@ -485,22 +522,32 @@ def _collect_refs_recursive(
                 scope_id, fn_name.lower(), builder.node_guard(node_id)
             ) is not None
         )
+        node_guard = builder.node_guard(node_id)
+        res_fn = (
+            builder.resolve_name_in_scope(scope_id, fn_name.lower(), node_guard)
+            if fn_name and not is_intrinsic_decl and not is_type_name
+            else None
+        )
         has_visible_decl = not is_intrinsic_decl and not is_type_name and (
             (scope_id, fn_name.lower()) in decls_by_key
-            or bool(
-                builder.resolve_name_in_scope(
-                    scope_id, fn_name.lower(), builder.node_guard(node_id)
-                ).cases
-            )
+            or bool(res_fn is not None and res_fn.cases)
         )
         if fn_name and not is_user_call and fn_name.lower() not in local_vars and has_visible_decl:
+            ref_guard = node_guard
+            if (
+                res_fn is not None
+                and fn_name.upper() in INTRINSIC_FUNCTION_NAMES
+                and res_fn.unresolved_guard != builder.guard_arena().false()
+            ):
+                arena = builder.guard_arena()
+                ref_guard = arena.and_(node_guard, arena.not_(res_fn.unresolved_guard))
             ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
             rec = CollectedRefRecord(
                 reference_id=ref_id,
                 scope_id=scope_id,
                 node_id=node_id,
                 name=fn_name.lower(),
-                guard=builder.node_guard(node_id),
+                guard=ref_guard,
                 origin=node.origin,
                 is_write=is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target"),
             )
@@ -509,6 +556,8 @@ def _collect_refs_recursive(
     elif tag in ("Allocate", "Deallocate"):
         next_in_ac = False
         next_local = local_vars
+        seen_alloc_types: set[str] = set()
+        alloc_node_guard = builder.node_guard(node_id)
         for idx_a, item in enumerate(source_field(node, "allocations")):
             if isinstance(item, SourceMappingValue):
                 entries = {e.key: e.value for e in item.entries}
@@ -529,12 +578,40 @@ def _collect_refs_recursive(
                                     scope_id=scope_id,
                                     node_id=node_id,
                                     name=aname,
-                                    guard=builder.node_guard(node_id),
+                                    guard=alloc_node_guard,
                                     origin=node.origin,
                                     is_write=True,
                                 )
                             )
                             builder.associate_node_record(node_id, ref_id)
+                if tag == "Allocate":
+                    at_v = entries.get("alloc_type")
+                    if isinstance(at_v, SourceScalarValue) and isinstance(at_v.value, str):
+                        at_low = at_v.value.strip().lower()
+                        if at_low and at_low not in seen_alloc_types:
+                            res_at = builder.resolve_name_in_scope(scope_id, at_low, alloc_node_guard)
+                            if any(
+                                builder.derived_type_for_entity(rc.entity_id) is not None
+                                for rc in res_at.cases
+                            ):
+                                seen_alloc_types.add(at_low)
+                                at_ref_id = ReferenceID(
+                                    owner=scope_id,
+                                    node_id=node_id,
+                                    field_path=("alloc_type", at_low),
+                                )
+                                builder.add_ref_record(
+                                    CollectedRefRecord(
+                                        reference_id=at_ref_id,
+                                        scope_id=scope_id,
+                                        node_id=node_id,
+                                        name=at_low,
+                                        guard=alloc_node_guard,
+                                        origin=node.origin,
+                                        is_write=False,
+                                    )
+                                )
+                                builder.associate_node_record(node_id, at_ref_id)
         for fname in ("stat_var", "errmsg"):
             sval = source_scalar_str(node, fname).strip().lower()
             if sval and sval not in local_vars:
@@ -694,6 +771,7 @@ def _collect_refs_recursive(
             ("formatted_var", True), ("form_var", True), ("pos_var", True), ("size_var", True),
             ("action_var", True), ("position_var", True), ("delim_var", True), ("pad_var", True),
             ("unformatted_var", True), ("stream_var", True),
+            ("newunit_var", True),
         ):
             spec_v = source_single_field(node, spec_key)
             if isinstance(spec_v, SourceScalarValue) and isinstance(spec_v.value, str):
@@ -927,22 +1005,23 @@ def _collect_implicit_rule_refs(
     local_vars: frozenset[str] = frozenset(),
     call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
-    """Collect identifier references in non-constant IMPLICIT length expressions."""
+    """Collect identifier references in non-constant IMPLICIT selector expressions."""
     eff_seen = seen if seen is not None else set()
     eff_decls = decls_by_key if decls_by_key is not None else {}
     for rule in builder.implicit_rules_for_scope(scope_id):
-        if rule.length_expr_node is not None:
-            _collect_refs_recursive(
-                builder,
-                scope_id,
-                rule.length_expr_node,
-                dc,
-                eff_seen,
-                decls_by_key=eff_decls,
-                local_vars=local_vars,
-                is_write_ctx=False,
-                call_keys=call_keys,
-            )
+        for expr_node in (rule.length_expr_node, rule.kind_expr_node):
+            if expr_node is not None:
+                _collect_refs_recursive(
+                    builder,
+                    scope_id,
+                    expr_node,
+                    dc,
+                    eff_seen,
+                    decls_by_key=eff_decls,
+                    local_vars=local_vars,
+                    is_write_ctx=False,
+                    call_keys=call_keys,
+                )
 
 
 class ReferenceInventoryPass(Pass):

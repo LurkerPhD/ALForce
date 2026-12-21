@@ -805,14 +805,32 @@ class DeclarationCollectPass(Pass):
                             len_name = ""
                             len_inq = False
                             len_expr_node: NodeID | None = None
-                            if len(items) >= 3 and isinstance(items[2], SourceMappingValue):
-                                for sub_entry in items[2].entries:
+                            kind_name = ""
+                            kind_expr_node: NodeID | None = None
+                            selector_spec = (
+                                items[2]
+                                if len(items) >= 3 and isinstance(items[2], SourceMappingValue)
+                                else None
+                            )
+                            if selector_spec is not None:
+                                # CHARACTER rules use the selector as the
+                                # length spec; every other type uses it as
+                                # the kind spec.
+                                for sub_entry in selector_spec.entries:
                                     if sub_entry.key == "name" and isinstance(sub_entry.value, SourceScalarValue):
-                                        len_name = str(sub_entry.value.value).strip().lower()
+                                        sel_name = str(sub_entry.value.value).strip().lower()
+                                        if r_type == "CHARACTER":
+                                            len_name = sel_name
+                                        else:
+                                            kind_name = sel_name
                                     elif sub_entry.key == "inquiry" and isinstance(sub_entry.value, SourceScalarValue):
-                                        len_inq = bool(sub_entry.value.value)
+                                        if r_type == "CHARACTER":
+                                            len_inq = bool(sub_entry.value.value)
                                     elif sub_entry.key == "expr" and isinstance(sub_entry.value, SourceChild):
-                                        len_expr_node = sub_entry.value.node_id
+                                        if r_type == "CHARACTER":
+                                            len_expr_node = sub_entry.value.node_id
+                                        else:
+                                            kind_expr_node = sub_entry.value.node_id
                             if r_type == "CHARACTER" and k_or_l == -1 and not len_name:
                                 pass
                             builder.add_implicit_rule(
@@ -825,6 +843,8 @@ class DeclarationCollectPass(Pass):
                                     length_name=len_name,
                                     length_inquiry=len_inq,
                                     length_expr_node=len_expr_node,
+                                    kind_name=kind_name,
+                                    kind_expr_node=kind_expr_node,
                                     origin=child.origin,
                                 )
                             )

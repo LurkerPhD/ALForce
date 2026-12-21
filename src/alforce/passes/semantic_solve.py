@@ -34,10 +34,13 @@ class SemanticSolvePass(Pass):
             dc.error("E060", "semantic-solve missing semantic_builder")
             return PassResult.failure(dc, partial_output=input_data)
 
-        if builder.unsupported_constructs():
-            for err in builder.unsupported_constructs():
-                dc.error("E_UNSUP", str(err))
-            return PassResult.failure(dc, partial_output=input_data)
+        # Unsupported constructs and already-recorded unbound references are
+        # reported here, but solving still runs: a refused construct in one
+        # file must not prevent the declarations of its sibling files from
+        # being solved (batch isolation).  The failing file is isolated by
+        # SemanticSealPass from the builder's own record attribution.
+        for err in builder.unsupported_constructs():
+            dc.error("E_UNSUP", str(err))
         for ub in builder.unbound_references():
             dc.error("E_UNBOUND", str(ub))
 

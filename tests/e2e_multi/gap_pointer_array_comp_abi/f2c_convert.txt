@@ -1,0 +1,7 @@
+# gap_pointer_array_comp_abi
+#
+# Only conv_use.f90 is converted. mod_types.f90 (defining holder_t with a
+# pointer array component `type(elem_t), pointer :: ref(:) => null()`) and
+# driver.f90 stay native Fortran, mirroring tblite where test_xtb_param.f90
+# was converted while tblite_param_mask (param_mask%ref) stayed native.
+conv_use.f90

@@ -522,7 +522,13 @@ def _lower_member_expr(
             is_intrinsic=True,
         )
     else:
-        res_m = CppMemberAccess(target=tgt_expr, member=cpp_member, indices=use_indices, via_pointer=via_pointer)
+        res_m = CppMemberAccess(
+            target=tgt_expr,
+            member=cpp_member,
+            indices=use_indices,
+            via_pointer=via_pointer,
+            is_section=has_slice,
+        )
         # A deferred-length ALLOCATABLE CHARACTER component's access is the
         # ``f2c::char_component_ref`` adapter over its split record storage:
         # the data pointer at the component's position and the length in the

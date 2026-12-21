@@ -1,0 +1,8 @@
+# gap_mixed_optional_alloc_char_out_dummy_abi — convert list
+# Mirrors the tblite mixed bisect build: the caller (toml-f test/version/version.f90)
+# is converted to C++, while tomlf_version::get_tomlf_version (whose dummy is
+# character(len=:), allocatable, intent(out), optional :: string) stays native Fortran.
+# native_mod.f90 is listed so the pipeline resolves the module interface, as
+# the corpus pipeline does for the whole tree.
+consumer.f90
+native_mod.f90

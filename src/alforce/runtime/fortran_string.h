@@ -572,6 +572,13 @@ public:
     // ``elem = static_cast<T>(d[i])`` in the constructor's element walk).
     fstring& operator=(const fstring_dyn& other);
 
+    // Assign from a deferred-length CHARACTER descriptor (fortran_char and
+    // its derived view adapter char_component_ref).  Without this overload,
+    // C++ falls through fortran_char's implicit operator const char*() to
+    // operator=(const char*), which calls std::strlen on a non-NUL-terminated
+    // descriptor buffer.
+    fstring& operator=(const fortran_char& other);
+
     fstring& operator=(const char* s) {
         std::memset(data_, ' ', N);
         if (s) {
@@ -2516,6 +2523,53 @@ public:
         return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) >= 0;
     }
 
+    // Compare with std::string (TRIM/ADJUSTL/REPEAT/concat results).
+    // Friends serve both `fstring_dyn op std::string` and
+    // `std::string op fstring_dyn` without converting std::string into a
+    // temporary fstring_dyn, using Fortran space-padded comparison
+    // (F2023 10.1.5.5.1).
+    friend bool operator==(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) == 0;
+    }
+    friend bool operator==(const std::string& a, const fstring_dyn& b) {
+        return b == a;
+    }
+    friend bool operator!=(const fstring_dyn& a, const std::string& b) {
+        return !(a == b);
+    }
+    friend bool operator!=(const std::string& a, const fstring_dyn& b) {
+        return !(b == a);
+    }
+    friend bool operator<(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) < 0;
+    }
+    friend bool operator<(const std::string& a, const fstring_dyn& b) {
+        return b > a;
+    }
+    friend bool operator<=(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) <= 0;
+    }
+    friend bool operator<=(const std::string& a, const fstring_dyn& b) {
+        return b >= a;
+    }
+    friend bool operator>(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) > 0;
+    }
+    friend bool operator>(const std::string& a, const fstring_dyn& b) {
+        return b < a;
+    }
+    friend bool operator>=(const fstring_dyn& a, const std::string& b) {
+        return fortran_str_compare(a.data_.data(), a.data_.size(),
+                                   b.data(), b.size()) >= 0;
+    }
+    friend bool operator>=(const std::string& a, const fstring_dyn& b) {
+        return b <= a;
+    }
+
     // Compare with a SUBSTRING value (``s(lo:hi)`` — a substr_proxy over any
     // string class).  Fortran compares the two as space-padded CHARACTER
     // values, and the proxy exposes exactly that (its data()/size()); without
@@ -2535,11 +2589,45 @@ public:
                                    q.data(), q.size()) < 0;
     }
     template<typename Q>
-    bool operator<=(const substr_proxy<Q>& q) const { return !(q < *this); }
+    bool operator<=(const substr_proxy<Q>& q) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   q.data(), q.size()) <= 0;
+    }
     template<typename Q>
-    bool operator>(const substr_proxy<Q>& q) const { return q < *this; }
+    bool operator>(const substr_proxy<Q>& q) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   q.data(), q.size()) > 0;
+    }
     template<typename Q>
     bool operator>=(const substr_proxy<Q>& q) const { return !(*this < q); }
+    // Reverse order keeps `substr_proxy op fstring_dyn` exact instead of
+    // becoming ambiguous between substr_proxy's `operator std::string()`
+    // (with the std::string friends above) and fstring_dyn's
+    // `operator const char*()` (with substr_proxy's const char* overloads).
+    template<typename Q>
+    friend bool operator==(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d == q;
+    }
+    template<typename Q>
+    friend bool operator!=(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d != q;
+    }
+    template<typename Q>
+    friend bool operator<(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d > q;
+    }
+    template<typename Q>
+    friend bool operator<=(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d >= q;
+    }
+    template<typename Q>
+    friend bool operator>(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d < q;
+    }
+    template<typename Q>
+    friend bool operator>=(const substr_proxy<Q>& q, const fstring_dyn& d) {
+        return d <= q;
+    }
 
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_.data(); }
@@ -3104,6 +3192,8 @@ inline void char_array_unflat(fortran_array<fstring_dyn, Rank>& dst,
 // ALLOCATE, space-padded/truncated assignment, TRIM/LEN_TRIM), so lowering
 // emits the same method calls (``.resize`` / ``.deallocate`` / assignment /
 // ``f2c::len`` / ...) for both; the type differs only in storage layout.
+class char_component_ref;
+
 class fortran_char {
 public:
 #ifdef F2C_ABI_IFORT
@@ -3148,6 +3238,14 @@ public:
         rhs.data_ = nullptr;
         rhs.len_ = 0;
     }
+
+    // ``char_component_ref`` derives from ``fortran_char`` as a non-owning
+    // view adapter over split derived-type record fields, committing changes
+    // back on destruction.  A prvalue adapter (``char_component_ref(r.c,
+    // r._c_length)``) must therefore deep-copy rather than bind to
+    // ``fortran_char&&`` and steal the record's storage.
+    fortran_char(const char_component_ref& rhs);
+    fortran_char(char_component_ref&& rhs);
 
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  Content
     // is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM() behave
@@ -3368,6 +3466,11 @@ public:
         }
         return *this;
     }
+
+    // Deep-copy rather than move-steal from a ``char_component_ref`` view
+    // adapter (see the matching constructors above).
+    fortran_char& operator=(const char_component_ref& rhs);
+    fortran_char& operator=(char_component_ref&& rhs);
 
     template<typename S>
     fortran_char& operator=(const substr_proxy<S>& rhs) {
@@ -3903,6 +4006,24 @@ private:
     size_t snap_len_ = 0;
 };
 
+// Out-of-line definitions for ``fortran_char``'s ``char_component_ref``
+// overloads (deferred until the adapter is complete so the derived-to-base
+// cast is valid).  Always route through the deep-copying ``const
+// fortran_char&`` path so a prvalue adapter never steals the record's buffer.
+inline fortran_char::fortran_char(const char_component_ref& rhs)
+    : fortran_char(static_cast<const fortran_char&>(rhs)) {}
+
+inline fortran_char::fortran_char(char_component_ref&& rhs)
+    : fortran_char(static_cast<const fortran_char&>(rhs)) {}
+
+inline fortran_char& fortran_char::operator=(const char_component_ref& rhs) {
+    return operator=(static_cast<const fortran_char&>(rhs));
+}
+
+inline fortran_char& fortran_char::operator=(char_component_ref&& rhs) {
+    return operator=(static_cast<const fortran_char&>(rhs));
+}
+
 // ``resize_like`` for a component: the free function the ALLOCATE(f, MOLD=)
 // path spells.  A member forwarder cannot be inherited by value (the adapter
 // is passed by value through the free function), so it is stated here, and
@@ -3933,6 +4054,13 @@ inline fstring<N>& fstring<N>::operator=(const fstring_dyn& v) {
     std::memset(data_, ' ', N);
     size_t copy = v.len() < N ? v.len() : N;
     if (copy) std::memcpy(data_, v.data(), copy);
+    return *this;
+}
+template<size_t N>
+inline fstring<N>& fstring<N>::operator=(const fortran_char& other) {
+    std::memset(data_, ' ', N);
+    size_t copy = other.len() < N ? other.len() : N;
+    if (copy > 0 && other.data()) std::memcpy(data_, other.data(), copy);
     return *this;
 }
 inline void fstring_view::bind_to(const fstring_dyn& t) {
@@ -5763,6 +5891,56 @@ inline void system(const Cmd& cmd, StatusT& status) {
     status = static_cast<StatusT>(detail::exec_system_cmd(_sptr(cmd), _slen(cmd)));
 }
 
+// ── EXECUTE_COMMAND_LINE — Fortran 2008 intrinsic subroutine ─────
+// F2018 16.9.73: CALL EXECUTE_COMMAND_LINE(COMMAND [, WAIT, EXITSTAT, CMDSTAT, CMDMSG]).
+// Always decodes WEXITSTATUS/WTERMSIG on POSIX (both gfortran and ifort report
+// the command exit code in EXITSTAT, unlike legacy SYSTEM which differs by ABI).
+template<typename Cmd, typename W = f2c_l4, typename E = f2c_i4, typename C = f2c_i4>
+inline void execute_command_line(const Cmd& command,
+                                 const W* wait = nullptr,
+                                 E* exitstat = nullptr,
+                                 C* cmdstat = nullptr,
+                                 char_out_slot cmdmsg = absent_char_out()) {
+    std::string cmd_str = _char_in_str(command);
+    while (!cmd_str.empty() && cmd_str.back() == ' ') {
+        cmd_str.pop_back();
+    }
+    units().flush_all_unf_bufs();
+    std::fflush(nullptr);
+    const bool sync = (wait == nullptr) || static_cast<bool>(*wait);
+    f2c_i4 cstat = 0;
+    const char* errmsg = nullptr;
+    if (!sync) {
+        // Per F2018 16.9.73, CMDSTAT = -2 reports that asynchronous execution
+        // is not supported; execute synchronously as fallback.
+        cstat = -2;
+        errmsg = "Asynchronous execution not supported";
+    }
+    const int rc = std::system(cmd_str.c_str());
+    if (rc == -1) {
+        cstat = 3;
+        errmsg = "Command execution failed";
+    } else if (exitstat != nullptr) {
+#if defined(__unix__) || defined(__APPLE__)
+        if (WIFEXITED(rc)) {
+            *exitstat = static_cast<E>(WEXITSTATUS(rc));
+        } else if (WIFSIGNALED(rc)) {
+            *exitstat = static_cast<E>(128 + WTERMSIG(rc));
+        } else {
+            *exitstat = static_cast<E>(rc);
+        }
+#else
+        *exitstat = static_cast<E>(rc);
+#endif
+    }
+    if (cmdstat != nullptr) {
+        *cmdstat = static_cast<C>(cstat);
+    }
+    if (cmdmsg.present && cmdmsg.data && cmdmsg.len > 0 && errmsg != nullptr) {
+        f2c::fstring_view(cmdmsg.data, cmdmsg.len) = errmsg;
+    }
+}
+
 // ── Free concatenation operators ────────────────────────────────
 // fstring<N> // fstring_view (fixed-length CHARACTER*n concatenated with an
 // assumed-length CHARACTER*(*) dummy).  Uses M directly — never the implicit
@@ -5887,6 +6065,12 @@ inline std::string operator+(const fstring_dyn& d, const fortran_char& a) {
 inline std::string operator+(const fortran_char& a, const fstring_dyn& d) {
     std::string result(a.data() ? a.data() : "", a.size());
     result.append(d.data(), d.len());
+    return result;
+}
+
+inline std::string operator+(const fstring_dyn& a, const fstring_dyn& b) {
+    std::string result(a.data(), a.len());
+    result.append(b.data(), b.len());
     return result;
 }
 

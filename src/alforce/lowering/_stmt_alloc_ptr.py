@@ -453,17 +453,46 @@ def _lower_allocate(
         poly_tag_expr: str | None = None
         if is_poly_scalar or is_poly_array:
             if alloc_type_str:
-                parsed_tag = poly_tag_for_guard_spec(alloc_type_str, int_width, real_width)
-                if parsed_tag is not None:
-                    poly_tag_expr = parsed_tag[0]
-                else:
-                    dt_cpp = alloc_type_str.lower()
-                    for ly in program.layouts:
-                        nps = program.names_for(ly.type_id.defining_entity)
-                        if nps and nps[0].emitted_name.lower() == dt_cpp:
-                            dt_cpp = nps[0].emitted_name
-                            break
-                    poly_tag_expr = f"{class_descriptor_tag_of_fn_name()}<{dt_cpp}>()"
+                alloc_type_low = alloc_type_str.lower()
+                bnode_al = program.node(node_id)
+                if isinstance(bnode_al.records, tuple):
+                    at_rid = next(
+                        (
+                            r for r in bnode_al.records
+                            if isinstance(r, ReferenceID) and r.field_path == ("alloc_type", alloc_type_low)
+                        ),
+                        None,
+                    )
+                    if at_rid is not None:
+                        at_bref = program.reference(at_rid)
+                        at_eid = guarded_case_value_or_none(
+                            at_bref.targets, bnode_al.source_guard, program.guard_arena()
+                        )
+                        if at_eid is not None:
+                            at_ly = next(
+                                (ly for ly in program.layouts if ly.type_id.defining_entity == at_eid),
+                                None,
+                            )
+                            if at_ly is not None:
+                                at_cpp = type_expr_to_cpp(
+                                    DerivedTypeExpr(type_id=at_ly.type_id, polymorphic=False, parameters=()),
+                                    int_width, real_width, program=program,
+                                )
+                                at_tag = poly_tag_for_cpp_type(at_cpp)
+                                if at_tag is not None:
+                                    poly_tag_expr = at_tag[0]
+                if poly_tag_expr is None:
+                    parsed_tag = poly_tag_for_guard_spec(alloc_type_str, int_width, real_width)
+                    if parsed_tag is not None:
+                        poly_tag_expr = parsed_tag[0]
+                    else:
+                        dt_cpp = alloc_type_low
+                        for ly in program.layouts:
+                            nps = program.names_for(ly.type_id.defining_entity)
+                            if nps and nps[0].emitted_name.lower() == dt_cpp:
+                                dt_cpp = nps[0].emitted_name
+                                break
+                        poly_tag_expr = f"{class_descriptor_tag_of_fn_name()}<{dt_cpp}>()"
             else:
                 poly_inner = obj_cpp.element_type if is_poly_array else obj_cpp  # type: ignore[union-attr]
                 if isinstance(poly_inner, CppTemplateType) and poly_inner.kind == KIND_CLASS_DESC and poly_inner.element_type is not None:

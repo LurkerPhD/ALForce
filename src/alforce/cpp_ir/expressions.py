@@ -709,6 +709,7 @@ class CppMemberAccess(CppExpression):
     member: str = ""
     indices: List[CppExpression] = field(default_factory=list)
     via_pointer: bool = False
+    is_section: bool = False
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"
@@ -1486,7 +1487,7 @@ class CppIndirectCall(CppExpression):
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         c = self.callee.render(emit_type) if self.callee is not None else ""
-        rendered_args = ", ".join(a.render(emit_type) for a in self.args)
+        rendered_args = _render_call_args(self.args, emit_type)
         return f"({c})({rendered_args})" if self.parenthesize_callee else f"{c}({rendered_args})"
 
 

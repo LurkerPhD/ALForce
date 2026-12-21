@@ -576,4 +576,55 @@ inline void ptr_array<T>::bind_to(
     set_shape(_r > 0 ? _r : 1, _e);
 }
 
+// Mirror of ptr_array<T>::bind_to(part_ref_view) above for a native-Fortran
+// pointer array descriptor component (``p => a%comp``).  Declared in
+// fortran_descriptor.h, defined here where part_ref_view is complete.
+template<typename T, int Rank>
+template<typename Base, typename Acc>
+inline void fortran_array<T, Rank>::bind_to(
+        const part_ref_view<Base, Acc>& target) {
+    using _Elem = std::decay_t<decltype(target.flat_elem(0))>;
+    const int n = target.capacity();
+    ptrdiff_t extents[Rank];
+    ptrdiff_t lbs[Rank];
+    for (int k = 0; k < Rank; ++k) {
+        extents[k] = target.extent(k);
+        lbs[k] = 1;
+    }
+    if constexpr (std::is_same_v<_Elem, T>) {
+        T* first = n > 0 ? std::addressof(target.flat_elem(0)) : nullptr;
+        ptrdiff_t steps[Rank];
+        ptrdiff_t base_step = 1;
+        if (n > 1) {
+            T* second = std::addressof(target.flat_elem(1));
+            base_step = static_cast<ptrdiff_t>(second - first);
+        }
+        steps[0] = base_step;
+        for (int k = 1; k < Rank; ++k)
+            steps[k] = steps[k - 1] * extents[k - 1];
+        _rebind_from(from_strides(first, extents, lbs, steps));
+    } else {
+        if (n <= 0) {
+            _rebind_from(fortran_array{});
+            return;
+        }
+        const auto w0 = target.flat_elem(0);
+        T* first = reinterpret_cast<T*>(const_cast<char*>(w0.data()));
+        const std::size_t w = static_cast<std::size_t>(w0.capacity());
+        ptrdiff_t steps[Rank];
+        ptrdiff_t base_step = 1;
+        if (n > 1 && w > 0) {
+            const auto w1 = target.flat_elem(1);
+            base_step = static_cast<ptrdiff_t>(
+                (static_cast<const char*>(w1.data())
+                 - static_cast<const char*>(w0.data()))
+                / static_cast<ptrdiff_t>(w));
+        }
+        steps[0] = base_step;
+        for (int k = 1; k < Rank; ++k)
+            steps[k] = steps[k - 1] * extents[k - 1];
+        _rebind_from(from_strides(first, extents, lbs, steps, w));
+    }
+}
+
 }  // namespace f2c

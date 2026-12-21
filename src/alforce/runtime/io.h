@@ -587,6 +587,9 @@ struct close_builder {
     int unit;
     std::string status_;
     mutable iostat_var iostat_ptr_;
+    iomsg_var iomsg_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     explicit close_builder(int u) : unit(u) {}
     close_builder(const close_builder&) = delete;
@@ -618,9 +621,35 @@ struct close_builder {
     template<typename T>
     close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
-    ~close_builder() {
+    template<typename S>
+    close_builder& iomsg(S& s) {
+        iomsg_ptr_.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        // F2018 12.5.6: a negative unit number is only valid when assigned
+        // by NEWUNIT= (open_newunit assigns positive units, though a mixed-
+        // build unit could theoretically be connected).  Reject unconnected
+        // negative units instead of reporting IOSTAT=0 (gap_dg_pr119502).
+        if (unit < 0 && !units().is_connected(unit)) {
+            iostat_ptr_.assign(5002);
+            iomsg_ptr_.assign("Bad unit number in CLOSE statement");
+            _ok = false;
+            return false;
+        }
         units().close_unit(unit, status_.empty() ? nullptr : status_.c_str());
         iostat_ptr_.assign(0);
+        _ok = true;
+        return _ok;
+    }
+
+    ~close_builder() {
+        if (!_executed) {
+            exec();
+        }
     }
 };
 
@@ -946,6 +975,19 @@ inline f2c_i8 fortran_ftell(f2c_i4 unit) {
     f2c_i8 offset = 0;
     fortran_ftell(unit, offset);
     return offset;
+}
+
+// ISATTY(UNIT) — GNU/ifort extension: true iff UNIT is connected to a
+// terminal device.  Mirrors libgfortran's isatty_l4: an unconnected unit
+// returns false without error.  Templated on UNIT's integer kind so default
+// INTEGER under -i8 binds without narrowing.
+template <typename T>
+inline f2c_l4 fortran_isatty(T unit) {
+    FILE* fp = units().get_fp(static_cast<int>(unit));
+    if (fp == nullptr) {
+        return f2c_l4(0);
+    }
+    return f2c_l4(::isatty(fileno(fp)) != 0 ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // UNLINK(FILE [, STATUS]) — remove FILE.  STATUS is 0 on success and the
@@ -3452,7 +3494,27 @@ struct read_builder {
             }
             size_t _want = sizeof(T) * n;
             size_t _got = 0;
-            if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
+            if constexpr (is_fstring_dyn<std::decay_t<T>>::value) {
+                // Dynamic-length CHARACTER elements (e.g. fstring_dyn, which
+                // owns a std::string) do not store their characters inline in
+                // the array buffer: bulk-reading sizeof(T) * n bytes into
+                // arr.data() overwrites the string objects themselves and
+                // corrupts the heap.  Transfer each element's character
+                // buffer via data()/capacity(), matching the scalar branch
+                // below.
+                _want = 0;
+                for (size_t _i = 0; _i < n; ++_i) {
+                    _want += arr.flat_elem(static_cast<int>(_i)).capacity();
+                }
+                if (_want == 0) return *this;
+                for (size_t _i = 0; _i < n; ++_i) {
+                    auto& _el = arr.flat_elem(static_cast<int>(_i));
+                    const size_t _ew = _el.capacity();
+                    size_t _one = _unf_seq_read(_el.data(), _ew);
+                    _got += _one;
+                    if (_one < _ew) break;
+                }
+            } else if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
                 // An OWNING (or whole-array view) operand: its elements are
                 // one contiguous run, so the record transfers in one read.
                 _got = _unf_seq_read(arr.data(), _want);

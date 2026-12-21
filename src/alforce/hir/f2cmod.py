@@ -50,6 +50,7 @@ _INTRINSIC_MODULES = frozenset({
     "ieee_features",
     "omp_lib",
     "omp_lib_kinds",
+    "ifport",
 })
 
 

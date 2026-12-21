@@ -1788,6 +1788,23 @@ struct poly {
         clear_tag();
     }
 
+    // ALLOCATE(type-spec :: x) — the type-spec IS the dynamic type
+    // (F2018 9.7.1.2 p4).  Allocate fresh storage through the tag's own
+    // ``create`` callback before releasing any previous allocation.
+    int resize_as(const poly_type* raw_tag) {
+        const poly_type* tag = resolve_poly_tag(raw_tag);
+        if (tag == nullptr || tag->create == nullptr) return 1;
+        void* fresh = tag->create();
+        if (fresh == nullptr) return 1;
+        const poly_type* old_tag = resolved_tag();
+        if (data != nullptr && old_tag != nullptr) {
+            old_tag->destroy(data, stretch());
+        }
+        data = fresh;
+        set_tag(tag);
+        return 0;
+    }
+
     // Pointer association (``p => target``): shares the target, deallocates
     // nothing.  The tag is the target's own type, which is what the
     // association's dynamic type is (F2018 10.2.2).
@@ -2007,7 +2024,7 @@ inline void class_move_alloc_class(F& from, class_desc<T>& to,
 template<typename F, typename T>
 inline void class_move_alloc_class(F& from, class_desc<T>& to) {
     to.deallocate();
-    to.data = from.data;
+    to.data = static_cast<T*>(static_cast<void*>(from.data));
     to.set_tag(from.resolved_tag());
     from.nullify();
 }
@@ -2094,8 +2111,16 @@ inline void poly_move_alloc(F& from, poly& to, const poly_type* tag) {
         to.deallocate();
         return;
     }
-    poly_assign(to, from, tag);
-    from.deallocate();
+    if constexpr (is_scalar_ptr<std::decay_t<F>>::value
+                  && !std::is_same_v<typename poly_elem<std::decay_t<F>>::type, char>) {
+        const poly_type* rtag = resolve_poly_tag(tag);
+        to.deallocate();
+        to.bind_ptr(from.data(), rtag ? rtag : tag, 0);
+        from.nullify();
+    } else {
+        poly_assign(to, from, tag);
+        from.deallocate();
+    }
 }
 
 // MOVE_ALLOC(FROM, TO) where the SOURCE is itself unlimited polymorphic:

@@ -280,4 +280,6 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     ):
         reg("OMP_LIB", proc_name, "intrinsic_proc", ptype, None, proc_name)
 
+    reg("IFPORT", "isatty", "intrinsic_proc", logical_default, None, "f2c::fortran_isatty")
+
     return out

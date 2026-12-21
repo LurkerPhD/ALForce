@@ -1658,6 +1658,8 @@ class CollectedImplicitRule:
     length_name: str = ""
     length_inquiry: bool = False
     length_expr_node: NodeID | None = None
+    kind_name: str = ""
+    kind_expr_node: NodeID | None = None
     origin: OriginID | None = None
 
     def to_decl_type_fields(self) -> tuple[str, int, int, str, bool, NodeID | None, bool]:
@@ -2200,66 +2202,7 @@ class ResolvedCallOverride:
     is_dynamic: bool = False
     ppc_member: CollectedTypeMemberRecord | None = None
     ppc_expr_node: NodeID | None = None
-    called_via_subscripts: tuple[tuple[int, tuple[tuple[str, ...], ...]], ...] = ()
     specific_name: str = ""
-
-
-def extract_call_via_step_subscripts_from_tokens(
-    tokens: Sequence[str],
-) -> tuple[tuple[int, tuple[tuple[str, ...], ...]], ...]:
-    """Recover per-step subscript token tuples from a CALL statement's tokens."""
-    n = len(tokens)
-    i = 0
-    if i < n and tokens[i].isdigit():
-        i += 1
-    while i < n and tokens[i].lower() != "call":
-        i += 1
-    if i >= n:
-        return ()
-    i += 1
-    steps: list[tuple[int, tuple[tuple[str, ...], ...] | None]] = []
-    step_idx = 0
-    while i < n:
-        tok = tokens[i]
-        if not (tok[0].isalpha() or tok[0] == "_"):
-            break
-        i += 1
-        subs: tuple[tuple[str, ...], ...] | None = None
-        if i < n and tokens[i] == "(":
-            depth = 1
-            j = i + 1
-            groups: list[tuple[str, ...]] = []
-            cur: list[str] = []
-            while j < n and depth > 0:
-                tj = tokens[j]
-                if tj == "(":
-                    depth += 1
-                    cur.append(tj)
-                elif tj == ")":
-                    depth -= 1
-                    if depth == 0:
-                        groups.append(tuple(cur))
-                        break
-                    cur.append(tj)
-                elif tj == "," and depth == 1:
-                    groups.append(tuple(cur))
-                    cur = []
-                else:
-                    cur.append(tj)
-                j += 1
-            if depth != 0:
-                break
-            subs = tuple(g for g in groups if g)
-            i = j + 1
-        steps.append((step_idx, subs))
-        if i < n and tokens[i] == "%":
-            i += 1
-            step_idx += 1
-            continue
-        break
-    if len(steps) < 2:
-        return ()
-    return tuple((s_i, subs) for s_i, subs in steps[:-1] if subs)
 
 
 @dataclass(slots=True)
@@ -2935,6 +2878,45 @@ class SemanticBuilder:
     def unsupported_constructs(self) -> tuple[UnsupportedConstructError, ...]:
         self._require_open_read()
         return tuple(self._unsupported_constructs)
+
+    def refused_file_ids(self) -> frozenset[FileID]:
+        """Source files that own at least one fatal semantic record.
+
+        A file is refused when a construct in it is unsupported, a binding
+        conflict is recorded, or a reference in it is unbound.  Every such
+        record carries the node (or entity/reference) that owns it, so the
+        failing compilation unit's FileID is read from the record itself
+        rather than guessed from diagnostics.
+        """
+        self._require_open_read()
+        files: set[FileID] = set()
+        for unsup in self._unsupported_constructs:
+            if unsup.node_id is not None:
+                files.add(unsup.node_id.origin.file_id)
+        for conf in self._conflicts:
+            if conf.node_id is not None:
+                files.add(conf.node_id.origin.file_id)
+            elif isinstance(conf.subject, EntityID):
+                files.add(conf.subject.scope.file_id)
+        for unbound in self._unbound_references:
+            if unbound.node_id is not None:
+                files.add(unbound.node_id.origin.file_id)
+            elif unbound.reference_id is not None:
+                files.add(unbound.reference_id.owner.file_id)
+        return frozenset(files)
+
+    def has_unattributed_fatal(self) -> bool:
+        """Whether a fatal semantic record names no source file."""
+        self._require_open_read()
+        if any(unsup.node_id is None for unsup in self._unsupported_constructs):
+            return True
+        for conf in self._conflicts:
+            if conf.node_id is None and not isinstance(conf.subject, EntityID):
+                return True
+        return any(
+            unbound.node_id is None and unbound.reference_id is None
+            for unbound in self._unbound_references
+        )
 
     def conflicts(self) -> tuple[BoundConflictError, ...]:
         self._require_open_read()

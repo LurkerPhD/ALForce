@@ -520,10 +520,51 @@ def _consume_eols(cur: BranchCursor) -> BranchCursor:
         return cur
 
 
+def _is_letter_spec_tokens(tokens: list[Any]) -> bool:
+    """Do *tokens* match ``letter-spec-list``: ``letter[-letter](, ...)*``?"""
+    if not tokens:
+        return False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return False
+        if len(tok.value) != 1 or not tok.value.isalpha():
+            return False
+        i += 1
+        if i < n and tokens[i].kind is TokenKind.OPERATOR and tokens[i].value == "-":
+            i += 1
+            if i >= n:
+                return False
+            end_tok = tokens[i]
+            if end_tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                return False
+            if len(end_tok.value) != 1 or not end_tok.value.isalpha():
+                return False
+            i += 1
+        if i < n:
+            sep = tokens[i]
+            if not (sep.kind is TokenKind.DELIMITER and sep.value == ","):
+                return False
+            i += 1
+            if i >= n:
+                return False
+    return True
+
+
 def _implicit_selector_ahead(cursor: BranchCursor) -> bool:
-    """Is the ``(`` at the cursor a type-spec selector rather than letters?"""
+    """Is the ``(`` at the cursor a type-spec selector rather than letters?
+
+    ``IMPLICIT`` is ``implicit-spec-list`` of ``declaration-type-spec
+    (letter-spec-list)`` (F2018 R864).  A parenthesised group is therefore the
+    letter-spec-list only when its contents match ``letter-spec-list`` and no
+    second ``(`` follows it; everything else (including a named kind such as
+    ``real(wp)``) is the type-spec selector.
+    """
     cur = cursor
     depth = 0
+    inner: list[Any] = []
     while True:
         tok = cur.peek()
         if tok is None or isinstance(tok, CanonicalTokenChoice):
@@ -537,19 +578,22 @@ def _implicit_selector_ahead(cursor: BranchCursor) -> bool:
         elif tok.kind is TokenKind.DELIMITER and tok.value == ")":
             depth -= 1
             if depth == 0:
-                return False
-        elif tok.kind is TokenKind.OPERATOR and tok.value == "=":
-            return True
-        elif tok.kind is TokenKind.INTEGER_LIT:
-            return True
+                _, after = cur.advance()
+                nxt = after.peek()
+                if (nxt is not None and not isinstance(nxt, CanonicalTokenChoice)
+                        and nxt.kind is TokenKind.DELIMITER and nxt.value == "("):
+                    return True
+                return not _is_letter_spec_tokens(inner)
+        elif depth == 1:
+            inner.append(tok)
         _, cur = cur.advance()
 
 
 def _implicit_rule_value(frame: DeclarationFrame) -> SyntaxBuildValue:
-    """The ``(type, kind_or_len[, len_spec])`` value of one IMPLICIT rule."""
+    """The ``(type, kind_or_len[, selector_spec])`` value of one IMPLICIT rule."""
     kwargs: dict[str, object] = {}
     kind = 0
-    len_spec: SyntaxBuildValue | None = None
+    selector_spec: SyntaxBuildValue | None = None
     if frame.length_selector is not None:
         expression = frame.length_selector.expression
         if type(expression) is not SyntaxSequence or len(expression.items) != 2:
@@ -559,7 +603,7 @@ def _implicit_rule_value(frame: DeclarationFrame) -> SyntaxBuildValue:
         kind = int(cast(int, kwargs.get("length", 0)))
         if kwargs.get("length_name") or kwargs.get("length_expr") is not None:
             kind = -1
-            len_spec = SyntaxMapping((
+            selector_spec = SyntaxMapping((
                 ("name", SyntaxScalar(str(kwargs.get("length_name", "")))),
                 ("inquiry", SyntaxScalar(bool(kwargs.get("length_inquiry", False)))),
                 ("expr", expression.items[0]),
@@ -570,13 +614,18 @@ def _implicit_rule_value(frame: DeclarationFrame) -> SyntaxBuildValue:
         projected = project_production_result(frame.kind_selector)
         _apply_kind_selector(kwargs, projected[1])
         if kwargs.get("kind_name") or kwargs.get("kind_inquiry") or kwargs.get("kind_expr") is not None:
-            raise ValueError("unsupported IMPLICIT type-spec selector: non-constant KIND")
-        kind = int(cast(int, kwargs["kind"]))
+            selector_spec = SyntaxMapping((
+                ("name", SyntaxScalar(str(kwargs.get("kind_name", "")))),
+                ("inquiry", SyntaxScalar(bool(kwargs.get("kind_inquiry", False)))),
+                ("expr", frame.kind_selector.expression),
+            ))
+        else:
+            kind = int(cast(int, kwargs["kind"]))
     else:
         kind = frame.kind_val // 2 if frame.var_type == "COMPLEX" else frame.kind_val
     items: tuple[SyntaxBuildValue, ...] = (SyntaxScalar(frame.var_type), SyntaxScalar(kind))
-    if len_spec is not None:
-        items = (*items, len_spec)
+    if selector_spec is not None:
+        items = (*items, selector_spec)
     return SyntaxSequence(items)
 
 

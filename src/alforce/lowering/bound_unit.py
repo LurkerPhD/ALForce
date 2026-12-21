@@ -1548,7 +1548,10 @@ def _lower_bound_program_impl(
                             init_expr = lower_proc_target_expr(
                                 program, init_val.source_nodes[0], int_width, real_width,
                             )
-                elif is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
+                elif (
+                    is_comp_alloc
+                    or (is_comp_ptr and getattr(m_cpp_type, "owning_descriptor", False))
+                ) and isinstance(m_cpp_type, CppArrayType):
                     init_str = "{}"
                 elif (
                     is_comp_ptr
@@ -1987,7 +1990,7 @@ def _lower_bound_program_impl(
                 for sd in ext_structs.get(ext_fid, ()):
                     if sd.name not in seen_struct_names:
                         seen_struct_names.add(sd.name)
-                        prepended_structs.append(sd)
+                        prepended_structs.append(replace(sd, is_ext_module_stub=True))
                 for gv in ext_globals.get(ext_fid, ()):
                     key = (gv.module_name, gv.name)
                     if not gv.name or key not in seen_gv_keys:

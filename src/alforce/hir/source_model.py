@@ -332,7 +332,7 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.OMPDIRECTIVE: ('node_type', 'line', 'col', 'source_file', 'label', 'payload'),
     SourceSyntaxClass.POINTERASSIGNMENT: ('node_type', 'line', 'col', 'source_file', 'label', 'target', 'value'),
     SourceSyntaxClass.CALL: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'args', 'alternate_return_labels', 'is_intrinsic', 'keyword_args', 'called_via', 'paren_args', 'by_val_args'),
-    SourceSyntaxClass.IFBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'condition', 'then_body', 'else_if_blocks', 'else_body', 'endif_label'),
+    SourceSyntaxClass.IFBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'condition', 'then_body', 'else_if_blocks', 'else_body', 'endif_label', 'construct_name'),
     SourceSyntaxClass.BLOCKCONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body'),
     SourceSyntaxClass.ASSOCIATION: ('name', 'target', 'selector_parenthesized'),
     SourceSyntaxClass.ASSOCIATECONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'associations', 'body', 'end_label'),

@@ -400,6 +400,11 @@ def _lower_if_block(
     endif_label = source_scalar_int(syntax, "endif_label", 0)
     if endif_label > 0:
         result.append(CppLabel(label=endif_label))
+    cname = source_scalar_str(syntax, "construct_name").strip().lower()
+    if cname:
+        exit_label = f"f2c_exit_{cname}"
+        state.reserved_exit_labels.add(exit_label)
+        result.append(CppLabel(name=exit_label))
     return result
 
 

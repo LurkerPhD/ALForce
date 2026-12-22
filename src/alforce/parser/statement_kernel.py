@@ -3084,6 +3084,7 @@ class StatementKernel:
                         SyntaxField("else_if_blocks", elseif_seq),
                         SyntaxField("else_body", SyntaxSequence(frame.else_body)),
                         SyntaxField("endif_label", SyntaxScalar(frame.endif_label)),
+                        SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
                     ),
                     label=frame.stmt_label,
                 ))
@@ -3106,6 +3107,7 @@ class StatementKernel:
                     SyntaxField("else_if_blocks", elseif_seq),
                     SyntaxField("else_body", SyntaxSequence(frame.else_body)),
                     SyntaxField("endif_label", SyntaxScalar(frame.endif_label)),
+                    SyntaxField("construct_name", SyntaxScalar(frame.construct_name)),
                 ),
                 label=frame.stmt_label,
             ))

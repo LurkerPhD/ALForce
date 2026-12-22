@@ -2685,7 +2685,9 @@ inline typename reduce_shape<T, Rank>::type norm2(
 // Element-wise array expressions (``_ew_*``) expose ``to_arr()`` to
 // materialize their element values into an ``arr``, which the array-operand
 // and DIM-reduction overloads above accept directly.
-template<typename A, std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value, int> = 0>
+template<typename A,
+         std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value
+                          && !is_array_operand_v<std::decay_t<A>>, int> = 0>
 inline auto norm2(const A& a) { return f2c::norm2(a.to_arr()); }
 
 template<typename A, std::enable_if_t<_is_ew_expr<std::decay_t<A>>::value, int> = 0>

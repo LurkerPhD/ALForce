@@ -151,13 +151,15 @@ int main() {
     int ewb[] = {3, 4, 5, 6};
     int ewo[] = {0}, ews[] = {1}, ewc[] = {4}, ewe[] = {4};
     arrs_section<int, 1> ews_sec(ewb, ewo, ews, ewc, ewe);
-    auto ew_chain = ews_sec * 0.5;
-    auto ew_expr = _ew_wrap_sec(ew_chain);
+    auto ew_expr = ews_sec * 0.5;
     using ew_t = decltype(ew_expr);
     static_assert(is_f2c_array_v<ew_t>);
     static_assert(is_f2c_lazy_expr_v<ew_t>);
+    static_assert(std::is_same_v<ew_t::value_type, double>);
+    static_assert(f2c_result_rank_v<ew_t> == 1);
+    CHECK_EQ(ew_expr.flat_elem(0), 1.5);
     check_caps(is_array_like<ew_t>::value, _has_to_arr<ew_t>::value,
-               is_array_operand_v<ew_t>, false, true, false);
+               is_array_operand_v<ew_t>, false, true, true);
 
     return rt_check::done();
 }

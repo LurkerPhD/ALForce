@@ -1893,22 +1893,73 @@ public:
         // The section as a leaf of a lazy element-wise expression (see the
         // ``_ew_*`` family in array_v2.h).  Arithmetic elements only: the
         // other element types keep their eager operators.
+        // Stores the lightweight slice geometry BY VALUE (never a pointer to
+        // the enclosing ``slice_view``), so temporary slices in expressions
+        // like ``a(:, 1) + a(:, 2)`` stay valid if captured in an ``auto``
+        // variable (Probe E / Probe I 't').
         struct _ew_leaf_t {
             using _f2c_ew_tag = void;
             using value_type = T;
-            const slice_view* _sv;
+            static constexpr int _f2c_rank = R;
+            const fortran_array* _arr = nullptr;
+            ptrdiff_t _base_off = 0;
+            int _dim[R] = {};
+            int _start[R] = {};
+            int _end[R] = {};
+            int _step[R] = {};
             const T* _p0 = nullptr;
             std::ptrdiff_t _stride = 1;
             int _cnt = 0;
             bool _ln = false;
-            __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv) : _sv(&sv) {
+            __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv)
+                : _arr(sv._arr), _base_off(sv._base_off) {
+                for (int k = 0; k < R; ++k) {
+                    _dim[k] = sv._dim[k];
+                    _start[k] = sv._start[k];
+                    _end[k] = sv._end[k];
+                    _step[k] = sv._step[k];
+                }
                 _ln = sv._linear(_p0, _stride, _cnt);
                 if (!_ln) _cnt = static_cast<int>(sv.size());
             }
             __attribute__((always_inline)) bool _lin() const { return _ln; }
             __attribute__((always_inline)) int _n() const { return _cnt; }
+            __attribute__((always_inline)) int size() const { return _cnt; }
+            __attribute__((always_inline)) int _parent_extent(int k) const {
+                if (k < 0 || k >= R || _step[k] == 0) return 0;
+                return (_end[k] - _start[k]) / _step[k] + 1;
+            }
             __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
-            T _atg(int i) const { return _sv->flat_elem(i); }
+            T _atg(int i) const {
+                ptrdiff_t rem = i;
+                ptrdiff_t off = _base_off;
+                for (int k = 0; k < R; ++k) {
+                    int d = _dim[k];
+                    ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                    ptrdiff_t rel = rem % cnt;
+                    rem /= cnt;
+                    off += (_start[k] + rel * _step[k]
+                            - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                }
+                return *_arr->_elem_ptr(off);
+            }
+            __attribute__((always_inline)) T flat_elem(int i) const {
+                return _ln ? _at(i) : _atg(i);
+            }
+            void _byte_span_local(std::uintptr_t& lo, std::uintptr_t& hi) const {
+                ptrdiff_t omin = _base_off, omax = _base_off;
+                for (int k = 0; k < R; ++k) {
+                    int d = _dim[k];
+                    ptrdiff_t s = _arr->_stride_elems(d);
+                    ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                    ptrdiff_t e = cnt > 0 ? s * _step[k] * (cnt - 1) : 0;
+                    ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * s;
+                    omin += a + (e < 0 ? e : 0);
+                    omax += a + (e > 0 ? e : 0);
+                }
+                lo = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr(omin));
+                hi = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr(omax));
+            }
             __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                         std::ptrdiff_t stride) const {
                 if (_cnt <= 0) return false;
@@ -1920,7 +1971,7 @@ public:
                     l = a < b ? a : b;
                     h = a < b ? b : a;
                 } else {
-                    _sv->_byte_span(l, h);
+                    _byte_span_local(l, h);
                 }
                 if (h < lo || l > hi) return false;
                 if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
@@ -1934,7 +1985,44 @@ public:
                 else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
                 return r;
             }
+            template<int SR = R>
+            arr<T, SR> to_arr_ranked() const {
+                static_assert(SR == R, "a slice_view _ew_leaf_t materializes at its own rank");
+                std::array<int, SR> dims{};
+                for (int k = 0; k < R; ++k)
+                    dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
+                arr<T, SR> r(dims);
+                T* o = r.data();
+                if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
+                else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
+                return r;
+            }
             operator arr<T, 1>() const { return to_arr(); }
+
+            struct _f2c_nested_array_traits {
+                static constexpr bool is_array = true;
+                using value_type = T;
+                static constexpr int static_parent_rank = Rank;
+                static constexpr int static_result_rank = R;
+                static constexpr bool is_contiguous_static = false;
+                static constexpr bool has_data = false;
+                static constexpr bool is_writable = false;
+                static constexpr bool is_section = false;
+                static constexpr bool is_lazy_expr = true;
+                static int runtime_rank(const _ew_leaf_t&) { return R; }
+                static std::size_t size(const _ew_leaf_t& a) {
+                    return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
+                }
+                static std::ptrdiff_t extent(const _ew_leaf_t& a, int d) {
+                    return static_cast<std::ptrdiff_t>(a._parent_extent(d));
+                }
+                static std::ptrdiff_t lbound(const _ew_leaf_t&, int) { return 1; }
+                static bool runtime_contiguous(const _ew_leaf_t&) { return false; }
+                static T flat_elem(const _ew_leaf_t& a, std::size_t i) {
+                    return a.flat_elem(static_cast<int>(i));
+                }
+                static arr<T, 1> copy_owned_flat(const _ew_leaf_t& a) { return a.to_arr(); }
+            };
         };
         template <typename U = T,
                   std::enable_if_t<R == 1 && std::is_arithmetic_v<U>

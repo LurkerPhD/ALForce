@@ -918,16 +918,16 @@ F2C_BEST_REDUCTION(minval, reduce_step_min, reduce_finish_min)
 // An empty selection therefore answers IDENTITY where one was given and
 // ``T{}`` otherwise, never a silently invented value.
 template<typename A>
-using reduce_elem_t = std::decay_t<decltype(array_operand_at(
-    std::declval<const A&>(), 0))>;
+using reduce_elem_t = std::decay_t<f2c_elem_t<A>>;
 
 // The whole-array fold: ``selected(i)`` decides which elements participate.
 // Returns whether anything was selected, so the caller can supply IDENTITY.
 template<typename A, typename Op, typename Sel>
 inline bool _reduce_all(const A& a, Op op,
                         reduce_elem_t<A>& acc, Sel selected) {
+    using Traits = array_traits<std::decay_t<A>>;
     using T = reduce_elem_t<A>;
-    const int n = static_cast<int>(array_operand_count(a));
+    const int n = static_cast<int>(Traits::size(a));
     bool have = false;
     for (int i = 0; i < n; ++i) {
         if (!selected(i)) continue;
@@ -944,18 +944,26 @@ inline bool _reduce_all(const A& a, Op op,
 // The DIM fold: same rule along one dimension, with that dimension dropped
 // from the result's shape (F2018 16.9.161's DIM form).
 template<typename A, typename Op, typename Sel>
-inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+inline arr<reduce_elem_t<A>, f2c_result_rank_v<A> - 1>
 _reduce_dim(const A& a, Op op, int dim,
             reduce_elem_t<A> ident, Sel selected) {
+    using Traits = array_traits<std::decay_t<A>>;
     using T = reduce_elem_t<A>;
-    constexpr int N = std::decay_t<A>::_f2c_rank;
+    constexpr int N = f2c_result_rank_v<A>;
     std::array<int, N - 1> rdims{};
     int k = 0;
-    for (int d = 0; d < N; ++d) if (d != dim - 1) rdims[k++] = a.extent(d);
+    for (int d = 0; d < N; ++d)
+        if (d != dim - 1) rdims[k++] = static_cast<int>(Traits::extent(a, d));
     arr<T, N - 1> r(rdims);
     int stride[N];
-    { int sd = 1; for (int d = 0; d < N; ++d) { stride[d] = sd; sd *= a.extent(d); } }
-    const int span = a.extent(dim - 1);
+    {
+        int sd = 1;
+        for (int d = 0; d < N; ++d) {
+            stride[d] = sd;
+            sd *= static_cast<int>(Traits::extent(a, d));
+        }
+    }
+    const int span = static_cast<int>(Traits::extent(a, dim - 1));
     const int stepx = stride[dim - 1];
     std::array<int, N - 1> ridx{};
     const int rn = static_cast<int>(r.capacity());
@@ -983,8 +991,13 @@ _reduce_dim(const A& a, Op op, int dim,
     return r;
 }
 
+template<typename A>
+inline constexpr bool _reduce_array_ok_v =
+    is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value;
+
 // Whole array, no MASK.
-template<typename A, typename Op, typename = array_operand<A>>
+template<typename A, typename Op,
+         std::enable_if_t<_reduce_array_ok_v<A>, int> = 0>
 inline reduce_elem_t<A> reduce(const A& a, Op op) {
     reduce_elem_t<A> acc{};
     _reduce_all(a, op, acc, [](int) { return true; });
@@ -993,7 +1006,8 @@ inline reduce_elem_t<A> reduce(const A& a, Op op) {
 
 // Whole array with a MASK and an IDENTITY.
 template<typename A, typename Op, typename M, typename I,
-         typename = array_operand<A>, typename = mask_like<M>>
+         std::enable_if_t<_reduce_array_ok_v<A>, int> = 0,
+         typename = mask_like<M>>
 inline reduce_elem_t<A> reduce(const A& a, Op op, const M& m, I ident) {
     reduce_elem_t<A> acc{};
     if (!_reduce_all(a, op, acc, [&m](int i) { return mask_at(m, i); }))
@@ -1002,8 +1016,7 @@ inline reduce_elem_t<A> reduce(const A& a, Op op, const M& m, I ident) {
 }
 
 template<typename A, typename Op, typename M, typename I,
-         typename = array_operand<A>,
-         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+         std::enable_if_t<_reduce_array_ok_v<A> && is_scalar_mask<M>::value, int> = 0>
 inline reduce_elem_t<A> reduce(const A& a, Op op, M m, I ident) {
     const bool s = static_cast<bool>(m);
     reduce_elem_t<A> acc{};
@@ -1016,7 +1029,8 @@ inline reduce_elem_t<A> reduce(const A& a, Op op, M m, I ident) {
 // selected, and ``T{}`` otherwise (an undefined result the program must not
 // read — F2018 16.9.161 p3 without IDENTITY).
 template<typename A, typename Op, typename M,
-         typename = array_operand<A>, typename = mask_like<M>>
+         std::enable_if_t<_reduce_array_ok_v<A>, int> = 0,
+         typename = mask_like<M>>
 inline reduce_elem_t<A> reduce(const A& a, Op op, const M& m) {
     reduce_elem_t<A> acc{};
     _reduce_all(a, op, acc, [&m](int i) { return mask_at(m, i); });
@@ -1024,8 +1038,7 @@ inline reduce_elem_t<A> reduce(const A& a, Op op, const M& m) {
 }
 
 template<typename A, typename Op, typename M,
-         typename = array_operand<A>,
-         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+         std::enable_if_t<_reduce_array_ok_v<A> && is_scalar_mask<M>::value, int> = 0>
 inline reduce_elem_t<A> reduce(const A& a, Op op, M m) {
     const bool s = static_cast<bool>(m);
     reduce_elem_t<A> acc{};
@@ -1035,17 +1048,17 @@ inline reduce_elem_t<A> reduce(const A& a, Op op, M m) {
 
 // DIM on a rank-one ARRAY: the only dimension IS the one DIM selects, so the
 // result is a SCALAR — the rule every other reduction's DIM form follows.
-template<typename A, typename Op, typename = array_operand<A>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
+template<typename A, typename Op,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == 1), int> = 0>
 inline reduce_elem_t<A> reduce(const A& a, Op op, int dim) {
     (void)dim;
     return reduce(a, op);
 }
 
 // DIM on a rank>1 ARRAY.
-template<typename A, typename Op, typename = array_operand<A>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
-inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+template<typename A, typename Op,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> > 1), int> = 0>
+inline arr<reduce_elem_t<A>, f2c_result_rank_v<A> - 1>
 reduce(const A& a, Op op, int dim) {
     return _reduce_dim(a, op, dim, reduce_elem_t<A>{},
                        [](int) { return true; });
@@ -1053,34 +1066,32 @@ reduce(const A& a, Op op, int dim) {
 
 // DIM + MASK without IDENTITY.
 template<typename A, typename Op, typename M,
-         typename = array_operand<A>, typename = mask_like<M>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
-inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> > 1), int> = 0,
+         typename = mask_like<M>>
+inline arr<reduce_elem_t<A>, f2c_result_rank_v<A> - 1>
 reduce(const A& a, Op op, int dim, const M& m) {
     return _reduce_dim(a, op, dim, reduce_elem_t<A>{},
                        [&m](int i) { return mask_at(m, i); });
 }
 
 template<typename A, typename Op, typename M,
-         typename = array_operand<A>,
-         typename std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1) && is_scalar_mask<M>::value, int> = 0>
-inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> > 1) && is_scalar_mask<M>::value, int> = 0>
+inline arr<reduce_elem_t<A>, f2c_result_rank_v<A> - 1>
 reduce(const A& a, Op op, int dim, M m) {
     const bool s = static_cast<bool>(m);
     return _reduce_dim(a, op, dim, reduce_elem_t<A>{}, [s](int) { return s; });
 }
 
 template<typename A, typename Op, typename M,
-         typename = array_operand<A>, typename = mask_like<M>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == 1), int> = 0,
+         typename = mask_like<M>>
 inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, const M& m) {
     (void)dim;
     return reduce(a, op, m);
 }
 
 template<typename A, typename Op, typename M,
-         typename = array_operand<A>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1) && is_scalar_mask<M>::value, int> = 0>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == 1) && is_scalar_mask<M>::value, int> = 0>
 inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, M m) {
     (void)dim;
     return reduce(a, op, m);
@@ -1088,18 +1099,17 @@ inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, M m) {
 
 // DIM + MASK + IDENTITY.
 template<typename A, typename Op, typename M, typename I,
-         typename = array_operand<A>, typename = mask_like<M>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
-inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> > 1), int> = 0,
+         typename = mask_like<M>>
+inline arr<reduce_elem_t<A>, f2c_result_rank_v<A> - 1>
 reduce(const A& a, Op op, int dim, const M& m, I ident) {
     return _reduce_dim(a, op, dim, static_cast<reduce_elem_t<A>>(ident),
                        [&m](int i) { return mask_at(m, i); });
 }
 
 template<typename A, typename Op, typename M, typename I,
-         typename = array_operand<A>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1) && is_scalar_mask<M>::value, int> = 0>
-inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> > 1) && is_scalar_mask<M>::value, int> = 0>
+inline arr<reduce_elem_t<A>, f2c_result_rank_v<A> - 1>
 reduce(const A& a, Op op, int dim, M m, I ident) {
     const bool s = static_cast<bool>(m);
     return _reduce_dim(a, op, dim, static_cast<reduce_elem_t<A>>(ident),
@@ -1107,20 +1117,39 @@ reduce(const A& a, Op op, int dim, M m, I ident) {
 }
 
 template<typename A, typename Op, typename M, typename I,
-         typename = array_operand<A>, typename = mask_like<M>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == 1), int> = 0,
+         typename = mask_like<M>>
 inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, const M& m, I ident) {
     (void)dim;
     return reduce(a, op, m, ident);
 }
 
 template<typename A, typename Op, typename M, typename I,
-         typename = array_operand<A>,
-         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1) && is_scalar_mask<M>::value, int> = 0>
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == 1) && is_scalar_mask<M>::value, int> = 0>
 inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, M m, I ident) {
     (void)dim;
     return reduce(a, op, m, ident);
 }
+
+
+// dynamic_rank DIM guards: REDUCE with DIM must know result rank statically.
+template<typename A, typename Op,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == dynamic_rank), int> = 0>
+auto reduce(const A&, Op, int) = delete;
+template<typename A, typename Op, typename M,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == dynamic_rank), int> = 0,
+         typename = mask_like<M>>
+auto reduce(const A&, Op, int, const M&) = delete;
+template<typename A, typename Op, typename M,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == dynamic_rank) && is_scalar_mask<M>::value, int> = 0>
+auto reduce(const A&, Op, int, M) = delete;
+template<typename A, typename Op, typename M, typename I,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == dynamic_rank), int> = 0,
+         typename = mask_like<M>>
+auto reduce(const A&, Op, int, const M&, I) = delete;
+template<typename A, typename Op, typename M, typename I,
+         std::enable_if_t<_reduce_array_ok_v<A> && (f2c_result_rank_v<A> == dynamic_rank) && is_scalar_mask<M>::value, int> = 0>
+auto reduce(const A&, Op, int, M, I) = delete;
 
 // ═══ The same forms over the DESCRIPTOR representation ══════════
 //
@@ -2064,10 +2093,11 @@ inline arr<R, 1> shape(const ptr_array<T>& a) {
 // same way.  Spelling ``a.capacity()`` here instead sent a descriptor
 // section to the SCALAR overload, which answered 1 (measured:
 // gap_dg_maxloc_with_mask_1's ``SIZE(a(1,1,:))`` on a 3-element section).
-template<typename R = f2c_i4, typename A, typename = array_operand<A>>
+template<typename R = f2c_i4, typename A, std::enable_if_t<is_f2c_array_v<A>, int> = 0>
 inline R size(const A& a, int dim = 0) {
-    return dim > 0 ? static_cast<R>(a.extent(dim - 1))
-                   : static_cast<R>(array_operand_count(a));
+    using Traits = array_traits<std::decay_t<A>>;
+    return dim > 0 ? static_cast<R>(Traits::extent(a, dim - 1))
+                   : static_cast<R>(Traits::size(a));
 }
 
 // ── SIZE of a SCALAR ────────────────────────────────────────────
@@ -2079,7 +2109,7 @@ inline R size(const A& a, int dim = 0) {
 // scalar dummy).  Constrained to exactly the types the ARRAY form cannot
 // take, so every real array keeps the array answer.
 template<typename R = f2c_i4, typename T,
-         typename std::enable_if_t<!is_array_operand_v<T>, int> = 0>
+         typename std::enable_if_t<!is_f2c_array_v<T>, int> = 0>
 inline R size(const T&, int dim = 0) {
     return dim <= 1 ? R(1) : R(0);
 }
@@ -3377,7 +3407,8 @@ inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
     shift = ((shift % n) + n) % n;
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
-    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const T* src = a.data();
+    const int a_step = a.elem_step();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -3389,7 +3420,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
             int c = (k == d) ? src_d : coords[k];
             src_off += (long long)c * stride[k];
         }
-        r._data.data()[lin] = src[src_off];
+        r._data.data()[lin] = src[src_off * a_step];
     }
     return r;
 }
@@ -3457,8 +3488,10 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
     if (n <= 0) return r;
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
-    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const T* src = a.data();
+    const int a_step = a.elem_step();
     const f2c_i4* sh = shift.data();
+    const int sh_step = shift.elem_step();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -3470,14 +3503,14 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
             col += (long long)coords[k] * cs;
             cs *= a._dims[k];
         }
-        f2c_i4 s = sh[col];
+        f2c_i4 s = sh[col * sh_step];
         int src_d = (int)(((coords[d] + s) % n + n) % n);
         long long src_off = 0;
         for (int k = 0; k < N; ++k) {
             int c = (k == d) ? src_d : coords[k];
             src_off += (long long)c * stride[k];
         }
-        r._data.data()[lin] = src[src_off];
+        r._data.data()[lin] = src[src_off * a_step];
     }
     return r;
 }
@@ -3489,7 +3522,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<I, M>& shift, int dim) {
     s4._dims = {static_cast<int>(shift.capacity())}; s4._lb = {1};
     s4._data.resize((int)shift.capacity()); s4._p = s4._data.data();
     for (long long i = 0; i < (long long)shift.capacity(); ++i)
-        s4._data.data()[i] = static_cast<f2c_i4>(shift.data()[i]);
+        s4._data.data()[i] = static_cast<f2c_i4>(shift.flat_elem(static_cast<int>(i)));
     return cshift(a, s4, dim);
 }
 
@@ -3501,7 +3534,7 @@ template<typename A, typename Sh,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>, int> = 0>
+             && is_f2c_array_v<Sh>, int> = 0>
 inline auto cshift(const A& a, const Sh& shift) {
     return cshift(a.to_arr(), shift, 1);
 }
@@ -3510,7 +3543,7 @@ template<typename A, typename Sh,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>, int> = 0>
+             && is_f2c_array_v<Sh>, int> = 0>
 inline auto cshift(const A& a, const Sh& shift, int dim) {
     return cshift(a.to_arr(), shift, dim);
 }
@@ -3549,7 +3582,7 @@ template<typename A, typename Sh,
          typename std::enable_if_t<
              _is_owning_arr<std::decay_t<A>>::value
              && _has_to_arr<std::decay_t<Sh>>::value
-             && !is_array_like<std::decay_t<Sh>>::value, int> = 0>
+             && !_is_arr_type<std::decay_t<Sh>>::value, int> = 0>
 inline auto cshift(const A& a, const Sh& shift, int dim) {
     return cshift(a, shift.to_arr(), dim);
 }
@@ -3747,7 +3780,8 @@ inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
     std::fill(r._data.begin(), r._data.end(), boundary);
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
-    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const T* src = a.data();
+    const int a_step = a.elem_step();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -3760,7 +3794,7 @@ inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
             int c = (k == d) ? src_d : coords[k];
             src_off += (long long)c * stride[k];
         }
-        r._data.data()[lin] = src[src_off];
+        r._data.data()[lin] = src[src_off * a_step];
     }
     return r;
 }
@@ -3798,7 +3832,8 @@ inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
     for (int k = 1; k < nb; ++k) bs[k] = bs[k - 1] * bdims[k - 1];
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k - 1] * a._dims[k - 1];
-    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const T* src = a.data();
+    const int a_step = a.elem_step();
     const long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -3811,7 +3846,7 @@ inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
                 const int c = (k == d) ? src_d : coords[k];
                 src_off += (long long)c * stride[k];
             }
-            r._data.data()[lin] = src[src_off];
+            r._data.data()[lin] = src[src_off * a_step];
         } else {
             long long bo = 0; int j = 0;
             for (int k = 0; k < N; ++k)
@@ -4026,8 +4061,10 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
     };
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
-    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const T* src = a.data();
+    const int a_step = a.elem_step();
     const f2c_i4* sh = shift.data();
+    const int sh_step = shift.elem_step();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -4039,7 +4076,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
             col += (long long)coords[k] * cs;
             cs *= a._dims[k];
         }
-        int src_d = coords[d] + (int)sh[col];
+        int src_d = coords[d] + (int)sh[col * sh_step];
         if (src_d < 0 || src_d >= n) {
             r._data.data()[lin] = _bnd_at(coords);
             continue;
@@ -4049,7 +4086,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
             int c = (k == d) ? src_d : coords[k];
             src_off += (long long)c * stride[k];
         }
-        r._data.data()[lin] = src[src_off];
+        r._data.data()[lin] = src[src_off * a_step];
     }
     return r;
 }
@@ -4166,8 +4203,8 @@ template<typename A, typename Sh, typename Bnd,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>
-             && !is_array_operand_v<Bnd>
+             && is_f2c_array_v<Sh>
+             && !is_f2c_array_v<Bnd>
              && !std::is_integral<Bnd>::value, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, Bnd boundary) {
     return eoshift(a.to_arr(), shift, 1, boundary);
@@ -4180,7 +4217,7 @@ template<typename A, typename Sh, typename B,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>, int> = 0>
+             && is_f2c_array_v<Sh>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift,
                     const eoshift_boundary_t<B>& boundary) {
     return eoshift(a.to_arr(), shift, 1, boundary);
@@ -4221,7 +4258,7 @@ template<typename A, typename Sh, typename B,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>, int> = 0>
+             && is_f2c_array_v<Sh>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift,
                     const eoshift_boundary_t<B>& boundary, int dim) {
     return eoshift(a.to_arr(), shift, dim, boundary);
@@ -4241,7 +4278,7 @@ template<typename A, typename Sh,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>, int> = 0>
+             && is_f2c_array_v<Sh>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift) {
     return eoshift(a.to_arr(), shift, 1);
 }
@@ -4250,7 +4287,7 @@ template<typename A, typename Sh,
          typename std::enable_if_t<
              _has_to_arr<std::decay_t<A>>::value
              && !_is_owning_arr<std::decay_t<A>>::value
-             && is_array_operand_v<Sh>, int> = 0>
+             && is_f2c_array_v<Sh>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, int dim) {
     return eoshift(a.to_arr(), shift, dim);
 }
@@ -4276,9 +4313,12 @@ inline arr<T, N> _eoshift_arr_boundary_impl(const arr<T, N>& a,
     if (n <= 0) return r;
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
-    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const T* src = a.data();
+    const int a_step = a.elem_step();
     const auto* sh = shift.data();
+    const int sh_step = shift.elem_step();
     const auto* bd = boundary.data();
+    const int bd_step = boundary.elem_step();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -4290,7 +4330,7 @@ inline arr<T, N> _eoshift_arr_boundary_impl(const arr<T, N>& a,
             col += (long long)coords[k] * cs;
             cs *= a._dims[k];
         }
-        int s = (int)sh[col];
+        int s = (int)sh[col * sh_step];
         // F2018 16.9.71: result(i) = ARRAY(i + SHIFT), so the SOURCE index
         // moves the opposite way from the result's.  Subtracting here made
         // every array-boundary call shift in the wrong direction (measured:
@@ -4298,14 +4338,14 @@ inline arr<T, N> _eoshift_arr_boundary_impl(const arr<T, N>& a,
         // disagreed with the intrinsic on every element).
         int src_d = coords[d] + s;
         if (src_d < 0 || src_d >= n) {
-            r._data.data()[lin] = static_cast<T>(bd[col]);
+            r._data.data()[lin] = static_cast<T>(bd[col * bd_step]);
         } else {
             long long src_off = 0;
             for (int k = 0; k < N; ++k) {
                 int c = (k == d) ? src_d : coords[k];
                 src_off += (long long)c * stride[k];
             }
-            r._data.data()[lin] = src[src_off];
+            r._data.data()[lin] = src[src_off * a_step];
         }
     }
     return r;
@@ -4332,7 +4372,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift,
     s4._dims = {static_cast<int>(shift.capacity())}; s4._lb = {1};
     s4._data.resize((int)shift.capacity()); s4._p = s4._data.data();
     for (long long i = 0; i < (long long)shift.capacity(); ++i)
-        s4._data.data()[i] = static_cast<f2c_i4>(shift.data()[i]);
+        s4._data.data()[i] = static_cast<f2c_i4>(shift.flat_elem(static_cast<int>(i)));
     return _eoshift_arr_boundary_impl(a, s4, boundary, 1);
 }
 
@@ -4347,7 +4387,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
 template<typename A, typename Sh, typename Bd,
          typename std::enable_if_t<
              is_abi_descriptor<std::decay_t<A>>::value
-             && is_array_operand_v<Sh> && is_array_operand_v<Bd>, int> = 0>
+             && is_f2c_array_v<Sh> && is_f2c_array_v<Bd>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary) {
     return eoshift(a.to_arr(), shift, boundary);
 }
@@ -4386,8 +4426,8 @@ inline auto _eoshift_arg(const X& x) { return _eoshift_operand<X>::get(x); }
 // dimension 0 and padding with the dimension number.
 template<typename A, typename Sh, typename Bnd,
          typename std::enable_if_t<
-             is_array_operand_v<A> && is_array_operand_v<Sh>
-             && !is_array_operand_v<Bnd>
+             is_f2c_array_v<A> && is_f2c_array_v<Sh>
+             && !is_f2c_array_v<Bnd>
              && !std::is_integral<std::decay_t<Bnd>>::value, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, int dim, Bnd boundary) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift), dim, boundary);
@@ -4398,8 +4438,8 @@ inline auto eoshift(const A& a, const Sh& shift, int dim, Bnd boundary) {
 // overloads above and below can never both be viable for one call.
 template<typename A, typename Sh, typename Bnd, typename D,
          typename std::enable_if_t<
-             is_array_operand_v<A> && is_array_operand_v<Sh>
-             && !is_array_operand_v<Bnd>
+             is_f2c_array_v<A> && is_f2c_array_v<Sh>
+             && !is_f2c_array_v<Bnd>
              && std::is_integral<std::decay_t<D>>::value, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, Bnd boundary, D dim) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift),
@@ -4409,8 +4449,8 @@ inline auto eoshift(const A& a, const Sh& shift, Bnd boundary, D dim) {
 // (ARRAY, SHIFT, BOUNDARY, DIM) with an ARRAY BOUNDARY.
 template<typename A, typename Sh, typename Bd, typename D,
          typename std::enable_if_t<
-             is_array_operand_v<A> && is_array_operand_v<Sh>
-             && is_array_operand_v<Bd>
+             is_f2c_array_v<A> && is_f2c_array_v<Sh>
+             && is_f2c_array_v<Bd>
              && std::is_integral<std::decay_t<D>>::value, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary, D dim) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift), _eoshift_arg(boundary),
@@ -4428,8 +4468,8 @@ inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary, D dim) {
 template<typename A, typename Sh, typename Bd,
          typename std::enable_if_t<
              !is_abi_descriptor<std::decay_t<A>>::value
-             && is_array_operand_v<A> && is_array_operand_v<Sh>
-             && is_array_operand_v<Bd>, int> = 0>
+             && is_f2c_array_v<A> && is_f2c_array_v<Sh>
+             && is_f2c_array_v<Bd>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift),
                    _eoshift_arg(boundary));
@@ -4438,8 +4478,8 @@ inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary) {
 // (ARRAY, SHIFT, BOUNDARY) with a scalar BOUNDARY and DIM absent.
 template<typename A, typename Sh, typename Bnd,
          typename std::enable_if_t<
-             is_array_operand_v<A> && is_array_operand_v<Sh>
-             && !is_array_operand_v<Bnd>, int> = 0>
+             is_f2c_array_v<A> && is_f2c_array_v<Sh>
+             && !is_f2c_array_v<Bnd>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, Bnd boundary) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift), 1, boundary);
 }
@@ -4766,7 +4806,7 @@ using _pow_scalar_t = decltype(f2c::pow(std::declval<T>(), std::declval<U>()));
 
 template<typename X>
 inline constexpr bool _is_pow_array_v =
-    _has_to_arr<std::decay_t<X>>::value || is_array_operand_v<X>;
+    _has_to_arr<std::decay_t<X>>::value || is_f2c_array_v<X>;
 
 template<typename T, int R>
 inline arr<T, R> _pow_materialize(const arrs_section<T, R>& a) {
@@ -4967,17 +5007,21 @@ inline T _reshape_pad_value(P v) {
 // (``122212221``).  A scalar PAD is the one-element sequence.
 template<typename T, typename P>
 inline T _reshape_pad_at(const P& pad, long long k) {
-    if constexpr (is_array_operand_v<P>) {
-        const auto n = array_operand_count(pad);
+    if constexpr (is_f2c_array_v<P> && _f2c_traits_has_flat_elem<P>::value) {
+        const auto n = array_traits<std::decay_t<P>>::size(pad);
         if (n <= 0) return T{};
-        return _reshape_pad_value<T>(array_operand_at(pad, (int)(k % n)));
+        return _reshape_pad_value<T>(array_operand_at(pad, static_cast<int>(k % n)));
     } else {
         return _reshape_pad_value<T>(pad);
     }
 }
 
+template<typename A>
+using _reshape_arr_ok = std::enable_if_t<
+    is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value>;
+
 template<int R, typename A, typename P,
-         typename = array_operand<A>>
+         typename = _reshape_arr_ok<A>>
 inline auto _reshape_rv(const A& source,
                         const int* dims,
                         P pad,
@@ -4990,10 +5034,10 @@ inline auto _reshape_rv(const A& source,
     for (int k = 0; k < R; ++k) r._dims[k] = dims[k];
     r._lb.fill(1);
     r._data.resize((int)total); r._p = r._data.data();
-    // The SOURCE's elements are read through the array-operand accessor, so a
-    // native-Fortran DESCRIPTOR source is walked by its own ``flat_elem`` —
-    // the same flat column-major order an ``arr``'s ``data()`` gives.
-    long long m = array_operand_count(source);
+    // The SOURCE's elements are read through array_traits/array_operand_at so
+    // every representation (including strided views and native descriptors)
+    // is walked in flat column-major order.
+    long long m = static_cast<long long>(array_traits<std::decay_t<A>>::size(source));
     if (order) {
         int pos[R + 1] = {0};
         for (int k = 0; k < R; ++k) pos[order[k] - 1] = k + 1;
@@ -5038,7 +5082,7 @@ inline auto _reshape_rv(const A& source,
 }
 
 template<int R, typename A, typename P,
-         typename = array_operand<A>>
+         typename = _reshape_arr_ok<A>>
 inline auto _reshape_r(const A& source,
                        std::initializer_list<int> shape, P pad,
                        const int* order) {
@@ -5049,39 +5093,21 @@ inline auto _reshape_r(const A& source,
     for (auto d : shape) dims[i++] = d;
     return _reshape_rv<R>(source, dims, pad, order);
 }
-// SOURCE may be an array of ANY rank: Fortran's SOURCE is ``any`` rank and
-// the result's elements are taken from it in ARRAY ELEMENT ORDER, which for
-// a column-major container is exactly its flat storage — so the kernel only
-// needs the elements and their count, not the source's shape.  Constraining
-// the parameter on the accessor SHAPE (``array_like_rank1``: data() +
-// capacity()) rather than on ``arr<T, 1>`` also admits the views and
-// sections the other array intrinsics already take (gap_array_rank_generic:
-// ``RESHAPE(B, ...)`` with a rank-2 B failed to compile, "template argument
-// '2' does not match '1'").
-template<int R, typename A, typename = array_operand<A>>
+template<int R, typename A, typename = _reshape_arr_ok<A>>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape) {
     using _T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
-    // The pad is the element type's ZERO.  ``_T(0)`` is that for an
-    // arithmetic element but AMBIGUOUS for a CHARACTER one (``fstring`` has
-    // char / const char* / std::string constructors), so the value is
-    // value-initialized — empty for a string, 0 for a number.
     return _reshape_r<R>(source, shape, _T{}, nullptr);
 }
 template<int R, typename A, typename P,
-         typename = array_operand<A>,
+         typename = _reshape_arr_ok<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<P>,
                                           std::initializer_list<int>>, int> = 0>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape, P pad) {
     return _reshape_r<R>(source, shape, pad, nullptr);
 }
-// 3-arg overload — same dispatch as the historical 2-D path: with an
-// f2c_i4 source both PAD (init_list<T>) and ORDER (init_list<int>)
-// have the same type, so C++ overload resolution cannot tell them apart.
-// arg3.size() distinguishes them: <= 1 element → PAD (fill after SOURCE is
-// consumed), otherwise ORDER (dimension permutation, size == R).
-template<int R, typename A, typename = array_operand<A>>
+template<int R, typename A, typename = _reshape_arr_ok<A>>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape,
                     std::initializer_list<int> arg3) {
@@ -5095,7 +5121,7 @@ inline auto reshape(const A& source,
     return _reshape_r<R>(source, shape, T{}, o);
 }
 template<int R, typename A, typename P,
-         typename = array_operand<A>,
+         typename = _reshape_arr_ok<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<P>,
                                           std::initializer_list<int>>, int> = 0>
 inline auto reshape(const A& source,
@@ -5105,57 +5131,35 @@ inline auto reshape(const A& source,
     for (auto x : order) if (k < R) o[k++] = x;
     return _reshape_r<R>(source, shape, pad, o);
 }
-// ORDER (and SHAPE) passed as declared ARRAYS rather than brace lists.
-//
-// F2018 16.9.163 makes ORDER an array argument; a caller commonly passes a
-// VARIABLE (``integer, dimension(3) :: shape, order``).  A declared ``arr``
-// is not convertible to ``std::initializer_list``, so none of the forms above
-// accepts it:
-//
-//   char_reshape_1.cpp:81: no matching function for call to
-//     'reshape<3>(arr<fstring<9>>&, arr<int>&, arr<fstring<9>>&, arr<int>&)'
-//   (gap_dg_char_reshape_1)
-//
-// ``R`` stays an explicit template argument here — the lowering states it
-// from the typed HIR (see ``expr_type_resolution``'s RESHAPE rule), so these
-// forms never have to infer a rank from a run-time array.  They read the
-// elements through the same ``array_operand`` accessors every other array
-// intrinsic uses, so one rule serves a descriptor, a section and an ``arr``.
 template<int R, typename A, typename P, typename O,
-         typename = array_operand<A>,
+         typename = _reshape_arr_ok<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<O>,
                                           std::initializer_list<int>>, int> = 0,
-         typename = array_operand<O>>
+         typename = _reshape_arr_ok<O>>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape, P pad, const O& order) {
     int o[R]; int k = 0;
-    for (int i = 0; i < (int)array_operand_count(order) && k < R; ++i)
+    for (int i = 0; i < static_cast<int>(array_traits<std::decay_t<O>>::size(order)) && k < R; ++i)
         o[k++] = static_cast<int>(array_operand_at(order, i));
     return _reshape_r<R>(source, shape, pad, o);
 }
 // SHAPE as a declared array, with PAD and ORDER also spelled as arrays.
 template<int R, typename A, typename S, typename P, typename O,
-         typename = array_operand<A>,
+         typename = _reshape_arr_ok<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<S>,
                                           std::initializer_list<int>>, int> = 0,
-         typename = array_operand<S>,
-         typename = array_operand<O>>
+         typename = _reshape_arr_ok<S>,
+         typename = _reshape_arr_ok<O>>
 inline auto reshape(const A& source, const S& shape, P pad, const O& order) {
     int dims[R]; int k = 0;
-    for (int i = 0; i < (int)array_operand_count(shape) && k < R; ++i)
+    for (int i = 0; i < static_cast<int>(array_traits<std::decay_t<S>>::size(shape)) && k < R; ++i)
         dims[k++] = static_cast<int>(array_operand_at(shape, i));
     int o[R]; int j = 0;
-    for (int i = 0; i < (int)array_operand_count(order) && j < R; ++i)
+    for (int i = 0; i < static_cast<int>(array_traits<std::decay_t<O>>::size(order)) && j < R; ++i)
         o[j++] = static_cast<int>(array_operand_at(order, i));
     return _reshape_rv<R>(source, dims, pad, o);
 }
-// PAD written as a BRACE LIST (``RESHAPE(s, [2,4], [0,0], [2,1])``): a
-// braced-init-list is not deducible, so the generic-P form above cannot bind
-// it and the call had no candidate at all.  PAD's value is its first element
-// — the standard's PAD is an array and RESHAPE consumes it positionally, so
-// an omitted/short PAD leaves the fill value at zero, exactly the rule the
-// 3-arg disambiguation above already applies.
-template<int R, typename A, typename = array_operand<A>>
+template<int R, typename A, typename = _reshape_arr_ok<A>>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape,
                     std::initializer_list<int> pad,
@@ -5181,15 +5185,15 @@ inline auto reshape(const A& source,
 // n(2)``.  ORDER is an array of R integers; its ELEMENTS are read in array
 // element order, exactly as the brace-list form reads its list.  Measured
 // (gfortran.dg/pr68566.f90 stops 2 and 3).
-template<int R, typename A, typename O, typename = array_operand<A>,
-         std::enable_if_t<is_array_operand_v<O>, int> = 0>
+template<int R, typename A, typename O, typename = _reshape_arr_ok<A>,
+         std::enable_if_t<is_f2c_array_v<O> && _f2c_traits_has_flat_elem<O>::value, int> = 0>
 inline auto reshape(const A& source,
                     std::initializer_list<int> shape,
                     std::initializer_list<int> pad,
                     const O& order) {
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int o[R];
-    const int no = array_operand_count(order);
+    const int no = static_cast<int>(array_traits<std::decay_t<O>>::size(order));
     for (int k = 0; k < R; ++k)
         o[k] = k < no ? static_cast<int>(array_operand_at(order, k)) : k + 1;
     arr<T, 1> pad_arr(static_cast<int>(pad.size()));
@@ -5204,7 +5208,7 @@ inline auto reshape(const A& source,
 // brace list does not deduce P, and a string literal does not convert to
 // int.  PAD is positional, so its FIRST element is the fill value — the
 // same rule the numeric overload states (measured: gap_dg_zero_sized_1).
-template<int R, typename A, typename = array_operand<A>>
+template<int R, typename A, typename = _reshape_arr_ok<A>>
 inline auto reshape(const A& source, std::initializer_list<int> shape,
                     std::initializer_list<const char*> pad) {
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
@@ -5269,17 +5273,17 @@ inline arr<T, R> reshape(std::initializer_list<T> source,
 // the concrete ``int`` both overloads used to spell: a kinded inquiry result
 // matched no candidate at all (measured: ``-i8``
 // gap_dg_contiguous_8's ``reshape<2>(src, f2c::shape<f2c_i8>(res))``).
-template<int R, typename A, typename S, typename = array_operand<A>,
+template<int R, typename A, typename S, typename = _reshape_arr_ok<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape) {
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int dims[R];
     for (int k = 0; k < R; ++k)
         dims[k] = (k < shape.capacity())
-                  ? static_cast<int>(shape.data()[k]) : 1;
+                  ? static_cast<int>(shape.flat_elem(k)) : 1;
     return _reshape_rv<R>(source, dims, T{}, nullptr);
 }
-template<int R, typename A, typename S, typename = array_operand<A>,
+template<int R, typename A, typename S, typename = _reshape_arr_ok<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape,
                     std::initializer_list<int> arg3) {
@@ -5287,7 +5291,7 @@ inline auto reshape(const A& source, const arr<S, 1>& shape,
     int dims[R];
     for (int k = 0; k < R; ++k)
         dims[k] = (k < shape.capacity())
-                  ? static_cast<int>(shape.data()[k]) : 1;
+                  ? static_cast<int>(shape.flat_elem(k)) : 1;
     // arg3 is PAD (at most one element) or ORDER (R elements) — the same
     // size-based dispatch the literal-shape 3-argument form documents.
     if (arg3.size() <= 1) {
@@ -5299,7 +5303,7 @@ inline auto reshape(const A& source, const arr<S, 1>& shape,
     return _reshape_rv<R>(source, dims, T{}, o);
 }
 // Runtime shape vector with array/scalar PAD (e.g. ``arr<int, 1>{0}``).
-template<int R, typename A, typename S, typename P, typename = array_operand<A>,
+template<int R, typename A, typename S, typename P, typename = _reshape_arr_ok<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0,
          std::enable_if_t<!std::is_same_v<std::decay_t<P>,
                                           std::initializer_list<int>>, int> = 0>
@@ -5307,26 +5311,26 @@ inline auto reshape(const A& source, const arr<S, 1>& shape, const P& pad) {
     int dims[R];
     for (int k = 0; k < R; ++k)
         dims[k] = (k < shape.capacity())
-                  ? static_cast<int>(shape.data()[k]) : 1;
+                  ? static_cast<int>(shape.flat_elem(k)) : 1;
     return _reshape_rv<R>(source, dims, pad, nullptr);
 }
 // Runtime shape vector with empty/brace PAD and runtime ORDER array
 // (emitted when ORDER is specified and PAD is omitted: ``pad={}``).
 template<int R, typename A, typename S, typename O,
-         typename = array_operand<A>,
+         typename = _reshape_arr_ok<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<S>,
                                           std::initializer_list<int>>, int> = 0,
-         typename = array_operand<S>,
-         typename = array_operand<O>>
+         typename = _reshape_arr_ok<S>,
+         typename = _reshape_arr_ok<O>>
 inline auto reshape(const A& source, const S& shape,
                     std::initializer_list<int> pad, const O& order) {
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     int dims[R]; int k = 0;
-    for (int i = 0; i < (int)array_operand_count(shape) && k < R; ++i)
+    for (int i = 0; i < static_cast<int>(array_traits<std::decay_t<S>>::size(shape)) && k < R; ++i)
         dims[k++] = static_cast<int>(array_operand_at(shape, i));
     while (k < R) dims[k++] = 1;
     int o[R]; int j = 0;
-    for (int i = 0; i < (int)array_operand_count(order) && j < R; ++i)
+    for (int i = 0; i < static_cast<int>(array_traits<std::decay_t<O>>::size(order)) && j < R; ++i)
         o[j++] = static_cast<int>(array_operand_at(order, i));
     if (pad.size() == 0)
         return _reshape_rv<R>(source, dims, T{}, o);
@@ -5337,34 +5341,30 @@ inline auto reshape(const A& source, const S& shape,
 }
 
 // The historical 2-D dispatch: a computed shape with no result rank spelled.
-// Callers that cannot state the rank keep this path (see the note above); it
-// is what a RESHAPE whose SHAPE argument the resolver could not measure
-// emits, and answering two dimensions is the behaviour every existing caller
-// of that spelling was written against.
-template<typename A, typename S, typename = array_operand<A>,
+template<typename A, typename S, typename = _reshape_arr_ok<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape) {
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     if (shape.capacity() < 2) return arr<T, 2>(static_cast<int>(1), static_cast<int>(1));
-    int nr = static_cast<int>(shape.data()[0]),
-        nc = static_cast<int>(shape.data()[1]);
+    int nr = static_cast<int>(shape.flat_elem(0)),
+        nc = static_cast<int>(shape.flat_elem(1));
     arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._p = r._data.data();
-    int m = static_cast<int>(array_operand_count(source));
+    int m = static_cast<int>(array_traits<std::decay_t<A>>::size(source));
     for (int i = 0; i < nr * nc; i++)
         r._data.data()[i] = (i < m) ? _reshape_copy_elem<T>(array_operand_at(source, i)) : T{};
     return r;
 }
 // The same with a computed shape AND a PAD/ORDER third argument (the two are
 // distinguished by size, exactly as the literal-shape 3-arg form above does).
-template<typename A, typename S, typename = array_operand<A>,
+template<typename A, typename S, typename = _reshape_arr_ok<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape,
                     std::initializer_list<int> arg3) {
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     if (shape.capacity() < 2) return arr<T, 2>(static_cast<int>(1), static_cast<int>(1));
-    int nr = static_cast<int>(shape.data()[0]),
-        nc = static_cast<int>(shape.data()[1]);
-    const int m = static_cast<int>(array_operand_count(source));
+    int nr = static_cast<int>(shape.flat_elem(0)),
+        nc = static_cast<int>(shape.flat_elem(1));
+    const int m = static_cast<int>(array_traits<std::decay_t<A>>::size(source));
     if (arg3.size() <= 1) return reshape(source, shape);
     int o[2] = {1, 2}; int k = 0;
     for (auto x : arg3) if (k < 2) o[k++] = x;
@@ -5633,7 +5633,7 @@ inline R lbound(const A& a, int dim) {
 // Constrained to exactly the types the array form cannot take, so every real
 // array keeps its own answer.
 template<typename R = f2c_i4, typename T,
-         typename std::enable_if_t<!is_array_operand_v<T>
+         typename std::enable_if_t<!is_f2c_array_v<T>
                                   && !_has_array_bounds<T>::value, int> = 0>
 inline R lbound(const T&, int dim) {
     return dim == 1 ? R(1) : R(0);
@@ -5645,7 +5645,7 @@ inline R ubound(const A& a, int dim) {
 }
 
 template<typename R = f2c_i4, typename T,
-         typename std::enable_if_t<!is_array_operand_v<T>
+         typename std::enable_if_t<!is_f2c_array_v<T>
                                   && !_has_array_bounds<T>::value, int> = 0>
 inline R ubound(const T&, int dim) {
     return dim == 1 ? R(0) : R(0);

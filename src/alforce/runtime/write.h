@@ -7918,7 +7918,8 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, siz
 template<typename A, typename = void>
 struct _fmt_array_elem { using type = void; };
 template<typename A>
-struct _fmt_array_elem<A, std::enable_if_t<is_array_operand_v<A>>> {
+struct _fmt_array_elem<
+    A, std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value>> {
     using type = std::decay_t<decltype(
         array_operand_at(std::declval<const A&>(), 0))>;
 };
@@ -7929,7 +7930,7 @@ template<typename FmtArr,
 inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
-    const int cap = static_cast<int>(array_operand_count(fmt_arr));
+    const int cap = static_cast<int>(array_traits<std::decay_t<FmtArr>>::size(fmt_arr));
     for (int ai = 0; ai < cap; ++ai) {
         const E& el = array_operand_at(fmt_arr, ai);
         _fmt_buf.append(el.data(), el.capacity());

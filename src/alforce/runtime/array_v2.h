@@ -4726,10 +4726,18 @@ F2C_ARR_EW_EQ_CMP_SCALAR(!=)
                 return arr<T,OutR>(typename arr<T,OutR>::_uninit_tag{}, a.dims()); \
         }();                                                                  \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
-        const T* __restrict bp = b.data();                                    \
+        const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
         T* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP bp[i];                   \
+        if (as == 1 && bs == 1) {                                             \
+            const T* __restrict ap = a.data();                                \
+            const T* __restrict bp = b.data();                                \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP bp[i];               \
+        } else {                                                              \
+            const T* ap = a.data();                                           \
+            const T* bp = b.data();                                           \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP bp[i * bs];     \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_EW_BINOP(_arr_ew_add, +)
@@ -4762,10 +4770,18 @@ F2C_ARR_EW_BINOP(_arr_ew_div, /)
                 return arr<R,OutR>(typename arr<R,OutR>::_uninit_tag{}, a.dims()); \
         }();                                                                  \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
-        const U* __restrict bp = b.data();                                    \
+        const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = R(ap[i] OP bp[i]);                \
+        if (as == 1 && bs == 1) {                                             \
+            const T* __restrict ap = a.data();                                \
+            const U* __restrict bp = b.data();                                \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i] OP bp[i]);            \
+        } else {                                                              \
+            const T* ap = a.data();                                           \
+            const U* bp = b.data();                                           \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i * as] OP bp[i * bs]);  \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_EW_MIXED_BINOP(_arr_ew_add, +)
@@ -4955,9 +4971,14 @@ inline auto operator*(S s, const arr<T,N>& a)
     using R = std::decay_t<decltype(std::declval<S>() * std::declval<T>())>;
     arr<R,N> r(a.dims());
     const int n = a.capacity();
-    const T* __restrict ap = a.data();
+    const int as = a.elem_step();
+    const T* ap = a.data();
     R* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
+    if (as == 1) {
+        for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
+    } else {
+        for (int i = 0; i < n; ++i) rp[i] = s * ap[i * as];
+    }
     return r;
 }
 
@@ -4972,9 +4993,14 @@ inline auto operator*(S s, const arr<T,N>& a)
         using R = std::decay_t<decltype(std::declval<T>() OP std::declval<S>())>; \
         arr<R,N> r(a.dims());                                                 \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP s;                       \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP s;                   \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP s;              \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_COMPLEX_MIXED_OP(_cmplx_add, +)
@@ -4994,9 +5020,14 @@ F2C_ARR_COMPLEX_MIXED_OP(_cmplx_div, /)
         using R = std::decay_t<decltype(std::declval<S>() OP std::declval<T>())>; \
         arr<R,N> r(a.dims());                                                 \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = s OP ap[i];                       \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = s OP ap[i];                   \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = s OP ap[i * as];              \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_COMPLEX_MIXED_LHS(+)
@@ -5339,9 +5370,14 @@ template<typename T, int N>
 inline arr<T, N> operator-(const arr<T,N>& a) {
     arr<T, N> r(a.dims());
     const int n = a.capacity();
-    const T* __restrict ap = a.data();
+    const int as = a.elem_step();
+    const T* ap = a.data();
     T* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i) rp[i] = -ap[i];
+    if (as == 1) {
+        for (int i = 0; i < n; ++i) rp[i] = -ap[i];
+    } else {
+        for (int i = 0; i < n; ++i) rp[i] = -ap[i * as];
+    }
     return r;
 }
 
@@ -5362,13 +5398,24 @@ template<typename T, int N,
 inline arr<T, N> operator!(const arr<T,N>& a) {
     arr<T, N> r(a.dims());
     const int n = a.capacity();
-    const T* __restrict ap = a.data();
+    const int as = a.elem_step();
+    const T* ap = a.data();
     T* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i) {
-        if constexpr (is_f2c_logical<T>::value) {
-            rp[i] = !ap[i];
-        } else {
-            rp[i] = static_cast<bool>(ap[i]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+    if (as == 1) {
+        for (int i = 0; i < n; ++i) {
+            if constexpr (is_f2c_logical<T>::value) {
+                rp[i] = !ap[i];
+            } else {
+                rp[i] = static_cast<bool>(ap[i]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+            }
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            if constexpr (is_f2c_logical<T>::value) {
+                rp[i] = !ap[i * as];
+            } else {
+                rp[i] = static_cast<bool>(ap[i * as]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+            }
         }
     }
     return r;

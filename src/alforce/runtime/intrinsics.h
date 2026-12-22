@@ -1653,7 +1653,7 @@ inline void free(int64_t ptr) {
 // Fortran inquiry function: returns the maximum value of the argument's type.
 // The argument value itself is NOT used — only its type matters for dispatch.
 template<typename T,
-         std::enable_if_t<!is_array_like<std::decay_t<T>>::value, int> = 0>
+         std::enable_if_t<!is_f2c_array_v<T>, int> = 0>
 constexpr T huge(T) {
     return std::numeric_limits<T>::max();
 }
@@ -1664,9 +1664,9 @@ constexpr T huge(T) {
 // ``integer :: a(3)`` prints three values, the first being -HUGE-1).  That is
 // exactly what the scalar overload above computes from a single element, so
 // this overload asks it — the element type is the array's own.
-template<typename A, typename = array_like_rank1<A>>
-inline auto huge(const A& a) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+template<typename A, std::enable_if_t<is_f2c_array_v<A>, int> = 0>
+inline auto huge(const A&) {
+    using T = std::decay_t<f2c_elem_t<A>>;
     return huge(T{});
 }
 

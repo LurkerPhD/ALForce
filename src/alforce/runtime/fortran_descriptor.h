@@ -4152,7 +4152,7 @@ inline f2c_c8 _desc_dot_lhs(f2c_c8 v) { return {v.r, -v.i}; }
 inline f2c_c16 _desc_dot_lhs(f2c_c16 v) { return {v.r, -v.i}; }
 template <typename T> inline T _desc_dot_lhs(T v) { return v; }
 
-template <typename SV>
+template <typename SV, std::enable_if_t<!is_f2c_array_v<SV>, int> = 0>
 inline typename SV::value_type dot_product(const SV& a, const SV& b) {
     using T = typename SV::value_type;
     auto av = a.to_arr();

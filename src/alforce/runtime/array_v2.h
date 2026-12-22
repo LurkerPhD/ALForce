@@ -5389,8 +5389,10 @@ struct vector_subscript_proxy {
         } else {
             // One element-reader for every array representation: a
             // container/view/section answers ``flat_elem``; a native
-            // descriptor does too.
-            const long long n = static_cast<long long>(v.capacity());
+            // descriptor does too.  Element count goes through
+            // ``_vs_elem_count`` so representations that expose ``size()``
+            // instead of ``capacity()`` (e.g. ``fortran_array``) work too.
+            const long long n = _vs_elem_count(v);
             long long k = 0;
             for (; k < total_ && k < n; ++k) {
                 _at(k, pick) = static_cast<T>(v.flat_elem(static_cast<int>(k)));

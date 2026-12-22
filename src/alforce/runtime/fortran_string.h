@@ -1696,7 +1696,8 @@ public:
         return fstring_view(data() + (i - lbound(0)) * stride_bytes(0), size());
     }
     template<typename... I,
-             std::enable_if_t<(sizeof...(I) >= 2), int> = 0>
+             std::enable_if_t<(sizeof...(I) >= 2)
+                 && (std::is_convertible_v<std::decay_t<I>, ptrdiff_t> && ...), int> = 0>
     fstring_view operator()(I... idx) const {
         ptrdiff_t is[] = {static_cast<ptrdiff_t>(idx)...};
         constexpr int n = static_cast<int>(sizeof...(I));
@@ -1838,34 +1839,24 @@ public:
     section operator()(from_bound t) const { return (*this)({t.lo, sec_elided}); }
     fstrs_view operator()(std::initializer_list<int> il0,
                           std::initializer_list<int> il1) const {
-        auto parse_dim = [&](std::initializer_list<int> il, int d,
-                             int& out_lo, int& out_cnt, int& out_step) {
-            int lo = 1, hi = 0, step = 1;
-            auto it = il.begin();
-            if (it != il.end()) lo = *it++;
-            if (it != il.end()) hi = *it++;
-            else hi = lo;
-            if (it != il.end()) step = *it;
-            if (step == 0) step = 1;
-            const int lower = static_cast<int>(lbound(d));
-            const int upper = lower + static_cast<int>(extent(d)) - 1;
-            if (lo == sec_elided) lo = step < 0 ? upper : lower;
-            if (hi == sec_elided) hi = step < 0 ? lower : upper;
-            out_lo = lo;
-            out_step = step;
-            out_cnt = section_count(lo, hi, step);
-        };
-        int lo0 = 1, c0 = 0, s0 = 1;
-        int lo1 = 1, c1 = 0, s1 = 1;
-        parse_dim(il0, 0, lo0, c0, s0);
-        parse_dim(il1, 1, lo1, c1, s1);
-        char* start = (c0 > 0 && c1 > 0)
-            ? data() + (lo0 - lbound(0)) * stride_bytes(0) + (lo1 - lbound(1)) * stride_bytes(1)
-            : data();
-        fstrs_view res(start, size(), {static_cast<ptrdiff_t>(c0), static_cast<ptrdiff_t>(c1)});
-        ptrdiff_t strides[2] = {stride_bytes(0) * s0, stride_bytes(1) * s1};
-        res.set_byte_strides(strides, 2);
-        return res;
+        return _build_section_impl(std::index_sequence<0, 1>{}, il0, il1);
+    }
+    template<typename A,
+             std::enable_if_t<_is_sec_slot<std::decay_t<A>>::value, int> = 0>
+    fstrs_view operator()(std::initializer_list<int> il0, A a1) const {
+        return _build_section_impl(std::index_sequence<0, 1>{}, il0, a1);
+    }
+    template<typename A,
+             std::enable_if_t<_is_sec_slot<std::decay_t<A>>::value, int> = 0>
+    fstrs_view operator()(A a0, std::initializer_list<int> il1) const {
+        return _build_section_impl(std::index_sequence<0, 1>{}, a0, il1);
+    }
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) >= 2)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    fstrs_view operator()(A... a) const {
+        return _build_section_impl(std::index_sequence_for<A...>{}, a...);
     }
 
     // ── Whole-array surface ──
@@ -2014,6 +2005,74 @@ private:
     // poison the product; a rank past the standard's limit, or a shape the
     // caller did not state (``ndim == 0``), leaves the view rank-1 with one
     // element — never a guessed walk over an unknown shape.
+    struct _slice_dim {
+        bool is_range;
+        ptrdiff_t lo;
+        ptrdiff_t cnt;
+        ptrdiff_t step;
+    };
+
+    _slice_dim _parse_sec_slot(int d, all_bound) const {
+        return {true, lbound(d), static_cast<ptrdiff_t>(extent(d)), 1};
+    }
+    _slice_dim _parse_sec_slot(int d, upto_bound t) const {
+        const ptrdiff_t lower = lbound(d);
+        const int cnt = section_count(static_cast<int>(lower), t.hi, 1);
+        return {true, lower, static_cast<ptrdiff_t>(cnt), 1};
+    }
+    _slice_dim _parse_sec_slot(int d, from_bound t) const {
+        const ptrdiff_t lower = lbound(d);
+        const ptrdiff_t upper = lower + static_cast<ptrdiff_t>(extent(d)) - 1;
+        const int cnt = section_count(t.lo, static_cast<int>(upper), 1);
+        return {true, t.lo, static_cast<ptrdiff_t>(cnt), 1};
+    }
+    _slice_dim _parse_sec_slot(int d, std::initializer_list<int> il) const {
+        int lo = 1, hi = 0, step = 1;
+        auto it = il.begin();
+        if (it != il.end()) lo = *it++;
+        if (it != il.end()) hi = *it++;
+        else hi = lo;
+        if (it != il.end()) step = *it;
+        if (step == 0) step = 1;
+        const int lower = static_cast<int>(lbound(d));
+        const int upper = lower + static_cast<int>(extent(d)) - 1;
+        if (lo == sec_elided) lo = step < 0 ? upper : lower;
+        if (hi == sec_elided) hi = step < 0 ? lower : upper;
+        const int cnt = section_count(lo, hi, step);
+        return {true, lo, static_cast<ptrdiff_t>(cnt), step};
+    }
+    template<typename I,
+             std::enable_if_t<std::is_convertible_v<std::decay_t<I>, ptrdiff_t>, int> = 0>
+    _slice_dim _parse_sec_slot(int, I idx) const {
+        return {false, static_cast<ptrdiff_t>(idx), 1, 1};
+    }
+
+    template<size_t... Is, typename... Slots>
+    fstrs_view _build_section_impl(std::index_sequence<Is...>, Slots... slots) const {
+        constexpr int n = static_cast<int>(sizeof...(Slots));
+        _slice_dim parsed[n] = { _parse_sec_slot(static_cast<int>(Is), slots)... };
+        ptrdiff_t out_dims[MAX_RANK] = {};
+        ptrdiff_t out_strides[MAX_RANK] = {};
+        int out_ndim = 0;
+        ptrdiff_t off = 0;
+        bool nonempty = true;
+        for (int k = 0; k < n; ++k) {
+            off += (parsed[k].lo - lbound(k)) * stride_bytes(k);
+            if (parsed[k].is_range) {
+                if (parsed[k].cnt <= 0) nonempty = false;
+                if (out_ndim < MAX_RANK) {
+                    out_dims[out_ndim] = parsed[k].cnt;
+                    out_strides[out_ndim] = stride_bytes(k) * parsed[k].step;
+                    ++out_ndim;
+                }
+            }
+        }
+        char* start = nonempty ? data() + off : data();
+        fstrs_view res(start, size(), out_dims, out_ndim);
+        res.set_byte_strides(out_strides, out_ndim);
+        return res;
+    }
+
     void _set_lbs(const ptrdiff_t* lbs, int nlbs) {
         for (int k = 0; k < MAX_RANK; ++k) _lbs[k] = 1;
         for (int k = 0; k < nlbs && k < MAX_RANK; ++k) _lbs[k] = lbs[k];

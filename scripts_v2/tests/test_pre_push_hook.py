@@ -85,7 +85,36 @@ def _rev(repo: Path, ref: str = 'HEAD') -> str:
     return _git(repo, 'rev-parse', ref).stdout.strip()
 
 
-def test_push_to_github_auto_pushes_submodule_to_matching_remote(tmp_path: Path) -> None:
+def test_dry_run_and_default_push_do_not_mutate_submodule_remote(tmp_path: Path) -> None:
+    r = _setup_repos(tmp_path)
+    sub_gh_before = _rev(r['sub_github'], 'refs/heads/master')
+    sub_orig_before = _rev(r['sub_origin'], 'refs/heads/master')
+    sup_gh_before = _rev(r['sup_github'], 'refs/heads/master')
+
+    (r['sub'] / 'a.txt').write_text('v2\n', encoding='utf-8')
+    _git(r['sub'], 'add', 'a.txt')
+    _git(r['sub'], 'commit', '-m', 'sub v2')
+    sub_v2 = _rev(r['sub'])
+
+    _git(r['sup'], 'add', 'ALCorpora')
+    _git(r['sup'], 'commit', '-m', 'bump ALCorpora to v2')
+
+    dry = _git(r['sup'], 'push', '--dry-run', 'github', 'master', check=False)
+    assert dry.returncode != 0
+    assert 'github/master' in dry.stderr
+    assert sub_v2 in dry.stderr
+    assert _rev(r['sub_github'], 'refs/heads/master') == sub_gh_before
+    assert _rev(r['sub_origin'], 'refs/heads/master') == sub_orig_before
+    assert _rev(r['sup_github'], 'refs/heads/master') == sup_gh_before
+
+    normal = _git(r['sup'], 'push', 'github', 'master', check=False)
+    assert normal.returncode != 0
+    assert _rev(r['sub_github'], 'refs/heads/master') == sub_gh_before
+    assert _rev(r['sub_origin'], 'refs/heads/master') == sub_orig_before
+    assert _rev(r['sup_github'], 'refs/heads/master') == sup_gh_before
+
+
+def test_push_to_github_with_opt_in_auto_pushes_submodule_to_matching_remote(tmp_path: Path) -> None:
     r = _setup_repos(tmp_path)
     orig_before = _rev(r['sub_origin'], 'refs/heads/master')
 
@@ -96,10 +125,33 @@ def test_push_to_github_auto_pushes_submodule_to_matching_remote(tmp_path: Path)
 
     _git(r['sup'], 'add', 'ALCorpora')
     _git(r['sup'], 'commit', '-m', 'bump ALCorpora to v2')
-    _git(r['sup'], 'push', 'github', 'master')
+    _git(
+        r['sup'], 'push', 'github', 'master',
+        env={'ALFORCE_AUTO_PUSH_SUBMODULES': '1'},
+    )
 
     assert _rev(r['sub_github'], 'refs/heads/master') == sub_v2
     assert _rev(r['sub_origin'], 'refs/heads/master') == orig_before
+    assert _rev(r['sup_github'], 'refs/heads/master') == _rev(r['sup'])
+
+
+def test_skip_submodule_push_env_bypasses_check(tmp_path: Path) -> None:
+    r = _setup_repos(tmp_path)
+    sub_gh_before = _rev(r['sub_github'], 'refs/heads/master')
+
+    (r['sub'] / 'a.txt').write_text('v2\n', encoding='utf-8')
+    _git(r['sub'], 'add', 'a.txt')
+    _git(r['sub'], 'commit', '-m', 'sub v2')
+    _git(r['sup'], 'add', 'ALCorpora')
+    _git(r['sup'], 'commit', '-m', 'bump ALCorpora to v2')
+
+    res = _git(
+        r['sup'], 'push', 'github', 'master',
+        env={'ALFORCE_SKIP_SUBMODULE_PUSH': '1'},
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert _rev(r['sub_github'], 'refs/heads/master') == sub_gh_before
     assert _rev(r['sup_github'], 'refs/heads/master') == _rev(r['sup'])
 
 
@@ -157,8 +209,13 @@ def test_diverged_submodule_remote_refuses_without_force(tmp_path: Path) -> None
     _git(r['sup'], 'add', 'ALCorpora')
     _git(r['sup'], 'commit', '-m', 'bump diverged ALCorpora')
 
-    res = _git(r['sup'], 'push', 'github', 'master', check=False)
+    res = _git(
+        r['sup'], 'push', 'github', 'master',
+        env={'ALFORCE_AUTO_PUSH_SUBMODULES': '1'},
+        check=False,
+    )
     assert res.returncode != 0
+    assert 'fast-forward only' in res.stderr
     assert _rev(r['sub_github'], 'refs/heads/master') == remote_tip
     assert _rev(r['sup_github'], 'refs/heads/master') == sup_gh_before
 

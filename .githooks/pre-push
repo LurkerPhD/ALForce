@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Auto-push submodule commits referenced by a superproject push to the SAME
-# remote name (e.g. `origin` or `github`) before allowing the superproject push.
+# Verify (and optionally auto-push) submodule commits referenced by a
+# superproject push against the SAME remote name (e.g. `origin` or `github`).
 #
-# Why: this repository uses dual remotes (`origin` on Gitee, `github` on
-# GitHub) and keeps `submodule.recurse=false`, so `push.recurseSubmodules`
-# either skips submodules or pushes to the wrong upstream — breaking GitHub
-# Actions `actions/checkout@v4` with `submodules: recursive`.
+# Default mode is READ-ONLY verification so `git push --dry-run` and rejected
+# superproject pushes never mutate submodule remotes.
 #
-# Opt out deliberately: ALFORCE_SKIP_SUBMODULE_PUSH=1 git push ...
+# Explicit opt-in auto-push (FF-only): ALFORCE_AUTO_PUSH_SUBMODULES=1 git push ...
+# Explicit opt-out (skip check too):  ALFORCE_SKIP_SUBMODULE_PUSH=1 git push ...
 set -euo pipefail
 
 if [ "${ALFORCE_SKIP_SUBMODULE_PUSH:-0}" = "1" ]; then
     exit 0
 fi
+
+auto_push="${ALFORCE_AUTO_PUSH_SUBMODULES:-0}"
 
 remote_name="${1:-}"
 if [ -z "$remote_name" ]; then
@@ -52,7 +53,7 @@ while read -r _local_ref local_sha _remote_ref _remote_sha; do
         fi
 
         if [ ! -e "${sub_path}/.git" ]; then
-            echo "pre-push: submodule '${sub_path}' is not initialized locally; cannot verify/push ${sub_sha}." >&2
+            echo "pre-push: submodule '${sub_path}' is not initialized locally; cannot verify ${sub_sha}." >&2
             exit 1
         fi
 
@@ -72,6 +73,14 @@ while read -r _local_ref local_sha _remote_ref _remote_sha; do
         fi
         if [ -n "$remote_sub_sha" ] && git -C "$sub_path" merge-base --is-ancestor "$sub_sha" "$remote_sub_sha" 2>/dev/null; then
             continue
+        fi
+
+        if [ "$auto_push" != "1" ]; then
+            echo "pre-push: submodule '${sub_path}' commit ${sub_sha} is not present on '${remote_name}/${sub_branch}' (remote=${remote_sub_sha:-<missing>})." >&2
+            echo "pre-push: refusing to mutate submodule remote by default (safe for --dry-run)." >&2
+            echo "pre-push: push it explicitly with: git -C ${sub_path} push ${remote_name} ${sub_sha}:refs/heads/${sub_branch}" >&2
+            echo "pre-push: or opt in with: ALFORCE_AUTO_PUSH_SUBMODULES=1 git push ${remote_name} ..." >&2
+            exit 1
         fi
 
         echo "pre-push: pushing submodule '${sub_path}' (${sub_sha:0:9}) -> ${remote_name}/${sub_branch}" >&2

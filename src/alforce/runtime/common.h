@@ -817,6 +817,22 @@ inline f2c_c16 operator/(f2c_c8 a, f2c_c16 b) {
 // f2c_c16 with C++ double — f2c_r8 is always `double`, so these would
 // always duplicate the f2c_r8 overloads above. Removed to avoid redefinition.
 
+// OpenMP reductions for the COMPLEX wrapper types.  f2c_c8/f2c_c16 are class
+// types, so OpenMP's built-in ``+``/``*`` reduction identifiers are not
+// available for them (g++: "user defined reduction not found").  Declare the
+// non-deprecated Fortran complex reductions once, here, after their compound
+// arithmetic operators are defined.  (``-`` is deprecated since OpenMP 5.2.)
+#ifdef _OPENMP
+#pragma omp declare reduction(+ : f2c_c8 : omp_out += omp_in) \
+    initializer(omp_priv = f2c_c8(0.0f, 0.0f))
+#pragma omp declare reduction(* : f2c_c8 : omp_out *= omp_in) \
+    initializer(omp_priv = f2c_c8(1.0f, 0.0f))
+#pragma omp declare reduction(+ : f2c_c16 : omp_out += omp_in) \
+    initializer(omp_priv = f2c_c16(0.0, 0.0))
+#pragma omp declare reduction(* : f2c_c16 : omp_out *= omp_in) \
+    initializer(omp_priv = f2c_c16(1.0, 0.0))
+#endif
+
 // ── Intrinsic function wrappers ──
 
 // ── PRESENT intrinsic (optional argument check) ──

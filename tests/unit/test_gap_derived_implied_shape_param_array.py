@@ -93,9 +93,11 @@ def test_public_derived_implied_shape_param_array_compiles(tmp_path: Path) -> No
     use_emitted = ctx._emitted[str(use_src)]
     mod_hdr = tmp_path / "gap_unit_conv_m.h"
     mod_cpp = tmp_path / "gap_unit_conv_m.cpp"
+    use_hdr = tmp_path / "gap_unit_conv_use.h"
     use_cpp = tmp_path / "gap_unit_conv_use.cpp"
     mod_hdr.write_text(mod_emitted["h"], encoding="utf-8")
     mod_cpp.write_text(mod_emitted["cpp"], encoding="utf-8")
+    use_hdr.write_text(use_emitted["h"], encoding="utf-8")
     use_cpp.write_text(use_emitted["cpp"], encoding="utf-8")
 
     cxx_mod = subprocess.run(

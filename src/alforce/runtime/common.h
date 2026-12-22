@@ -998,6 +998,9 @@ private:
 
 }   // namespace f2c
 
+// ── Non-intrusive array protocol registry (Phase 1a) ──
+#include "array_traits.h"
+
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"
 #include "f2c_null.h"

@@ -2492,6 +2492,31 @@ struct arr {
         const T* data() const { return _row_start; }
         T& flat_elem(int i) { return _row_start[i * _stride]; }
         const T& flat_elem(int i) const { return _row_start[i * _stride]; }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const row_proxy&) { return 1; }
+            static std::size_t size(const row_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const row_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const row_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const row_proxy& a) { return a._stride == 1; }
+            static const T& flat_elem(const row_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(row_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> copy_owned_flat(const row_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
     struct col_proxy {
         T* _col_start;
@@ -2577,6 +2602,36 @@ struct arr {
         const T* data() const { return _col_start; }
         T& flat_elem(int i) { return _col_start[i]; }
         const T& flat_elem(int i) const { return _col_start[i]; }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = true;
+            static constexpr bool has_data = true;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const col_proxy&) { return 1; }
+            static std::size_t size(const col_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const col_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const col_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const col_proxy&) { return true; }
+            static const T* data(const col_proxy& a) { return a.data(); }
+            static T* data(col_proxy& a) { return a.data(); }
+            static const T& flat_elem(const col_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(col_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> borrow_view(const col_proxy& a) {
+                return arr<T, 1>(const_cast<T*>(a._col_start), a._count > 0 ? a._count : 0);
+            }
+            static arr<T, 1> copy_owned_flat(const col_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // ── Partial row/column range proxy ──
@@ -2693,6 +2748,31 @@ struct arr {
         int capacity() const { return _count; }
         T& flat_elem(int i) { return _start[i * _stride]; }
         const T& flat_elem(int i) const { return _start[i * _stride]; }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const range_proxy&) { return 1; }
+            static std::size_t size(const range_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const range_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const range_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const range_proxy& a) { return a._stride == 1; }
+            static const T& flat_elem(const range_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(range_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> copy_owned_flat(const range_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // ── Slice proxy for range assignment ──
@@ -2868,6 +2948,31 @@ struct arr {
             T* start = cnt > 0 ? (_start + (lo - 1) * _stride) : _start;
             return slice_proxy(start, cnt, _stride * step);
         }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const slice_proxy&) { return 1; }
+            static std::size_t size(const slice_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const slice_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const slice_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const slice_proxy& a) { return a.contiguous(); }
+            static const T& flat_elem(const slice_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(slice_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> copy_owned_flat(const slice_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
@@ -3447,6 +3552,67 @@ private:
     int _resize_dims(const std::array<int, N>& d, std::index_sequence<Is...>) {
         return resize(d[Is]...);
     }
+};
+
+// ── array_traits specializations for arr and ptr_array (Phase 1a) ──
+template<typename T, int N>
+struct array_traits<arr<T, N>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = N;
+    static constexpr int static_result_rank = N;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const arr<T, N>&) { return N; }
+    static std::size_t size(const arr<T, N>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const arr<T, N>& a, int d) { return static_cast<std::ptrdiff_t>(a.extent(d)); }
+    static std::ptrdiff_t lbound(const arr<T, N>& a, int d) { return static_cast<std::ptrdiff_t>(a.lbound(d)); }
+    static bool runtime_contiguous(const arr<T, N>& a) { return a.contiguous(); }
+    static const T* data(const arr<T, N>& a) { return a.data(); }
+    static T* data(arr<T, N>& a) { return a.data(); }
+    static const T& flat_elem(const arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, N> borrow_view(const arr<T, N>& a) {
+        return arr<T, N>(const_cast<T*>(a.data()), a._dims, a._lb, a._step);
+    }
+    static arr<T, 1> copy_owned_flat(const arr<T, N>& a) {
+        const int n = a.size() > 0 ? a.size() : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
+template<typename T>
+struct array_traits<ptr_array<T>> {
+    static constexpr bool is_array = true;
+    using value_type = typename _ptr_to_arr_type<T>::type::value_type;
+    static constexpr int static_parent_rank = dynamic_rank;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = !_ptr_runtime_char_v<T>;
+    static constexpr bool is_writable = !_ptr_runtime_char_v<T>;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const ptr_array<T>& a) { return a.rank(); }
+    static std::size_t size(const ptr_array<T>& a) { return a.size(); }
+    static std::ptrdiff_t extent(const ptr_array<T>& a, int d) { return static_cast<std::ptrdiff_t>(a.extent(d)); }
+    static std::ptrdiff_t lbound(const ptr_array<T>& a, int d) { return static_cast<std::ptrdiff_t>(a.lbound(d)); }
+    static bool runtime_contiguous(const ptr_array<T>& a) { return a.contiguous(); }
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    static const U* data(const ptr_array<T>& a) { return a.data(); }
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    static U* data(ptr_array<T>& a) { return a.data(); }
+    static decltype(auto) flat_elem(const ptr_array<T>& a, std::size_t i) { return a.flat_elem(i); }
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    static decltype(auto) flat_elem_mut(ptr_array<T>& a, std::size_t i) { return a.flat_elem(i); }
+    static auto copy_owned_flat(const ptr_array<T>& a) { return a.to_arr(); }
 };
 
 // ═══════════════════════════════════════════════════════════════════
@@ -4166,6 +4332,78 @@ private:
     }
 
 
+};
+
+template<typename T, int... Spec>
+struct array_traits<farrs<T, Spec...>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = farrs<T, Spec...>::_f2c_rank;
+    static constexpr int static_result_rank = farrs<T, Spec...>::_f2c_rank;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const farrs<T, Spec...>&) { return static_result_rank; }
+    static std::size_t size(const farrs<T, Spec...>&) {
+        constexpr int n = farrs<T, Spec...>::size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const farrs<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs<T, Spec...>::extent(d));
+    }
+    static std::ptrdiff_t lbound(const farrs<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs<T, Spec...>::lbound(d));
+    }
+    static bool runtime_contiguous(const farrs<T, Spec...>&) { return true; }
+    static const T* data(const farrs<T, Spec...>& a) { return a.data(); }
+    static T* data(farrs<T, Spec...>& a) { return a.data(); }
+    static const T& flat_elem(const farrs<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(farrs<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, static_result_rank> borrow_view(const farrs<T, Spec...>& a) { return a.to_arr(); }
+    static arr<T, 1> copy_owned_flat(const farrs<T, Spec...>& a) {
+        constexpr int n = farrs<T, Spec...>::size() > 0 ? farrs<T, Spec...>::size() : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
+template<typename T, int... Spec>
+struct array_traits<farrs_view<T, Spec...>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = farrs_view<T, Spec...>::_f2c_rank;
+    static constexpr int static_result_rank = farrs_view<T, Spec...>::_f2c_rank;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const farrs_view<T, Spec...>&) { return static_result_rank; }
+    static std::size_t size(const farrs_view<T, Spec...>&) {
+        constexpr int n = farrs_view<T, Spec...>::size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const farrs_view<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs_view<T, Spec...>::extent(d));
+    }
+    static std::ptrdiff_t lbound(const farrs_view<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs_view<T, Spec...>::lbound(d));
+    }
+    static bool runtime_contiguous(const farrs_view<T, Spec...>&) { return true; }
+    static const T* data(const farrs_view<T, Spec...>& a) { return a.data(); }
+    static T* data(farrs_view<T, Spec...>& a) { return a.data(); }
+    static const T& flat_elem(const farrs_view<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(farrs_view<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, static_result_rank> borrow_view(const farrs_view<T, Spec...>& a) { return a.to_arr(); }
+    static arr<T, 1> copy_owned_flat(const farrs_view<T, Spec...>& a) {
+        constexpr int n = farrs_view<T, Spec...>::size() > 0 ? farrs_view<T, Spec...>::size() : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
 };
 
 // ── Materializing a COMPARISON operand at the pair's rank ───────────────
@@ -6048,6 +6286,34 @@ struct fixed_arr {
     fixed_arr& operator=(const fixed_arr& o) { _d = o._d; return *this; }
 };
 
+template<typename T, int N>
+struct array_traits<fixed_arr<T, N>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = 1;
+    static constexpr int static_result_rank = 1;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const fixed_arr<T, N>&) { return 1; }
+    static std::size_t size(const fixed_arr<T, N>&) { return N > 0 ? static_cast<std::size_t>(N) : 0; }
+    static std::ptrdiff_t extent(const fixed_arr<T, N>&, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(N) : 0; }
+    static std::ptrdiff_t lbound(const fixed_arr<T, N>& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._lb[0]) : 1; }
+    static bool runtime_contiguous(const fixed_arr<T, N>&) { return true; }
+    static const T* data(const fixed_arr<T, N>& a) { return a.data(); }
+    static T* data(fixed_arr<T, N>& a) { return a.data(); }
+    static const T& flat_elem(const fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, 1> copy_owned_flat(const fixed_arr<T, N>& a) {
+        constexpr int n = N > 0 ? N : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
 
 // ── A writable SECTION of a column-major array ─────────────────────────
 // ``A(2:4, 3:5) = X`` must reach the caller's storage, so a brace subscript
@@ -7239,6 +7505,176 @@ struct _ew_neg {
         return r;
     }
     operator arr<value_type, 1>() const { return to_arr(); }
+};
+
+// ── array_traits for arrs_section, vector_subscript_proxy, and _ew_* nodes ──
+template<typename A>
+struct array_traits<vector_subscript_proxy<A>> {
+    static constexpr bool is_array = true;
+    using value_type = typename vector_subscript_proxy<A>::T;
+    static constexpr int static_parent_rank = vector_subscript_proxy<A>::N;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const vector_subscript_proxy<A>&) {
+        return vector_subscript_proxy<A>::N;
+    }
+    static std::size_t size(const vector_subscript_proxy<A>& a) {
+        const long long n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const vector_subscript_proxy<A>& a, int d) {
+        if (d < 0 || d >= vector_subscript_proxy<A>::N) return 0;
+        return static_cast<std::ptrdiff_t>(a.lists_[d].size());
+    }
+    static std::ptrdiff_t lbound(const vector_subscript_proxy<A>&, int) { return 1; }
+    static bool runtime_contiguous(const vector_subscript_proxy<A>&) { return false; }
+    static value_type& flat_elem(const vector_subscript_proxy<A>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static value_type& flat_elem_mut(vector_subscript_proxy<A>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const vector_subscript_proxy<A>& a) {
+        const int n = a.size() > 0 ? static_cast<int>(a.size()) : 0;
+        arr<value_type, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
+template<typename T, int R>
+struct array_traits<arrs_section<T, R>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = R;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const arrs_section<T, R>& a) { return a.section_rank(); }
+    static std::size_t size(const arrs_section<T, R>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const arrs_section<T, R>& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.section_extent(d + 1));
+    }
+    static std::ptrdiff_t lbound(const arrs_section<T, R>&, int) { return 1; }
+    static bool runtime_contiguous(const arrs_section<T, R>& a) { return a.contiguous(); }
+    static T& flat_elem(const arrs_section<T, R>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static T& flat_elem_mut(arrs_section<T, R>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const arrs_section<T, R>& a) { return a.to_arr(); }
+};
+
+template<typename T, int R>
+struct array_traits<_ew_sec<T, R>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = R;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_sec<T, R>& a) {
+        return a._lf ? a._lf->section_rank() : R;
+    }
+    static std::size_t size(const _ew_sec<T, R>& a) {
+        return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_sec<T, R>& a, int d) {
+        return a._lf ? static_cast<std::ptrdiff_t>(a._lf->section_extent(d + 1)) : 0;
+    }
+    static std::ptrdiff_t lbound(const _ew_sec<T, R>&, int) { return 1; }
+    static bool runtime_contiguous(const _ew_sec<T, R>&) { return false; }
+    static T flat_elem(const _ew_sec<T, R>& a, std::size_t i) {
+        return a._lin() ? a._at(static_cast<int>(i)) : a._atg(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const _ew_sec<T, R>& a) { return a.to_arr(); }
+};
+
+template<typename L, typename Rt, int Op>
+struct array_traits<_ew_bin<L, Rt, Op>> {
+    static constexpr bool is_array = true;
+    using value_type = typename _ew_bin<L, Rt, Op>::value_type;
+    static constexpr int static_parent_rank =
+        is_f2c_array_v<L> ? f2c_parent_rank_v<L> : f2c_parent_rank_v<Rt>;
+    static constexpr int static_result_rank =
+        is_f2c_array_v<L> ? f2c_result_rank_v<L> : f2c_result_rank_v<Rt>;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_bin<L, Rt, Op>& a) {
+        if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::runtime_rank(a._l);
+        else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::runtime_rank(a._r);
+        else return 1;
+    }
+    static std::size_t size(const _ew_bin<L, Rt, Op>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_bin<L, Rt, Op>& a, int d) {
+        if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::extent(a._l, d);
+        else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::extent(a._r, d);
+        else return d == 0 ? static_cast<std::ptrdiff_t>(a.size()) : 0;
+    }
+    static std::ptrdiff_t lbound(const _ew_bin<L, Rt, Op>& a, int d) {
+        if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::lbound(a._l, d);
+        else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::lbound(a._r, d);
+        else return 1;
+    }
+    static bool runtime_contiguous(const _ew_bin<L, Rt, Op>&) { return false; }
+    static value_type flat_elem(const _ew_bin<L, Rt, Op>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _ew_bin<L, Rt, Op>& a) { return a.to_arr(); }
+};
+
+template<typename E>
+struct array_traits<_ew_neg<E>> {
+    static constexpr bool is_array = true;
+    using value_type = typename _ew_neg<E>::value_type;
+    static constexpr int static_parent_rank = f2c_parent_rank_v<E>;
+    static constexpr int static_result_rank = f2c_result_rank_v<E>;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_neg<E>& a) {
+        if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::runtime_rank(a._e);
+        else return 1;
+    }
+    static std::size_t size(const _ew_neg<E>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_neg<E>& a, int d) {
+        if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::extent(a._e, d);
+        else return d == 0 ? static_cast<std::ptrdiff_t>(a.size()) : 0;
+    }
+    static std::ptrdiff_t lbound(const _ew_neg<E>& a, int d) {
+        if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::lbound(a._e, d);
+        else return 1;
+    }
+    static bool runtime_contiguous(const _ew_neg<E>&) { return false; }
+    static value_type flat_elem(const _ew_neg<E>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _ew_neg<E>& a) { return a.to_arr(); }
 };
 
 // Which operands build a tree.  Only arithmetic element types: COMPLEX and

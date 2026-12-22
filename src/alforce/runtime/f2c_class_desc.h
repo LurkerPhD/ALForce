@@ -3637,6 +3637,27 @@ struct poly_array {
 template <int N, typename T>
 struct is_abi_descriptor<poly_array<N, T>> : std::true_type {};
 
+template <int N, typename T>
+struct array_traits<poly_array<N, T>> {
+    using _pa = poly_array<N, T>;
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = (N > 0 ? N : dynamic_rank);
+    static constexpr int static_result_rank = (N > 0 ? N : dynamic_rank);
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const _pa& a) { return a.rank(); }
+    static std::size_t size(const _pa& a) { return a.size(); }
+    static std::ptrdiff_t extent(const _pa& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.extent(d));
+    }
+    static std::ptrdiff_t lbound(const _pa& a, int d) { return a.lbound(d); }
+    static bool runtime_contiguous(const _pa& a) { return a.contiguous(); }
+};
+
 // ── A POINTER ARRAY associated with a POLYMORPHIC section ──
 // ``v => this(ic:)`` where ``this`` is ``class(*), target :: this(:)``.
 // Inside a SELECT TYPE branch the associate name has the BRANCH's declared

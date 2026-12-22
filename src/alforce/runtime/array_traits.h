@@ -1,0 +1,127 @@
+#pragma once
+// ═══════════════════════════════════════════════════════════════
+// alforce runtime — Non-intrusive array protocol registry (Phase 1a)
+//
+// Why this header exists:
+//   The runtime preserves distinct storage layouts where ABI or
+//   -fno-strict-aliasing performance requires them (farrs, farrs_view,
+//   arr, fortran_array, poly_array, fstrs_view), without inheriting any
+//   CRTP base class (avoiding C++17 standard-layout / aggregate-init
+//   risks).  Instead, every array, view, section proxy, and lazy
+//   expression opts in via a single closed specialization of
+//   ``f2c::array_traits<A>`` (never duck-typed by member sniffing).
+//
+//   Contract when ``is_array == true``:
+//     value_type             semantic element type (e.g. fstring_dyn
+//                            for fstrs_view and packed character arrays)
+//     static_parent_rank     compile-time parent/storage rank, or
+//                            ``dynamic_rank`` (-1) when erased/runtime
+//     static_result_rank     compile-time result rank (distinct from
+//                            parent rank for slices!), or ``dynamic_rank``
+//     is_contiguous_static   true only when dense column-major at
+//                            compile time
+//     has_data               true only when ``data(a)`` yields a
+//                            value_type* matching the logical elements
+//     is_writable            true when logical elements may be written
+//     is_section             true for section/slice/part_ref views
+//     is_lazy_expr           true for _ew_* expression nodes
+//
+//     runtime_rank(a)        actual runtime result rank (int)
+//     size(a)                logical element count (std::size_t; never
+//                            CHARACTER length)
+//     extent(a, d)           0-based result dimension extent (ptrdiff_t)
+//     lbound(a, d)           0-based result dimension lower bound
+//     runtime_contiguous(a)  true iff logical elements are dense in
+//                            column-major order at runtime
+//     flat_elem(a, i)        0-based column-major element read
+//
+//   Phase 1a is strictly read-only registration side-by-side with the
+//   existing predicates, operators, and intrinsics.
+// ═══════════════════════════════════════════════════════════════
+
+#include <cstddef>
+#include <type_traits>
+
+namespace f2c {
+
+// Sentinel distinguishing a compile-time-unknown/runtime rank from scalar 0
+// and valid Fortran array ranks 1..15.
+inline constexpr int dynamic_rank = -1;
+
+// Forward declaration for non-aliasing owning snapshots returned by
+// ``copy_owned_flat`` (defined in array_v2.h).
+template<typename T, int N> struct arr;
+
+// Primary template: NOT an f2c array (closed opt-in registry).
+template<typename A, typename Enable = void>
+struct array_traits {
+    static constexpr bool is_array = false;
+};
+
+// Nested-proxy adapter: C++ cannot deduce template arguments from a nested
+// class like ``arr<T, N>::row_proxy``, so nested proxies declare an inner
+// ``_f2c_nested_array_traits`` type that this specialization forwards to.
+template<typename A>
+struct array_traits<A, std::void_t<typename A::_f2c_nested_array_traits>>
+    : A::_f2c_nested_array_traits {};
+
+// Convenience query traits (decay only for type lookup; never strip const
+// from actual element-read/write signatures).
+template<typename A>
+inline constexpr bool is_f2c_array_v = array_traits<std::decay_t<A>>::is_array;
+
+template<typename A, bool = is_f2c_array_v<A>>
+struct _f2c_elem_helper {
+    using type = void;
+};
+template<typename A>
+struct _f2c_elem_helper<A, true> {
+    using type = typename array_traits<std::decay_t<A>>::value_type;
+};
+template<typename A>
+using f2c_elem_t = typename _f2c_elem_helper<A>::type;
+
+template<typename A, bool = is_f2c_array_v<A>>
+struct _f2c_rank_helper {
+    static constexpr int parent = dynamic_rank;
+    static constexpr int result = dynamic_rank;
+    static constexpr bool writable = false;
+    static constexpr bool contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool section = false;
+    static constexpr bool lazy_expr = false;
+};
+template<typename A>
+struct _f2c_rank_helper<A, true> {
+    using T_ = array_traits<std::decay_t<A>>;
+    static constexpr int parent = T_::static_parent_rank;
+    static constexpr int result = T_::static_result_rank;
+    static constexpr bool writable = T_::is_writable;
+    static constexpr bool contiguous_static = T_::is_contiguous_static;
+    static constexpr bool has_data = T_::has_data;
+    static constexpr bool section = T_::is_section;
+    static constexpr bool lazy_expr = T_::is_lazy_expr;
+};
+
+template<typename A>
+inline constexpr int f2c_parent_rank_v = _f2c_rank_helper<A>::parent;
+
+template<typename A>
+inline constexpr int f2c_result_rank_v = _f2c_rank_helper<A>::result;
+
+template<typename A>
+inline constexpr bool is_f2c_writable_v = _f2c_rank_helper<A>::writable;
+
+template<typename A>
+inline constexpr bool is_f2c_contiguous_static_v = _f2c_rank_helper<A>::contiguous_static;
+
+template<typename A>
+inline constexpr bool is_f2c_has_data_v = _f2c_rank_helper<A>::has_data;
+
+template<typename A>
+inline constexpr bool is_f2c_section_v = _f2c_rank_helper<A>::section;
+
+template<typename A>
+inline constexpr bool is_f2c_lazy_expr_v = _f2c_rank_helper<A>::lazy_expr;
+
+}  // namespace f2c

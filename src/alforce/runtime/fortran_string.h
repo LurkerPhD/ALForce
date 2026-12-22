@@ -2943,6 +2943,67 @@ inline arr<fstring_dyn, 1> fstrs_view::section::to_arr() const {
     return r;
 }
 
+template<>
+struct array_traits<fstrs_view> {
+    static constexpr bool is_array = true;
+    using value_type = fstring_dyn;
+    static constexpr int static_parent_rank = dynamic_rank;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const fstrs_view& a) { return a.rank(); }
+    static std::size_t size(const fstrs_view& a) { return a.count(); }
+    static std::ptrdiff_t extent(const fstrs_view& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.extent(d));
+    }
+    static std::ptrdiff_t lbound(const fstrs_view& a, int d) { return a.lbound(d); }
+    static bool runtime_contiguous(const fstrs_view&) { return false; }
+    static fstring_dyn flat_elem(const fstrs_view& a, std::size_t i) {
+        fstring_dyn d(a.size());
+        d = a.flat_elem(static_cast<int>(i));
+        return d;
+    }
+    static fstring_view flat_elem_mut(fstrs_view& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<fstring_dyn, 1> copy_owned_flat(const fstrs_view& a) { return a.to_arr(); }
+};
+
+template<>
+struct array_traits<fstrs_view::section> {
+    static constexpr bool is_array = true;
+    using value_type = fstring_dyn;
+    static constexpr int static_parent_rank = 1;
+    static constexpr int static_result_rank = 1;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const fstrs_view::section&) { return 1; }
+    static std::size_t size(const fstrs_view::section& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const fstrs_view::section& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.extent(d));
+    }
+    static std::ptrdiff_t lbound(const fstrs_view::section&, int) { return 1; }
+    static bool runtime_contiguous(const fstrs_view::section&) { return false; }
+    static fstring_dyn flat_elem(const fstrs_view::section& a, std::size_t i) {
+        fstring_dyn d(a.elem_len());
+        d = a.flat_elem(static_cast<int>(i));
+        return d;
+    }
+    static fstring_view flat_elem_mut(fstrs_view::section& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<fstring_dyn, 1> copy_owned_flat(const fstrs_view::section& a) { return a.to_arr(); }
+};
+
 // fstrs_view copy assignment — see the declaration's comment.
 inline fstrs_view& fstrs_view::operator=(const fstrs_view& x) {
     if (this == &x) return *this;
@@ -6931,6 +6992,38 @@ struct elem_substr_view {
         elem_substr_write(_sec, _lo, _hi, rhs);
         return *this;
     }
+};
+
+template<typename Sec>
+struct array_traits<elem_substr_view<Sec>> {
+    using _ev = elem_substr_view<Sec>;
+    static constexpr bool is_array = true;
+    using value_type = fstring_dyn;
+    static constexpr int static_parent_rank = 1;
+    static constexpr int static_result_rank = 1;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const _ev&) { return 1; }
+    static std::size_t size(const _ev& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _ev& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.extent(d));
+    }
+    static std::ptrdiff_t lbound(const _ev&, int) { return 1; }
+    static bool runtime_contiguous(const _ev&) { return false; }
+    static fstring_dyn flat_elem(const _ev& a, std::size_t i) {
+        auto w = a.flat_elem(static_cast<int>(i));
+        return fstring_dyn(std::string(w.data(), w.capacity()));
+    }
+    static typename _ev::window flat_elem_mut(_ev& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<fstring_dyn, 1> copy_owned_flat(const _ev& a) { return a.to_arr(); }
 };
 
 template <typename R = f2c_i4, typename Sec>

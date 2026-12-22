@@ -223,8 +223,7 @@ struct ac_is_section_shape<T, std::void_t<decltype(
 
 template <typename V>
 inline constexpr bool is_ac_array_value_v =
-    (is_array_like<std::decay_t<V>>::value
-     || is_array_descriptor<std::decay_t<V>>::value) &&
+    (is_f2c_array_v<V> && is_f2c_has_data_v<V>) &&
     !is_ac_char_scalar<std::decay_t<V>>::value &&
     !ac_materializes_first<std::decay_t<V>>::value &&
     !ac_is_section_shape<std::decay_t<V>>::value;

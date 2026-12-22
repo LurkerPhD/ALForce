@@ -129,24 +129,32 @@ int main() {
     CHECK_EQ(owned.flat_elem(1), 4.0);
     CHECK_EQ(owned.flat_elem(2), 5.0);
 
-    // ── Probe C: legacy predicate truth-table parity preserved in Phase 1a ──
-    auto check_caps = [](bool a, bool b_, bool c, bool wa, bool wb, bool wc) {
-        CHECK_EQ(a, wa);
-        CHECK_EQ(b_, wb);
-        CHECK_EQ(c, wc);
+    // ── Phase 1d: closed array_traits capability checks & char scalar trait ──
+    static_assert(is_f2c_char_scalar_v<fstring<8>>);
+    static_assert(is_f2c_char_scalar_v<fstring_view>);
+    static_assert(is_f2c_char_scalar_v<fstring_dyn>);
+    static_assert(is_f2c_char_scalar_v<fortran_char>);
+    static_assert(!is_f2c_char_scalar_v<fstrs_view>);
+    static_assert(!is_f2c_char_scalar_v<int>);
+
+    auto check_caps = [](bool is_arr, bool has_dat, bool is_sec,
+                         bool wa, bool wd, bool ws) {
+        CHECK_EQ(is_arr, wa);
+        CHECK_EQ(has_dat, wd);
+        CHECK_EQ(is_sec, ws);
     };
-    check_caps(is_array_like<arr<int, 1>>::value, _has_to_arr<arr<int, 1>>::value,
-               is_array_operand_v<arr<int, 1>>, true, true, true);
-    check_caps(is_array_like<fortran_array<int, 2>>::value, _has_to_arr<fortran_array<int, 2>>::value,
-               is_array_operand_v<fortran_array<int, 2>>, false, true, true);
-    check_caps(is_array_like<fstrs_view>::value, _has_to_arr<fstrs_view>::value,
-               is_array_operand_v<fstrs_view>, true, true, true);
-    check_caps(is_array_like<arrs_section<int, 1>>::value, _has_to_arr<arrs_section<int, 1>>::value,
-               is_array_operand_v<arrs_section<int, 1>>, true, true, true);
-    check_caps(is_array_like<arr<int, 2>::col_proxy>::value, _has_to_arr<arr<int, 2>::col_proxy>::value,
-               is_array_operand_v<arr<int, 2>::col_proxy>, true, false, true);
-    check_caps(is_array_like<ptr_array<int>>::value, _has_to_arr<ptr_array<int>>::value,
-               is_array_operand_v<ptr_array<int>>, true, true, true);
+    check_caps(is_f2c_array_v<arr<int, 1>>, is_f2c_has_data_v<arr<int, 1>>,
+               is_f2c_section_v<arr<int, 1>>, true, true, false);
+    check_caps(is_f2c_array_v<fortran_array<int, 2>>, is_f2c_has_data_v<fortran_array<int, 2>>,
+               is_f2c_section_v<fortran_array<int, 2>>, true, true, false);
+    check_caps(is_f2c_array_v<fstrs_view>, is_f2c_has_data_v<fstrs_view>,
+               is_f2c_section_v<fstrs_view>, true, false, false);
+    check_caps(is_f2c_array_v<arrs_section<int, 1>>, is_f2c_has_data_v<arrs_section<int, 1>>,
+               is_f2c_section_v<arrs_section<int, 1>>, true, false, true);
+    check_caps(is_f2c_array_v<arr<int, 2>::col_proxy>, is_f2c_has_data_v<arr<int, 2>::col_proxy>,
+               is_f2c_section_v<arr<int, 2>::col_proxy>, true, true, true);
+    check_caps(is_f2c_array_v<ptr_array<int>>, is_f2c_has_data_v<ptr_array<int>>,
+               is_f2c_section_v<ptr_array<int>>, true, true, false);
 
     int ewb[] = {3, 4, 5, 6};
     int ewo[] = {0}, ews[] = {1}, ewc[] = {4}, ewe[] = {4};
@@ -158,8 +166,8 @@ int main() {
     static_assert(std::is_same_v<ew_t::value_type, double>);
     static_assert(f2c_result_rank_v<ew_t> == 1);
     CHECK_EQ(ew_expr.flat_elem(0), 1.5);
-    check_caps(is_array_like<ew_t>::value, _has_to_arr<ew_t>::value,
-               is_array_operand_v<ew_t>, false, true, true);
+    check_caps(is_f2c_array_v<ew_t>, is_f2c_has_data_v<ew_t>,
+               is_f2c_lazy_expr_v<ew_t>, true, false, true);
 
     return rt_check::done();
 }

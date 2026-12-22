@@ -1517,6 +1517,13 @@ template<> struct is_fstring_like<fortran_char> : std::true_type {};
 template<typename T>
 inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
 
+// Mirror the same closed set into array_traits.h's scalar-character trait.
+template<size_t N> struct is_f2c_char_scalar<fstring<N>> : std::true_type {};
+template<> struct is_f2c_char_scalar<fstring_view> : std::true_type {};
+template<> struct is_f2c_char_scalar<fstring_dyn> : std::true_type {};
+template<typename S> struct is_f2c_char_scalar<substr_proxy<S>> : std::true_type {};
+template<> struct is_f2c_char_scalar<fortran_char> : std::true_type {};
+
 // ── fstrs_view's OWNING face — the operations on the caller's array ──
 //
 // An ALLOCATABLE assumed-length CHARACTER array dummy is BOTH things at once,

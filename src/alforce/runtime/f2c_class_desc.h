@@ -3656,6 +3656,10 @@ struct array_traits<poly_array<N, T>> {
     }
     static std::ptrdiff_t lbound(const _pa& a, int d) { return a.lbound(d); }
     static bool runtime_contiguous(const _pa& a) { return a.contiguous(); }
+    template<typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
+    static const U& flat_elem(const _pa& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
 };
 
 // ── A POINTER ARRAY associated with a POLYMORPHIC section ──

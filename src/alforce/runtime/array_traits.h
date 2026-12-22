@@ -124,4 +124,15 @@ inline constexpr bool is_f2c_section_v = _f2c_rank_helper<A>::section;
 template<typename A>
 inline constexpr bool is_f2c_lazy_expr_v = _f2c_rank_helper<A>::lazy_expr;
 
+// Closed marker for CHARACTER scalar types (fstring<N>, fstring_view,
+// fstring_dyn, substr_proxy<S>, fortran_char), specialized in
+// fortran_string.h.  Used only to keep byte-size inquiries (size_of /
+// storage_size / c_sizeof) partitioned cleanly without legacy is_array_like.
+template<typename T>
+struct is_f2c_char_scalar : std::false_type {};
+
+template<typename T>
+inline constexpr bool is_f2c_char_scalar_v =
+    is_f2c_char_scalar<std::decay_t<T>>::value;
+
 }  // namespace f2c

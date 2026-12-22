@@ -321,41 +321,6 @@ template<typename M> struct is_scalar_mask
 // descriptor mirror: the rank marker every array representation carries, a
 // ``flat_elem`` walk and its own ``size``.
 template<typename A, typename = void>
-struct is_flat_element_array : std::false_type {};
-template<typename A>
-struct is_flat_element_array<A, std::void_t<
-    decltype(std::integral_constant<int, std::decay_t<A>::_f2c_rank>{}),
-    decltype(std::declval<const A&>().flat_elem(0)),
-    decltype(std::declval<const A&>().size())>> : std::true_type {};
-
-template<typename A>
-inline constexpr bool is_array_operand_v =
-    is_array_like<std::decay_t<A>>::value ||
-    is_abi_descriptor<std::decay_t<A>>::value ||
-    // A strided SECTION of a native descriptor: no data()/capacity(), not an
-    // ABI descriptor — its own marker states it is an array value.
-    is_array_section<A>::value ||
-    // A PART REFERENCE VIEW — see above.
-    is_flat_element_array<std::decay_t<A>>::value;
-
-template<typename A>
-using array_operand = std::enable_if_t<is_array_operand_v<A>>;
-
-template<typename A>
-inline auto array_operand_count(const A& a) {
-    if constexpr (is_abi_descriptor<std::decay_t<A>>::value)
-        return a.size();          // descriptor: its own element count
-    else if constexpr (is_array_section<A>::value)
-        return a.size();          // descriptor SECTION: its own triplet count
-    else if constexpr (std::is_same_v<std::decay_t<A>, fstrs_view>)
-        return a.count();         // CHARACTER view: its own element count
-    else if constexpr (is_array_like<std::decay_t<A>>::value)
-        return a.capacity();      // container/view
-    else
-        return a.size();          // part reference: its own count
-}
-
-template<typename A, typename = void>
 struct _f2c_traits_has_flat_elem : std::false_type {};
 template<typename A>
 struct _f2c_traits_has_flat_elem<
@@ -393,12 +358,6 @@ inline decltype(auto) array_operand_at(const A& a, int i) {
         } else {
             return Traits::flat_elem(a, idx);
         }
-    } else if constexpr (is_abi_descriptor<std::decay_t<A>>::value) {
-        return a.flat_elem(i);
-    } else if constexpr (is_array_section<A>::value) {
-        return a.flat_elem(i);
-    } else if constexpr (is_array_like<std::decay_t<A>>::value) {
-        return a.data()[i];
     } else {
         return a.flat_elem(i);
     }
@@ -429,9 +388,9 @@ inline bool array_operand_absent(const A& a) {
     }
 }
 
-// The MASK admit is the array-operand admit — a mask IS an array value.
+// The MASK admit is the array protocol registry.
 template<typename M>
-inline constexpr bool is_mask_array_v = is_array_operand_v<M>;
+inline constexpr bool is_mask_array_v = is_f2c_array_v<M>;
 
 template<typename M>
 using mask_like = std::enable_if_t<is_mask_array_v<M>>;
@@ -2893,28 +2852,32 @@ template<typename A,
                               || f2c_result_rank_v<A> == dynamic_rank),
                           int> = 0>
 inline arr<std::decay_t<f2c_elem_t<A>>, 2> transpose(const A& a) {
-    using Traits = array_traits<std::decay_t<A>>;
-    using T = std::decay_t<f2c_elem_t<A>>;
-    const int m = static_cast<int>(Traits::extent(a, 0));
-    const int n = static_cast<int>(Traits::extent(a, 1));
-    arr<T, 2> r(std::array<int, 2>{n, m});
-    T* __restrict rp = r._data.data();
-    if constexpr (Traits::has_data) {
-        if (Traits::runtime_contiguous(a)) {
-            const auto* ap = Traits::data(a);
-            for (int j = 0; j < m; ++j)
-                for (int i = 0; i < n; ++i)
-                    rp[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] =
-                        static_cast<T>(ap[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * m]);
-            return r;
+    if constexpr (_is_packed_char_desc_v<A>) {
+        return transpose(a.to_arr());
+    } else {
+        using Traits = array_traits<std::decay_t<A>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        const int m = static_cast<int>(Traits::extent(a, 0));
+        const int n = static_cast<int>(Traits::extent(a, 1));
+        arr<T, 2> r(std::array<int, 2>{n, m});
+        T* __restrict rp = r._data.data();
+        if constexpr (Traits::has_data) {
+            if (Traits::runtime_contiguous(a)) {
+                const auto* ap = Traits::data(a);
+                for (int j = 0; j < m; ++j)
+                    for (int i = 0; i < n; ++i)
+                        rp[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] =
+                            static_cast<T>(ap[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * m]);
+                return r;
+            }
         }
+        for (int j = 0; j < m; ++j)
+            for (int i = 0; i < n; ++i)
+                rp[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] =
+                    static_cast<T>(Traits::flat_elem(
+                        a, static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * m));
+        return r;
     }
-    for (int j = 0; j < m; ++j)
-        for (int i = 0; i < n; ++i)
-            rp[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] =
-                static_cast<T>(Traits::flat_elem(
-                    a, static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * m));
-    return r;
 }
 
 // ── SPREAD (unified over array_traits<A>) ───────────────────────
@@ -2926,57 +2889,61 @@ template<typename A, typename D, typename C,
                           && std::is_integral_v<C>, int> = 0>
 inline arr<std::decay_t<f2c_elem_t<A>>, f2c_result_rank_v<A> + 1>
 spread(const A& source, D dim, C ncopies) {
-    using Traits = array_traits<std::decay_t<A>>;
-    using T = std::decay_t<f2c_elem_t<A>>;
-    constexpr int N = f2c_result_rank_v<A>;
-    arr<T, N + 1> r;
-    const int n = static_cast<int>(ncopies);
-    if (n <= 0) return r;
-    const int d = static_cast<int>(dim) - 1;
-    if (d < 0 || d > N) return r;
-    std::array<int, N + 1> rdims{};
-    for (int k = 0; k < d; ++k) rdims[k] = static_cast<int>(Traits::extent(source, k));
-    rdims[d] = n;
-    for (int k = d; k < N; ++k) rdims[k + 1] = static_cast<int>(Traits::extent(source, k));
-    long long total = 1;
-    for (int k = 0; k <= N; ++k) total *= rdims[k];
-    r._dims = rdims;
-    r._lb.fill(1);
-    r._data.resize(static_cast<std::size_t>(total));
-    r._p = r._data.data();
-    if (total == 0) return r;
-    long long sstr[N];
-    sstr[0] = 1;
-    for (int k = 1; k < N; ++k)
-        sstr[k] = sstr[k - 1] * static_cast<long long>(Traits::extent(source, k - 1));
-    T* __restrict rp = r._data.data();
-    if constexpr (Traits::has_data) {
-        if (Traits::runtime_contiguous(source)) {
-            const auto* src = Traits::data(source);
-            for (long long lin = 0; lin < total; ++lin) {
-                long long rem = lin, off = 0;
-                for (int k = 0; k <= N; ++k) {
-                    const int coord = static_cast<int>(rem % rdims[k]);
-                    rem /= rdims[k];
-                    if (k < d) off += static_cast<long long>(coord) * sstr[k];
-                    else if (k > d) off += static_cast<long long>(coord) * sstr[k - 1];
+    if constexpr (_is_packed_char_desc_v<A>) {
+        return spread(source.to_arr(), dim, ncopies);
+    } else {
+        using Traits = array_traits<std::decay_t<A>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        constexpr int N = f2c_result_rank_v<A>;
+        arr<T, N + 1> r;
+        const int n = static_cast<int>(ncopies);
+        if (n <= 0) return r;
+        const int d = static_cast<int>(dim) - 1;
+        if (d < 0 || d > N) return r;
+        std::array<int, N + 1> rdims{};
+        for (int k = 0; k < d; ++k) rdims[k] = static_cast<int>(Traits::extent(source, k));
+        rdims[d] = n;
+        for (int k = d; k < N; ++k) rdims[k + 1] = static_cast<int>(Traits::extent(source, k));
+        long long total = 1;
+        for (int k = 0; k <= N; ++k) total *= rdims[k];
+        r._dims = rdims;
+        r._lb.fill(1);
+        r._data.resize(static_cast<std::size_t>(total));
+        r._p = r._data.data();
+        if (total == 0) return r;
+        long long sstr[N];
+        sstr[0] = 1;
+        for (int k = 1; k < N; ++k)
+            sstr[k] = sstr[k - 1] * static_cast<long long>(Traits::extent(source, k - 1));
+        T* __restrict rp = r._data.data();
+        if constexpr (Traits::has_data) {
+            if (Traits::runtime_contiguous(source)) {
+                const auto* src = Traits::data(source);
+                for (long long lin = 0; lin < total; ++lin) {
+                    long long rem = lin, off = 0;
+                    for (int k = 0; k <= N; ++k) {
+                        const int coord = static_cast<int>(rem % rdims[k]);
+                        rem /= rdims[k];
+                        if (k < d) off += static_cast<long long>(coord) * sstr[k];
+                        else if (k > d) off += static_cast<long long>(coord) * sstr[k - 1];
+                    }
+                    rp[lin] = static_cast<T>(src[off]);
                 }
-                rp[lin] = static_cast<T>(src[off]);
+                return r;
             }
-            return r;
         }
-    }
-    for (long long lin = 0; lin < total; ++lin) {
-        long long rem = lin, off = 0;
-        for (int k = 0; k <= N; ++k) {
-            const int coord = static_cast<int>(rem % rdims[k]);
-            rem /= rdims[k];
-            if (k < d) off += static_cast<long long>(coord) * sstr[k];
-            else if (k > d) off += static_cast<long long>(coord) * sstr[k - 1];
+        for (long long lin = 0; lin < total; ++lin) {
+            long long rem = lin, off = 0;
+            for (int k = 0; k <= N; ++k) {
+                const int coord = static_cast<int>(rem % rdims[k]);
+                rem /= rdims[k];
+                if (k < d) off += static_cast<long long>(coord) * sstr[k];
+                else if (k > d) off += static_cast<long long>(coord) * sstr[k - 1];
+            }
+            rp[lin] = static_cast<T>(Traits::flat_elem(source, static_cast<std::size_t>(off)));
         }
-        rp[lin] = static_cast<T>(Traits::flat_elem(source, static_cast<std::size_t>(off)));
+        return r;
     }
-    return r;
 }
 
 // Rank-erased SPREAD guard: flattening a rank-2 section would emit rank 2 instead of rank 3.
@@ -4697,8 +4664,12 @@ unpack(const V& vec, const M& mask, const F& field) {
         }
     }
     for (std::size_t i = 0; i < nm && j < nvec; ++i)
-        if (mask_at(mask, static_cast<int>(i)))
-            r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
+        if (mask_at(mask, static_cast<int>(i))) {
+            if constexpr (std::is_same_v<T, fstring_dyn>)
+                r._data.data()[i] = TraitsV::flat_elem(vec, j++);
+            else
+                r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
+        }
     return r;
 }
 
@@ -4778,8 +4749,12 @@ unpack(const V& vec, const M& mask, const S& field) {
         }
     }
     for (std::size_t i = 0; i < nm && j < nvec; ++i)
-        if (mask_at(mask, static_cast<int>(i)))
-            r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
+        if (mask_at(mask, static_cast<int>(i))) {
+            if constexpr (std::is_same_v<T, fstring_dyn>)
+                r._data.data()[i] = TraitsV::flat_elem(vec, j++);
+            else
+                r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
+        }
     return r;
 }
 
@@ -5473,28 +5448,26 @@ inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<
 // makes the character case come out right: C_SIZEOF's argument must be an
 // interoperable entity (F2018 16.9.49), so a character argument has
 // length 1 and ``sizeof(f2c::fstring<1>)`` is its one byte.
-template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_array_like<A>::value, int> = 0>
+template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_f2c_char_scalar_v<A>, int> = 0>
 inline size_t size_of(const A& a) {
     if constexpr (is_f2c_array_v<A>) {
         using Traits = array_traits<std::decay_t<A>>;
         using T = std::decay_t<f2c_elem_t<A>>;
         return Traits::size(a) * sizeof(T);
     } else {
-        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-        return static_cast<size_t>(a.capacity()) * sizeof(T);
+        return static_cast<size_t>(a.capacity());
     }
 }
 // STORAGE_SIZE(A[,KIND]) — F2018 16.9.191: the bits of ONE element.
-template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_array_like<A>::value, int> = 0>
+template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_f2c_char_scalar_v<A>, int> = 0>
 inline f2c_i8 storage_size(const A& a) {
     if constexpr (is_f2c_array_v<A>) {
         using T = std::decay_t<f2c_elem_t<A>>;
         (void)a;
         return static_cast<f2c_i8>(sizeof(T)) * 8;
     } else {
-        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
         (void)a;
-        return static_cast<f2c_i8>(sizeof(T)) * 8;
+        return static_cast<f2c_i8>(8);
     }
 }
 
@@ -5504,7 +5477,7 @@ inline f2c_i8 storage_size(const fortran_array<T, N>& a) {
 }
 
 // C_SIZEOF(X) — F2018 16.9.49.
-template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_array_like<A>::value, int> = 0>
+template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_f2c_char_scalar_v<A>, int> = 0>
 inline size_t c_sizeof(const A& a) {
     return size_of(a);
 }

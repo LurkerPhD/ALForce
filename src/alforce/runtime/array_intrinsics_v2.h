@@ -1172,253 +1172,247 @@ inline reduce_elem_t<A> reduce(const A& a, Op op, int dim, M m, I ident) {
 // (16.9.123), which the block at the end of this section serves.  The
 // constraint is what keeps the two sets disjoint — their parameter lists are
 // identical, so an enable_if is the only thing that can separate them.
-#define F2C_INDEX_REDUCTION_DESC(NAME, GT)                                      \
-    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
-             typename = mask_like<M>,                                    \
-             typename std::enable_if_t<Rank == 1, int> = 0>                     \
-    inline arr<R, 1> NAME(const fortran_array<T, Rank>& a, const M& m) {        \
-        int idx = 0;                                                            \
-        for (ptrdiff_t i = 0; i < a.size(); ++i) {                              \
-            const T v = a.flat_elem(static_cast<int>(i));                       \
-            if (mask_at(m, i) &&                                      \
-                (idx == 0 || GT(v, a.flat_elem(idx - 1))))                      \
-                idx = static_cast<int>(i) + 1;                                   \
-        }                                                                       \
-        return _index_vector<R>(static_cast<R>(idx));                           \
-    }                                                                           \
-    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,      \
-             typename std::enable_if_t<Rank == 1, int> = 0>                     \
-    inline arr<R, 1> NAME(const fortran_array<T, Rank>& a, M m) {               \
-        if (!static_cast<bool>(m)) return _index_vector<R>(R(0));               \
-        /* A zero-size ARRAY has no element to select (16.9.123): the         \
-           answer is 0, not the first position the fold below would report.   \
-           Same rule the DIM-absent whole-array form states. */                \
-        if (a.size() <= 0) return _index_vector<R>(R(0));                       \
-        int idx = 0;                                                            \
-        for (ptrdiff_t i = 1; i < a.size(); ++i)                                \
-            if (GT(a.flat_elem(static_cast<int>(i)), a.flat_elem(idx)))         \
-                idx = static_cast<int>(i);                                      \
-        return _index_vector<R>(static_cast<R>(idx + 1));                       \
-    }                                                                           \
-    template<typename R = f2c_i4, typename T, int Rank>                         \
-    inline typename reduce_shape<R, Rank>::type NAME(                           \
-        const fortran_array<T, Rank>& a, int dim) {                             \
-        return reduce_dim<R>(                                                   \
-            a, dim, reduce_best<T>{T(), 0},                                     \
-            [](reduce_best<T> b, T v, int j) {                                  \
-                if (b.pos == 0 || GT(v, b.value)) { b.value = v; b.pos = j + 1; } \
-                return b; },                                                    \
-            [](reduce_best<T> b) { return static_cast<R>(b.pos); },             \
-            [](int) { return true; });                                          \
-    }                                                                           \
-    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
-             typename = mask_like<M>>                                    \
-    inline typename reduce_shape<R, Rank>::type NAME(                           \
-        const fortran_array<T, Rank>& a, int dim, const M& m) {                 \
-        return reduce_dim<R>(                                                   \
-            a, dim, reduce_best<T>{T(), 0},                                     \
-            [](reduce_best<T> b, T v, int j) {                                  \
-                if (b.pos == 0 || GT(v, b.value)) { b.value = v; b.pos = j + 1; } \
-                return b; },                                                    \
-            [](reduce_best<T> b) { return static_cast<R>(b.pos); },             \
-            [&m](int i) { return mask_at(m, i); });                    \
-    }                                                                           \
-    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>      \
-    inline typename reduce_shape<R, Rank>::type NAME(                           \
-        const fortran_array<T, Rank>& a, int dim, M m) {                        \
-        const bool s = static_cast<bool>(m);                                    \
-        return reduce_dim<R>(                                                   \
-            a, dim, reduce_best<T>{T(), 0},                                     \
-            [](reduce_best<T> b, T v, int j) {                                  \
-                if (b.pos == 0 || GT(v, b.value)) { b.value = v; b.pos = j + 1; } \
-                return b; },                                                    \
-            [](reduce_best<T> b) { return static_cast<R>(b.pos); },             \
-            [s](int) { return s; });                                            \
-    }
+// Unified MAXLOC / MINLOC over ``array_traits<A>`` and ``reduce_dim``.
+// Concrete 1-arg ``fortran_array`` mirrors in fortran_descriptor.h keep
+// winning partial ordering for direct descriptor-only TUs.
+#define F2C_INDEX_REDUCTION_UNIFIED(NAME, GT)                                  \
+    /* DIM absent, no MASK */                                                  \
+    template<typename R = f2c_i4, typename A,                                  \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>,  \
+                              int> = 0>                                        \
+    inline arr<R, 1> NAME(const A& a) {                                        \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr());                                        \
+        else                                                                   \
+            return reduce_extreme_subscripts<R>(                               \
+                a, [](const auto& x, const auto& y) { return GT(x, y); },      \
+                [](int) { return true; }, false);                              \
+    }                                                                          \
+    /* DIM absent, array MASK */                                               \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (is_f2c_array_v<M> || is_mask_array_v<M>),    \
+                              int> = 0>                                        \
+    inline arr<R, 1> NAME(const A& a, const M& m) {                            \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), m);                                     \
+        else                                                                   \
+            return reduce_extreme_subscripts<R>(                               \
+                a, [](const auto& x, const auto& y) { return GT(x, y); },      \
+                [&m](int i) { return mask_at(m, i); }, false);                 \
+    }                                                                          \
+    /* DIM absent, scalar MASK */                                              \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && is_scalar_mask<M>::value, int> = 0>           \
+    inline arr<R, 1> NAME(const A& a, M m) {                                   \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), m);                                     \
+        else {                                                                 \
+            const bool s = static_cast<bool>(m);                               \
+            return reduce_extreme_subscripts<R>(                               \
+                a, [](const auto& x, const auto& y) { return GT(x, y); },      \
+                [s](int) { return s; }, false);                                \
+        }                                                                      \
+    }                                                                          \
+    /* DIM absent, array MASK + BACK */                                        \
+    template<typename R = f2c_i4, typename A, typename M, typename B,          \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (is_f2c_array_v<M> || is_mask_array_v<M>)     \
+                              && is_scalar_mask<B>::value, int> = 0>           \
+    inline arr<R, 1> NAME(const A& a, const M& m, B back) {                    \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), m, back);                               \
+        else                                                                   \
+            return reduce_extreme_subscripts<R>(                               \
+                a, [](const auto& x, const auto& y) { return GT(x, y); },      \
+                [&m](int i) { return mask_at(m, i); },                         \
+                static_cast<bool>(back));                                      \
+    }                                                                          \
+    /* DIM absent, scalar MASK + BACK */                                       \
+    template<typename R = f2c_i4, typename A, typename M, typename B,          \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && is_scalar_mask<M>::value                      \
+                              && is_scalar_mask<B>::value, int> = 0>           \
+    inline arr<R, 1> NAME(const A& a, M m, B back) {                           \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), m, back);                               \
+        else {                                                                 \
+            const bool s = static_cast<bool>(m);                               \
+            return reduce_extreme_subscripts<R>(                               \
+                a, [](const auto& x, const auto& y) { return GT(x, y); },      \
+                [s](int) { return s; }, static_cast<bool>(back));              \
+        }                                                                      \
+    }                                                                          \
+    /* DIM present, no MASK */                                                 \
+    template<typename R = f2c_i4, typename A,                                  \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> >= 1), int> = 0>        \
+    inline auto NAME(const A& a, int dim) {                                    \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), dim);                                   \
+        else {                                                                 \
+            using T = std::decay_t<f2c_elem_t<A>>;                             \
+            return reduce_dim<R>(                                              \
+                a, dim, reduce_best<T>{T(), 0},                                \
+                [](reduce_best<T> b, const auto& v, int j) {                   \
+                    const T cv = static_cast<T>(v);                            \
+                    if (b.pos == 0 || GT(cv, b.value))                         \
+                        { b.value = cv; b.pos = j + 1; }                       \
+                    return b; },                                               \
+                [](reduce_best<T> b) { return static_cast<R>(b.pos); },        \
+                [](int) { return true; });                                     \
+        }                                                                      \
+    }                                                                          \
+    /* DIM present, array MASK */                                              \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> >= 1)                   \
+                              && (is_f2c_array_v<M> || is_mask_array_v<M>),    \
+                              int> = 0>                                        \
+    inline auto NAME(const A& a, int dim, const M& m) {                        \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), dim, m);                                \
+        else {                                                                 \
+            using T = std::decay_t<f2c_elem_t<A>>;                             \
+            return reduce_dim<R>(                                              \
+                a, dim, reduce_best<T>{T(), 0},                                \
+                [](reduce_best<T> b, const auto& v, int j) {                   \
+                    const T cv = static_cast<T>(v);                            \
+                    if (b.pos == 0 || GT(cv, b.value))                         \
+                        { b.value = cv; b.pos = j + 1; }                       \
+                    return b; },                                               \
+                [](reduce_best<T> b) { return static_cast<R>(b.pos); },        \
+                [&m](int i) { return mask_at(m, i); });                        \
+        }                                                                      \
+    }                                                                          \
+    /* DIM present, scalar MASK */                                             \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> >= 1)                   \
+                              && is_scalar_mask<M>::value, int> = 0>           \
+    inline auto NAME(const A& a, int dim, M m) {                               \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), dim, m);                                \
+        else {                                                                 \
+            using T = std::decay_t<f2c_elem_t<A>>;                             \
+            const bool s = static_cast<bool>(m);                               \
+            return reduce_dim<R>(                                              \
+                a, dim, reduce_best<T>{T(), 0},                                \
+                [](reduce_best<T> b, const auto& v, int j) {                   \
+                    const T cv = static_cast<T>(v);                            \
+                    if (b.pos == 0 || GT(cv, b.value))                         \
+                        { b.value = cv; b.pos = j + 1; }                       \
+                    return b; },                                               \
+                [](reduce_best<T> b) { return static_cast<R>(b.pos); },        \
+                [s](int) { return s; });                                       \
+        }                                                                      \
+    }                                                                          \
+    /* DIM present, array MASK + BACK */                                       \
+    template<typename R = f2c_i4, typename A, typename M, typename B,          \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> >= 1)                   \
+                              && (is_f2c_array_v<M> || is_mask_array_v<M>)     \
+                              && is_scalar_mask<B>::value, int> = 0>           \
+    inline auto NAME(const A& a, int dim, const M& m, B back) {                \
+        if (!static_cast<bool>(back)) return NAME<R>(a, dim, m);               \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), dim, m, back);                          \
+        else {                                                                 \
+            using T = std::decay_t<f2c_elem_t<A>>;                             \
+            return reduce_dim<R>(                                              \
+                a, dim, reduce_best<T>{T(), 0},                                \
+                [](reduce_best<T> b, const auto& v, int j) {                   \
+                    const T cv = static_cast<T>(v);                            \
+                    if (b.pos == 0 || !GT(b.value, cv))                        \
+                        { b.value = cv; b.pos = j + 1; }                       \
+                    return b; },                                               \
+                [](reduce_best<T> b) { return static_cast<R>(b.pos); },        \
+                [&m](int i) { return mask_at(m, i); });                        \
+        }                                                                      \
+    }                                                                          \
+    /* DIM present, scalar MASK + BACK */                                      \
+    template<typename R = f2c_i4, typename A, typename M, typename B,          \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _f2c_traits_has_flat_elem<A>::value           \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> >= 1)                   \
+                              && is_scalar_mask<M>::value                      \
+                              && is_scalar_mask<B>::value, int> = 0>           \
+    inline auto NAME(const A& a, int dim, M m, B back) {                       \
+        if (!static_cast<bool>(back)) return NAME<R>(a, dim, m);               \
+        if constexpr (_is_packed_char_desc_v<A>)                               \
+            return NAME<R>(a.to_arr(), dim, m, back);                          \
+        else {                                                                 \
+            using T = std::decay_t<f2c_elem_t<A>>;                             \
+            const bool s = static_cast<bool>(m);                               \
+            return reduce_dim<R>(                                              \
+                a, dim, reduce_best<T>{T(), 0},                                \
+                [](reduce_best<T> b, const auto& v, int j) {                   \
+                    const T cv = static_cast<T>(v);                            \
+                    if (b.pos == 0 || !GT(b.value, cv))                        \
+                        { b.value = cv; b.pos = j + 1; }                       \
+                    return b; },                                               \
+                [](reduce_best<T> b) { return static_cast<R>(b.pos); },        \
+                [s](int) { return s; });                                       \
+        }                                                                      \
+    }                                                                          \
+    /* Rank-erased DIM guards */                                               \
+    template<typename R = f2c_i4, typename A,                                  \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> == dynamic_rank),       \
+                              int> = 0>                                        \
+    auto NAME(const A&, int) = delete;                                         \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> == dynamic_rank)        \
+                              && (is_f2c_array_v<M> || is_mask_array_v<M>),    \
+                              int> = 0>                                        \
+    auto NAME(const A&, int, const M&) = delete;                               \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> == dynamic_rank)        \
+                              && is_scalar_mask<M>::value, int> = 0>           \
+    auto NAME(const A&, int, M) = delete;                                      \
+    template<typename R = f2c_i4, typename A, typename M, typename B,          \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> == dynamic_rank)        \
+                              && (is_f2c_array_v<M> || is_mask_array_v<M>)     \
+                              && is_scalar_mask<B>::value, int> = 0>           \
+    auto NAME(const A&, int, const M&, B) = delete;                            \
+    template<typename R = f2c_i4, typename A, typename M, typename B,          \
+             std::enable_if_t<is_f2c_array_v<A>                                \
+                              && _is_ordered_reduction_elem_v<f2c_elem_t<A>>   \
+                              && (f2c_result_rank_v<A> == dynamic_rank)        \
+                              && is_scalar_mask<M>::value                      \
+                              && is_scalar_mask<B>::value, int> = 0>           \
+    auto NAME(const A&, int, M, B) = delete;
 
-// ── BACK= (F2018 16.9.123 / 16.9.135) ────────────────────────────
-// ``BACK`` selects WHICH occurrence of the extreme is reported: absent or
-// ``.FALSE.`` the FIRST, ``.TRUE.`` the LAST.  The standard's argument list
-// is ``(ARRAY [, DIM [, MASK [, KIND]]] [, BACK])``, and the lowering emits
-// the optional arguments positionally in the order written, so a call that
-// names MASK and BACK reaches the runtime with FOUR arguments — measured:
-// ``maxloc(a, dim=1, mask=m, back=b)`` had no candidate at all.
-//
-// The rule is stated once: with BACK the comparison also accepts EQUAL, so a
-// later element replaces an earlier one exactly when it is not worse.  The
-// two mask shapes (array and scalar) each get the pair, because the mask
-// itself is what tells them apart.
-template<typename R = f2c_i4, typename T, int Rank, typename M, typename B,
-         typename = mask_like<M>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline typename reduce_shape<R, Rank>::type maxloc(
-    const fortran_array<T, Rank>& a, int dim, const M& m, B back) {
-    if (!back) return maxloc<R>(a, dim, m);
-    return reduce_dim<R>(
-        a, dim, reduce_best<T>{T(), 0},
-        [](reduce_best<T> b, T v, int j) {
-            if (b.pos == 0 || !reduce_gt(b.value, v))
-                { b.value = v; b.pos = j + 1; }
-            return b; },
-        [](reduce_best<T> b) { return static_cast<R>(b.pos); },
-        [&m](int i) { return mask_at(m, i); });
-}
-
-template<typename R = f2c_i4, typename T, int Rank, typename M, typename B,
-         typename = mask_like<M>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline typename reduce_shape<R, Rank>::type minloc(
-    const fortran_array<T, Rank>& a, int dim, const M& m, B back) {
-    if (!back) return minloc<R>(a, dim, m);
-    return reduce_dim<R>(
-        a, dim, reduce_best<T>{T(), 0},
-        [](reduce_best<T> b, T v, int j) {
-            if (b.pos == 0 || !reduce_lt(b.value, v))
-                { b.value = v; b.pos = j + 1; }
-            return b; },
-        [](reduce_best<T> b) { return static_cast<R>(b.pos); },
-        [&m](int i) { return mask_at(m, i); });
-}
-
-// The SCALAR-MASK spelling of the same pair.
-template<typename R = f2c_i4, typename T, int Rank, typename M, typename B,
-         typename std::enable_if_t<is_scalar_mask<M>::value
-                                   && is_scalar_mask<B>::value, int> = 0>
-inline typename reduce_shape<R, Rank>::type maxloc(
-    const fortran_array<T, Rank>& a, int dim, M m, B back) {
-    if (!back) return maxloc<R>(a, dim, m);
-    const bool s = static_cast<bool>(m);
-    return reduce_dim<R>(
-        a, dim, reduce_best<T>{T(), 0},
-        [](reduce_best<T> b, T v, int j) {
-            if (b.pos == 0 || !reduce_gt(b.value, v))
-                { b.value = v; b.pos = j + 1; }
-            return b; },
-        [](reduce_best<T> b) { return static_cast<R>(b.pos); },
-        [s](int) { return s; });
-}
-
-template<typename R = f2c_i4, typename T, int Rank, typename M, typename B,
-         typename std::enable_if_t<is_scalar_mask<M>::value
-                                   && is_scalar_mask<B>::value, int> = 0>
-inline typename reduce_shape<R, Rank>::type minloc(
-    const fortran_array<T, Rank>& a, int dim, M m, B back) {
-    if (!back) return minloc<R>(a, dim, m);
-    const bool s = static_cast<bool>(m);
-    return reduce_dim<R>(
-        a, dim, reduce_best<T>{T(), 0},
-        [](reduce_best<T> b, T v, int j) {
-            if (b.pos == 0 || !reduce_lt(b.value, v))
-                { b.value = v; b.pos = j + 1; }
-            return b; },
-        [](reduce_best<T> b) { return static_cast<R>(b.pos); },
-        [s](int) { return s; });
-}
-
-F2C_INDEX_REDUCTION_DESC(maxloc, reduce_gt)
-F2C_INDEX_REDUCTION_DESC(minloc, reduce_lt)
-#undef F2C_INDEX_REDUCTION_DESC
-
-// ── BACK= on the rank-1 (``array_like_rank1``) shape ─────────────
-// The same rule as the descriptor pair above, written once for the container
-// shape: rank one means DIM's only value IS the dimension the flat scan
-// walks, which is exactly what the no-BACK overload above already answers.
-// BACK selects the FIRST (default) or the LAST occurrence; a MASK is
-// conformable element by element.
-template<typename R = f2c_i4, typename A, typename M, typename B,
-         typename = array_like_rank1<A>, typename = mask_like<M>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline R maxloc(const A& a, int dim, const M& m, B back) {
-    (void)dim;
-    if (a.capacity() <= 0) return R(0);
-    int idx = -1;
-    for (int i = 0; i < (int)a.capacity(); ++i) {
-        if (!mask_at(m, i)) continue;
-        if (idx < 0 || (back ? !reduce_gt(a.data()[idx], a.data()[i])
-                             : reduce_gt(a.data()[i], a.data()[idx])))
-            idx = i;
-    }
-    return idx < 0 ? R(0) : static_cast<R>(idx + 1);
-}
-
-template<typename R = f2c_i4, typename A, typename M, typename B,
-         typename = array_like_rank1<A>, typename = mask_like<M>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline R minloc(const A& a, int dim, const M& m, B back) {
-    (void)dim;
-    if (a.capacity() <= 0) return R(0);
-    int idx = -1;
-    for (int i = 0; i < (int)a.capacity(); ++i) {
-        if (!mask_at(m, i)) continue;
-        if (idx < 0 || (back ? !reduce_lt(a.data()[idx], a.data()[i])
-                             : reduce_lt(a.data()[i], a.data()[idx])))
-            idx = i;
-    }
-    return idx < 0 ? R(0) : static_cast<R>(idx + 1);
-}
-
-// The SCALAR-MASK spelling of the same pair.
-template<typename R = f2c_i4, typename A, typename M, typename B,
-         typename = array_like_rank1<A>,
-         typename std::enable_if_t<is_scalar_mask<M>::value
-                                   && is_scalar_mask<B>::value, int> = 0>
-inline R maxloc(const A& a, int dim, M m, B back) {
-    (void)dim;
-    if (!static_cast<bool>(m) || a.capacity() <= 0) return R(0);
-    int idx = 0;
-    for (int i = 1; i < (int)a.capacity(); ++i)
-        if (back ? !reduce_gt(a.data()[idx], a.data()[i])
-                 : reduce_gt(a.data()[i], a.data()[idx]))
-            idx = i;
-    return static_cast<R>(idx + 1);
-}
-
-template<typename R = f2c_i4, typename A, typename M, typename B,
-         typename = array_like_rank1<A>,
-         typename std::enable_if_t<is_scalar_mask<M>::value
-                                   && is_scalar_mask<B>::value, int> = 0>
-inline R minloc(const A& a, int dim, M m, B back) {
-    (void)dim;
-    if (!static_cast<bool>(m) || a.capacity() <= 0) return R(0);
-    int idx = 0;
-    for (int i = 1; i < (int)a.capacity(); ++i)
-        if (back ? !reduce_lt(a.data()[idx], a.data()[i])
-                 : reduce_lt(a.data()[i], a.data()[idx]))
-            idx = i;
-    return static_cast<R>(idx + 1);
-}
-
-// The DIM + scalar MASK spelling without BACK: ``maxloc(a, dim=1, mask=m)``.
-template<typename R = f2c_i4, typename A, typename M,
-         typename = array_like_rank1<A>,
-         std::enable_if_t<is_scalar_mask<M>::value
-                          && !_is_arr_type<std::decay_t<A>>::value, int> = 0>
-inline R maxloc(const A& a, int dim, M m) {
-    return maxloc<R>(a, dim, m, false);
-}
-
-template<typename R = f2c_i4, typename A, typename M,
-         typename = array_like_rank1<A>,
-         std::enable_if_t<is_scalar_mask<M>::value
-                          && !_is_arr_type<std::decay_t<A>>::value, int> = 0>
-inline R minloc(const A& a, int dim, M m) {
-    return minloc<R>(a, dim, m, false);
-}
-
-template<typename R = f2c_i4, typename A, typename M,
-         typename = array_like_rank1<A>, typename = mask_like<M>,
-         std::enable_if_t<!_is_arr_type<std::decay_t<A>>::value, int> = 0>
-inline R maxloc(const A& a, int dim, const M& m) {
-    return maxloc<R>(a, dim, m, false);
-}
-template<typename R = f2c_i4, typename A, typename M,
-         typename = array_like_rank1<A>, typename = mask_like<M>,
-         std::enable_if_t<!_is_arr_type<std::decay_t<A>>::value, int> = 0>
-inline R minloc(const A& a, int dim, const M& m) {
-    return minloc<R>(a, dim, m, false);
-}
+F2C_INDEX_REDUCTION_UNIFIED(maxloc, reduce_gt)
+F2C_INDEX_REDUCTION_UNIFIED(minloc, reduce_lt)
+#undef F2C_INDEX_REDUCTION_UNIFIED
 
 // ── MAXLOC / MINLOC with DIM ABSENT: the SUBSCRIPT VECTOR ═══════
 //
@@ -1484,231 +1478,126 @@ struct reduce_rank<farrs_view<T, Spec...>> {
 template<typename R, typename A, typename GT, typename Sel>
 inline arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected,
                                            bool back) {
-    constexpr int Rank = reduce_rank<A>::value;
+    using Traits = array_traits<std::decay_t<A>>;
+    const int Rank = Traits::runtime_rank(a);
     const std::array<int, 1> dims{{Rank}};
     arr<R, 1> pos(dims);
     int idx = -1;
-    const int n = static_cast<int>(a.size());
-    for (int i = 0; i < n; ++i) {
-        if (!selected(i)) continue;
-        // BACK=.TRUE. reports the LAST occurrence, i.e. a later element that
-        // is merely NOT WORSE replaces the incumbent (F2018 16.9.123).
-        if (idx < 0 || (back ? !wins(a.flat_elem(idx), a.flat_elem(i))
-                             : wins(a.flat_elem(i), a.flat_elem(idx))))
-            idx = i;
+    const std::size_t n = Traits::size(a);
+    if constexpr (Traits::has_data) {
+        if (Traits::runtime_contiguous(a)) {
+            const auto* d = Traits::data(a);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!selected(static_cast<int>(i))) continue;
+                if (idx < 0 || (back ? !wins(d[idx], d[i])
+                                     : wins(d[i], d[idx])))
+                    idx = static_cast<int>(i);
+            }
+            if (idx < 0) {
+                for (int dd = 0; dd < Rank; ++dd) pos.data()[dd] = 0;
+                return pos;
+            }
+            int rem = idx;
+            for (int dd = 0; dd < Rank; ++dd) {
+                const int e = static_cast<int>(Traits::extent(a, dd));
+                pos.data()[dd] = (e > 0) ? rem % e + 1 : 0;
+                rem = (e > 0) ? rem / e : 0;
+            }
+            return pos;
+        }
+    }
+    if constexpr (_f2c_traits_has_flat_elem<A>::value) {
+        using T = std::decay_t<f2c_elem_t<A>>;
+        T best{};
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!selected(static_cast<int>(i))) continue;
+            const T cur = static_cast<T>(Traits::flat_elem(a, i));
+            if (idx < 0 || (back ? !wins(best, cur) : wins(cur, best))) {
+                idx = static_cast<int>(i);
+                best = cur;
+            }
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!selected(static_cast<int>(i))) continue;
+            if (idx < 0 || (back ? !wins(a.flat_elem(idx), a.flat_elem(static_cast<int>(i)))
+                                 : wins(a.flat_elem(static_cast<int>(i)), a.flat_elem(idx))))
+                idx = static_cast<int>(i);
+        }
     }
     if (idx < 0) {
-        for (int d = 0; d < Rank; ++d) pos.data()[d] = 0;
+        for (int dd = 0; dd < Rank; ++dd) pos.data()[dd] = 0;
         return pos;
     }
     int rem = idx;
-    for (int d = 0; d < Rank; ++d) {
-        const int e = a.extent(d);
-        pos.data()[d] = (e > 0) ? rem % e + 1 : 0;
+    for (int dd = 0; dd < Rank; ++dd) {
+        const int e = static_cast<int>(Traits::extent(a, dd));
+        pos.data()[dd] = (e > 0) ? rem % e + 1 : 0;
         rem = (e > 0) ? rem / e : 0;
     }
     return pos;
 }
 
-// The three argument forms — no MASK, an ARRAY MASK conformable with ARRAY,
-// a SCALAR MASK — written for each array REPRESENTATION.  R stays the FIRST
-// template parameter because the lowering spells the result kind explicitly
-// (``f2c::maxloc<f2c_i4>(a)``), and the type is spelled concretely rather than
-// as a deduced ``A`` because the rank-one overloads above are deduced: two
-// deduced candidates with the same parameter list are ambiguous, while one
-// concrete template is more specialized than ``const A&`` and wins outright.
-// The rank condition keeps each form off rank one, where the subscript IS the
-// position and the overloads above are already right.
-#define F2C_INDEX_SUBSCRIPTS_ARR(NAME, GT)                                     \
-    template<typename R = f2c_i4, typename T, int N,                           \
-             reduce_enable<(N >= 2)> = 0>                                      \
-    inline arr<R, 1> NAME(const arr<T, N>& a) {                                \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [](int) { return true; });                                         \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int N, typename M,               \
-             typename = mask_like<M>, reduce_enable<(N >= 2)> = 0>      \
-    inline arr<R, 1> NAME(const arr<T, N>& a, const M& m) {                    \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [&m](int i) { return mask_at(m, i); });                   \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int N, typename M,               \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,     \
-             reduce_enable<(N >= 2)> = 0>                                      \
-    inline arr<R, 1> NAME(const arr<T, N>& a, M m) {                           \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [s](int) { return s; });                                           \
-    }                                                                          \
-    /* DIM ABSENT with BACK — F2018's ``(ARRAY [, MASK] [, BACK])`` form. */    \
-    /* The result is still the SUBSCRIPT vector of length RANK(ARRAY), so  */  \
-    /* this returns ``arr<R, 1>`` for EVERY rank — including rank one,     */  \
-    /* where it is a one-element vector and NOT the scalar the DIM form    */  \
-    /* gives.  The parameter types keep the two apart: DIM is INTEGER,     */  \
-    /* MASK/BACK are LOGICAL.  BACK only changes WHICH occurrence is       */  \
-    /* reported, so it rides on the same decode.                           */  \
-    template<typename R = f2c_i4, typename T, int N, typename M, typename B,   \
-             typename = mask_like<M>,                                          \
-             typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>     \
-    inline arr<R, 1> NAME(const arr<T, N>& a, const M& m, B back) {            \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [&m](int i) { return mask_at(m, i); },                             \
-            static_cast<bool>(back));                                          \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int N, typename M, typename B,   \
-             typename std::enable_if_t<is_scalar_mask<M>::value                \
-                                       && is_scalar_mask<B>::value, int> = 0>  \
-    inline arr<R, 1> NAME(const arr<T, N>& a, M m, B back) {                   \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [s](int) { return s; }, static_cast<bool>(back));                  \
-    }
-
-#define F2C_INDEX_SUBSCRIPTS_FARRS(NAME, GT)                                   \
-    template<typename R = f2c_i4, typename T, int... Spec,                     \
-             reduce_enable<((int)sizeof...(Spec) / 2) >= 2> = 0>               \
-    inline arr<R, 1> NAME(const farrs<T, Spec...>& a) {                        \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [](int) { return true; });                                         \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int... Spec, typename M,         \
-             typename = mask_like<M>,                                   \
-             reduce_enable<((int)sizeof...(Spec) / 2) >= 2> = 0>               \
-    inline arr<R, 1> NAME(const farrs<T, Spec...>& a, const M& m) {            \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [&m](int i) { return mask_at(m, i); });                   \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int... Spec, typename M,         \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,     \
-             reduce_enable<((int)sizeof...(Spec) / 2) >= 2> = 0>               \
-    inline arr<R, 1> NAME(const farrs<T, Spec...>& a, M m) {                   \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [s](int) { return s; });                                           \
-    }
-
-#define F2C_INDEX_SUBSCRIPTS_FARRS_VIEW(NAME, GT)                              \
-    template<typename R = f2c_i4, typename T, int... Spec,                     \
-             reduce_enable<((int)sizeof...(Spec) / 2) >= 2> = 0>               \
-    inline arr<R, 1> NAME(const farrs_view<T, Spec...>& a) {                   \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [](int) { return true; });                                         \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int... Spec, typename M,         \
-             typename = mask_like<M>,                                   \
-             reduce_enable<((int)sizeof...(Spec) / 2) >= 2> = 0>               \
-    inline arr<R, 1> NAME(const farrs_view<T, Spec...>& a, const M& m) {       \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [&m](int i) { return mask_at(m, i); });                   \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int... Spec, typename M,         \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,     \
-             reduce_enable<((int)sizeof...(Spec) / 2) >= 2> = 0>               \
-    inline arr<R, 1> NAME(const farrs_view<T, Spec...>& a, M m) {              \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [s](int) { return s; });                                           \
-    }
-
-// The descriptor's whole-array form WITHOUT a mask lives in
-// fortran_descriptor.h, beside the other whole-array mirrors (its own
-// ``dim``-free overloads are stated there); what belongs HERE is the masked
-// half from rank two up, whose rank-one half is the two forms constrained
-// above.  Both halves read the mask by flat index, because a MASK is
-// conformable with ARRAY and so shares its element order.
-#define F2C_INDEX_SUBSCRIPTS_DESC_MASK(NAME, GT)                               \
-    template<typename R = f2c_i4, typename T, int Rank, typename M,            \
-             typename = mask_like<M>,                                   \
-             typename std::enable_if_t<Rank >= 2, int> = 0>                    \
-    inline arr<R, 1> NAME(const fortran_array<T, Rank>& a, const M& m) {       \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [&m](int i) { return mask_at(m, i); });                   \
-    }                                                                          \
-    template<typename R = f2c_i4, typename T, int Rank, typename M,            \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,     \
-             typename std::enable_if_t<Rank >= 2, int> = 0>                    \
-    inline arr<R, 1> NAME(const fortran_array<T, Rank>& a, M m) {              \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_extreme_subscripts<R>(                                   \
-            a, [](T x, T y) { return GT(x, y); },                              \
-            [s](int) { return s; });                                           \
-    }
-
-#define F2C_INDEX_SUBSCRIPTS_ALL(NAME, GT)                                     \
-    F2C_INDEX_SUBSCRIPTS_ARR(NAME, GT)                                         \
-    F2C_INDEX_SUBSCRIPTS_FARRS(NAME, GT)                                       \
-    F2C_INDEX_SUBSCRIPTS_FARRS_VIEW(NAME, GT)                                  \
-    F2C_INDEX_SUBSCRIPTS_DESC_MASK(NAME, GT)
-
-F2C_INDEX_SUBSCRIPTS_ALL(maxloc, reduce_gt)
-F2C_INDEX_SUBSCRIPTS_ALL(minloc, reduce_lt)
-
-// ── FINDLOC (F2018 16.9.76) ─────────────────────────────────────
-// The subscript of the first element EQUAL to VALUE (the last with
-// ``BACK=.TRUE.``), restricted to the elements MASK selects; zero when
-// nothing matches.  Unlike MAXLOC/MINLOC this is not an EXTREME — the
-// comparison is equality against an operand — so it does not fit the
-// ``wins(x, y)`` shape those share and is stated directly.
-//
-// DIM's presence splits the result exactly as it does for MAXLOC: absent →
-// the SUBSCRIPT vector of length RANK(ARRAY), present → the DIM reduction.
+// ── FINDLOC (F2018 16.9.76) — unified over array_traits<A> ──────
 template<typename R = f2c_i4, typename A, typename V, typename Sel>
 inline arr<R, 1> _findloc_subscripts(const A& a, const V& v, Sel selected,
                                      bool back) {
-    constexpr int Rank = reduce_rank<A>::value;
+    using Traits = array_traits<std::decay_t<A>>;
+    const int Rank = Traits::runtime_rank(a);
     const std::array<int, 1> dims{{Rank}};
     arr<R, 1> pos(dims);
     int idx = -1;
-    const int n = static_cast<int>(a.size());
-    for (int i = 0; i < n; ++i) {
-        if (!selected(i)) continue;
-        if (a.flat_elem(i) == v) {
-            idx = i;
+    const std::size_t n = Traits::size(a);
+    if constexpr (Traits::has_data) {
+        if (Traits::runtime_contiguous(a)) {
+            const auto* d = Traits::data(a);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!selected(static_cast<int>(i))) continue;
+                if (d[i] == v) {
+                    idx = static_cast<int>(i);
+                    if (!back) break;
+                }
+            }
+            if (idx < 0) {
+                for (int dd = 0; dd < Rank; ++dd) pos.data()[dd] = 0;
+                return pos;
+            }
+            int rem = idx;
+            for (int dd = 0; dd < Rank; ++dd) {
+                const int e = static_cast<int>(Traits::extent(a, dd));
+                pos.data()[dd] = (e > 0) ? rem % e + 1 : 0;
+                rem = (e > 0) ? rem / e : 0;
+            }
+            return pos;
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!selected(static_cast<int>(i))) continue;
+        if (Traits::flat_elem(a, i) == v) {
+            idx = static_cast<int>(i);
             if (!back) break;
         }
     }
     if (idx < 0) {
-        for (int d = 0; d < Rank; ++d) pos.data()[d] = 0;
+        for (int dd = 0; dd < Rank; ++dd) pos.data()[dd] = 0;
         return pos;
     }
     int rem = idx;
-    for (int d = 0; d < Rank; ++d) {
-        const int e = a.extent(d);
-        pos.data()[d] = (e > 0) ? rem % e + 1 : 0;
+    for (int dd = 0; dd < Rank; ++dd) {
+        const int e = static_cast<int>(Traits::extent(a, dd));
+        pos.data()[dd] = (e > 0) ? rem % e + 1 : 0;
         rem = (e > 0) ? rem / e : 0;
     }
     return pos;
 }
 
-// The DIM form over the owning container: one position per slice.
-// The DIM form over any array REPRESENTATION.  Written over the operand's own
-// rank and element type (``reduce_rank`` / the element the operand yields)
-// rather than over ``arr`` alone, because ``reduce_dim`` itself is stated once
-// per representation and the descriptor is one of them: binding this kernel to
-// ``arr<T, N>`` made every descriptor FINDLOC with DIM fail to instantiate
-// even though the ``findloc`` overload accepted it (measured:
-// gap_dg_optional_absent_4/5's ``f2c::array<int,N,f2c::abi>``).
-template<typename R = f2c_i4, typename A, typename V, typename Sel,
-         typename T = std::decay_t<decltype(array_operand_at(
-             std::declval<const A&>(), 0))>>
-inline typename reduce_shape<R, reduce_rank<A>::value>::type
-_findloc_dim(const A& a, const V& v, int dim, Sel selected,
-             bool back) {
+template<typename R = f2c_i4, typename A, typename V, typename Sel>
+inline auto _findloc_dim(const A& a, const V& v, int dim, Sel selected,
+                         bool back) {
+    using T = std::decay_t<f2c_elem_t<A>>;
     return reduce_dim<R>(
         a, dim, reduce_best<T>{T(), 0},
-        [&v, back](reduce_best<T> b, T x, int j) {
+        [&v, back](reduce_best<T> b, const auto& x, int j) {
             if (back ? (x == v) : (b.pos == 0 && x == v)) b.pos = j + 1;
             return b;
         },
@@ -1716,154 +1605,130 @@ _findloc_dim(const A& a, const V& v, int dim, Sel selected,
         selected);
 }
 
-// ── DIM absent: the subscript vector ──
-template<typename R = f2c_i4, typename T, int N, typename V>
-inline arr<R, 1> findloc(const arr<T, N>& a, const V& v) {
-    return _findloc_subscripts<R>(a, v, [](int) { return true; }, false);
+// Unified FINDLOC: DIM absent (2/3/4 args) and DIM present (3/4/5 args).
+template<typename R = f2c_i4, typename A, typename V,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value, int> = 0>
+inline arr<R, 1> findloc(const A& a, const V& v) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v);
+    else return _findloc_subscripts<R>(a, v, [](int) { return true; }, false);
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename = mask_like<M>>
-inline arr<R, 1> findloc(const arr<T, N>& a, const V& v, const M& m) {
-    return _findloc_subscripts<R>(a, v, [&m](int i) { return mask_at(m, i); },
-                                  false);
+template<typename R = f2c_i4, typename A, typename V, typename M,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>), int> = 0>
+inline arr<R, 1> findloc(const A& a, const V& v, const M& m) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, m);
+    else return _findloc_subscripts<R>(a, v, [&m](int i) { return mask_at(m, i); }, false);
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
-inline arr<R, 1> findloc(const arr<T, N>& a, const V& v, M m) {
-    const bool s = static_cast<bool>(m);
-    return _findloc_subscripts<R>(a, v, [s](int) { return s; }, false);
+template<typename R = f2c_i4, typename A, typename V, typename M,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && is_scalar_mask<M>::value, int> = 0>
+inline arr<R, 1> findloc(const A& a, const V& v, M m) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, m);
+    else {
+        const bool s = static_cast<bool>(m);
+        return _findloc_subscripts<R>(a, v, [s](int) { return s; }, false);
+    }
 }
-// MASK + BACK.
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename B, typename = mask_like<M>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline arr<R, 1> findloc(const arr<T, N>& a, const V& v, const M& m, B back) {
-    return _findloc_subscripts<R>(a, v, [&m](int i) { return mask_at(m, i); },
-                                  static_cast<bool>(back));
+template<typename R = f2c_i4, typename A, typename V, typename M, typename B,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>)
+                          && is_scalar_mask<B>::value, int> = 0>
+inline arr<R, 1> findloc(const A& a, const V& v, const M& m, B back) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, m, back);
+    else return _findloc_subscripts<R>(a, v, [&m](int i) { return mask_at(m, i); },
+                                       static_cast<bool>(back));
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename B,
-         typename std::enable_if_t<is_scalar_mask<M>::value
-                                   && is_scalar_mask<B>::value, int> = 0>
-inline arr<R, 1> findloc(const arr<T, N>& a, const V& v, M m, B back) {
-    const bool s = static_cast<bool>(m);
-    return _findloc_subscripts<R>(a, v, [s](int) { return s; },
-                                  static_cast<bool>(back));
+template<typename R = f2c_i4, typename A, typename V, typename M, typename B,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && is_scalar_mask<M>::value
+                          && is_scalar_mask<B>::value, int> = 0>
+inline arr<R, 1> findloc(const A& a, const V& v, M m, B back) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, m, back);
+    else {
+        const bool s = static_cast<bool>(m);
+        return _findloc_subscripts<R>(a, v, [s](int) { return s; },
+                                       static_cast<bool>(back));
+    }
 }
-
-// ── DIM present: the reduction ──
-// The DIM slot's absence is spelled 0 by the lowering (the same convention
-// every other optional INTEGER follows), and no legal DIM is 0.
-template<typename R = f2c_i4, typename T, int N, typename V>
-inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
-                                                 const V& v, int dim) {
-    return _findloc_dim<R>(a, v, dim, [](int) { return true; }, false);
+template<typename R = f2c_i4, typename A, typename V,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (f2c_result_rank_v<A> >= 1), int> = 0>
+inline auto findloc(const A& a, const V& v, int dim) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, dim);
+    else return _findloc_dim<R>(a, v, dim, [](int) { return true; }, false);
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename = mask_like<M>>
-inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
-                                                 const V& v, int dim,
-                                                 const M& m) {
-    return _findloc_dim<R>(a, v, dim, [&m](int i) { return mask_at(m, i); },
-                           false);
+template<typename R = f2c_i4, typename A, typename V, typename M,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (f2c_result_rank_v<A> >= 1)
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>), int> = 0>
+inline auto findloc(const A& a, const V& v, int dim, const M& m) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, dim, m);
+    else return _findloc_dim<R>(a, v, dim, [&m](int i) { return mask_at(m, i); }, false);
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
-inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
-                                                 const V& v, int dim, M m) {
-    const bool s = static_cast<bool>(m);
-    return _findloc_dim<R>(a, v, dim, [s](int) { return s; }, false);
+template<typename R = f2c_i4, typename A, typename V, typename M,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (f2c_result_rank_v<A> >= 1)
+                          && is_scalar_mask<M>::value, int> = 0>
+inline auto findloc(const A& a, const V& v, int dim, M m) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, dim, m);
+    else {
+        const bool s = static_cast<bool>(m);
+        return _findloc_dim<R>(a, v, dim, [s](int) { return s; }, false);
+    }
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename B, typename = mask_like<M>,
-         typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>
-inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
-                                                 const V& v, int dim,
-                                                 const M& m, B back) {
-    return _findloc_dim<R>(a, v, dim, [&m](int i) { return mask_at(m, i); },
-                           static_cast<bool>(back));
+template<typename R = f2c_i4, typename A, typename V, typename M, typename B,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (f2c_result_rank_v<A> >= 1)
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>)
+                          && is_scalar_mask<B>::value, int> = 0>
+inline auto findloc(const A& a, const V& v, int dim, const M& m, B back) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, dim, m, back);
+    else return _findloc_dim<R>(a, v, dim, [&m](int i) { return mask_at(m, i); },
+                                static_cast<bool>(back));
 }
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename B,
-         typename std::enable_if_t<is_scalar_mask<M>::value
-                                   && is_scalar_mask<B>::value, int> = 0>
-inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
-                                                 const V& v, int dim, M m,
-                                                 B back) {
-    const bool s = static_cast<bool>(m);
-    return _findloc_dim<R>(a, v, dim, [s](int) { return s; },
-                           static_cast<bool>(back));
+template<typename R = f2c_i4, typename A, typename V, typename M, typename B,
+         std::enable_if_t<is_f2c_array_v<A> && _f2c_traits_has_flat_elem<A>::value
+                          && (f2c_result_rank_v<A> >= 1)
+                          && is_scalar_mask<M>::value
+                          && is_scalar_mask<B>::value, int> = 0>
+inline auto findloc(const A& a, const V& v, int dim, M m, B back) {
+    if constexpr (_is_packed_char_desc_v<A>) return findloc<R>(a.to_arr(), v, dim, m, back);
+    else {
+        const bool s = static_cast<bool>(m);
+        return _findloc_dim<R>(a, v, dim, [s](int) { return s; },
+                                static_cast<bool>(back));
+    }
 }
-#undef F2C_INDEX_SUBSCRIPTS_ALL
-#undef F2C_INDEX_SUBSCRIPTS_DESC_MASK
-#undef F2C_INDEX_SUBSCRIPTS_FARRS_VIEW
-#undef F2C_INDEX_SUBSCRIPTS_FARRS
-#undef F2C_INDEX_SUBSCRIPTS_ARR
+// Rank-erased DIM guards for FINDLOC.
+template<typename R = f2c_i4, typename A, typename V,
+         std::enable_if_t<is_f2c_array_v<A> && (f2c_result_rank_v<A> == dynamic_rank), int> = 0>
+auto findloc(const A&, const V&, int) = delete;
+template<typename R = f2c_i4, typename A, typename V, typename M,
+         std::enable_if_t<is_f2c_array_v<A> && (f2c_result_rank_v<A> == dynamic_rank)
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>), int> = 0>
+auto findloc(const A&, const V&, int, const M&) = delete;
+template<typename R = f2c_i4, typename A, typename V, typename M,
+         std::enable_if_t<is_f2c_array_v<A> && (f2c_result_rank_v<A> == dynamic_rank)
+                          && is_scalar_mask<M>::value, int> = 0>
+auto findloc(const A&, const V&, int, M) = delete;
+template<typename R = f2c_i4, typename A, typename V, typename M, typename B,
+         std::enable_if_t<is_f2c_array_v<A> && (f2c_result_rank_v<A> == dynamic_rank)
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>)
+                          && is_scalar_mask<B>::value, int> = 0>
+auto findloc(const A&, const V&, int, const M&, B) = delete;
+template<typename R = f2c_i4, typename A, typename V, typename M, typename B,
+         std::enable_if_t<is_f2c_array_v<A> && (f2c_result_rank_v<A> == dynamic_rank)
+                          && is_scalar_mask<M>::value
+                          && is_scalar_mask<B>::value, int> = 0>
+auto findloc(const A&, const V&, int, M, B) = delete;
 
 // ── The inquiry functions over a descriptor ─────────────────────
-// SHAPE / LBOUND / UBOUND without DIM, the three the lowering emits for an
-// ALLOCATABLE or assumed-shape array (`SHAPE(b)`, gap_dg_bounds_check_20).
-// The single-argument DIM forms of LBOUND/UBOUND already reach a descriptor
-// through ``array_like_bounds`` (it has extent()+lbound(), which is that
-// concept's whole content); only the WHOLE-ARRAY form needs a rank to size
-// its result, and rank is the descriptor's own template parameter.
 template<typename R = f2c_i4, typename T, int Rank>
 inline arr<R, 1> shape(const fortran_array<T, Rank>& a) {
-    // ``a.rank()`` is the descriptor's own answer: the template parameter for
-    // every fixed-rank form, the header's runtime rank for the rank-erased
-    // form an assumed-rank dummy binds (``Rank == 0``).  The RESULT's kind is
-    // the caller's (``shape<f2c_i4>``), the same parameter the other SHAPE
-    // forms carry.
     const int n = a.rank();
     arr<R, 1> r(std::array<int, 1>{n});
     for (int d = 0; d < n; ++d) r.data()[d] = a.extent(d);
     return r;
-}
-
-// ── FINDLOC over a native Descriptor ────────────────────────────
-// The same two forms as the ``arr`` family above, over the descriptor every
-// ALLOCATABLE / assumed-shape array is bound as.  The KERNELS are already
-// rank-generic (``_findloc_subscripts`` reads ``reduce_rank`` and the
-// operand accessors), so only the overload list was missing — and with it
-// any FINDLOC whose ARRAY was a descriptor had no candidate at all
-// (measured: gap_dg_optional_absent_4's
-// ``findloc(a, val, 1, mask)`` on an ``f2c::array<int,1,f2c::abi>``).
-template<typename R = f2c_i4, typename T, int N, typename V>
-inline arr<R, 1> findloc(const fortran_array<T, N>& a, const V& v) {
-    return _findloc_subscripts<R>(a, v, [](int) { return true; }, false);
-}
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename = mask_like<M>>
-inline arr<R, 1> findloc(const fortran_array<T, N>& a, const V& v,
-                         const M& m) {
-    return _findloc_subscripts<R>(a, v, [&m](int i) { return mask_at(m, i); },
-                                  false);
-}
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
-inline arr<R, 1> findloc(const fortran_array<T, N>& a, const V& v, M m) {
-    const bool s = static_cast<bool>(m);
-    return _findloc_subscripts<R>(a, v, [s](int) { return s; }, false);
-}
-template<typename R = f2c_i4, typename T, int N, typename V>
-inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
-                                                 const V& v, int dim) {
-    return _findloc_dim<R>(a, v, dim, [](int) { return true; }, false);
-}
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename = mask_like<M>>
-inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
-                                                 const V& v, int dim,
-                                                 const M& m) {
-    return _findloc_dim<R>(a, v, dim, [&m](int i) { return mask_at(m, i); },
-                           false);
-}
-template<typename R = f2c_i4, typename T, int N, typename V, typename M,
-         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
-inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
-                                                 const V& v, int dim, M m) {
-    const bool s = static_cast<bool>(m);
-    return _findloc_dim<R>(a, v, dim, [s](int) { return s; }, false);
 }
 
 template<typename R = f2c_i4, typename T, int Rank>
@@ -2170,169 +2035,7 @@ F2C_CHAR_DESC_REDUCTION(maxval)
 F2C_CHAR_DESC_REDUCTION(minval)
 #undef F2C_CHAR_DESC_REDUCTION
 
-// ── MAXLOC / MINLOC (Fortran: 1-based) ──────────────────────────
-// DIM is a SELECTOR with two very different results (F2018 16.9.123):
-//   * DIM ABSENT  -> the SUBSCRIPT vector, rank one;
-//   * DIM PRESENT -> that dimension reduced, so a rank-1 ARRAY gives a SCALAR.
-// They are two overloads, not one with a defaulted ``dim``: folding them
-// together made ``m = maxloc(a)`` on a rank-1 array return a scalar where the
-// assignment target is a rank-one array (measured: "cannot convert
-// f2c::arr<int,1> to int" ... and, once typed, a silent scalar store).
-// The lowering emits DIM positionally — `MAXLOC(WORK(l:u), 1)` (spstf2.f:257)
-// — so the DIM overload must exist or the call does not compile.  The
-// comparison is the shared NaN-aware one, so MAXLOC and MAXVAL name the same
-// extreme.
-template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
-inline arr<R, 1> maxloc(const A& a) {
-    // A zero-size ARRAY has no element with a maximal value, and the standard
-    // answers 0 for that — not 1, which is what an index initialized to the
-    // first element falls out as (16.9.123; gfortran.dg maxloc_2's
-    // `allocate(c(-2:-3)); ia = maxloc(c)`).  Same answer an all-false MASK
-    // gets, for the same reason.
-    if (a.capacity() <= 0) return _index_vector<R>(R(0));
-    int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_gt(a.data()[i], a.data()[idx])) idx = i;
-    return _index_vector<R>(static_cast<R>(idx + 1));
-}
-template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
-inline arr<R, 1> minloc(const A& a) {
-    if (a.capacity() <= 0) return _index_vector<R>(R(0));
-    int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_lt(a.data()[i], a.data()[idx])) idx = i;
-    return _index_vector<R>(static_cast<R>(idx + 1));
-}
-template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
-inline R maxloc(const A& a, int dim) {
-    (void)dim;   // rank-1: the only dimension IS the one DIM selects
-    if (a.capacity() <= 0) return R(0);
-    int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_gt(a.data()[i], a.data()[idx])) idx = i;
-    return static_cast<R>(idx + 1);
-}
-template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
-inline R minloc(const A& a, int dim) {
-    (void)dim;
-    if (a.capacity() <= 0) return R(0);
-    int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_lt(a.data()[i], a.data()[idx])) idx = i;
-    return static_cast<R>(idx + 1);
-}
-
-// The MASK and DIM forms of the two, the same five shapes the value
-// reductions carry (see the note on DIM/MASK above).  The difference is the
-// accumulator: the result is an INDEX, so what is folded is reduce_best —
-// value plus the position it was first seen at.  Two consequences the tests
-// pin down: an all-false MASK answers 0 (position 0 is "nothing selected";
-// gfortran agrees — scalar_mask_1's STOP 8), and a TIE keeps the FIRST
-// occurrence, which the fold's strict comparison gives for free (16.9.123).
-//
-// GT is the PREDICATE ``GT(candidate, incumbent)`` = "the candidate wins",
-// not the value fold of the same name; see the note on the descriptor
-// spelling above for what using the fold as a condition answered instead.
-#define F2C_INDEX_REDUCTION(NAME, GT)                                          \
-    /* MASK alone, as an ARRAY conformable with ARRAY */                       \
-    template<typename R = f2c_i4, typename A, typename Am,                     \
-             typename = array_like_rank1<A>, typename = mask_like<Am>> \
-    inline arr<R, 1> NAME(const A& a, const Am& m) {                           \
-        auto* d = a.data(); int idx = 0;                   \
-        for (int i = 0; i < (int)a.capacity(); i++)                            \
-            if (mask_at(m, i) && (idx == 0 || GT(d[i], d[idx - 1])))  \
-                idx = i + 1;                                                   \
-        return _index_vector<R>(static_cast<R>(idx));                          \
-    }                                                                          \
-    /* MASK alone, as a SCALAR */                                              \
-    template<typename R = f2c_i4, typename A, typename M,                      \
-             typename = array_like_rank1<A>,                                   \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
-    inline arr<R, 1> NAME(const A& a, M m) {                                   \
-        if (!static_cast<bool>(m))                                             \
-            return _index_vector<R>(R(0));   /* nothing selected */            \
-        /* A zero-size ARRAY selects nothing either — 0, not position 1. */  \
-        if (a.capacity() <= 0) return _index_vector<R>(R(0));                  \
-        auto* d = a.data(); int idx = 0;                                       \
-        for (int i = 1; i < (int)a.capacity(); i++)                            \
-            if (GT(d[i], d[idx])) idx = i;                                     \
-        return _index_vector<R>(static_cast<R>(idx + 1));                      \
-    }                                                                          \
-    /* DIM */                                                                  \
-    template<typename R = f2c_i4, typename T, int N>                           \
-    inline typename reduce_shape<R, N>::type NAME(const arr<T, N>& a, int dim) \
-        { return reduce_dim<R>(                                                 \
-              a, dim, reduce_best<T>{T(), 0},                                  \
-              [](reduce_best<T> b, T v, int j) {                               \
-                  if (b.pos == 0 || GT(v, b.value)) { b.value = v; b.pos = j + 1; } \
-                  return b; },                                                 \
-              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
-              [](int) { return true; }); }                                     \
-    /* DIM + MASK as an ARRAY */                                               \
-    template<typename R = f2c_i4, typename T, int N, typename M,               \
-             typename = mask_like<M>>                                   \
-    inline typename reduce_shape<R, N>::type NAME(const arr<T, N>& a, int dim, \
-                                                  const M& m) {                \
-        return reduce_dim<R>(                                                  \
-              a, dim, reduce_best<T>{T(), 0},                                  \
-              [](reduce_best<T> b, T v, int j) {                               \
-                  if (b.pos == 0 || GT(v, b.value)) { b.value = v; b.pos = j + 1; } \
-                  return b; },                                                 \
-              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
-              [&m](int i) { return mask_at(m, i); }); }               \
-    /* DIM + MASK as a SCALAR */                                               \
-    template<typename R = f2c_i4, typename T, int N, typename M,               \
-             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
-    inline typename reduce_shape<R, N>::type NAME(const arr<T, N>& a, int dim, \
-                                                  M m) {                       \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_dim<R>(                                                  \
-              a, dim, reduce_best<T>{T(), 0},                                  \
-              [](reduce_best<T> b, T v, int j) {                               \
-                  if (b.pos == 0 || GT(v, b.value)) { b.value = v; b.pos = j + 1; } \
-                  return b; },                                                 \
-              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
-              [s](int) { return s; }); }
-
-F2C_INDEX_REDUCTION(maxloc, reduce_gt)
-F2C_INDEX_REDUCTION(minloc, reduce_lt)
-#undef F2C_INDEX_REDUCTION
-
-// ── BACK= on the OWNING ``arr<T,N>`` shape ───────────────────────
-// The descriptor spelling of these four forms is written above; this is the
-// same rule for the container the lowering uses for an inline array.  Without
-// it a rank-N ``arr`` call fell through to the ``array_like_rank1`` BACK pair
-// — that shape accepts any ``data()``/``capacity()`` container, so it answered
-// the FLAT position as a SCALAR for a call whose DIM makes the result rank
-// N-1 (measured: gap_dg_maxloc_8 crashed assigning a scalar into an
-// allocatable rank-2 result).  ``reduce_shape`` is what states that rank
-// rule, so it is what these return.
-#define F2C_INDEX_REDUCTION_BACK(NAME, GT)                                     \
-    /* DIM + MASK as an ARRAY + BACK */                                        \
-    template<typename R = f2c_i4, typename T, int N, typename M, typename B,   \
-             typename = mask_like<M>,                                          \
-             typename std::enable_if_t<is_scalar_mask<B>::value, int> = 0>     \
-    inline typename reduce_shape<R, N>::type NAME(                             \
-        const arr<T, N>& a, int dim, const M& m, B back) {                     \
-        if (!back) return NAME<R>(a, dim, m);                                  \
-        return reduce_dim<R>(                                                  \
-              a, dim, reduce_best<T>{T(), 0},                                  \
-              [](reduce_best<T> b, T v, int j) {                               \
-                  if (b.pos == 0 || !GT(b.value, v)) { b.value = v; b.pos = j + 1; } \
-                  return b; },                                                 \
-              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
-              [&m](int i) { return mask_at(m, i); }); }                        \
-    /* DIM + MASK as a SCALAR + BACK */                                        \
-    template<typename R = f2c_i4, typename T, int N, typename M, typename B,   \
-             typename std::enable_if_t<is_scalar_mask<M>::value              \
-                                       && is_scalar_mask<B>::value, int> = 0>  \
-    inline typename reduce_shape<R, N>::type NAME(                             \
-        const arr<T, N>& a, int dim, M m, B back) {                            \
-        if (!back) return NAME<R>(a, dim, m);                                  \
-        const bool s = static_cast<bool>(m);                                   \
-        return reduce_dim<R>(                                                  \
-              a, dim, reduce_best<T>{T(), 0},                                  \
-              [](reduce_best<T> b, T v, int j) {                               \
-                  if (b.pos == 0 || !GT(b.value, v)) { b.value = v; b.pos = j + 1; } \
-                  return b; },                                                 \
-              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
-              [s](int) { return s; }); }
-
-F2C_INDEX_REDUCTION_BACK(maxloc, reduce_gt)
-F2C_INDEX_REDUCTION_BACK(minloc, reduce_lt)
-#undef F2C_INDEX_REDUCTION_BACK
+// MAXLOC / MINLOC overloads are unified via F2C_INDEX_REDUCTION_UNIFIED above.
 
 // SHAPE of a POINTER ARRAY: its result length is RANK(a), which for a
 // pointer is a property of the ASSOCIATION rather than of the C++ type —
@@ -4741,307 +4444,311 @@ inline auto eoshift(const A& a, const Sh& shift, Bnd boundary) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift), 1, boundary);
 }
 
-// ── PACK (masked selection) ─────────────────────────────────────
-// Multi-dimensional PACK: the mask has the same shape as the array; the
-// elements where the mask is true are collected in column-major order into
-// a 1-D result.  Generic over N via linear scan.
-template<typename T, int N>
-inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_l4, N>& mask) {
-    long long na = a.capacity();
-    f2c_i4 cnt = 0;
-    const auto* md = mask.data();
-    for (long long i = 0; i < na; i++) if (md[i]) cnt++;
-    arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt)); r._p = r._data.data();
-    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < na; i++) if (md[i]) r._data.data()[j++] = ad[i];
-    return r;
-}
-
-// The mask carries the file's default LOGICAL kind — f2c_l4, or f2c_l8 under
-// -i8 — so a f2c_l8 mask must reach the same implementation.
-template<typename T, int N, typename L,
-         typename std::enable_if<!std::is_same<L, f2c_l4>::value, int>::type = 0>
-inline arr<T, 1> pack(const arr<T, N>& a, const arr<L, N>& mask) {
-    arr<f2c_l4, N> m;
-    m._dims = mask.dims(); m._lb = mask._lb;
-    m._data.resize((int)mask.capacity()); m._p = m._data.data();
-    for (long long i = 0; i < (long long)mask.capacity(); ++i)
-        m._data.data()[i] = f2c_l4(mask.data()[i] ? F2C_LOGICAL_TRUE_4 : 0);
-    return pack(a, m);
-}
-
-// PACK(ARRAY, MASK, VECTOR) — F2018 16.9.144.  VECTOR has the shape of ARRAY
-// with DIM removed (rank N-1 for this DIM-less form, where DIM is 1) and the
-// RESULT has VECTOR's shape, not the rank-1 shape the two-argument form
-// gives.  The result's leading COUNT(MASK) elements are ARRAY's selected
-// elements in array element order and the remaining ones are VECTOR's own
-// corresponding elements; a selection LONGER than VECTOR therefore keeps only
-// its first SIZE(VECTOR) elements.  Both rules measured against gfortran 15
-// (``pack(a, m, [-1,-2,-3])`` answers (1,4,-3) for two selected elements and
-// (1,2,4) for five), which is what makes this "start from VECTOR and
-// overwrite the first COUNT(MASK) positions" rather than a fresh result.
-template<typename T, int N, typename L, int M,
-         typename std::enable_if_t<(M == 1), int> = 0>
-inline arr<T, M> pack(const arr<T, N>& a, const arr<L, N>& mask,
-                      const arr<T, M>& vector) {
-    const long long na = a.capacity();
-    const auto* md = mask.data();
-    arr<T, M> r; r._dims = vector.dims(); r._lb.fill(1);
-    r._data.resize((int)vector.capacity()); r._p = r._data.data();
-    const long long cap = (long long)vector.capacity();
-    const T* vd = vector._is_view() ? vector._view_ptr : vector._data.data();
-    for (long long i = 0; i < cap; ++i) r._data.data()[i] = vd[i];
-    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < na && j < cap; i++)
-        if (md[i]) r._data.data()[j++] = ad[i];
-    return r;
-}
-
-// PACK with a MASK of a DIFFERENT RANK than ARRAY (no VECTOR): the mask is
-// a part reference (``a%c``) or any other FLAT view over the array's own
-// elements, so the selection walks both in column-major order and the two
-// counts agree (measured: gap_dg_zero_sized_1's ``pack(a, mask)`` with a
-// rank-2 ARRAY and a rank-1 mask).
-template<typename T, int N, typename L, int K,
-         typename std::enable_if_t<(K != N), int> = 0>
-inline arr<T, 1> pack(const arr<T, N>& a, const arr<L, K>& mask) {
-    const long long na = a.capacity();
-    const L* md = mask._is_view() ? mask._view_ptr : mask._data.data();
-    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    long long cnt = 0;
-    for (long long i = 0; i < na; ++i) if (md[i].val != 0) ++cnt;
-    arr<T, 1> r; r._dims = {static_cast<int>(cnt)};
-    r._data.resize(static_cast<int>(cnt)); r._p = r._data.data();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < na; ++i)
-        if (md[i].val != 0) r._data.data()[j++] = ad[i];
-    return r;
-}
-
-// PACK with a SCALAR MASK — gfortran's extension, exercised by its own// PACK with a SCALAR MASK — gfortran's extension, exercised by its own
-// gfortran.dg/char_pack_2.f90 ("Test scalar pack for character arrays"), and
-// the form whose result rank the 2-D array overload cannot serve: a scalar
-// mask has no shape to conform to, so the selection is the whole ARRAY when
-// the mask is true and nothing when it is false.  Measured against gfortran
-// 15 on a (2,3) ARRAY: ``pack(a, .true.)`` is all six elements in array
-// element order (SIZE 6) and ``pack(a, .false.)`` is an empty rank-1 result;
-// with a VECTOR the first min(COUNT, SIZE(VECTOR)) selected elements replace
-// VECTOR's leading positions, so ``pack(a, .false., v)`` is ``v`` unchanged.
-template<typename T, int N, typename L,
-         typename std::enable_if_t<is_scalar_mask<L>::value, int> = 0>
-inline arr<T, 1> pack(const arr<T, N>& a, L mask) {
-    const long long na = static_cast<bool>(mask) ? a.capacity() : 0;
-    arr<T, 1> r; r._dims = {static_cast<int>(na)};
-    r._data.resize(static_cast<int>(na)); r._p = r._data.data();
-    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    for (long long i = 0; i < na; ++i) r._data.data()[i] = ad[i];
-    return r;
-}
-
-template<typename T, int N, typename L, int M,
-         typename std::enable_if_t<is_scalar_mask<L>::value &&
-                                   (M == 1), int> = 0>
-inline arr<T, M> pack(const arr<T, N>& a, L mask, const arr<T, M>& vector) {
-    arr<T, M> r; r._dims = vector.dims(); r._lb.fill(1);
-    r._data.resize((int)vector.capacity()); r._p = r._data.data();
-    const long long cap = (long long)vector.capacity();
-    const T* vd = vector._is_view() ? vector._view_ptr : vector._data.data();
-    for (long long i = 0; i < cap; ++i) r._data.data()[i] = vd[i];
-    if (!static_cast<bool>(mask)) return r;
-    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    const long long na = a.capacity();
-    for (long long i = 0; i < na && i < cap; ++i) r._data.data()[i] = ad[i];
-    return r;
-}
-
-// PACK / UNPACK over ANY array operand — the same to_arr() rule the other
-// transforms carry (a native descriptor, an assumed-shape dummy and a
-// descriptor section are none of the ``arr`` types the overloads above name).
-// Measured: ``pack(a, mask)`` with ``a`` an assumed-shape dummy had no
-// candidate (gap_dg_bound_7).
-// EACH operand is materialized independently: MASK is as often a descriptor
-// or a section as ARRAY is, and forwarding only ARRAY left the call with no
-// candidate for the mask (measured: gap_dg_zero_sized_3,
-// ``pack(arr, fortran_array<f2c_l4,1>&)``).  One helper states the rule for
-// every operand, and the overloads below are just its call sites.
-template<typename X, typename = void>
-struct _pack_operand {
-    static const X& get(const X& x) { return x; }
-};
-template<typename X>
-struct _pack_operand<X, std::enable_if_t<
-                             _has_to_arr<std::decay_t<X>>::value
-                             && !_is_owning_arr<std::decay_t<X>>::value>> {
-    static auto get(const X& x) { return x.to_arr(); }
-};
-template<typename X>
-inline auto _pack_arg(const X& x) { return _pack_operand<X>::get(x); }
-
+// ── PACK (masked selection — unified over array_traits<A>) ──────
 template<typename A, typename M,
-         typename std::enable_if_t<
-             (_has_to_arr<std::decay_t<A>>::value
-              && !_is_owning_arr<std::decay_t<A>>::value)
-             || (_has_to_arr<std::decay_t<M>>::value
-                 && !_is_owning_arr<std::decay_t<M>>::value), int> = 0>
+         std::enable_if_t<is_f2c_array_v<A>
+                          && _f2c_traits_has_flat_elem<A>::value
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>),
+                          int> = 0>
 inline auto pack(const A& a, const M& mask) {
-    return pack(_pack_arg(a), _pack_arg(mask));
-}
-
-template<typename A, typename M, typename V,
-         typename std::enable_if_t<
-             (_has_to_arr<std::decay_t<A>>::value
-              && !_is_owning_arr<std::decay_t<A>>::value)
-             || (_has_to_arr<std::decay_t<M>>::value
-                 && !_is_owning_arr<std::decay_t<M>>::value)
-             || (_has_to_arr<std::decay_t<V>>::value
-                 && !_is_owning_arr<std::decay_t<V>>::value), int> = 0>
-inline auto pack(const A& a, const M& mask, const V& vector) {
-    return pack(_pack_arg(a), _pack_arg(mask), _pack_arg(vector));
-}
-
-// MASK of a DIFFERENT RANK than ARRAY.  PACK requires MASK to be conformable
-// with ARRAY, not to be declared at the same rank: a part reference
-// (``a%c``) states its component as a FLAT rank-1 view over exactly the
-// base's elements, so ``pack(a, a%c > 0, v)`` pairs a rank-2 ARRAY with a
-// rank-1 mask and had no candidate (measured: gap_dg_intrinsic_pack_1).
-// Both walks are column-major and the counts are equal, so the selection is
-// the same one the conforming-rank overload above performs.
-template<typename T, int N, typename L, int K, int M,
-         typename std::enable_if_t<(K != N), int> = 0>
-inline arr<T, M> pack(const arr<T, N>& a, const arr<L, K>& mask,
-                      const arr<T, M>& vector) {
-    const long long na = a.capacity();
-    arr<T, M> r; r._dims = vector.dims(); r._lb.fill(1);
-    r._data.resize((int)vector.capacity()); r._p = r._data.data();
-    const long long cap = (long long)vector.capacity();
-    const T* vd = vector._is_view() ? vector._view_ptr : vector._data.data();
-    for (long long i = 0; i < cap; ++i) r._data.data()[i] = vd[i];
-    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    const L* md = mask._is_view() ? mask._view_ptr : mask._data.data();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < na && j < cap; i++)
-        if (md[i].val != 0) r._data.data()[j++] = ad[i];
-    return r;
-}
-
-template<typename V, typename M, typename F,
-         typename std::enable_if_t<
-             _has_to_arr<std::decay_t<M>>::value
-             && !_is_owning_arr<std::decay_t<M>>::value, int> = 0>
-inline auto unpack(const V& vec, const M& mask, const F& field) {
-    return unpack(vec, mask.to_arr(), field);
-}
-
-// UNPACK's third operand may itself be an ARRAY VALUE (a FIELD of MASK's
-// shape), and its first a descriptor or a section: all three take the same
-// materialization, so one overload covers them.  The arr-only form above is
-// more specialized and keeps its calls.
-template<typename V, typename M, typename F,
-         typename std::enable_if_t<
-             (_has_to_arr<std::decay_t<V>>::value
-              && !_is_owning_arr<std::decay_t<V>>::value)
-             || (_has_to_arr<std::decay_t<F>>::value
-                 && !_is_owning_arr<std::decay_t<F>>::value), int> = 0>
-inline auto unpack(const V& vec, const M& mask, const F& field) {
-    if constexpr (_has_to_arr<std::decay_t<V>>::value
-                  && !_is_owning_arr<std::decay_t<V>>::value) {
-        return unpack(vec.to_arr(), mask, field);
+    if constexpr (_is_packed_char_desc_v<A>) {
+        return pack(a.to_arr(), mask);
     } else {
-        return unpack(vec, mask, field.to_arr());
+        using TraitsA = array_traits<std::decay_t<A>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        const std::size_t na = TraitsA::size(a);
+        std::size_t cnt = 0;
+        for (std::size_t i = 0; i < na; ++i)
+            if (mask_at(mask, static_cast<int>(i))) ++cnt;
+        arr<T, 1> r;
+        r._dims = {static_cast<int>(cnt)};
+        r._lb.fill(1);
+        r._data.resize(cnt);
+        r._p = r._data.data();
+        std::size_t j = 0;
+        if constexpr (TraitsA::has_data) {
+            if (TraitsA::runtime_contiguous(a)) {
+                const auto* ad = TraitsA::data(a);
+                for (std::size_t i = 0; i < na; ++i)
+                    if (mask_at(mask, static_cast<int>(i)))
+                        r._data.data()[j++] = static_cast<T>(ad[i]);
+                return r;
+            }
+        }
+        for (std::size_t i = 0; i < na; ++i)
+            if (mask_at(mask, static_cast<int>(i)))
+                r._data.data()[j++] = static_cast<T>(TraitsA::flat_elem(a, i));
+        return r;
     }
 }
 
-// ── UNPACK (scatter with fill) ─────────────────────────────────
-// Multi-dimensional UNPACK: result has the mask's shape; the 1-D ``vec``
-// elements land in the mask-true positions (column-major order), all other
-// positions are filled with ``fill_val``.  Generic over N.
-template<typename T, typename S, int N, typename L,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask,
-                        S fill_val) {
-    T fill = static_cast<T>(fill_val);
-    long long nm = mask.capacity();
-    arr<T, N> r; r._dims = mask.dims(); r._lb.fill(1);
-    r._data.resize((int)nm); r._p = r._data.data();
+template<typename A, typename M,
+         std::enable_if_t<is_f2c_array_v<A>
+                          && _f2c_traits_has_flat_elem<A>::value
+                          && is_scalar_mask<M>::value, int> = 0>
+inline auto pack(const A& a, M mask) {
+    if constexpr (_is_packed_char_desc_v<A>) {
+        return pack(a.to_arr(), mask);
+    } else {
+        using TraitsA = array_traits<std::decay_t<A>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        const std::size_t na = static_cast<bool>(mask) ? TraitsA::size(a) : 0;
+        arr<T, 1> r;
+        r._dims = {static_cast<int>(na)};
+        r._lb.fill(1);
+        r._data.resize(na);
+        r._p = r._data.data();
+        if (na == 0) return r;
+        if constexpr (TraitsA::has_data) {
+            if (TraitsA::runtime_contiguous(a)) {
+                const auto* ad = TraitsA::data(a);
+                for (std::size_t i = 0; i < na; ++i)
+                    r._data.data()[i] = static_cast<T>(ad[i]);
+                return r;
+            }
+        }
+        for (std::size_t i = 0; i < na; ++i)
+            r._data.data()[i] = static_cast<T>(TraitsA::flat_elem(a, i));
+        return r;
+    }
+}
+
+template<typename A, typename M, typename V,
+         std::enable_if_t<is_f2c_array_v<A>
+                          && _f2c_traits_has_flat_elem<A>::value
+                          && (is_f2c_array_v<M> || is_mask_array_v<M>)
+                          && is_f2c_array_v<V>
+                          && _f2c_traits_has_flat_elem<V>::value, int> = 0>
+inline auto pack(const A& a, const M& mask, const V& vector) {
+    if constexpr (_is_packed_char_desc_v<A>) {
+        return pack(a.to_arr(), mask, vector);
+    } else {
+        using TraitsA = array_traits<std::decay_t<A>>;
+        using TraitsV = array_traits<std::decay_t<V>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        const std::size_t cap = TraitsV::size(vector);
+        arr<T, 1> r;
+        r._dims = {static_cast<int>(cap)};
+        r._lb.fill(1);
+        r._data.resize(cap);
+        r._p = r._data.data();
+        if constexpr (TraitsV::has_data) {
+            if (TraitsV::runtime_contiguous(vector)) {
+                const auto* vd = TraitsV::data(vector);
+                for (std::size_t i = 0; i < cap; ++i)
+                    r._data.data()[i] = static_cast<T>(vd[i]);
+            } else {
+                for (std::size_t i = 0; i < cap; ++i)
+                    r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vector, i));
+            }
+        } else {
+            for (std::size_t i = 0; i < cap; ++i)
+                r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vector, i));
+        }
+        const std::size_t na = TraitsA::size(a);
+        std::size_t j = 0;
+        if constexpr (TraitsA::has_data) {
+            if (TraitsA::runtime_contiguous(a)) {
+                const auto* ad = TraitsA::data(a);
+                for (std::size_t i = 0; i < na && j < cap; ++i)
+                    if (mask_at(mask, static_cast<int>(i)))
+                        r._data.data()[j++] = static_cast<T>(ad[i]);
+                return r;
+            }
+        }
+        for (std::size_t i = 0; i < na && j < cap; ++i)
+            if (mask_at(mask, static_cast<int>(i)))
+                r._data.data()[j++] = static_cast<T>(TraitsA::flat_elem(a, i));
+        return r;
+    }
+}
+
+template<typename A, typename M, typename V,
+         std::enable_if_t<is_f2c_array_v<A>
+                          && _f2c_traits_has_flat_elem<A>::value
+                          && is_scalar_mask<M>::value
+                          && is_f2c_array_v<V>
+                          && _f2c_traits_has_flat_elem<V>::value, int> = 0>
+inline auto pack(const A& a, M mask, const V& vector) {
+    if constexpr (_is_packed_char_desc_v<A>) {
+        return pack(a.to_arr(), mask, vector);
+    } else {
+        using TraitsA = array_traits<std::decay_t<A>>;
+        using TraitsV = array_traits<std::decay_t<V>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        const std::size_t cap = TraitsV::size(vector);
+        arr<T, 1> r;
+        r._dims = {static_cast<int>(cap)};
+        r._lb.fill(1);
+        r._data.resize(cap);
+        r._p = r._data.data();
+        if constexpr (TraitsV::has_data) {
+            if (TraitsV::runtime_contiguous(vector)) {
+                const auto* vd = TraitsV::data(vector);
+                for (std::size_t i = 0; i < cap; ++i)
+                    r._data.data()[i] = static_cast<T>(vd[i]);
+            } else {
+                for (std::size_t i = 0; i < cap; ++i)
+                    r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vector, i));
+            }
+        } else {
+            for (std::size_t i = 0; i < cap; ++i)
+                r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vector, i));
+        }
+        if (!static_cast<bool>(mask)) return r;
+        const std::size_t na = TraitsA::size(a);
+        const std::size_t m = na < cap ? na : cap;
+        if constexpr (TraitsA::has_data) {
+            if (TraitsA::runtime_contiguous(a)) {
+                const auto* ad = TraitsA::data(a);
+                for (std::size_t i = 0; i < m; ++i)
+                    r._data.data()[i] = static_cast<T>(ad[i]);
+                return r;
+            }
+        }
+        for (std::size_t i = 0; i < m; ++i)
+            r._data.data()[i] = static_cast<T>(TraitsA::flat_elem(a, i));
+        return r;
+    }
+}
+
+// ── UNPACK (scatter with fill — unified over array_traits) ──────
+template<typename V, typename M, typename F,
+         std::enable_if_t<is_f2c_array_v<V>
+                          && _f2c_traits_has_flat_elem<V>::value
+                          && is_f2c_array_v<M>
+                          && _f2c_traits_has_flat_elem<M>::value
+                          && (f2c_result_rank_v<M> >= 1)
+                          && is_f2c_array_v<F>
+                          && _f2c_traits_has_flat_elem<F>::value, int> = 0>
+inline arr<std::decay_t<f2c_elem_t<F>>, f2c_result_rank_v<M>>
+unpack(const V& vec, const M& mask, const F& field) {
+    using TraitsV = array_traits<std::decay_t<V>>;
+    using TraitsM = array_traits<std::decay_t<M>>;
+    using TraitsF = array_traits<std::decay_t<F>>;
+    using T = std::decay_t<f2c_elem_t<F>>;
+    constexpr int N = f2c_result_rank_v<M>;
+    std::array<int, N> dims{};
+    for (int d = 0; d < N; ++d) dims[d] = static_cast<int>(TraitsM::extent(mask, d));
+    arr<T, N> r(dims);
+    const std::size_t nm = TraitsM::size(mask);
+    if constexpr (TraitsF::has_data) {
+        if (TraitsF::runtime_contiguous(field)) {
+            const auto* fd = TraitsF::data(field);
+            for (std::size_t i = 0; i < nm; ++i)
+                r._data.data()[i] = static_cast<T>(fd[i]);
+        } else {
+            for (std::size_t i = 0; i < nm; ++i)
+                r._data.data()[i] = static_cast<T>(TraitsF::flat_elem(field, i));
+        }
+    } else {
+        for (std::size_t i = 0; i < nm; ++i)
+            r._data.data()[i] = static_cast<T>(TraitsF::flat_elem(field, i));
+    }
+    const std::size_t nvec = TraitsV::size(vec);
+    std::size_t j = 0;
+    if constexpr (TraitsV::has_data) {
+        if (TraitsV::runtime_contiguous(vec)) {
+            const auto* vd = TraitsV::data(vec);
+            for (std::size_t i = 0; i < nm && j < nvec; ++i)
+                if (mask_at(mask, static_cast<int>(i)))
+                    r._data.data()[i] = static_cast<T>(vd[j++]);
+            return r;
+        }
+    }
+    for (std::size_t i = 0; i < nm && j < nvec; ++i)
+        if (mask_at(mask, static_cast<int>(i)))
+            r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
+    return r;
+}
+
+template<typename V, typename M, typename S,
+         std::enable_if_t<is_f2c_array_v<V>
+                          && _f2c_traits_has_flat_elem<V>::value
+                          && is_f2c_array_v<M>
+                          && _f2c_traits_has_flat_elem<M>::value
+                          && (f2c_result_rank_v<M> >= 1)
+                          && !is_f2c_array_v<S>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && std::is_arithmetic_v<std::decay_t<S>>, int> = 0>
+inline arr<std::decay_t<f2c_elem_t<V>>, f2c_result_rank_v<M>>
+unpack(const V& vec, const M& mask, S fill_val) {
+    using TraitsV = array_traits<std::decay_t<V>>;
+    using TraitsM = array_traits<std::decay_t<M>>;
+    using T = std::decay_t<f2c_elem_t<V>>;
+    constexpr int N = f2c_result_rank_v<M>;
+    std::array<int, N> dims{};
+    for (int d = 0; d < N; ++d) dims[d] = static_cast<int>(TraitsM::extent(mask, d));
+    arr<T, N> r(dims);
+    const std::size_t nm = TraitsM::size(mask);
+    const T fill = static_cast<T>(fill_val);
     std::fill(r._data.begin(), r._data.end(), fill);
-    const auto* md = mask.data();
-    const T* vd = vec._is_view() ? vec._view_ptr : vec._data.data();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < nm; i++) if (md[i]) r._data.data()[i] = vd[j++];
+    const std::size_t nvec = TraitsV::size(vec);
+    std::size_t j = 0;
+    if constexpr (TraitsV::has_data) {
+        if (TraitsV::runtime_contiguous(vec)) {
+            const auto* vd = TraitsV::data(vec);
+            for (std::size_t i = 0; i < nm && j < nvec; ++i)
+                if (mask_at(mask, static_cast<int>(i)))
+                    r._data.data()[i] = static_cast<T>(vd[j++]);
+            return r;
+        }
+    }
+    for (std::size_t i = 0; i < nm && j < nvec; ++i)
+        if (mask_at(mask, static_cast<int>(i)))
+            r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
     return r;
 }
 
-// The scalar-fill form above serves an arithmetic FILL; when the third actual
-// is the FIELD array instead, the old overload demanded rank ONE — which is
-// only the N == 1 case.  F2018 16.9.196 gives FIELD the shape of MASK: the
-// result's unselected positions come from FIELD's corresponding elements, so
-// a rank-N MASK takes a rank-N FIELD (``unpack(vector, mask, field)`` with
-// both MASK and FIELD rank two, gfortran.dg/char_unpack_1.f90).  The mask's
-// element type is left generic: this is the same walk the fill form does
-// (``md[i]`` truthiness), and gating it on ``L != f2c_l4`` is what left the
-// canonical default-logical mask with NO field overload at all.
-// VECTOR's element may differ from FIELD's when it converts: the reference
-// accepts ``unpack([2.,3.,4.], mask, ac8)`` — a default-REAL constructor
-// against a COMPLEX(8) FIELD — and converts each element to the result type
-// (F2018 10.1.5's intrinsic conversion, the same one an assignment applies).
-// Requiring the two to be the SAME type left that call with no candidate
-// (measured: gap_dg_intrinsic_unpack_1).
-template<typename V, typename T, int N, typename L>
-inline arr<T, N> unpack(const arr<V, 1>& vec, const arr<L, N>& mask,
-                        const arr<T, N>& field) {
-    long long nm = mask.capacity();
-    arr<T, N> r; r._dims = mask.dims(); r._lb.fill(1);
-    r._data.resize((int)nm); r._p = r._data.data();
-    const T* fd = field._is_view() ? field._view_ptr : field._data.data();
-    for (long long i = 0; i < nm; ++i) r._data.data()[i] = fd[i];
-    const auto* md = mask.data();
-    const V* vd = vec._is_view() ? vec._view_ptr : vec._data.data();
-    // VECTOR is consumed positionally and may have FEWER elements than MASK
-    // has true positions: ``unpack(v(1:0), v /= 0, v)`` is the shape
-    // gfortran.dg/zero_sized_1 exercises, and reading past VECTOR's end is
-    // undefined (measured as a SIGSEGV).  A position VECTOR does not reach
-    // keeps its FIELD value — the same answer the reference gives.
-    const long long nvec = vec.capacity();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < nm; i++)
-        if (md[i] && j < nvec) r._data.data()[i] = static_cast<T>(vd[j++]);
-    return r;
-}
-
-// UNPACK with a SCALAR FIELD: the same call, and the one gfortran accepts
-// when FIELD is a scalar and MASK is not (gfortran.dg/char_unpack_2.f90
-// declares ``character(len=slen) :: field`` against a rank-two MASK, and its
-// own checker expects the scalar in every unselected position).  A scalar
-// FIELD is the type of the ELEMENT — "of the same type and type parameters as
-// VECTOR" (F2018 16.9.196) — which is exactly what the arithmetic-FILL
-// overload above cannot serve for a CHARACTER element.  The two are disjoint
-// by construction: arithmetic element types go to the overload above, and
-// this one requires the third actual to BE the element type, never a rank-N
-// FIELD array (that is the overload below).
-template<typename T, int N, typename L, typename S,
-         std::enable_if_t<!std::is_arithmetic_v<T> &&
-                          !_has_to_arr<std::decay_t<S>>::value
-                          && std::is_assignable_v<T&, const S&>, int> = 0>
-inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask, S field) {
-    long long nm = mask.capacity();
-    arr<T, N> r; r._dims = mask.dims(); r._lb.fill(1);
-    r._data.resize((int)nm); r._p = r._data.data();
-    // A CHARACTER element is filled element by element: its WIDTH may be
-    // the value's own (``fstring_dyn`` — a deferred-length result), in which
-    // case the element is sized first and then assigned, the same rule
-    // ``ac_values`` states for a constructor's run-time-length element.
+template<typename V, typename M, typename S,
+         std::enable_if_t<is_f2c_array_v<V>
+                          && _f2c_traits_has_flat_elem<V>::value
+                          && is_f2c_array_v<M>
+                          && _f2c_traits_has_flat_elem<M>::value
+                          && (f2c_result_rank_v<M> >= 1)
+                          && !is_f2c_array_v<S>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && !std::is_arithmetic_v<std::decay_t<S>>
+                          && !std::is_arithmetic_v<std::decay_t<f2c_elem_t<V>>>
+                          && std::is_assignable_v<std::decay_t<f2c_elem_t<V>>&, const S&>,
+                          int> = 0>
+inline arr<std::decay_t<f2c_elem_t<V>>, f2c_result_rank_v<M>>
+unpack(const V& vec, const M& mask, const S& field) {
+    using TraitsV = array_traits<std::decay_t<V>>;
+    using TraitsM = array_traits<std::decay_t<M>>;
+    using T = std::decay_t<f2c_elem_t<V>>;
+    constexpr int N = f2c_result_rank_v<M>;
+    std::array<int, N> dims{};
+    for (int d = 0; d < N; ++d) dims[d] = static_cast<int>(TraitsM::extent(mask, d));
+    arr<T, N> r(dims);
+    const std::size_t nm = TraitsM::size(mask);
     T fill{};
     if constexpr (std::is_same_v<T, fstring_dyn>) fill.resize(ac_char_len(field));
     fill = field;
     std::fill(r._data.begin(), r._data.end(), fill);
-    const auto* md = mask.data();
-    const T* vd = vec._is_view() ? vec._view_ptr : vec._data.data();
-    f2c_i4 j = 0;
-    for (long long i = 0; i < nm; i++) if (md[i]) r._data.data()[i] = vd[j++];
+    const std::size_t nvec = TraitsV::size(vec);
+    std::size_t j = 0;
+    if constexpr (TraitsV::has_data) {
+        if (TraitsV::runtime_contiguous(vec)) {
+            const auto* vd = TraitsV::data(vec);
+            for (std::size_t i = 0; i < nm && j < nvec; ++i)
+                if (mask_at(mask, static_cast<int>(i)))
+                    r._data.data()[i] = static_cast<T>(vd[j++]);
+            return r;
+        }
+    }
+    for (std::size_t i = 0; i < nm && j < nvec; ++i)
+        if (mask_at(mask, static_cast<int>(i)))
+            r._data.data()[i] = static_cast<T>(TraitsV::flat_elem(vec, j++));
     return r;
 }
+
+// Rank-erased MASK guard for UNPACK.
+template<typename V, typename M, typename F,
+         std::enable_if_t<is_f2c_array_v<V>
+                          && is_f2c_array_v<M>
+                          && (f2c_result_rank_v<M> == dynamic_rank), int> = 0>
+auto unpack(const V&, const M&, const F&) = delete;
 
 // ── POW (element-wise power for arrays) ──────────────────────
 //
@@ -5766,20 +5473,29 @@ inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<
 // makes the character case come out right: C_SIZEOF's argument must be an
 // interoperable entity (F2018 16.9.49), so a character argument has
 // length 1 and ``sizeof(f2c::fstring<1>)`` is its one byte.
-template<typename A, typename = array_like_rank1<A>>
+template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_array_like<A>::value, int> = 0>
 inline size_t size_of(const A& a) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-    return static_cast<size_t>(a.capacity()) * sizeof(T);
+    if constexpr (is_f2c_array_v<A>) {
+        using Traits = array_traits<std::decay_t<A>>;
+        using T = std::decay_t<f2c_elem_t<A>>;
+        return Traits::size(a) * sizeof(T);
+    } else {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+        return static_cast<size_t>(a.capacity()) * sizeof(T);
+    }
 }
 // STORAGE_SIZE(A[,KIND]) — F2018 16.9.191: the bits of ONE element.
-// A native descriptor answers its OWN recorded element size
-// (``elem_len_bytes``), never ``sizeof`` of the C++ view struct — the same
-// distinction every byte-offset in fortran_descriptor.h is built on.
-template<typename A, typename = array_like_rank1<A>>
+template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_array_like<A>::value, int> = 0>
 inline f2c_i8 storage_size(const A& a) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-    (void)a;
-    return static_cast<f2c_i8>(sizeof(T)) * 8;
+    if constexpr (is_f2c_array_v<A>) {
+        using T = std::decay_t<f2c_elem_t<A>>;
+        (void)a;
+        return static_cast<f2c_i8>(sizeof(T)) * 8;
+    } else {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+        (void)a;
+        return static_cast<f2c_i8>(sizeof(T)) * 8;
+    }
 }
 
 template<typename T, int N>
@@ -5787,48 +5503,23 @@ inline f2c_i8 storage_size(const fortran_array<T, N>& a) {
     return static_cast<f2c_i8>(a.elem_len_bytes()) * 8;
 }
 
-// C_SIZEOF(X) — F2018 16.9.49.  Same byte count as SIZEOF above; the
-// separate entry records the separate RESULT KIND the standard gives it
-// (C_SIZE_T, i.e. size_t), and the count rule stays stated once.
-template<typename A, typename = array_like_rank1<A>>
+// C_SIZEOF(X) — F2018 16.9.49.
+template<typename A, std::enable_if_t<is_f2c_array_v<A> || is_array_like<A>::value, int> = 0>
 inline size_t c_sizeof(const A& a) {
     return size_of(a);
 }
 
 // ── IS_CONTIGUOUS(ARRAY) — F2018 16.9.96 ────────────────────────
-//
-// "Is ARRAY contiguous?" — a property of the OBJECT, so it is answered by
-// the representation that has the fact:
-//
-//   * an OWNING array (``arr`` / ``farrs`` / a native descriptor) stores its
-//     elements in one dense column-major run by construction, so the answer
-//     is YES.  That is not an assumption about the caller: the storage was
-//     allocated as one run.
-//   * a SECTION or a POINTER ASSOCIATION may skip elements (F2018 9.5.3.2 /
-//     9.7.1 R927).  Each of those types states its own answer in a
-//     ``contiguous()`` member, computed from the stride metadata it
-//     records — ``arr``'s section proxies, ``arrs_section``,
-//     ``fortran_array::slice_view`` and ``ptr_array``.
-//
-// The trait is what keeps the two apart: a section proxy ALSO exposes
-// ``data()``/``capacity()`` (unlike the descriptor's slice_view), so
-// ``is_array_like`` alone would answer YES for a strided section.  The
-// member, where the type states one, always wins.
-//
-// This is also why the LOWERING must hand a section over AS WRITTEN
-// (``intrinsics.OPERAND_AS_WRITTEN_INTRINSICS``): materializing it (the
-// ``to_arr()`` hook every value-reading intrinsic takes) produces a fresh
-// dense temporary, which erases exactly the fact being asked about.
 template<typename A, typename = void>
 struct _states_contiguity : std::false_type {};
 template<typename A>
 struct _states_contiguity<A, std::void_t<
     decltype(std::declval<const A&>().contiguous())>> : std::true_type {};
 
-template<typename A, typename = array_like_rank1<A>,
-         typename = std::enable_if_t<!_states_contiguity<A>::value>>
-inline bool is_contiguous(const A&) {
-    return true;
+template<typename A,
+         std::enable_if_t<is_f2c_array_v<A> && !_states_contiguity<A>::value, int> = 0>
+inline bool is_contiguous(const A& a) {
+    return array_traits<std::decay_t<A>>::runtime_contiguous(a);
 }
 
 template<typename A, typename = std::enable_if_t<

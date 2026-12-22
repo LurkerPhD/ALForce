@@ -4854,9 +4854,14 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
         arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());               \
         const T sv = static_cast<T>(s);                                       \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         T* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                      \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                  \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP sv;             \
+        }                                                                     \
         return r;                                                             \
     }                                                                         \
     template<typename T, int N, typename S,                                   \
@@ -4867,9 +4872,14 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
         using R = std::common_type_t<T, S>;                                   \
         arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = R(ap[i]) OP R(s);                 \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i]) OP R(s);             \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i * as]) OP R(s);        \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_SCALAR_OP(+)
@@ -5396,53 +5406,59 @@ inline arr<f2c_i4, 1> index_range(int lo, int hi, int step = 1) {
     return r;
 }
 
-template<typename T, int N>
-inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i4, 1>& idx) {
-    arr<T, 1> result(static_cast<int>(idx.size()));
-    for (int i = 1; i <= (int)idx.size(); ++i) {
-        result(i) = a(idx(i));
-    }
-    return result;
-}
-// An 8-byte index array (the file's default INTEGER under -i8, or an
-// explicit INTEGER*8): same gather, reading the wider index type.
-template<typename T, int N>
-inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i8, 1>& idx) {
-    arr<T, 1> result(static_cast<int>(idx.size()));
-    for (int i = 1; i <= (int)idx.size(); ++i) {
-        result(i) = a(static_cast<int>(idx(i)));
-    }
-    return result;
-}
+template<typename A, typename = void>
+struct _f2c_vs_has_flat_elem : std::false_type {};
+template<typename A>
+struct _f2c_vs_has_flat_elem<
+    A, std::void_t<decltype(array_traits<std::decay_t<A>>::flat_elem(
+           std::declval<const std::decay_t<A>&>(), std::size_t{0}))>>
+    : std::true_type {};
 
-// ── Vector subscript over ANY array operand ──────────────────────────
-// ``a(idx)`` where ``idx`` denotes an array (F2018 9.5.3.3) is a gather, and
-// neither side has to be an ``f2c::arr``: a POINTER array (``ptr_array``), a
-// descriptor mirror (``fortran_array``) and a part reference (``a%c``) are
-// all arrays of the same elements, and Fortran does not distinguish them.
-// Both sides are therefore taken through the runtime's ONE array-operand
-// hook (``to_arr``), exactly as the element-wise operators are, so one
-// definition covers every pair — measured: ``used(outputs%signal_number)``,
-// where the base is an assumed-shape descriptor dummy and the index a part
-// reference over a POINTER array (gap_dg_derived_comp_array_ref_1).
-//
-// ``arr`` vs ``arr`` is EXCLUDED and keeps the two concrete overloads above:
-// those operands have to_arr() as well, so without the exclusion this
-// template would compete with them for the same call.
+template<typename I>
+inline constexpr bool _f2c_vs_is_idx_array_v =
+    is_f2c_array_v<I>
+    && _f2c_vs_has_flat_elem<I>::value
+    && (f2c_result_rank_v<I> == 1 || f2c_result_rank_v<I> == dynamic_rank)
+    && std::is_integral_v<std::decay_t<f2c_elem_t<I>>>
+    && !std::is_same_v<std::decay_t<f2c_elem_t<I>>, bool>;
+
+// ── Vector subscript over ANY array operand (F2018 9.5.3.3) ──────────
+// Unified gather through ``array_traits<A>`` and ``array_traits<I>``:
+// covers ``arr``, ``farrs``, ``farrs_view``, ``fortran_array``,
+// ``ptr_array``, ``slice_view``, ``part_ref_view``, ``arrs_section``,
+// ``_ew_*``, and ``implied_do`` in one template, honouring strided views
+// and non-1 lower bounds on both sides.  ``poly_array`` lacks
+// ``flat_elem`` and is excluded by ``_f2c_vs_has_flat_elem<A>``.
 template<typename A, typename I,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<I>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<I>>::value),
-                          int> = 0>
+         std::enable_if_t<
+             is_f2c_array_v<A>
+             && _f2c_vs_has_flat_elem<A>::value
+             && _f2c_vs_is_idx_array_v<I>,
+             int> = 0>
 inline auto vector_subscript(const A& a, const I& idx) {
-    auto av = a.to_arr();
-    auto iv = idx.to_arr();
-    arr<typename std::decay_t<decltype(av)>::value_type, 1> result(
-        static_cast<int>(iv.size()));
-    for (int i = 1; i <= static_cast<int>(iv.size()); ++i) {
-        result(i) = av(static_cast<int>(iv(i)));
+    using TraitsA = array_traits<std::decay_t<A>>;
+    using TraitsI = array_traits<std::decay_t<I>>;
+    using T = std::decay_t<typename TraitsA::value_type>;
+    const std::size_t n = TraitsI::size(idx);
+    if constexpr (std::is_same_v<T, fstring_dyn> && _has_to_arr<A>::value) {
+        auto av = a.to_arr();
+        arr<T, 1> result(static_cast<int>(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto idx_i = static_cast<int>(TraitsI::flat_elem(idx, i));
+            result.flat_elem(static_cast<int>(i)) = av(idx_i);
+        }
+        return result;
+    } else {
+        const std::ptrdiff_t lb = TraitsA::lbound(a, 0);
+        arr<T, 1> result(static_cast<int>(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto idx_i =
+                static_cast<std::ptrdiff_t>(TraitsI::flat_elem(idx, i));
+            result.flat_elem(static_cast<int>(i)) =
+                TraitsA::flat_elem(a, static_cast<std::size_t>(idx_i - lb));
+        }
+        return result;
     }
-    return result;
 }
 
 // ── Vector subscript WRITE ────────────────────────────────────────
@@ -5684,7 +5700,10 @@ struct _vs_rank {
 // to represent.
 template<typename T, int N, typename... Sel,
          std::enable_if_t<sizeof...(Sel) == N
-                          && (_vs_rank<T, N, Sel...>::value > 0), int> = 0>
+                          && (_vs_rank<T, N, Sel...>::value > 0)
+                          && !(sizeof...(Sel) == 1
+                               && (is_f2c_array_v<Sel> && ...)),
+                          int> = 0>
 inline arr<T, _vs_rank<T, N, Sel...>::value>
 vector_subscript(const arr<T, N>& a, Sel... sel) {
     std::vector<int> lists[N];
@@ -5795,7 +5814,11 @@ template<typename A, typename... Sel,
          std::enable_if_t<
              !_is_arr_type<std::decay_t<A>>::value
              && (_vs_rank_n<Sel...>::value > 0)
-             && (sizeof...(Sel) == std::decay_t<A>::_f2c_rank), int> = 0>
+             && (sizeof...(Sel) == std::decay_t<A>::_f2c_rank)
+             && !(sizeof...(Sel) == 1
+                  && _f2c_vs_has_flat_elem<A>::value
+                  && (is_f2c_array_v<Sel> && ...)),
+             int> = 0>
 inline auto vector_subscript(const A& a, Sel... sel) {
     using T = std::decay_t<decltype(a.flat_elem(0))>;
     constexpr int N = std::decay_t<A>::_f2c_rank;

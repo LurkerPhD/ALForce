@@ -4383,7 +4383,10 @@ inline T minval(const fortran_array<T, Rank>& a) {
 // the SUBSCRIPTS, which is why the result type — and the body — turn on the
 // rank.  Measured on gfortran 15.2 (and ifort 2021.4): the maximum of a 3x3
 // sitting at (1,3) is (/1, 3/), where the flat position is 7.
-template <typename R = f2c_i4, typename T, int Rank>
+template <typename R = f2c_i4, typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>
+                                      && !is_f2c_logical<T>::value>>
 inline arr<R, 1>
 maxloc(const fortran_array<T, Rank>& a) {
     // DIM absent: the result is ALWAYS the rank-one subscript vector
@@ -4415,7 +4418,10 @@ maxloc(const fortran_array<T, Rank>& a) {
     }
 }
 
-template <typename R = f2c_i4, typename T, int Rank>
+template <typename R = f2c_i4, typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>
+                                      && !is_f2c_logical<T>::value>>
 inline arr<R, 1>
 minloc(const fortran_array<T, Rank>& a) {
     if constexpr (Rank == 1) {

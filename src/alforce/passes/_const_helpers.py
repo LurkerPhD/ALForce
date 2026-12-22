@@ -588,6 +588,7 @@ if TYPE_CHECKING:
     )
     from alforce.hir.semantic_plans import NoShape, ShapeSpec
     from alforce.hir.semantic_values import (
+        ConstArrayValue,
         EntityID,
         GuardedValue,
         GuardID,
@@ -698,6 +699,21 @@ if TYPE_CHECKING:
             *,
             local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
         ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]: ...
+        def _resolve_subscript_specs_under_guard(
+            self,
+            raw_specs: tuple[tuple[bool, NodeID | None, NodeID | None, NodeID | None, NodeID | None], ...],
+            scope_id: ScopeID,
+            active_guard: GuardID,
+            node_origin: OriginID,
+            *,
+            local_env: Mapping[str, ScalarConstValue] | None = None,
+        ) -> list[
+            tuple[
+                GuardID,
+                tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                tuple[OriginID, ...],
+            ]
+        ]: ...
         def _cross_eval(
             self,
             nodes: tuple[NodeID, ...],

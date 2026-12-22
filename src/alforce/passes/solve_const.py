@@ -202,6 +202,98 @@ class GuardConstEvaluator(
                 out_v.append((vg, (vv,), vp))
         return out_v
 
+    def _resolve_subscript_specs_under_guard(
+        self,
+        raw_specs: tuple[
+            tuple[bool, NodeID | None, NodeID | None, NodeID | None, NodeID | None], ...
+        ],
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        node_origin: OriginID,
+        *,
+        local_env: Mapping[str, ScalarConstValue] | None = None,
+    ) -> list[
+        tuple[
+            GuardID,
+            tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+            tuple[OriginID, ...],
+        ]
+    ]:
+        combo_specs: list[
+            tuple[
+                GuardID,
+                tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                tuple[OriginID, ...],
+            ]
+        ] = [(active_guard, (), ())]
+        for is_rng, expr_id, lo_id, hi_id, step_id in raw_specs:
+            if not is_rng:
+                if expr_id is None:
+                    return []
+                s_cases = self.eval_const_under_guard(
+                    expr_id, scope_id, active_guard, local_env=local_env
+                )
+                nxt: list[
+                    tuple[
+                        GuardID,
+                        tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                        tuple[OriginID, ...],
+                    ]
+                ] = []
+                for cg, specs_t, cp in combo_specs:
+                    for sg, sv, sp in s_cases:
+                        if isinstance(sv, ConstArrayValue) or (isinstance(sv, int) and not isinstance(sv, bool)):
+                            mg = self.arena.and_(cg, sg)
+                            if self.arena.satisfiable(mg) is not Proof.NO:
+                                nxt.append((mg, (*specs_t, sv), (*cp, *sp)))
+                combo_specs = nxt
+            else:
+                lo_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                    [
+                        (g, v, p)
+                        for g, v, p in self.eval_const_under_guard(lo_id, scope_id, active_guard, local_env=local_env)
+                        if isinstance(v, int) and not isinstance(v, bool)
+                    ]
+                    if lo_id is not None
+                    else [(active_guard, None, (node_origin,))]
+                )
+                hi_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                    [
+                        (g, v, p)
+                        for g, v, p in self.eval_const_under_guard(hi_id, scope_id, active_guard, local_env=local_env)
+                        if isinstance(v, int) and not isinstance(v, bool)
+                    ]
+                    if hi_id is not None
+                    else [(active_guard, None, (node_origin,))]
+                )
+                st_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                    [
+                        (g, v, p)
+                        for g, v, p in self.eval_const_under_guard(step_id, scope_id, active_guard, local_env=local_env)
+                        if isinstance(v, int) and not isinstance(v, bool)
+                    ]
+                    if step_id is not None
+                    else [(active_guard, None, (node_origin,))]
+                )
+                nxt_r: list[
+                    tuple[
+                        GuardID,
+                        tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                        tuple[OriginID, ...],
+                    ]
+                ] = []
+                for cg, specs_t, cp in combo_specs:
+                    for lg, lv, lp in lo_cases:
+                        for hg, hv, hp in hi_cases:
+                            for stg, stv, stp in st_cases:
+                                mg = self.arena.and_(cg, lg, hg, stg)
+                                if self.arena.satisfiable(mg) is not Proof.NO:
+                                    nxt_r.append((mg, (*specs_t, (lv, hv, stv)), (*cp, *lp, *hp, *stp)))
+                combo_specs = nxt_r
+            if not combo_specs:
+                break
+        return combo_specs
+
     def _eval_array_element_or_section_const(
         self,
         base_name: str,
@@ -234,84 +326,13 @@ class GuardConstEvaluator(
             return []
         out_as: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
         for ig, arr, arr_prov in arr_cases:
-            combo_specs: list[
-                tuple[
-                    GuardID,
-                    tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
-                    tuple[OriginID, ...],
-                ]
-            ] = [(ig, (), (*arr_prov, node_origin))]
-            for is_rng, expr_id, lo_id, hi_id, step_id in raw_specs:
-                if not is_rng:
-                    if expr_id is None:
-                        combo_specs = []
-                        break
-                    s_cases = self.eval_const_under_guard(
-                        expr_id, scope_id, ig, local_env=local_env
-                    )
-                    nxt: list[
-                        tuple[
-                            GuardID,
-                            tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
-                            tuple[OriginID, ...],
-                        ]
-                    ] = []
-                    for cg, specs_t, cp in combo_specs:
-                        for sg, sv, sp in s_cases:
-                            if isinstance(sv, ConstArrayValue) or (isinstance(sv, int) and not isinstance(sv, bool)):
-                                mg = self.arena.and_(cg, sg)
-                                if self.arena.satisfiable(mg) is not Proof.NO:
-                                    nxt.append((mg, (*specs_t, sv), (*cp, *sp)))
-                    combo_specs = nxt
-                else:
-                    lo_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
-                        [
-                            (g, v, p)
-                            for g, v, p in self.eval_const_under_guard(lo_id, scope_id, ig, local_env=local_env)
-                            if isinstance(v, int) and not isinstance(v, bool)
-                        ]
-                        if lo_id is not None
-                        else [(ig, None, (node_origin,))]
-                    )
-                    hi_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
-                        [
-                            (g, v, p)
-                            for g, v, p in self.eval_const_under_guard(hi_id, scope_id, ig, local_env=local_env)
-                            if isinstance(v, int) and not isinstance(v, bool)
-                        ]
-                        if hi_id is not None
-                        else [(ig, None, (node_origin,))]
-                    )
-                    st_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
-                        [
-                            (g, v, p)
-                            for g, v, p in self.eval_const_under_guard(step_id, scope_id, ig, local_env=local_env)
-                            if isinstance(v, int) and not isinstance(v, bool)
-                        ]
-                        if step_id is not None
-                        else [(ig, None, (node_origin,))]
-                    )
-                    nxt_r: list[
-                        tuple[
-                            GuardID,
-                            tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
-                            tuple[OriginID, ...],
-                        ]
-                    ] = []
-                    for cg, specs_t, cp in combo_specs:
-                        for lg, lv, lp in lo_cases:
-                            for hg, hv, hp in hi_cases:
-                                for stg, stv, stp in st_cases:
-                                    mg = self.arena.and_(cg, lg, hg, stg)
-                                    if self.arena.satisfiable(mg) is not Proof.NO:
-                                        nxt_r.append((mg, (*specs_t, (lv, hv, stv)), (*cp, *lp, *hp, *stp)))
-                    combo_specs = nxt_r
-                if not combo_specs:
-                    break
+            combo_specs = self._resolve_subscript_specs_under_guard(
+                raw_specs, scope_id, ig, node_origin, local_env=local_env
+            )
             for cg, resolved_specs, cp in combo_specs:
                 sub_res = eval_const_array_subscript(arr, resolved_specs)
                 if sub_res is not None:
-                    out_as.append((cg, sub_res, cp))
+                    out_as.append((cg, sub_res, (*arr_prov, node_origin, *cp)))
         return out_as
 
     def eval_const_under_guard(

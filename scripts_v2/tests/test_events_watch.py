@@ -1639,9 +1639,25 @@ def test_corpus_progress_counts_fresh_compiled_cpp_objects(tmp_path):
         assert snap['corpora']['sample']['progress'] == {
             'convert': 5, 'build': 3, 'runtime': 0,
         }
+        dep = snap['corpora']['sample']['dependency_layers']
+        assert (dep['unprocessed'], dep['converted'], dep['built'], dep['tested']) == (0, 2, 3, 0)
+        states = {
+            item['stem']: item['state']
+            for layer in dep['layers']
+            for item in layer['stems']
+        }
+        assert states == {
+            'src/fresh.f90': 'built',
+            'src/stale.f90': 'converted',
+            'src/dual_ok.f90': 'built',
+            'src/dual_half.f90': 'converted',
+            'src/stem_rule.f90': 'built',
+        }
         rendered = watch._build_corpus_text(snap, 'zh').plain
         assert 'cpp编译问题排查进度' in rendered
         assert '3/5' in rendered
+        assert '通过F2C转换 2' in rendered
+        assert '通过cpp构建 3' in rendered
 
         # Bounds invariant: clamped to converted - BUILD_FAIL
         db.stems.replace_all('sample', {
@@ -1649,15 +1665,19 @@ def test_corpus_progress_counts_fresh_compiled_cpp_objects(tmp_path):
             'src/stale.f90': 'BUILD_FAIL',
             'src/dual_ok.f90': 'TODO',
         })
-        assert projection.collect_snapshot(db_path)['corpora']['sample']['progress'] == {
+        snap_clamped = projection.collect_snapshot(db_path)
+        assert snap_clamped['corpora']['sample']['progress'] == {
             'convert': 3, 'build': 2, 'runtime': 0,
         }
+        assert snap_clamped['corpora']['sample']['dependency_layers']['built'] == 2
 
         # Active reconversion (scanned=False) must NOT count disk .cpp.o
         db.units.start('conv2', corpus='sample', kind='u_convert_candidates')
-        assert projection.collect_snapshot(db_path)['corpora']['sample']['progress'] == {
+        snap_conv = projection.collect_snapshot(db_path)
+        assert snap_conv['corpora']['sample']['progress'] == {
             'convert': 1, 'build': 0, 'runtime': 0,
         }
+        assert snap_conv['corpora']['sample']['dependency_layers']['built'] == 0
 
 
 def test_usage_latest_report_is_scoped_by_run_and_corpus(tmp_path):

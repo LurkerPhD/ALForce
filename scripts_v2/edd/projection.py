@@ -25,21 +25,21 @@ _NOT_BUILT_RAW_STATUSES = frozenset({'F2C_FAIL', 'CONVERT_FAIL', 'BUILD_FAIL'})
 _ABI_SHARD_RE = re.compile(r'^_abi_i\d+_r\d+/')
 
 
-def _count_compiled_cpp_stems(target_dir: str) -> int:
-    """Count candidate stems whose output object(s) exist and are fresh vs ``.cpp``."""
+def _compiled_cpp_stems(target_dir: str) -> set[str]:
+    """Return normalized stem keys whose output object(s) exist and are fresh vs ``.cpp``."""
     td = Path(target_dir)
     obj_dir = td / 'curr' / 'obj'
     cand_dir = td / 'curr' / 'cpp_candidates'
     if not cand_dir.is_dir():
         cand_dir = td / 'cpp_candidates'
     if not obj_dir.is_dir() or not cand_dir.is_dir():
-        return 0
+        return set()
 
     by_stem: dict[str, list[tuple[str, Path]]] = {}
     try:
         candidates = list(cand_dir.rglob('*.cpp'))
     except OSError:
-        return 0
+        return set()
 
     for cpp_path in candidates:
         if '.f2c_work' in cpp_path.parts or cpp_path.name == 'common_blocks.cpp':
@@ -52,8 +52,8 @@ def _count_compiled_cpp_stems(target_dir: str) -> int:
         stem_key = Path(norm).with_suffix('').as_posix().lower()
         by_stem.setdefault(stem_key, []).append((rel_posix, cpp_path))
 
-    compiled = 0
-    for items in by_stem.values():
+    compiled: set[str] = set()
+    for stem_key, items in by_stem.items():
         all_fresh = True
         for rel_posix, cpp_path in items:
             try:
@@ -76,8 +76,13 @@ def _count_compiled_cpp_stems(target_dir: str) -> int:
                 all_fresh = False
                 break
         if all_fresh:
-            compiled += 1
+            compiled.add(stem_key)
     return compiled
+
+
+def _count_compiled_cpp_stems(target_dir: str) -> int:
+    """Count candidate stems whose output object(s) exist and are fresh vs ``.cpp``."""
+    return len(_compiled_cpp_stems(target_dir))
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -400,6 +405,8 @@ def _corpus_dependency_layers(
     conn: sqlite3.Connection,
     corpus: str,
     target_dir: str,
+    *,
+    compiled_stems: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build consumer-to-producer dependency layer view for one corpus."""
     stem_rows = _safe_rows(
@@ -486,6 +493,11 @@ def _corpus_dependency_layers(
             mode = 'flat'
 
     scanned, all_built = _corpus_gate_flags(conn, corpus, len(stem_raw))
+    eff_compiled = (
+        compiled_stems
+        if compiled_stems is not None
+        else (_compiled_cpp_stems(target_dir) if (scanned and not all_built and target_dir) else set())
+    )
 
     layers_out: list[dict[str, Any]] = []
     tot_unprocessed = 0
@@ -502,12 +514,16 @@ def _corpus_dependency_layers(
         items: list[dict[str, Any]] = []
         for s in grp:
             raw_st = stem_raw.get(s, '')
+            s_key = Path(s).with_suffix('').as_posix().lower()
+            is_compiled = scanned and (
+                s_key in eff_compiled or s_key.removeprefix('build/') in eff_compiled
+            )
             if raw_st == 'PASS' or s in clean_set:
                 st_cat = 'tested'
                 l_tested += 1
             elif (
                 raw_st in _BUILT_RAW_STATUSES
-                or (raw_st in ('TODO', 'WIP') and all_built)
+                or (raw_st in ('TODO', 'WIP') and (all_built or is_compiled))
                 or (s in cur_converted_set and all_built and raw_st not in _NOT_BUILT_RAW_STATUSES)
             ):
                 st_cat = 'built'
@@ -601,7 +617,9 @@ def _corpus_gate_flags(
 
 def _corpus_progress(conn: sqlite3.Connection, corpus: str,
                      counts: dict[str, int],
-                     target_dir: str = '') -> dict[str, int]:
+                     target_dir: str = '',
+                     *,
+                     compiled_stems: set[str] | None = None) -> dict[str, int]:
     """Count stems with evidence for each phase, excluding the baseline."""
     total = sum(counts.values())
     runtime = counts.get('PASS', 0)
@@ -614,8 +632,12 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
         converted += counts.get('TODO', 0) + counts.get('WIP', 0)
     if all_built:
         built = converted - counts.get('BUILD_FAIL', 0)
-    elif scanned and target_dir:
-        compiled = _count_compiled_cpp_stems(target_dir)
+    elif scanned and (compiled_stems is not None or target_dir):
+        compiled = (
+            len(compiled_stems)
+            if compiled_stems is not None
+            else _count_compiled_cpp_stems(target_dir)
+        )
         built = min(max(0, converted - counts.get('BUILD_FAIL', 0)), max(built, compiled))
     return {'convert': converted, 'build': built, 'runtime': runtime}
 
@@ -1087,12 +1109,26 @@ def collect_snapshot(
             )
             latest_bench = dict(br_rows[0]) if br_rows else None
             target_dir = str(cr['target_dir'] or '')
+            total_stems = sum(scounts.values())
+            scanned, all_built = _corpus_gate_flags(conn, cname, total_stems)
+            compiled_stems = (
+                _compiled_cpp_stems(target_dir)
+                if (scanned and not all_built and target_dir)
+                else set()
+            )
             corpora[cname] = {
-                'total': sum(scounts.values()),
+                'total': total_stems,
                 'counts': scounts,
-                'progress': _corpus_progress(conn, cname, scounts, target_dir=target_dir),
+                'progress': _corpus_progress(
+                    conn, cname, scounts,
+                    target_dir=target_dir,
+                    compiled_stems=compiled_stems,
+                ),
                 'target_dir': target_dir,
-                'dependency_layers': _corpus_dependency_layers(conn, cname, target_dir),
+                'dependency_layers': _corpus_dependency_layers(
+                    conn, cname, target_dir,
+                    compiled_stems=compiled_stems,
+                ),
                 'origin_ok': bool(cr['origin_ok']),
                 'updated': cr['updated'],
                 'latest_bench': latest_bench,

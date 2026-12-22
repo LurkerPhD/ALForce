@@ -1653,7 +1653,7 @@ inline void free(int64_t ptr) {
 // Fortran inquiry function: returns the maximum value of the argument's type.
 // The argument value itself is NOT used — only its type matters for dispatch.
 template<typename T,
-         std::enable_if_t<!is_array_like<std::decay_t<T>>::value, int> = 0>
+         std::enable_if_t<!is_f2c_array_v<T>, int> = 0>
 constexpr T huge(T) {
     return std::numeric_limits<T>::max();
 }
@@ -1664,9 +1664,9 @@ constexpr T huge(T) {
 // ``integer :: a(3)`` prints three values, the first being -HUGE-1).  That is
 // exactly what the scalar overload above computes from a single element, so
 // this overload asks it — the element type is the array's own.
-template<typename A, typename = array_like_rank1<A>>
-inline auto huge(const A& a) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+template<typename A, std::enable_if_t<is_f2c_array_v<A>, int> = 0>
+inline auto huge(const A&) {
+    using T = std::decay_t<f2c_elem_t<A>>;
     return huge(T{});
 }
 
@@ -1831,7 +1831,7 @@ inline T ibits(T i, int pos, int len) {
 // ``size_of`` in array_intrinsics_v2.h, which is also what serves the
 // array SECTION (arr<T,N>::slice_proxy) and f2c::fstring<N> — while
 // everything else is a single object of its own type.
-template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
+template<typename T, typename std::enable_if_t<!f2c::is_f2c_array_v<T> && !f2c::is_f2c_char_scalar_v<T>, int> = 0>
 inline size_t size_of(const T&) {
     return sizeof(T);
 }
@@ -1841,7 +1841,7 @@ inline size_t size_of(const T&) {
 // A".  The array-like overload beside ``size_of`` in array_intrinsics_v2.h
 // serves a container (one ELEMENT, not the whole array); this half serves
 // every single object, whose storage is its own type's.
-template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
+template<typename T, typename std::enable_if_t<!f2c::is_f2c_array_v<T> && !f2c::is_f2c_char_scalar_v<T>, int> = 0>
 inline f2c_i8 storage_size(const T&) {
     return static_cast<f2c_i8>(sizeof(T)) * 8;
 }
@@ -1852,7 +1852,7 @@ inline f2c_i8 storage_size(const T&) {
 // pair of overloads; the separate entry records the separate RESULT KIND
 // the standard gives it (C_SIZE_T, i.e. what C's sizeof yields, which is
 // size_t).
-template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
+template<typename T, typename std::enable_if_t<!f2c::is_f2c_array_v<T> && !f2c::is_f2c_char_scalar_v<T>, int> = 0>
 inline size_t c_sizeof(const T&) {
     return sizeof(T);
 }

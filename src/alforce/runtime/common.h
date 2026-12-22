@@ -862,46 +862,9 @@ template<typename T> struct is_abi_descriptor : std::false_type {};
 // exposes its element storage as a pointer-returning data() and its element
 // count as capacity().  Declared HERE, ahead of the runtime includes,
 // because it is the ONE partition between the two halves of a rule that
-// lives in two headers — the scalar/whole-object overloads in intrinsics.h
-// and the array overloads in array_intrinsics_v2.h must be exactly
-// complementary.  Spelled independently they overlap, and a call whose
-// argument satisfies both is AMBIGUOUS rather than preferentially resolved
-// (the two candidate templates take the same parameter list, `const X&`, so
-// partial ordering cannot separate them — measured: `c_sizeof` of an array
-// SECTION was ambiguous until this trait was shared).
-//
-// Note this is a genuinely larger set than "the containers": f2c::fstring<N>
-// exposes both members and IS array-like here, which is the right answer for
-// a size-in-bytes rule (a character of length N occupies N bytes).
-namespace f2c {
-template<typename A, typename = void> struct is_array_like : std::false_type {};
-template<typename A>
-struct is_array_like<A, std::void_t<decltype(std::declval<const A&>().data(),
-                                            std::declval<const A&>().capacity())>>
-    : std::true_type {};
-
-// The SFINAE-accept form of the same predicate, for the array overloads'
-// defaulted template parameter.  Its uses were written against this name
-// before the trait moved here, and it remains the ONE statement of the shape.
-template<typename A, typename = std::enable_if_t<is_array_like<A>::value>>
-using array_like_rank1 = void;
-
-// A STRIDED SECTION of a native-Fortran array descriptor
-// (``fortran_array<T,N>::slice_view<R>``) is an array value too, and it
-// answers neither of the two shape tests above: it has no
-// ``data()``/``capacity()`` (its elements are not contiguous, so a flat data
-// pointer would be a fiction) and it is not an ABI descriptor (it never
-// crosses the ABI — it is a lowering-side value).  The marker member is what
-// its own definition states, so the predicate is one specialization of
-// "does this type say it is a section?" rather than a name test.
-template<typename A, typename = void>
-struct is_array_section : std::false_type {};
-template<typename A>
-struct is_array_section<A,
-    std::enable_if_t<std::decay_t<A>::_f2c_is_array_section>>
-    : std::true_type {};
-
-}   // namespace f2c
+// Legacy array_like / array_section predicates retired in Phase 1d in favor
+// of the closed opt-in registry ``f2c::array_traits<A>`` (array_traits.h)
+// and ``f2c::is_f2c_char_scalar<T>`` for CHARACTER scalar byte-size queries.
 
 namespace f2c {
 
@@ -997,6 +960,9 @@ private:
 };
 
 }   // namespace f2c
+
+// ── Non-intrusive array protocol registry (Phase 1a) ──
+#include "array_traits.h"
 
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"

@@ -223,8 +223,7 @@ struct ac_is_section_shape<T, std::void_t<decltype(
 
 template <typename V>
 inline constexpr bool is_ac_array_value_v =
-    (is_array_like<std::decay_t<V>>::value
-     || is_array_descriptor<std::decay_t<V>>::value) &&
+    (is_f2c_array_v<V> && is_f2c_has_data_v<V>) &&
     !is_ac_char_scalar<std::decay_t<V>>::value &&
     !ac_materializes_first<std::decay_t<V>>::value &&
     !ac_is_section_shape<std::decay_t<V>>::value;
@@ -578,8 +577,8 @@ public:
     // ``from_contiguous`` descriptor instead told the callee the elements
     // were ``sizeof(T)`` apart and every write after the first landed inside
     // the wrong object (measured: gap_dg_class_to_type_2's ``subpr_array``).
-    static fortran_array from_span(T* elems, const ptrdiff_t (&extents)[Rank],
-                                   const ptrdiff_t (&lbs)[Rank],
+    static fortran_array from_span(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                   const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                    ptrdiff_t span_bytes) {
         fortran_array d = from_contiguous(elems, extents, lbs);
         if (span_bytes <= 0
@@ -661,8 +660,8 @@ public:
         return static_cast<T*>(static_cast<void*>(sentinel));
     }
 
-    static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank],
-                                         const ptrdiff_t (&lbs)[Rank]) {
+    static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                         const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1]) {
         // In gfortran/ifort ABI, a non-null data pointer distinguishes a
         // present/allocated zero-sized array from an unallocated/disassociated
         // descriptor (cf. _resize_impl).  Empty backing buffers (e.g. from
@@ -748,8 +747,8 @@ public:
     // along dimension 0; every later dimension follows the running product
     // exactly as the contiguous form states.  A stride of 1 IS the
     // contiguous form, so this delegates rather than duplicating it.
-    static fortran_array from_view(T* elems, const ptrdiff_t (&extents)[Rank],
-                                   const ptrdiff_t (&lbs)[Rank],
+    static fortran_array from_view(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                   const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                    ptrdiff_t elem_stride) {
         fortran_array d = from_contiguous(elems, extents, lbs);
         if (elem_stride == 1) return d;
@@ -797,9 +796,9 @@ public:
     //
     // A step of 1 in every dimension IS the contiguous form, so this
     // delegates rather than restating it.
-    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank],
-                                      const ptrdiff_t (&lbs)[Rank],
-                                      const ptrdiff_t (&steps)[Rank]) {
+    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
         bool dense = true;
         for (int k = 0; k < Rank; ++k) {
             if (steps[k] != (k == 0 ? 1 : steps[k - 1] * extents[k - 1])) {
@@ -823,17 +822,17 @@ public:
 #endif
         return d;
     }
-    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank],
-                                      const ptrdiff_t (&lbs)[Rank],
-                                      const ptrdiff_t (&steps)[Rank]) {
+    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
         return from_strides(const_cast<T*>(elems), extents, lbs, steps);
     }
 
     // A runtime-length CHARACTER marker needs its byte span and strides
     // derived from the same element length, including for strided views.
-    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank],
-                                      const ptrdiff_t (&lbs)[Rank],
-                                      const ptrdiff_t (&steps)[Rank], size_t elem_len) {
+    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1], size_t elem_len) {
         if (elems == nullptr && elem_len == 0) elems = _zero_size_sentinel();
         fortran_array d = from_strides(elems, extents, lbs, steps);
         d.set_elem_len(elem_len);
@@ -843,9 +842,9 @@ public:
 #endif
         return d;
     }
-    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank],
-                                      const ptrdiff_t (&lbs)[Rank],
-                                      const ptrdiff_t (&steps)[Rank], size_t elem_len) {
+    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
+                                      const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1], size_t elem_len) {
         return from_strides(const_cast<T*>(elems), extents, lbs, steps, elem_len);
     }
 
@@ -865,8 +864,8 @@ public:
     // Kept as an overload rather than a fourth defaulted parameter so every
     // existing three-argument call site (the non-CHARACTER paths) keeps the
     // statically sized behaviour it was written for.
-    static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank],
-                                         const ptrdiff_t (&lbs)[Rank],
+    static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+                                         const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                          size_t elem_len) {
         if (elems == nullptr && elem_len == 0) elems = _zero_size_sentinel();
         fortran_array d = from_contiguous(elems, extents, lbs);
@@ -1893,22 +1892,73 @@ public:
         // The section as a leaf of a lazy element-wise expression (see the
         // ``_ew_*`` family in array_v2.h).  Arithmetic elements only: the
         // other element types keep their eager operators.
+        // Stores the lightweight slice geometry BY VALUE (never a pointer to
+        // the enclosing ``slice_view``), so temporary slices in expressions
+        // like ``a(:, 1) + a(:, 2)`` stay valid if captured in an ``auto``
+        // variable (Probe E / Probe I 't').
         struct _ew_leaf_t {
             using _f2c_ew_tag = void;
             using value_type = T;
-            const slice_view* _sv;
+            static constexpr int _f2c_rank = R;
+            const fortran_array* _arr = nullptr;
+            ptrdiff_t _base_off = 0;
+            int _dim[R] = {};
+            int _start[R] = {};
+            int _end[R] = {};
+            int _step[R] = {};
             const T* _p0 = nullptr;
             std::ptrdiff_t _stride = 1;
             int _cnt = 0;
             bool _ln = false;
-            __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv) : _sv(&sv) {
+            __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv)
+                : _arr(sv._arr), _base_off(sv._base_off) {
+                for (int k = 0; k < R; ++k) {
+                    _dim[k] = sv._dim[k];
+                    _start[k] = sv._start[k];
+                    _end[k] = sv._end[k];
+                    _step[k] = sv._step[k];
+                }
                 _ln = sv._linear(_p0, _stride, _cnt);
                 if (!_ln) _cnt = static_cast<int>(sv.size());
             }
             __attribute__((always_inline)) bool _lin() const { return _ln; }
             __attribute__((always_inline)) int _n() const { return _cnt; }
+            __attribute__((always_inline)) int size() const { return _cnt; }
+            __attribute__((always_inline)) int _parent_extent(int k) const {
+                if (k < 0 || k >= R || _step[k] == 0) return 0;
+                return (_end[k] - _start[k]) / _step[k] + 1;
+            }
             __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
-            T _atg(int i) const { return _sv->flat_elem(i); }
+            T _atg(int i) const {
+                ptrdiff_t rem = i;
+                ptrdiff_t off = _base_off;
+                for (int k = 0; k < R; ++k) {
+                    int d = _dim[k];
+                    ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                    ptrdiff_t rel = rem % cnt;
+                    rem /= cnt;
+                    off += (_start[k] + rel * _step[k]
+                            - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                }
+                return *_arr->_elem_ptr(off);
+            }
+            __attribute__((always_inline)) T flat_elem(int i) const {
+                return _ln ? _at(i) : _atg(i);
+            }
+            void _byte_span_local(std::uintptr_t& lo, std::uintptr_t& hi) const {
+                ptrdiff_t omin = _base_off, omax = _base_off;
+                for (int k = 0; k < R; ++k) {
+                    int d = _dim[k];
+                    ptrdiff_t s = _arr->_stride_elems(d);
+                    ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                    ptrdiff_t e = cnt > 0 ? s * _step[k] * (cnt - 1) : 0;
+                    ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * s;
+                    omin += a + (e < 0 ? e : 0);
+                    omax += a + (e > 0 ? e : 0);
+                }
+                lo = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr(omin));
+                hi = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr(omax));
+            }
             __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                         std::ptrdiff_t stride) const {
                 if (_cnt <= 0) return false;
@@ -1920,7 +1970,7 @@ public:
                     l = a < b ? a : b;
                     h = a < b ? b : a;
                 } else {
-                    _sv->_byte_span(l, h);
+                    _byte_span_local(l, h);
                 }
                 if (h < lo || l > hi) return false;
                 if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
@@ -1934,7 +1984,44 @@ public:
                 else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
                 return r;
             }
+            template<int SR = R>
+            arr<T, SR> to_arr_ranked() const {
+                static_assert(SR == R, "a slice_view _ew_leaf_t materializes at its own rank");
+                std::array<int, SR> dims{};
+                for (int k = 0; k < R; ++k)
+                    dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
+                arr<T, SR> r(dims);
+                T* o = r.data();
+                if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
+                else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
+                return r;
+            }
             operator arr<T, 1>() const { return to_arr(); }
+
+            struct _f2c_nested_array_traits {
+                static constexpr bool is_array = true;
+                using value_type = T;
+                static constexpr int static_parent_rank = Rank;
+                static constexpr int static_result_rank = R;
+                static constexpr bool is_contiguous_static = false;
+                static constexpr bool has_data = false;
+                static constexpr bool is_writable = false;
+                static constexpr bool is_section = false;
+                static constexpr bool is_lazy_expr = true;
+                static int runtime_rank(const _ew_leaf_t&) { return R; }
+                static std::size_t size(const _ew_leaf_t& a) {
+                    return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
+                }
+                static std::ptrdiff_t extent(const _ew_leaf_t& a, int d) {
+                    return static_cast<std::ptrdiff_t>(a._parent_extent(d));
+                }
+                static std::ptrdiff_t lbound(const _ew_leaf_t&, int) { return 1; }
+                static bool runtime_contiguous(const _ew_leaf_t&) { return false; }
+                static T flat_elem(const _ew_leaf_t& a, std::size_t i) {
+                    return a.flat_elem(static_cast<int>(i));
+                }
+                static arr<T, 1> copy_owned_flat(const _ew_leaf_t& a) { return a.to_arr(); }
+            };
         };
         template <typename U = T,
                   std::enable_if_t<R == 1 && std::is_arithmetic_v<U>
@@ -2407,6 +2494,41 @@ public:
         friend arr<T, R> operator/(const A& b, const slice_view& a) {
             return a._arr_binop(b, [](T x, T y) { return y / x; });
         }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = _value_elem_t;
+            static constexpr int static_parent_rank = (Rank > 0 ? Rank : dynamic_rank);
+            static constexpr int static_result_rank = R;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = !_is_char_marker;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const slice_view&) { return R; }
+            static std::size_t size(const slice_view& a) {
+                const ptrdiff_t n = a.size();
+                return n > 0 ? static_cast<std::size_t>(n) : 0;
+            }
+            static std::ptrdiff_t extent(const slice_view& a, int d) {
+                return static_cast<std::ptrdiff_t>(a.extent(d));
+            }
+            static std::ptrdiff_t lbound(const slice_view&, int) { return 1; }
+            static bool runtime_contiguous(const slice_view& a) { return a.contiguous(); }
+            static decltype(auto) flat_elem(const slice_view& a, std::size_t i) {
+                return a.flat_elem(static_cast<int>(i));
+            }
+            template<bool W = !_is_char_marker, std::enable_if_t<W, int> = 0>
+            static decltype(auto) flat_elem_mut(slice_view& a, std::size_t i) {
+                return a.flat_elem(static_cast<int>(i));
+            }
+            static arr<_value_elem_t, 1> copy_owned_flat(const slice_view& a) {
+                const auto n = size(a);
+                arr<_value_elem_t, 1> r(std::array<int, 1>{static_cast<int>(n)});
+                for (std::size_t i = 0; i < n; ++i) r.data()[i] = a.flat_elem(static_cast<int>(i));
+                return r;
+            }
+        };
     };
 
     // ── 1-D slice: fixed range parameter (mirror of f2c::arr::slice) ──
@@ -4029,7 +4151,7 @@ inline f2c_c8 _desc_dot_lhs(f2c_c8 v) { return {v.r, -v.i}; }
 inline f2c_c16 _desc_dot_lhs(f2c_c16 v) { return {v.r, -v.i}; }
 template <typename T> inline T _desc_dot_lhs(T v) { return v; }
 
-template <typename SV>
+template <typename SV, std::enable_if_t<!is_f2c_array_v<SV>, int> = 0>
 inline typename SV::value_type dot_product(const SV& a, const SV& b) {
     using T = typename SV::value_type;
     auto av = a.to_arr();
@@ -4165,7 +4287,10 @@ inline bool _is_dense_unit_span(const fortran_array<T, Rank>& a) {
     return a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                                      || std::is_same_v<T, f2c_c8>
+                                      || std::is_same_v<T, f2c_c16>>>
 inline T sum(const fortran_array<T, Rank>& a) {
     T s = T(0);
     const ptrdiff_t n = a.size();
@@ -4178,7 +4303,10 @@ inline T sum(const fortran_array<T, Rank>& a) {
     return s;
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                                      || std::is_same_v<T, f2c_c8>
+                                      || std::is_same_v<T, f2c_c16>>>
 inline T product(const fortran_array<T, Rank>& a) {
     T p = T(1);
     const ptrdiff_t n = a.size();
@@ -4191,7 +4319,9 @@ inline T product(const fortran_array<T, Rank>& a) {
     return p;
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>>>
 inline T maxval(const fortran_array<T, Rank>& a) {
     // Empty array: the reduction's IDENTITY, read from the one authority the
     // v2 counterparts read (``reduce_ident_maxval``).  Spelling it here as
@@ -4216,7 +4346,9 @@ inline T maxval(const fortran_array<T, Rank>& a) {
     return m;
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>>>
 inline T minval(const fortran_array<T, Rank>& a) {
     const ptrdiff_t n = a.size();
     if (n <= 0) return reduce_ident_minval<T>();
@@ -4250,7 +4382,10 @@ inline T minval(const fortran_array<T, Rank>& a) {
 // the SUBSCRIPTS, which is why the result type — and the body — turn on the
 // rank.  Measured on gfortran 15.2 (and ifort 2021.4): the maximum of a 3x3
 // sitting at (1,3) is (/1, 3/), where the flat position is 7.
-template <typename R = f2c_i4, typename T, int Rank>
+template <typename R = f2c_i4, typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>
+                                      && !is_f2c_logical<T>::value>>
 inline arr<R, 1>
 maxloc(const fortran_array<T, Rank>& a) {
     // DIM absent: the result is ALWAYS the rank-one subscript vector
@@ -4282,7 +4417,10 @@ maxloc(const fortran_array<T, Rank>& a) {
     }
 }
 
-template <typename R = f2c_i4, typename T, int Rank>
+template <typename R = f2c_i4, typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>
+                                      && !is_f2c_logical<T>::value>>
 inline arr<R, 1>
 minloc(const fortran_array<T, Rank>& a) {
     if constexpr (Rank == 1) {
@@ -4442,6 +4580,48 @@ inline size_t ac_char_len(char) { return 1; }
 
 template <typename T, int N>
 struct is_array_descriptor<fortran_array<T, N>> : std::true_type {};
+
+template <typename T, int Rank>
+struct array_traits<fortran_array<T, Rank>> {
+    static constexpr bool is_array = true;
+    using _desc = fortran_array<T, Rank>;
+    using value_type = typename _desc::_value_elem_t;
+    static constexpr int static_parent_rank = (Rank > 0 ? Rank : dynamic_rank);
+    static constexpr int static_result_rank = (Rank > 0 ? Rank : dynamic_rank);
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = !_desc::_is_char_marker;
+    static constexpr bool is_writable = !_desc::_is_char_marker;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const _desc& a) { return a.rank(); }
+    static std::size_t size(const _desc& a) {
+        const ptrdiff_t n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _desc& a, int d) { return a.extent(d); }
+    static std::ptrdiff_t lbound(const _desc& a, int d) { return a.lbound(d); }
+    static bool runtime_contiguous(const _desc& a) {
+        if constexpr (_desc::_is_char_marker) return false;
+        else return a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
+    }
+    template<typename U = T, std::enable_if_t<!fortran_array<U, Rank>::_is_char_marker, int> = 0>
+    static const U* data(const _desc& a) { return a.base(); }
+    template<typename U = T, std::enable_if_t<!fortran_array<U, Rank>::_is_char_marker, int> = 0>
+    static U* data(_desc& a) { return a.base(); }
+    static decltype(auto) flat_elem(const _desc& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    template<typename U = T, std::enable_if_t<!fortran_array<U, Rank>::_is_char_marker, int> = 0>
+    static decltype(auto) flat_elem_mut(_desc& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _desc& a) {
+        const auto n = size(a);
+        arr<value_type, 1> r(std::array<int, 1>{static_cast<int>(n)});
+        for (std::size_t i = 0; i < n; ++i) r.data()[i] = a.flat_elem(static_cast<int>(i));
+        return r;
+    }
+};
 
 // A PACKED deferred-length CHARACTER array contributes its elements through
 // ``to_arr()``, not through ``base()``: its element type is the zero-width

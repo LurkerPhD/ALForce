@@ -1521,6 +1521,34 @@ struct ptr_array {
             }
             return *this;
         }
+
+        public:
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = 1;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const slice_view&) { return 1; }
+            static std::size_t size(const slice_view& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const slice_view& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const slice_view&, int) { return 1; }
+            static bool runtime_contiguous(const slice_view& a) { return a._stride == 1; }
+            static const T& flat_elem(const slice_view& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(slice_view& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            template<typename Dummy = void>
+            static arr<T, 1> copy_owned_flat(const slice_view& a) {
+                (void)sizeof(Dummy);
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // Omitted bounds are distinct from explicit subscripts, including zero.

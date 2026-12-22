@@ -204,15 +204,6 @@ struct _is_sec_slot
 // header, where both array types are complete).  Forward-declared here
 // because the brace-subscript overloads inside those classes return one.
 template<typename T, int R> class arrs_section;
-// A LAZY section expression (``sec / 2``, ``sec * a / b``).  Forward-declared
-// so arrs_section can accept it in operator= and fuse the whole
-// read-op-write into ONE pass; the definition at the end of the header says
-// why that matters, and why the node is RECURSIVE rather than one type per
-// depth.  ``E`` is the section itself or another node.
-template<typename T, int R, typename E, typename S, int Op, bool Rev = false>
-struct arrs_section_scalar_op;
-template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
-struct arrs_section_scalar_op2;
 template<int R, typename Shape>
 void _sec_scan(const Shape&, int*, int*, int*, int*);
 template<int R, typename Shape, typename A0, typename... An>
@@ -238,31 +229,40 @@ inline int section_count(int lo, int hi, int st) {
     return lo < hi ? 0 : (lo - hi) / (-st) + 1;
 }
 
-// ``arr OP (section OPscalar k)`` — the whole array on the left, a lazy
-// section expression on the right.  Held so ONE assignment walks the
-// destination once, applying the operation in place; the alternative is
-// materializing the section into a fresh arr<T,1> per statement.  See
-// arr::operator= for the walk and the measured cost.
-template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
+// ``arr OP <lazy _ew_* expression>`` — the whole array on the left, a lazy
+// element-wise expression tree on the right.  Held so ONE assignment walks
+// the destination once without allocating a temporary.
+template<typename T, typename EV, int Op, typename Enable = void>
+struct _arr_accum_elem {
+    static constexpr bool ok = false;
+};
+template<typename T, typename EV>
+struct _arr_accum_elem<T, EV, 0,
+    std::void_t<decltype(std::declval<T>() + std::declval<EV>())>> {
+    static constexpr bool ok = true;
+    using type = std::decay_t<decltype(std::declval<T>() + std::declval<EV>())>;
+};
+template<typename T, typename EV>
+struct _arr_accum_elem<T, EV, 1,
+    std::void_t<decltype(std::declval<T>() - std::declval<EV>())>> {
+    static constexpr bool ok = true;
+    using type = std::decay_t<decltype(std::declval<T>() - std::declval<EV>())>;
+};
+
+template<typename T, int N, typename E, int Op>
 struct arr_accum_section {
+    static constexpr int _f2c_rank = N;
+    using value_type = typename _arr_accum_elem<T, typename E::value_type, Op>::type;
     const T* _dst;           // left operand storage, already view-resolved
     const int* _dim;         // destination extents (N of them)
     int _cap;
-    // R is the SECTION's rank, deliberately independent of the destination's
-    // N: MITC8_B accumulates the trailing PLANE of a rank-3 array into a
-    // rank-2 array (``B = B + B_1(:,:,POINT)*h``), so the two walks run over
-    // different ranks.  Pinning R == N here is what made the first version of
-    // this overload silently not apply.
-    arrs_section_scalar_op<T, R, E, S, SOp, SRev> _rhs;
-    T _read(int i) const { return _rhs._read(i); }
-    int _count() const { return _rhs._count(); }
-    const int* _step_ptr() const { return _rhs._step_ptr(); }
-    const int* _cnt_ptr() const { return _rhs._cnt_ptr(); }
-    const int* _off_ptr() const { return _rhs._off_ptr(); }
-    // Materialize into an owning arr<T, N> when the expression is consumed
-    // as a value (e.g. section assignment or chained arithmetic) rather than
-    // assigned directly to an arr<T, N>.
-    arr<T, N> to_arr() const;
+    int _step;               // flat element step of left operand (1 when contiguous)
+    E _rhs;
+    int _count() const { return _rhs._n(); }
+    // Materialize into an owning arr<value_type, N> when the expression is
+    // consumed as a value (e.g. section assignment or chained arithmetic)
+    // rather than assigned directly to an arr.
+    arr<value_type, N> to_arr() const;
 };
 
 // ── Traits: unified array-operand detection for assignment ────
@@ -291,10 +291,16 @@ struct _is_ew_expr<V, std::void_t<typename V::_f2c_ew_tag>> : std::true_type {};
 // Which operand pairs build such a tree (defined with the nodes).
 // Which operand pairs build such a tree (defined with the nodes).
 template<typename A, typename B> struct _ew_pair_ok;
-// How an operand takes part in such a tree (specialized with the nodes):
-//   1 = a tree node   2 = a section-times-scalar chain   3 = a bare section
+// How an operand takes part in such a tree:
+//   1 = a tree node (_ew_*)
+//   3 = a bare arithmetic (non-bool) arrs_section
 //   4 = anything exposing ``_ew_leaf()`` (a descriptor section)   0 = not ours
 template<typename X, typename = void> struct _ew_kind { static constexpr int value = 0; };
+template<typename T, int R>
+struct _ew_kind<arrs_section<T, R>> {
+    static constexpr int value =
+        (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) ? 3 : 0;
+};
 template<typename X>
 struct _ew_kind<X, std::void_t<decltype(std::declval<const X&>()._ew_leaf())>> {
     static constexpr int value = 4;
@@ -302,7 +308,9 @@ struct _ew_kind<X, std::void_t<decltype(std::declval<const X&>()._ew_leaf())>> {
 // An operand the scalar / unary operators below build a tree from.
 template<typename X>
 inline constexpr bool _ew_operand_v =
-    _is_ew_expr<std::decay_t<X>>::value || _ew_kind<std::decay_t<X>>::value == 4;
+    _is_ew_expr<std::decay_t<X>>::value
+    || _ew_kind<std::decay_t<X>>::value == 3
+    || _ew_kind<std::decay_t<X>>::value == 4;
 
 // ── Trait: element types the whole-array operators are defined for ──────
 // These are the types `arr` may back with a numeric kernel: the intrinsic
@@ -1930,6 +1938,7 @@ struct arr {
     // storage overlaps the destination other than element-for-element.
     template<typename V>
     __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+        if (!contiguous()) return false;
         const int cap = capacity();
         if (cap <= 0) return false;
         // A LOCAL copy: its fields stay in registers across the stores below
@@ -1998,7 +2007,14 @@ struct arr {
         // writes — the section materialization above hands back a view
         // whenever the section is a contiguous run — so the store has to
         // honour Fortran's RHS-first rule (see ``_assign_run``).
-        _assign_run(dest, src, n);
+        if (contiguous()) {
+            _assign_run(dest, src, n);
+        } else {
+            uintptr_t lo, hi;
+            _run_span(dest, n, _step, lo, hi);
+            _assign_run_at([this](int i) -> T& { return flat_elem(i); },
+                           n, src, lo, hi);
+        }
         return *this;
     }
 
@@ -2059,140 +2075,105 @@ struct arr {
         return *this;
     }
 
-    // ── Fused RHS: ``arr = arr OP (section OPscalar k)`` ──────────
-    //
-    // MITC8_B writes, once per integration point inside a point loop:
-    //     B = B + B_1(:,:,POINT) * H_IS(POINT)
-    // The RHS node is LAZY, but without these overloads the generic
-    // ``operator=(const V&)`` below claims it and calls ``to_arr()`` —
-    // allocating a full ``arr<T,1>`` and walking the section a second time,
-    // once per statement.  Measured on that exact statement: 28.6ms
-    // materialized vs 16.7ms fused (1.7x), so the node's own comment
-    // ("those pay one allocation") was describing this text.
-    //
-    // Both walks visit the destination in COLUMN-MAJOR STORAGE ORDER, which
-    // is the order the section leaf reports its elements in and the order the
-    // eager form produced (``to_arr()`` is read back linearly).  The pairing
-    // is therefore identical to the materialized path.
-    template<int R, typename E, typename S, int Op, bool Rev>
-    __attribute__((always_inline))
-    arr& operator=(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& e) {
-        if (capacity() == 0) { *this = e.to_arr(); return *this; }
-        T* dst = _is_view() ? _view_ptr : _data.data();
-        const int m = capacity() < e._count() ? capacity() : e._count();
-        if (m <= 0) return *this;
-        {
-            // One arithmetic run on the section side, disjoint from the
-            // destination (or the same run): a counter walk with the chain
-            // held by value.
-            int ss = 0, sstep = 1;
-            const arrs_section<T, R>& lf = e._leaf();
-            if (lf._linear(ss, sstep)) {
-                const T* sp = lf._base() + ss;
-                const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(dst);
-                const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(dst + (m - 1));
-                const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(sp);
-                const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(sp + static_cast<std::ptrdiff_t>(m - 1) * sstep);
-                const std::uintptr_t slo = a < b ? a : b, shi = a < b ? b : a;
-                if (d1 < slo || shi < d0 || (sp == dst && sstep == 1)) {
-                    const auto ev = e;
-                    if (sstep == 1) { for (int i = 0; i < m; ++i) dst[i] = ev._apply(sp[i]); }
-                    else { for (int i = 0; i < m; ++i) dst[i] = ev._apply(sp[static_cast<std::ptrdiff_t>(i) * sstep]); }
-                    return *this;
-                }
-            }
-        }
-        _sec_odo<N> w = _storage_odo();
-        _sec_odo<R> ew(e._off_ptr(), e._step_ptr(), e._cnt_ptr());
-        int b = w.first(), r = ew.first();
-        for (int i = 0; i < m; ++i) {
-            dst[b] = e._read(r);
-            b = w.next();
-            r = ew.next();
-        }
-        return *this;
-    }
-    // Accumulating form: ``arr +/- node`` is held lazily by
-    // ``arr_accum_section`` so the assignment below fuses it.
+    // ── Fused accumulator: ``arr +/- <lazy _ew_* expression>`` ─────────
     // Lvalue-only (&) and non-const: only a living non-const arr can back
     // the raw pointers in arr_accum_section; const arr or rvalue
     // temporaries fall through to the free _has_to_arr operators.
-    template<typename E, typename S, int SOp, bool SRev, int R>
-    arr_accum_section<T, N, R, E, S, SOp, SRev, 0>
-    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) & {
+    template<typename E,
+             std::enable_if_t<_is_ew_expr<std::decay_t<E>>::value
+                              && _is_array_elem_v<T>
+                              && _arr_accum_elem<T, typename std::decay_t<E>::value_type, 0>::ok,
+                              int> = 0>
+    arr_accum_section<T, N, std::decay_t<E>, 0>
+    operator+(const E& b) & {
         return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
-                capacity(), b};
+                capacity(), _owns ? 1 : _step, b};
     }
-    template<typename E, typename S, int SOp, bool SRev, int R>
-    arr_accum_section<T, N, R, E, S, SOp, SRev, 1>
-    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) & {
+    template<typename E,
+             std::enable_if_t<_is_ew_expr<std::decay_t<E>>::value
+                              && _is_array_elem_v<T>
+                              && _arr_accum_elem<T, typename std::decay_t<E>::value_type, 1>::ok,
+                              int> = 0>
+    arr_accum_section<T, N, std::decay_t<E>, 1>
+    operator-(const E& b) & {
         return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
-                capacity(), b};
+                capacity(), _owns ? 1 : _step, b};
     }
-    template<int R, typename E, typename S, int SOp, bool SRev, int Op>
-    arr& operator=(const arr_accum_section<T, N, R, E, S, SOp, SRev, Op>& x) {
+    template<typename U, typename E, int Op>
+    __attribute__((always_inline))
+    arr& operator=(const arr_accum_section<U, N, E, Op>& x) {
         // WRITE this, READ the accumulator's left operand.  Those are the
-        // same array for the self-accumulating form this exists for
-        // (``b = b + sec*k``), and DIFFERENT for ``c = a + sec*k`` — writing
-        // through the accumulator's own pointer would silently store into
-        // ``a`` there.  Reading the old value from the left operand is what
-        // the eager form meant too: ``a + sec*k`` reads ``a``.
+        // same array for the self-accumulating form (``b = b + sec*k``), and
+        // DIFFERENT for ``c = a + sec*k``.
+        if (capacity() == 0 && !_is_view()) {
+            std::array<int, N> dims{};
+            for (int d = 0; d < N; ++d) dims[d] = x._dim[d];
+            _dims = dims;
+            _lb.fill(1);
+            _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
+            _p = _data.data();
+        }
         T* dst = _is_view() ? _view_ptr : _data.data();
-        const T* acc = x._dst;
-        const int* es = x._step_ptr();
-        const int* ec = x._cnt_ptr();
-        const int* eo = x._off_ptr();
+        const U* acc = x._dst;
+        const int dstep = _owns ? 1 : _step;
+        const int astep = x._step;
         int cap = capacity();
         if (x._cap < cap) cap = x._cap;
-        const int m = cap < x._count() ? cap : x._count();
-        // CONTIGUOUS section: every dimension's step is exactly the running
-        // product of the counts before it, so the section is one linear run of
-        // storage.  That is the common shape — MITC8_B's trailing plane
-        // ``B_1(:,:,POINT)`` is counts (6,36,1) with steps (1,6,216), i.e. 216
-        // consecutive elements — and it must walk as a counter, not an
-        // odometer: the odometer's per-element carry branch blocks
-        // vectorization and measured SLOWER than the materialized form it was
-        // meant to beat (35ms vs 28ms).
-        bool contig = true;
-        int expect = 1, start = 0;
-        for (int d = 0; d < R; ++d) {
-            start += eo[d];
-            if (ec[d] > 1 && es[d] != expect) contig = false;
-            expect *= ec[d];
-        }
-        if (contig) {
-            // Element i of the section sits at storage offset start + i.
-            if (m <= 0) return *this;
-            const T* src = x._rhs._leaf()._base() + start;
-            const auto op = x._rhs;
-            const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(dst);
-            const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(dst + m);
-            const std::uintptr_t s0 = reinterpret_cast<std::uintptr_t>(src);
-            const std::uintptr_t s1 = reinterpret_cast<std::uintptr_t>(src + m);
-            if (dst == acc && (s1 <= d0 || d1 <= s0)) {
-                // The accumulator IS the destination and the section is
-                // disjoint from it: the pointers cannot alias.
-                T* __restrict__ d = dst;
-                const T* __restrict__ sp = src;
-                for (int i = 0; i < m; ++i)
-                    d[i] = Op == 0 ? static_cast<T>(d[i] + op._apply(sp[i]))
-                                   : static_cast<T>(d[i] - op._apply(sp[i]));
-                return *this;
-            }
-            for (int i = 0; i < m; ++i) {
-                const T v = op._apply(src[i]);
-                dst[i] = Op == 0 ? static_cast<T>(acc[i] + v)
-                                 : static_cast<T>(acc[i] - v);
+        const E e = x._rhs;
+        const int m = cap < e._n() ? cap : e._n();
+        if (m <= 0) return *this;
+
+        uintptr_t dlo = 0, dhi = 0, alo = 0, ahi = 0;
+        _run_span(dst, m, dstep, dlo, dhi);
+        _run_span(acc, m, astep, alo, ahi);
+        const bool acc_same = (static_cast<const void*>(dst) == static_cast<const void*>(acc))
+                              && (dstep == astep) && (sizeof(T) == sizeof(U));
+        const bool acc_disjoint = (ahi < dlo || dhi < alo);
+        const bool rhs_ok = !e._clash(dlo, dhi, reinterpret_cast<std::uintptr_t>(dst), dstep);
+
+        if ((acc_same || acc_disjoint) && rhs_ok) {
+            if (dstep == 1 && astep == 1 && e._lin()) {
+                // No __restrict on dst: dst may equal acc in the self-accumulating case.
+                for (int i = 0; i < m; ++i) {
+                    const auto v = e._at(i);
+                    dst[i] = static_cast<T>(Op == 0 ? acc[i] + v : acc[i] - v);
+                }
+            } else if (e._lin()) {
+                for (int i = 0; i < m; ++i) {
+                    const auto v = e._at(i);
+                    const auto av = acc[static_cast<std::ptrdiff_t>(i) * astep];
+                    dst[static_cast<std::ptrdiff_t>(i) * dstep] =
+                        static_cast<T>(Op == 0 ? av + v : av - v);
+                }
+            } else {
+                for (int i = 0; i < m; ++i) {
+                    const auto v = e._atg(i);
+                    const auto av = acc[static_cast<std::ptrdiff_t>(i) * astep];
+                    dst[static_cast<std::ptrdiff_t>(i) * dstep] =
+                        static_cast<T>(Op == 0 ? av + v : av - v);
+                }
             }
             return *this;
         }
-        _sec_odo<R> ew(eo, es, ec);
-        int r = ew.first();
-        for (int i = 0; i < m; ++i) {
-            const T v = x._read(r);
-            dst[i] = Op == 0 ? static_cast<T>(acc[i] + v)
-                             : static_cast<T>(acc[i] - v);
-            r = ew.next();
+        // Aliasing fallback: evaluate RHS (and acc if overlapping) before writing dst.
+        auto rhs_tmp = e.to_arr();
+        if (!acc_same && !acc_disjoint) {
+            std::vector<U> acc_tmp(static_cast<std::size_t>(m));
+            for (int i = 0; i < m; ++i)
+                acc_tmp[static_cast<std::size_t>(i)] = acc[static_cast<std::ptrdiff_t>(i) * astep];
+            for (int i = 0; i < m; ++i) {
+                const auto v = rhs_tmp.data()[i];
+                const auto av = acc_tmp[static_cast<std::size_t>(i)];
+                dst[static_cast<std::ptrdiff_t>(i) * dstep] =
+                    static_cast<T>(Op == 0 ? av + v : av - v);
+            }
+        } else {
+            for (int i = 0; i < m; ++i) {
+                const auto v = rhs_tmp.data()[i];
+                const auto av = acc[static_cast<std::ptrdiff_t>(i) * astep];
+                dst[static_cast<std::ptrdiff_t>(i) * dstep] =
+                    static_cast<T>(Op == 0 ? av + v : av - v);
+            }
         }
         return *this;
     }
@@ -2492,6 +2473,31 @@ struct arr {
         const T* data() const { return _row_start; }
         T& flat_elem(int i) { return _row_start[i * _stride]; }
         const T& flat_elem(int i) const { return _row_start[i * _stride]; }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const row_proxy&) { return 1; }
+            static std::size_t size(const row_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const row_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const row_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const row_proxy& a) { return a._stride == 1; }
+            static const T& flat_elem(const row_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(row_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> copy_owned_flat(const row_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
     struct col_proxy {
         T* _col_start;
@@ -2577,6 +2583,36 @@ struct arr {
         const T* data() const { return _col_start; }
         T& flat_elem(int i) { return _col_start[i]; }
         const T& flat_elem(int i) const { return _col_start[i]; }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = true;
+            static constexpr bool has_data = true;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const col_proxy&) { return 1; }
+            static std::size_t size(const col_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const col_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const col_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const col_proxy&) { return true; }
+            static const T* data(const col_proxy& a) { return a.data(); }
+            static T* data(col_proxy& a) { return a.data(); }
+            static const T& flat_elem(const col_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(col_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> borrow_view(const col_proxy& a) {
+                return arr<T, 1>(const_cast<T*>(a._col_start), a._count > 0 ? a._count : 0);
+            }
+            static arr<T, 1> copy_owned_flat(const col_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // ── Partial row/column range proxy ──
@@ -2693,6 +2729,31 @@ struct arr {
         int capacity() const { return _count; }
         T& flat_elem(int i) { return _start[i * _stride]; }
         const T& flat_elem(int i) const { return _start[i * _stride]; }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const range_proxy&) { return 1; }
+            static std::size_t size(const range_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const range_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const range_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const range_proxy& a) { return a._stride == 1; }
+            static const T& flat_elem(const range_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(range_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> copy_owned_flat(const range_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // ── Slice proxy for range assignment ──
@@ -2868,6 +2929,31 @@ struct arr {
             T* start = cnt > 0 ? (_start + (lo - 1) * _stride) : _start;
             return slice_proxy(start, cnt, _stride * step);
         }
+
+        struct _f2c_nested_array_traits {
+            static constexpr bool is_array = true;
+            using value_type = T;
+            static constexpr int static_parent_rank = N;
+            static constexpr int static_result_rank = 1;
+            static constexpr bool is_contiguous_static = false;
+            static constexpr bool has_data = false;
+            static constexpr bool is_writable = true;
+            static constexpr bool is_section = true;
+            static constexpr bool is_lazy_expr = false;
+            static int runtime_rank(const slice_proxy&) { return 1; }
+            static std::size_t size(const slice_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
+            static std::ptrdiff_t extent(const slice_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
+            static std::ptrdiff_t lbound(const slice_proxy&, int) { return 1; }
+            static bool runtime_contiguous(const slice_proxy& a) { return a.contiguous(); }
+            static const T& flat_elem(const slice_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static T& flat_elem_mut(slice_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+            static arr<T, 1> copy_owned_flat(const slice_proxy& a) {
+                const int n = a._count > 0 ? a._count : 0;
+                arr<T, 1> r(std::array<int, 1>{n});
+                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+                return r;
+            }
+        };
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
@@ -3447,6 +3533,67 @@ private:
     int _resize_dims(const std::array<int, N>& d, std::index_sequence<Is...>) {
         return resize(d[Is]...);
     }
+};
+
+// ── array_traits specializations for arr and ptr_array (Phase 1a) ──
+template<typename T, int N>
+struct array_traits<arr<T, N>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = N;
+    static constexpr int static_result_rank = N;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const arr<T, N>&) { return N; }
+    static std::size_t size(const arr<T, N>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const arr<T, N>& a, int d) { return static_cast<std::ptrdiff_t>(a.extent(d)); }
+    static std::ptrdiff_t lbound(const arr<T, N>& a, int d) { return static_cast<std::ptrdiff_t>(a.lbound(d)); }
+    static bool runtime_contiguous(const arr<T, N>& a) { return a.contiguous(); }
+    static const T* data(const arr<T, N>& a) { return a.data(); }
+    static T* data(arr<T, N>& a) { return a.data(); }
+    static const T& flat_elem(const arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, N> borrow_view(const arr<T, N>& a) {
+        return arr<T, N>(const_cast<T*>(a.data()), a._dims, a._lb, a._step);
+    }
+    static arr<T, 1> copy_owned_flat(const arr<T, N>& a) {
+        const int n = a.size() > 0 ? a.size() : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
+template<typename T>
+struct array_traits<ptr_array<T>> {
+    static constexpr bool is_array = true;
+    using value_type = typename _ptr_to_arr_type<T>::type::value_type;
+    static constexpr int static_parent_rank = dynamic_rank;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = !_ptr_runtime_char_v<T>;
+    static constexpr bool is_writable = !_ptr_runtime_char_v<T>;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const ptr_array<T>& a) { return a.rank(); }
+    static std::size_t size(const ptr_array<T>& a) { return a.size(); }
+    static std::ptrdiff_t extent(const ptr_array<T>& a, int d) { return static_cast<std::ptrdiff_t>(a.extent(d)); }
+    static std::ptrdiff_t lbound(const ptr_array<T>& a, int d) { return static_cast<std::ptrdiff_t>(a.lbound(d)); }
+    static bool runtime_contiguous(const ptr_array<T>& a) { return a.contiguous(); }
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    static const U* data(const ptr_array<T>& a) { return a.data(); }
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    static U* data(ptr_array<T>& a) { return a.data(); }
+    static decltype(auto) flat_elem(const ptr_array<T>& a, std::size_t i) { return a.flat_elem(i); }
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    static decltype(auto) flat_elem_mut(ptr_array<T>& a, std::size_t i) { return a.flat_elem(i); }
+    static auto copy_owned_flat(const ptr_array<T>& a) { return a.to_arr(); }
 };
 
 // ═══════════════════════════════════════════════════════════════════
@@ -4168,6 +4315,78 @@ private:
 
 };
 
+template<typename T, int... Spec>
+struct array_traits<farrs<T, Spec...>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = farrs<T, Spec...>::_f2c_rank;
+    static constexpr int static_result_rank = farrs<T, Spec...>::_f2c_rank;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const farrs<T, Spec...>&) { return static_result_rank; }
+    static std::size_t size(const farrs<T, Spec...>&) {
+        constexpr int n = farrs<T, Spec...>::size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const farrs<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs<T, Spec...>::extent(d));
+    }
+    static std::ptrdiff_t lbound(const farrs<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs<T, Spec...>::lbound(d));
+    }
+    static bool runtime_contiguous(const farrs<T, Spec...>&) { return true; }
+    static const T* data(const farrs<T, Spec...>& a) { return a.data(); }
+    static T* data(farrs<T, Spec...>& a) { return a.data(); }
+    static const T& flat_elem(const farrs<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(farrs<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, static_result_rank> borrow_view(const farrs<T, Spec...>& a) { return a.to_arr(); }
+    static arr<T, 1> copy_owned_flat(const farrs<T, Spec...>& a) {
+        constexpr int n = farrs<T, Spec...>::size() > 0 ? farrs<T, Spec...>::size() : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
+template<typename T, int... Spec>
+struct array_traits<farrs_view<T, Spec...>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = farrs_view<T, Spec...>::_f2c_rank;
+    static constexpr int static_result_rank = farrs_view<T, Spec...>::_f2c_rank;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const farrs_view<T, Spec...>&) { return static_result_rank; }
+    static std::size_t size(const farrs_view<T, Spec...>&) {
+        constexpr int n = farrs_view<T, Spec...>::size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const farrs_view<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs_view<T, Spec...>::extent(d));
+    }
+    static std::ptrdiff_t lbound(const farrs_view<T, Spec...>&, int d) {
+        return static_cast<std::ptrdiff_t>(farrs_view<T, Spec...>::lbound(d));
+    }
+    static bool runtime_contiguous(const farrs_view<T, Spec...>&) { return true; }
+    static const T* data(const farrs_view<T, Spec...>& a) { return a.data(); }
+    static T* data(farrs_view<T, Spec...>& a) { return a.data(); }
+    static const T& flat_elem(const farrs_view<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(farrs_view<T, Spec...>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, static_result_rank> borrow_view(const farrs_view<T, Spec...>& a) { return a.to_arr(); }
+    static arr<T, 1> copy_owned_flat(const farrs_view<T, Spec...>& a) {
+        constexpr int n = farrs_view<T, Spec...>::size() > 0 ? farrs_view<T, Spec...>::size() : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
 // ── Materializing a COMPARISON operand at the pair's rank ───────────────
 // A section's ``to_arr()`` is deliberately FLAT (rank one), because that is
 // the shape an assignment wants; but a Fortran comparison is between two
@@ -4333,19 +4552,11 @@ inline auto operator>=(const A& a, const B& b) {
     constexpr int _R = _cmp_common_rank<A, B>();
     return _cmp_operand<_R>(a) >= _cmp_operand<_R>(b);
 }
-// A section carries its own LAZY scalar operators (see
-// arrs_section_scalar_op): ``sec = sec / 2`` must fuse into one
-// read-modify-write pass rather than materialize the section.  The family
-// below is constrained on to_arr() alone, and a section HAS to_arr(), so
-// without this exclusion it wins the overload for ``sec / 2`` (it takes the
-// scalar by value, needing no conversion) and the eager path is taken
-// anyway — which is exactly what it did until this trait was added.
+// Only operands participating in lazy ``_ew_*`` expressions are excluded from
+// the eager ``_has_to_arr`` scalar/unary operators below, so non-arithmetic
+// sections (e.g. ``arrs_section<f2c_c16, R>``) cleanly reach the eager path.
 template<typename V>
 inline constexpr bool _is_arrs_section_v = _ew_operand_v<V>;
-template<typename T, int R>
-inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
-template<typename T, int R, typename E, typename S, int SOp, bool SRev>
-inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op<T, R, E, S, SOp, SRev>> = true;
 
 // Unary minus over any array operand, EXCEPT a section.
 //
@@ -4515,10 +4726,18 @@ F2C_ARR_EW_EQ_CMP_SCALAR(!=)
                 return arr<T,OutR>(typename arr<T,OutR>::_uninit_tag{}, a.dims()); \
         }();                                                                  \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
-        const T* __restrict bp = b.data();                                    \
+        const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
         T* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP bp[i];                   \
+        if (as == 1 && bs == 1) {                                             \
+            const T* __restrict ap = a.data();                                \
+            const T* __restrict bp = b.data();                                \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP bp[i];               \
+        } else {                                                              \
+            const T* ap = a.data();                                           \
+            const T* bp = b.data();                                           \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP bp[i * bs];     \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_EW_BINOP(_arr_ew_add, +)
@@ -4551,10 +4770,18 @@ F2C_ARR_EW_BINOP(_arr_ew_div, /)
                 return arr<R,OutR>(typename arr<R,OutR>::_uninit_tag{}, a.dims()); \
         }();                                                                  \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
-        const U* __restrict bp = b.data();                                    \
+        const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = R(ap[i] OP bp[i]);                \
+        if (as == 1 && bs == 1) {                                             \
+            const T* __restrict ap = a.data();                                \
+            const U* __restrict bp = b.data();                                \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i] OP bp[i]);            \
+        } else {                                                              \
+            const T* ap = a.data();                                           \
+            const U* bp = b.data();                                           \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i * as] OP bp[i * bs]);  \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_EW_MIXED_BINOP(_arr_ew_add, +)
@@ -4643,9 +4870,14 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
         arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());               \
         const T sv = static_cast<T>(s);                                       \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         T* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                      \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                  \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP sv;             \
+        }                                                                     \
         return r;                                                             \
     }                                                                         \
     template<typename T, int N, typename S,                                   \
@@ -4656,9 +4888,14 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
         using R = std::common_type_t<T, S>;                                   \
         arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = R(ap[i]) OP R(s);                 \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i]) OP R(s);             \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = R(ap[i * as]) OP R(s);        \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_SCALAR_OP(+)
@@ -4734,9 +4971,14 @@ inline auto operator*(S s, const arr<T,N>& a)
     using R = std::decay_t<decltype(std::declval<S>() * std::declval<T>())>;
     arr<R,N> r(a.dims());
     const int n = a.capacity();
-    const T* __restrict ap = a.data();
+    const int as = a.elem_step();
+    const T* ap = a.data();
     R* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
+    if (as == 1) {
+        for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
+    } else {
+        for (int i = 0; i < n; ++i) rp[i] = s * ap[i * as];
+    }
     return r;
 }
 
@@ -4751,9 +4993,14 @@ inline auto operator*(S s, const arr<T,N>& a)
         using R = std::decay_t<decltype(std::declval<T>() OP std::declval<S>())>; \
         arr<R,N> r(a.dims());                                                 \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP s;                       \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP s;                   \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP s;              \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_COMPLEX_MIXED_OP(_cmplx_add, +)
@@ -4773,9 +5020,14 @@ F2C_ARR_COMPLEX_MIXED_OP(_cmplx_div, /)
         using R = std::decay_t<decltype(std::declval<S>() OP std::declval<T>())>; \
         arr<R,N> r(a.dims());                                                 \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = s OP ap[i];                       \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i) rp[i] = s OP ap[i];                   \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i) rp[i] = s OP ap[i * as];              \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_COMPLEX_MIXED_LHS(+)
@@ -4892,14 +5144,35 @@ inline constexpr bool _is_logical_array_elem_v =
         f2c_l4* __restrict rp = r.data();                                      \
         for (int i = 0; i < na; ++i)                                           \
             rp[i] = f2c_l4(                                                    \
-                (i < n && static_cast<bool>(ap[i]) OP                          \
-                    static_cast<bool>(bp[i]))                                  \
+                (i < n && (static_cast<bool>(ap[i]) OP                         \
+                    static_cast<bool>(bp[i])))                                 \
                     ? F2C_LOGICAL_TRUE_4 : 0);                                 \
         return r;                                                              \
     }
 F2C_ARR_LOGICAL_OP(&&)
 F2C_ARR_LOGICAL_OP(||)
 #undef F2C_ARR_LOGICAL_OP
+
+// Generic elemental LOGICAL .AND. / .OR. over any non-``arr`` array pair
+// exposing ``to_arr()`` (e.g. ``fortran_array::slice_view``, ``arrs_section``,
+// ``farrs_view``, ``part_ref_view``, or mixed ``slice_view``/``arr`` pairs).
+#define F2C_ARR_EW_LOGICAL_OP(OP)                                             \
+    template<typename A, typename B,                                          \
+             std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value  \
+                              && !(_is_arr_type<std::decay_t<A>>::value       \
+                                   && _is_arr_type<std::decay_t<B>>::value)   \
+                              && _is_logical_array_elem_v<                    \
+                                     _to_arr_elem_t<std::decay_t<A>>>         \
+                              && _is_logical_array_elem_v<                    \
+                                     _to_arr_elem_t<std::decay_t<B>>>,        \
+                              int> = 0>                                       \
+    inline auto operator OP(const A& a, const B& b) {                         \
+        constexpr int _R = _cmp_common_rank<A, B>();                          \
+        return _cmp_operand<_R>(a) OP _cmp_operand<_R>(b);                    \
+    }
+F2C_ARR_EW_LOGICAL_OP(&&)
+F2C_ARR_EW_LOGICAL_OP(||)
+#undef F2C_ARR_EW_LOGICAL_OP
 
 // ── Same-element arrays of DIFFERENT rank ───────────────────────────────
 // Fortran requires the two operands of an array comparison to be
@@ -5097,9 +5370,14 @@ template<typename T, int N>
 inline arr<T, N> operator-(const arr<T,N>& a) {
     arr<T, N> r(a.dims());
     const int n = a.capacity();
-    const T* __restrict ap = a.data();
+    const int as = a.elem_step();
+    const T* ap = a.data();
     T* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i) rp[i] = -ap[i];
+    if (as == 1) {
+        for (int i = 0; i < n; ++i) rp[i] = -ap[i];
+    } else {
+        for (int i = 0; i < n; ++i) rp[i] = -ap[i * as];
+    }
     return r;
 }
 
@@ -5120,13 +5398,24 @@ template<typename T, int N,
 inline arr<T, N> operator!(const arr<T,N>& a) {
     arr<T, N> r(a.dims());
     const int n = a.capacity();
-    const T* __restrict ap = a.data();
+    const int as = a.elem_step();
+    const T* ap = a.data();
     T* __restrict rp = r.data();
-    for (int i = 0; i < n; ++i) {
-        if constexpr (is_f2c_logical<T>::value) {
-            rp[i] = !ap[i];
-        } else {
-            rp[i] = static_cast<bool>(ap[i]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+    if (as == 1) {
+        for (int i = 0; i < n; ++i) {
+            if constexpr (is_f2c_logical<T>::value) {
+                rp[i] = !ap[i];
+            } else {
+                rp[i] = static_cast<bool>(ap[i]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+            }
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            if constexpr (is_f2c_logical<T>::value) {
+                rp[i] = !ap[i * as];
+            } else {
+                rp[i] = static_cast<bool>(ap[i * as]) ? T(0) : T(F2C_LOGICAL_TRUE_4);
+            }
         }
     }
     return r;
@@ -5164,53 +5453,59 @@ inline arr<f2c_i4, 1> index_range(int lo, int hi, int step = 1) {
     return r;
 }
 
-template<typename T, int N>
-inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i4, 1>& idx) {
-    arr<T, 1> result(static_cast<int>(idx.size()));
-    for (int i = 1; i <= (int)idx.size(); ++i) {
-        result(i) = a(idx(i));
-    }
-    return result;
-}
-// An 8-byte index array (the file's default INTEGER under -i8, or an
-// explicit INTEGER*8): same gather, reading the wider index type.
-template<typename T, int N>
-inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i8, 1>& idx) {
-    arr<T, 1> result(static_cast<int>(idx.size()));
-    for (int i = 1; i <= (int)idx.size(); ++i) {
-        result(i) = a(static_cast<int>(idx(i)));
-    }
-    return result;
-}
+template<typename A, typename = void>
+struct _f2c_vs_has_flat_elem : std::false_type {};
+template<typename A>
+struct _f2c_vs_has_flat_elem<
+    A, std::void_t<decltype(array_traits<std::decay_t<A>>::flat_elem(
+           std::declval<const std::decay_t<A>&>(), std::size_t{0}))>>
+    : std::true_type {};
 
-// ── Vector subscript over ANY array operand ──────────────────────────
-// ``a(idx)`` where ``idx`` denotes an array (F2018 9.5.3.3) is a gather, and
-// neither side has to be an ``f2c::arr``: a POINTER array (``ptr_array``), a
-// descriptor mirror (``fortran_array``) and a part reference (``a%c``) are
-// all arrays of the same elements, and Fortran does not distinguish them.
-// Both sides are therefore taken through the runtime's ONE array-operand
-// hook (``to_arr``), exactly as the element-wise operators are, so one
-// definition covers every pair — measured: ``used(outputs%signal_number)``,
-// where the base is an assumed-shape descriptor dummy and the index a part
-// reference over a POINTER array (gap_dg_derived_comp_array_ref_1).
-//
-// ``arr`` vs ``arr`` is EXCLUDED and keeps the two concrete overloads above:
-// those operands have to_arr() as well, so without the exclusion this
-// template would compete with them for the same call.
+template<typename I>
+inline constexpr bool _f2c_vs_is_idx_array_v =
+    is_f2c_array_v<I>
+    && _f2c_vs_has_flat_elem<I>::value
+    && (f2c_result_rank_v<I> == 1 || f2c_result_rank_v<I> == dynamic_rank)
+    && std::is_integral_v<std::decay_t<f2c_elem_t<I>>>
+    && !std::is_same_v<std::decay_t<f2c_elem_t<I>>, bool>;
+
+// ── Vector subscript over ANY array operand (F2018 9.5.3.3) ──────────
+// Unified gather through ``array_traits<A>`` and ``array_traits<I>``:
+// covers ``arr``, ``farrs``, ``farrs_view``, ``fortran_array``,
+// ``ptr_array``, ``slice_view``, ``part_ref_view``, ``arrs_section``,
+// ``_ew_*``, and ``implied_do`` in one template, honouring strided views
+// and non-1 lower bounds on both sides.  ``poly_array`` lacks
+// ``flat_elem`` and is excluded by ``_f2c_vs_has_flat_elem<A>``.
 template<typename A, typename I,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<I>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<I>>::value),
-                          int> = 0>
+         std::enable_if_t<
+             is_f2c_array_v<A>
+             && _f2c_vs_has_flat_elem<A>::value
+             && _f2c_vs_is_idx_array_v<I>,
+             int> = 0>
 inline auto vector_subscript(const A& a, const I& idx) {
-    auto av = a.to_arr();
-    auto iv = idx.to_arr();
-    arr<typename std::decay_t<decltype(av)>::value_type, 1> result(
-        static_cast<int>(iv.size()));
-    for (int i = 1; i <= static_cast<int>(iv.size()); ++i) {
-        result(i) = av(static_cast<int>(iv(i)));
+    using TraitsA = array_traits<std::decay_t<A>>;
+    using TraitsI = array_traits<std::decay_t<I>>;
+    using T = std::decay_t<typename TraitsA::value_type>;
+    const std::size_t n = TraitsI::size(idx);
+    if constexpr (std::is_same_v<T, fstring_dyn> && _has_to_arr<A>::value) {
+        auto av = a.to_arr();
+        arr<T, 1> result(static_cast<int>(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto idx_i = static_cast<int>(TraitsI::flat_elem(idx, i));
+            result.flat_elem(static_cast<int>(i)) = av(idx_i);
+        }
+        return result;
+    } else {
+        const std::ptrdiff_t lb = TraitsA::lbound(a, 0);
+        arr<T, 1> result(static_cast<int>(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto idx_i =
+                static_cast<std::ptrdiff_t>(TraitsI::flat_elem(idx, i));
+            result.flat_elem(static_cast<int>(i)) =
+                TraitsA::flat_elem(a, static_cast<std::size_t>(idx_i - lb));
+        }
+        return result;
     }
-    return result;
 }
 
 // ── Vector subscript WRITE ────────────────────────────────────────
@@ -5452,7 +5747,10 @@ struct _vs_rank {
 // to represent.
 template<typename T, int N, typename... Sel,
          std::enable_if_t<sizeof...(Sel) == N
-                          && (_vs_rank<T, N, Sel...>::value > 0), int> = 0>
+                          && (_vs_rank<T, N, Sel...>::value > 0)
+                          && !(sizeof...(Sel) == 1
+                               && (is_f2c_array_v<Sel> && ...)),
+                          int> = 0>
 inline arr<T, _vs_rank<T, N, Sel...>::value>
 vector_subscript(const arr<T, N>& a, Sel... sel) {
     std::vector<int> lists[N];
@@ -5563,7 +5861,11 @@ template<typename A, typename... Sel,
          std::enable_if_t<
              !_is_arr_type<std::decay_t<A>>::value
              && (_vs_rank_n<Sel...>::value > 0)
-             && (sizeof...(Sel) == std::decay_t<A>::_f2c_rank), int> = 0>
+             && (sizeof...(Sel) == std::decay_t<A>::_f2c_rank)
+             && !(sizeof...(Sel) == 1
+                  && _f2c_vs_has_flat_elem<A>::value
+                  && (is_f2c_array_v<Sel> && ...)),
+             int> = 0>
 inline auto vector_subscript(const A& a, Sel... sel) {
     using T = std::decay_t<decltype(a.flat_elem(0))>;
     constexpr int N = std::decay_t<A>::_f2c_rank;
@@ -6048,6 +6350,34 @@ struct fixed_arr {
     fixed_arr& operator=(const fixed_arr& o) { _d = o._d; return *this; }
 };
 
+template<typename T, int N>
+struct array_traits<fixed_arr<T, N>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = 1;
+    static constexpr int static_result_rank = 1;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const fixed_arr<T, N>&) { return 1; }
+    static std::size_t size(const fixed_arr<T, N>&) { return N > 0 ? static_cast<std::size_t>(N) : 0; }
+    static std::ptrdiff_t extent(const fixed_arr<T, N>&, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(N) : 0; }
+    static std::ptrdiff_t lbound(const fixed_arr<T, N>& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._lb[0]) : 1; }
+    static bool runtime_contiguous(const fixed_arr<T, N>&) { return true; }
+    static const T* data(const fixed_arr<T, N>& a) { return a.data(); }
+    static T* data(fixed_arr<T, N>& a) { return a.data(); }
+    static const T& flat_elem(const fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static T& flat_elem_mut(fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
+    static arr<T, 1> copy_owned_flat(const fixed_arr<T, N>& a) {
+        constexpr int n = N > 0 ? N : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
 
 // ── A writable SECTION of a column-major array ─────────────────────────
 // ``A(2:4, 3:5) = X`` must reach the caller's storage, so a brace subscript
@@ -6493,202 +6823,6 @@ public:
         for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
         return *this;
     }
-    // ``sec = <section expression>`` in ONE pass, reading and writing each
-    // element once.
-    //
-    // The generic operator= above would take the RHS's implicit
-    // ``operator arr<T,1>()`` — a heap allocation plus a full copy of the
-    // section — and then call to_arr() on it AGAIN.  On MYSTRAN's MITC4
-    // shell path (EMG4/MITC4.f90:352, once per element per integration
-    // point) that was ~9x the cost of the loop the refactor replaced:
-    // measured on tests/perf/perf_section_lo_offset.f's shape, 870ms vs
-    // 101ms per 2M iterations.  Fusing removes both temporaries while the
-    // business code keeps spelling it as a section expression.
-    //
-    // ONE overload covers a chain of ANY length: every node in the family is
-    // ``arrs_section_scalar_op<T, R, E, ...>`` with T and R fixed by the
-    // enclosing class and only ``E`` (the operand) differing, so the same
-    // template binds ``sec / 2``, ``sec * a / b`` and deeper alike.  That is
-    // the point of the recursion — a type per depth is what left the
-    // two-operation chain with no match at all.
-    // ALWAYS INLINE, deliberately: this is a 216-element walk in the hot
-    // element loops (MITC4/MITC8_B call it per integration point per
-    // element).  Left to the inliner's budget it is inlined when one array is
-    // in scope and NOT when two are — measured, same probe, same source:
-    // 11.3ms inlined vs 34.0ms as a call, and the generated code showed four
-    // out-of-line ``arrs_section::operator=<...>`` calls in the slow build.
-    // The call is not the cost; rebuilding the odometer per statement is.
-    template<typename E, typename S, int Op, bool Rev>
-    __attribute__((always_inline))
-    arrs_section& operator=(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& e) {
-        // Walk both sections in Fortran element order, pairing element i of
-        // one with element i of the other.  Two walks reach that order:
-        //
-        //  - when the two sections have the same count in every dimension the
-        //    nested walk does it with a constant per dimension, which the
-        //    compiler vectorizes (~6x faster; see _sec_walk2);
-        //  - otherwise each side advances through its own element order and
-        //    the pair stops after the smaller total — the only correct
-        //    pairing when the shapes differ.
-        //
-        // (_flat(i), the original, was worse than either: an R-deep %// per
-        // element, twice per element.)
-        {
-            // One arithmetic run on each side, disjoint or the SAME run
-            // (``sec = sec / 2``): a counter walk with the chain held by
-            // value, which g++ vectorizes.
-            int ds = 0, dstep = 1, ss = 0, sstep = 1;
-            const arrs_section<T, R>& lf = e._leaf();
-            if (_linear(ds, dstep) && lf._linear(ss, sstep)) {
-                const int n = _count() < e._count() ? _count() : e._count();
-                if (n <= 0) return *this;
-                T* d = _p + ds;
-                const T* sp = lf._p + ss;
-                const std::ptrdiff_t dl = static_cast<std::ptrdiff_t>(n - 1) * dstep;
-                const std::ptrdiff_t sl = static_cast<std::ptrdiff_t>(n - 1) * sstep;
-                const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(d);
-                const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(d + dl);
-                const std::uintptr_t s0 = reinterpret_cast<std::uintptr_t>(sp);
-                const std::uintptr_t s1 = reinterpret_cast<std::uintptr_t>(sp + sl);
-                const std::uintptr_t dlo = d0 < d1 ? d0 : d1, dhi = d0 < d1 ? d1 : d0;
-                const std::uintptr_t slo = s0 < s1 ? s0 : s1, shi = s0 < s1 ? s1 : s0;
-                if (dhi < slo || shi < dlo || (d0 == s0 && dstep == sstep)) {
-                    const auto ev = e;
-                    if (dstep == 1 && sstep == 1) {
-                        for (int i = 0; i < n; ++i) d[i] = ev._apply(sp[i]);
-                    } else {
-                        for (int i = 0; i < n; ++i)
-                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
-                                ev._apply(sp[static_cast<std::ptrdiff_t>(i) * sstep]);
-                    }
-                    return *this;
-                }
-            }
-        }
-        const int* lstep = _step; const int* lcnt = _cnt;
-        const int* rstep = e._step_ptr(); const int* rcnt = e._cnt_ptr();
-        int lo = 0, ro = 0;
-        for (int d = 0; d < R; ++d) { lo += _off[d]; ro += e._off_ptr()[d]; }
-        if (_sec_walk2_ok<R>(lcnt, rcnt)) {
-            _sec_walk2<R - 1>(lstep, lcnt, lo, rstep, rcnt, ro,
-                              [&](int lo2, int ro2) {
-                                  // Read BEFORE writing, so the
-                                  // self-assignment form (``sec = sec / 2``,
-                                  // same storage on both sides) sees the old
-                                  // value.
-                                  _p[lo2] = e._read(ro2);
-                              });
-        } else {
-            _sec_odo<R> lw(_off, lstep, lcnt);
-            _sec_odo<R> rw(e._off_ptr(), rstep, rcnt);
-            int n = _count(), sn = e._count();
-            int m = n < sn ? n : sn;
-            lo = lw.first(); ro = rw.first();
-            for (int i = 0; i < m; ++i) {
-                _p[lo] = e._read(ro);
-                lo = lw.next();
-                ro = rw.next();
-            }
-        }
-        return *this;
-    }
-
-    // ``secA = secB OP (secC OPscalar k)`` fused — the only shape with TWO
-    // section leaves, so it needs two odometers.  See
-    // arrs_section_scalar_op2.
-    template<typename E, typename S, int SOp, bool SRev, int Op>
-    __attribute__((always_inline))
-    arrs_section& operator=(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& e) {
-        {
-            // Three arithmetic runs, none overlapping the destination other
-            // than element-for-element: one counter walk.
-            int ds = 0, dstep = 1, as = 0, astp = 1, bs = 0, bstep = 1;
-            const arrs_section<T, R>& la = e._a;
-            const arrs_section<T, R>& lb = e._b._leaf();
-            if (_linear(ds, dstep) && la._linear(as, astp) && lb._linear(bs, bstep)) {
-                const int n = [&] { int m = _count(); int q = e._count(); return m < q ? m : q; }();
-                if (n <= 0) return *this;
-                T* d = _p + ds;
-                const T* ap = la._p + as;
-                const T* bp = lb._p + bs;
-                auto range = [n](const T* b0, int st, std::uintptr_t& lo, std::uintptr_t& hi) {
-                    const std::uintptr_t x = reinterpret_cast<std::uintptr_t>(b0);
-                    const std::uintptr_t y = reinterpret_cast<std::uintptr_t>(b0 + static_cast<std::ptrdiff_t>(n - 1) * st);
-                    lo = x < y ? x : y; hi = x < y ? y : x;
-                };
-                std::uintptr_t dlo, dhi, alo, ahi, blo, bhi;
-                range(d, dstep, dlo, dhi); range(ap, astp, alo, ahi); range(bp, bstep, blo, bhi);
-                const bool a_ok = ahi < dlo || alo > dhi || (ap == d && astp == dstep);
-                const bool b_ok = bhi < dlo || blo > dhi || (bp == d && bstep == dstep);
-                if (a_ok && b_ok) {
-                    const auto bo = e._b;
-                    auto run_inplace_a = [](T* __restrict__ dp, const T* __restrict__ bp2,
-                                            int n2, int ds2, int bs2, auto bo2) {
-                        for (int i = 0; i < n2; ++i) {
-                            const T av = dp[static_cast<std::ptrdiff_t>(i) * ds2];
-                            const T bv = bo2._apply(bp2[static_cast<std::ptrdiff_t>(i) * bs2]);
-                            dp[static_cast<std::ptrdiff_t>(i) * ds2] =
-                                Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
-                        }
-                    };
-                    auto run_disjoint = [](T* __restrict__ dp, const T* __restrict__ ap2,
-                                           const T* __restrict__ bp2, int n2, int ds2, int as2, int bs2,
-                                           auto bo2) {
-                        for (int i = 0; i < n2; ++i) {
-                            const T av = ap2[static_cast<std::ptrdiff_t>(i) * as2];
-                            const T bv = bo2._apply(bp2[static_cast<std::ptrdiff_t>(i) * bs2]);
-                            dp[static_cast<std::ptrdiff_t>(i) * ds2] =
-                                Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
-                        }
-                    };
-                    if (ap == d && astp == dstep && (bhi < dlo || blo > dhi)) {
-                        run_inplace_a(d, bp, n, dstep, bstep, bo);
-                    } else if ((ahi < dlo || alo > dhi) && (bhi < dlo || blo > dhi)) {
-                        run_disjoint(d, ap, bp, n, dstep, astp, bstep, bo);
-                    } else {
-                        for (int i = 0; i < n; ++i) {
-                            const T av = ap[static_cast<std::ptrdiff_t>(i) * astp];
-                            const T bv = bo._apply(bp[static_cast<std::ptrdiff_t>(i) * bstep]);
-                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
-                                Op == 0 ? static_cast<T>(av + bv) : static_cast<T>(av - bv);
-                        }
-                    }
-                    return *this;
-                }
-            }
-        }
-        // Same two-walk dispatch as the single-leaf form, three ways.
-        const int* lstep = _step; const int* lcnt = _cnt;
-        const int* astep = e._a._step_ptr(); const int* acnt = e._a._cnt_ptr();
-        const int* bstep = e._b._step_ptr(); const int* bcnt = e._b._cnt_ptr();
-        int lo = 0, ao = 0, bo = 0;
-        for (int d = 0; d < R; ++d) {
-            lo += _off[d];
-            ao += e._a._off_ptr()[d];
-            bo += e._b._off_ptr()[d];
-        }
-        if (_sec_walk3_ok<R>(lcnt, acnt, bcnt)) {
-            _sec_walk3<R - 1>(lstep, lcnt, lo, astep, acnt, ao, bstep, bcnt, bo,
-                              [&](int lo2, int ao2, int bo2) {
-                                  _p[lo2] = e._read(ao2, bo2);
-                              });
-        } else {
-            _sec_odo<R> lw(_off, lstep, lcnt);
-            _sec_odo<R> aw(e._a._off_ptr(), astep, acnt);
-            _sec_odo<R> bw(e._b._off_ptr(), bstep, bcnt);
-            int m = _count();
-            int an = e._a._count(); if (an < m) m = an;
-            int bn = e._b._count(); if (bn < m) m = bn;
-            lo = lw.first(); ao = aw.first(); bo = bw.first();
-            for (int i = 0; i < m; ++i) {
-                _p[lo] = e._read(ao, bo);
-                lo = lw.next();
-                ao = aw.next();
-                bo = bw.next();
-            }
-        }
-        return *this;
-    }
 
     // Read as a value in column-major order — the order slice() produced.
     //
@@ -6797,51 +6931,6 @@ public:
         return r;
     }
 
-    // Unary minus stays LAZY: negation is a multiply by -1, which this
-    // class's scalar-operator chain already carries without materializing,
-    // and the fused operator= then reads each element once and writes it
-    // once.  Defined here rather than left to the generic array operator-
-    // (which is now excluded for sections) because that one had to build an
-    // array to negate it — see the note on that exclusion.
-    // Signed only: ``static_cast<T>(-1)`` is not -1 for an unsigned T, and
-    // negating an unsigned array is not a meaningful Fortran operation.
-    template<typename U = T, std::enable_if_t<std::is_signed_v<U>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, T, 2, false> operator-() const {
-        return {*this, static_cast<T>(-1)};
-    }
-
-    // Lazy scalar ops: keep the section (and the operands, reversed or not)
-    // without materializing, so operator= above can fuse them.  A node's own
-    // operators do the same thing one level up, which is how a CHAIN stays
-    // lazy: ``sec * a / b`` is div(mul(sec, a), b).
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 0, false> operator+(S s) const { return {*this, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 1, false> operator-(S s) const { return {*this, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 2, false> operator*(S s) const { return {*this, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 3, false> operator/(S s) const { return {*this, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 0, true> friend operator+(S s, const arrs_section& a) { return {a, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 1, true> friend operator-(S s, const arrs_section& a) { return {a, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 2, true> friend operator*(S s, const arrs_section& a) { return {a, s}; }
-    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section, S, 3, true> friend operator/(S s, const arrs_section& a) { return {a, s}; }
-
-    // ``sec OP <section expression>`` — MYSTRAN's MITC8 ke-assembly shape
-    // (``ke = ke + dum2 * intfac``) and MITC8_B's
-    // ``g.col(i) = g({1,3},i) - g({1,3},j) * g_rs / g_jj``.  Both sides stay
-    // lazy; the destination fuses them.
-    template<typename E, typename S, int SOp, bool SRev>
-    arrs_section_scalar_op2<T, R, E, S, SOp, SRev, 0>
-    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) const { return {*this, b}; }
-    template<typename E, typename S, int SOp, bool SRev>
-    arrs_section_scalar_op2<T, R, E, S, SOp, SRev, 1>
-    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) const { return {*this, b}; }
-
     // ── Support for the lazy element-wise expressions (``_ew_*``) ──────
     // The section as the leaf of such a tree: itself, the address the walk
     // starts at, and — when the section is ONE arithmetic run of storage —
@@ -6931,211 +7020,55 @@ private:
     T* _p;
     int _off[R], _step[R], _cnt[R], _ext[R];
 };
-// A LAZY section expression (``sec / 2``, ``sec * a / b``), carried so the
-// assignment that consumes it can do one fused read-modify-write pass.
-//
-// Why this exists rather than plain eager arithmetic: arrs_section has an
-// implicit ``operator arr<T,1>()``, so an eager ``operator/`` would have to
-// return SOMETHING, and every candidate — a new arr<T,1>, an expression
-// template, a view into a temporary — either allocates per statement or
-// dangles.  Held lazily, nothing is materialized at all: the only thing that
-// ever reads the elements is the assignment, which walks the destination once
-// and applies the operation in place.  The operator set is exactly the
-// Fortran arithmetic a scalar RHS can carry; element-wise section-to-section
-// arithmetic is a separate (unmeasured) case and is deliberately not here.
-//
-// The node is RECURSIVE — ``E`` is the section itself or another node — so a
-// chain of ANY length is this ONE type.  Enumerating depths instead (one node
-// type per shape) is what stopped the MYSTRAN build: MITC4 and MITC8_B both
-// write two operations on one section
-// (``director({1,3},gp) * val / val``, ``g({1,3},j) * g_rs / g_jj``) and the
-// second operation had no overload to bind to.  With E, the same operator= on
-// arrs_section binds every depth.
-//
-// Every leaf is an arrs_section<T,R> — these operators accept only scalars,
-// so T and R are uniform across the tree — which is why a chain always has
-// exactly ONE leaf and hence needs exactly one odometer.
-//
-//   Op: 0 = +, 1 = -, 2 = *, 3 = /
-//   Rev: false for ``expr OP scalar``, true for ``scalar OP expr``
-template<typename T, int R, typename E, typename S, int Op, bool Rev>
-struct arrs_section_scalar_op {
-    E _e;
-    S _k;
-
-    // Chain applied to one already-read element, innermost first.  Rev puts
-    // the scalar on the LEFT, which is the only way ``2 / sec`` differs from
-    // ``sec / 2`` — and the reason Rev has to be carried rather than folded
-    // into _k.
-    T _op(T v) const {
-        if constexpr (Op == 0) return Rev ? static_cast<T>(_k + v) : static_cast<T>(v + _k);
-        else if constexpr (Op == 1) return Rev ? static_cast<T>(_k - v) : static_cast<T>(v - _k);
-        else if constexpr (Op == 2) return Rev ? static_cast<T>(_k * v) : static_cast<T>(v * _k);
-        else return Rev ? static_cast<T>(_k / v) : static_cast<T>(v / _k);
-    }
-    // The two things a fused write needs: the value at one flat storage
-    // offset of the single leaf, and that leaf's flat walk.
-    int _count() const { return _e._count(); }
-    T _read(int o) const { return _op(_e._read(o)); }
-    // The chain applied to an already-read element (what a fused walk that
-    // owns the element address calls).
-    T _apply(T v) const { return _op(_e._apply(v)); }
-    const int* _step_ptr() const { return _e._step_ptr(); }
-    const int* _cnt_ptr() const { return _e._cnt_ptr(); }
-    const int* _off_ptr() const { return _e._off_ptr(); }
-    // The ONE section this chain reads (a chain always has exactly one leaf).
-    const arrs_section<T, R>& _leaf() const { return _e._leaf(); }
-
-    // The materialized value, for the contexts that are NOT a direct
-    // assignment to a same-shaped section — ``b = b + sec*h[k]``, an
-    // intrinsic argument, anything that READS the expression rather than
-    // storing into it.  Those pay one allocation; the common
-    // ``sec = sec OP k`` form does not, because arrs_section's fused
-    // operator= claims it before this is ever reached.
-    //
-    // ONE pass: the chain is applied as each element is read, straight into
-    // the fresh array.  Gathering into a temporary and then rewriting it in
-    // place is the same result for two passes over the data, and this is the
-    // shape MYSTRAN's MITC8_B runs once per integration point.
-    //
-    // The result is always an INDEPENDENT array, never a view of the
-    // section's storage — the write below would otherwise land in the
-    // source.  Same result the pre-fusion eager arithmetic produced: the
-    // operand's own flattened value (rank 1, column-major), operation by
-    // operation, so the rounding of a chain is identical to evaluating it
-    // eagerly.
-    arr<T, 1> to_arr() const {
-        arr<T, 1> r(_count());
-        int dstep[R];
-        int acc = 1;
-        const int* cnt = _cnt_ptr();
-        for (int d = 0; d < R; ++d) { dstep[d] = acc; acc *= cnt[d]; }
-        const int* off = _off_ptr();
-        int so = 0;
-        for (int d = 0; d < R; ++d) so += off[d];
-        _sec_walk2<R - 1>(_step_ptr(), cnt, so, dstep, cnt, 0,
-                          [&](int so2, int do2) { r._data.data()[do2] = _read(so2); });
-        return r;
-    }
-
-    // One more scalar operation on the chain.  Same operator set as
-    // arrs_section's, so ``sec * a / b * c`` keeps composing without ever
-    // materializing.
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 0, false>
-    operator+(S2 s) const { return {*this, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 1, false>
-    operator-(S2 s) const { return {*this, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 2, false>
-    operator*(S2 s) const { return {*this, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 3, false>
-    operator/(S2 s) const { return {*this, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 0, true>
-    friend operator+(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 1, true>
-    friend operator-(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 2, true>
-    friend operator*(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
-    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
-    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 3, true>
-    friend operator/(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
-};
-
-// TWO section leaves (``secA OP <section expression>``) — the only shape the
-// recursion above cannot carry, because no single odometer reaches both.  It
-// is a separate type for that reason alone, and not per operator: this is
-// MYSTRAN's MITC8 ke assembly (EMG4/MITC8.f90) and MITC8_B's
-// ``g.col(i) = g({1,3},i) - g({1,3},j) * g_rs / g_jj``.
-//
-//   Op: 0 = +, 1 = -
-template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
-struct arrs_section_scalar_op2 {
-    arrs_section<T, R> _a;
-    arrs_section_scalar_op<T, R, E, S, SOp, SRev> _b;
-
-    T _op(T av, T bv) const {
-        if constexpr (Op == 0) return static_cast<T>(av + bv);
-        else return static_cast<T>(av - bv);
-    }
-    int _count() const {
-        int an = _a._count(), bn = _b._count();
-        return an < bn ? an : bn;
-    }
-    T _read(int oa, int ob) const { return _op(_a._read(oa), _b._read(ob)); }
-    const int* _step_ptr() const { return _b._step_ptr(); }
-    const int* _cnt_ptr() const { return _b._cnt_ptr(); }
-    const int* _off_ptr() const { return _b._off_ptr(); }
-
-    // Materialized value, for the contexts that read rather than store —
-    // same reason and same ordering as the single-leaf node's to_arr().
-    arr<T, 1> to_arr() const {
-        arr<T, 1> ra = _a.to_arr();
-        arr<T, 1> rb = _b.to_arr();
-        int n = ra.size();
-        if (rb.size() < n) n = rb.size();
-        for (int i = 0; i < n; ++i) ra._data.data()[i] = _op(ra._data.data()[i], rb._data.data()[i]);
-        return ra;
-    }
-};
-
 // ═══════════════════════════════════════════════════════════════
 //  Lazy element-wise section expressions  (the ``_ew_*`` family)
 //
-//  ``bm(1,:) = c1*bm_a(1,:) + c2*bm_b(1,:) + c3*bm_c(2,:) + ...`` is ONE
-//  Fortran statement and must be ONE loop.  Each ``section * scalar`` is
-//  already a lazy ``arrs_section_scalar_op``; what used to happen next is that
-//  the ``+`` between two such nodes fell to the eager array operators, which
-//  materialize BOTH operands and the sum into fresh heap arrays — three
-//  allocations per ``+``, measured at 17x gfortran on
-//  tests/perf/perf_arr_slice_expr.f.
-//
-//  These nodes keep the whole tree as a small by-value object instead.  The
-//  generated C++ is unchanged (the Fortran expression, spelled with the same
-//  operators); only what the operators RETURN differs, and the destination's
-//  operator= walks the tree once, element by element, in registers.
+//  Every arithmetic (non-bool) section expression — ``sec * 0.5``,
+//  ``2.0 - sec``, ``c1*bm_a(1,:) + c2*bm_b(1,:)`` — lowers straight to a
+//  small by-value ``_ew_*`` tree without the old truncating
+//  ``arrs_section_scalar_op`` intermediate chain.  Leaves store their
+//  section geometry BY VALUE, so temporary sections never dangle if a node
+//  is captured in an ``auto`` variable (Probe E / Probe I).
 //
 //  Node protocol (all const):
-//    value_type           the element type of the expression
+//    value_type           promoted element type of the expression
+//    _f2c_rank            parent/storage rank of the expression
 //    _n()                 element count (INT_MAX for a scalar leaf)
-//    _lin()               every section leaf is ONE arithmetic run of storage,
-//                         so ``_at(i)`` (a counter walk) is valid
+//    _lin()               every section leaf is ONE arithmetic run of storage
 //    _at(i) / _atg(i)     element i by counter / by the general ``_flat``
 //    _clash(lo,hi,b,s)    could a leaf's storage overlap [lo,hi] other than
 //                         element-for-element with a destination (b, stride s)?
-//    to_arr()             one-pass materialization, for every consumer that
-//                         reads the value rather than storing it
+//    to_arr()             flat rank-1 one-pass materialization
+//    to_arr_ranked<SR>()  rank-preserving one-pass materialization
 // ═══════════════════════════════════════════════════════════════
 template<typename T, int R>
 struct _ew_sec {
     using _f2c_ew_tag = void;
     using value_type = T;
-    // The leaf is a BARE section: the scalar chains (``sec * k + c``) are
-    // decomposed into ``_ew_bin`` nodes holding each scalar BY VALUE, so a
-    // scalar sits in a register for the whole walk instead of being reloaded
-    // through a pointer on every store (-fno-strict-aliasing).  Only the
-    // start address, stride and count are copied; the section itself is
-    // pointed at (alive until the end of the full expression) and consulted
-    // only on the non-linear path.
-    const arrs_section<T, R>* _lf;
+    static constexpr int _f2c_rank = R;
+    // Stored BY VALUE (tiny POD geometry + raw pointer to parent storage), so
+    // temporary ``arrs_section`` objects never leave a dangling pointer.
+    arrs_section<T, R> _lf;
     const T* _p0 = nullptr;     // first element of the arithmetic run
     int _stride = 1, _cnt = 0;
     bool _ln = false;
-    __attribute__((always_inline)) explicit _ew_sec(const arrs_section<T, R>& s) : _lf(&s) {
-        _cnt = s._count();
+    __attribute__((always_inline)) explicit _ew_sec(const arrs_section<T, R>& s) : _lf(s) {
+        _cnt = _lf._count();
         int start = 0;
-        _ln = s._linear(start, _stride);
-        _p0 = s._base() + start;
+        _ln = _lf._linear(start, _stride);
+        _p0 = _lf._base() + start;
     }
     __attribute__((always_inline)) bool _lin() const { return _ln; }
     __attribute__((always_inline)) int _n() const { return _cnt; }
+    __attribute__((always_inline)) int size() const { return _cnt; }
+    __attribute__((always_inline)) int section_rank() const { return _lf.section_rank(); }
+    __attribute__((always_inline)) int section_extent(int d1) const { return _lf.section_extent(d1); }
+    __attribute__((always_inline)) int _parent_extent(int d) const {
+        return (d >= 0 && d < R) ? _lf._cnt_ptr()[d] : 0;
+    }
     __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
-    T _atg(int i) const { return _lf->_base()[_lf->_flat_at(i)]; }
+    T _atg(int i) const { return _lf._base()[_lf._flat_at(i)]; }
+    __attribute__((always_inline)) T flat_elem(int i) const { return _ln ? _at(i) : _atg(i); }
     __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                 std::ptrdiff_t stride) const {
         if (_cnt <= 0) return false;
@@ -7147,12 +7080,9 @@ struct _ew_sec {
             l = a < b ? a : b;
             h = a < b ? b : a;
         } else {
-            _lf->_mem_range(l, h);
+            _lf._mem_range(l, h);
         }
         if (l > h || h < lo || l > hi) return false;           // disjoint
-        // Overlapping storage is harmless only when this leaf IS the
-        // destination, element for element: each element is read before the
-        // same element is written.
         if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
             return false;
         return true;
@@ -7164,6 +7094,8 @@ struct _ew_sec {
         else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
         return r;
     }
+    template<int SR = R>
+    arr<T, SR> to_arr_ranked() const { return _lf.template to_arr_ranked<SR>(); }
     operator arr<T, 1>() const { return to_arr(); }
 };
 
@@ -7187,16 +7119,29 @@ __attribute__((always_inline)) inline auto _ew_apply(const A& a, const B& b) {
     else return a / b;
 }
 
+template<typename X>
+inline int _ew_node_parent_extent(const X& x, int d) {
+    if constexpr (is_f2c_array_v<X>) return x._parent_extent(d);
+    else return 0;
+}
+
 template<typename L, typename Rt, int Op>
 struct _ew_bin {
     using _f2c_ew_tag = void;
     using value_type = decltype(_ew_apply<Op>(std::declval<typename L::value_type>(),
                                               std::declval<typename Rt::value_type>()));
+    static constexpr int _f2c_rank =
+        is_f2c_array_v<L> ? f2c_parent_rank_v<L> : f2c_parent_rank_v<Rt>;
     L _l;
     Rt _r;
     __attribute__((always_inline)) bool _lin() const { return _l._lin() && _r._lin(); }
     __attribute__((always_inline)) int _n() const { return _l._n() < _r._n() ? _l._n() : _r._n(); }
     __attribute__((always_inline)) int size() const { return _n(); }
+    __attribute__((always_inline)) int _parent_extent(int d) const {
+        if constexpr (is_f2c_array_v<L>) return _ew_node_parent_extent(_l, d);
+        else if constexpr (is_f2c_array_v<Rt>) return _ew_node_parent_extent(_r, d);
+        else return 0;
+    }
     __attribute__((always_inline)) value_type flat_elem(int i) const { return _lin() ? _at(i) : _atg(i); }
     __attribute__((always_inline)) value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
     value_type _atg(int i) const { return _ew_apply<Op>(_l._atg(i), _r._atg(i)); }
@@ -7212,6 +7157,26 @@ struct _ew_bin {
         else        { for (int i = 0; i < n; ++i) o[i] = _atg(i); }
         return r;
     }
+    template<int SR = (_f2c_rank > 0 ? _f2c_rank : 1)>
+    arr<value_type, SR> to_arr_ranked() const {
+        std::array<int, SR> dims{};
+        const int rr = array_traits<_ew_bin>::runtime_rank(*this);
+        if (rr == SR) {
+            for (int d = 0; d < SR; ++d)
+                dims[d] = static_cast<int>(array_traits<_ew_bin>::extent(*this, d));
+        } else {
+            for (int d = 0; d < SR; ++d)
+                dims[d] = _parent_extent(d);
+        }
+        arr<value_type, SR> r(dims);
+        const int n = _n();
+        const int cap = r.capacity();
+        const int m = n < cap ? n : cap;
+        value_type* o = r.data();
+        if (_lin()) { for (int i = 0; i < m; ++i) o[i] = _at(i); }
+        else        { for (int i = 0; i < m; ++i) o[i] = _atg(i); }
+        return r;
+    }
     operator arr<value_type, 1>() const { return to_arr(); }
 };
 
@@ -7219,10 +7184,15 @@ template<typename E>
 struct _ew_neg {
     using _f2c_ew_tag = void;
     using value_type = decltype(-std::declval<typename E::value_type>());
+    static constexpr int _f2c_rank = f2c_parent_rank_v<E>;
     E _e;
     __attribute__((always_inline)) bool _lin() const { return _e._lin(); }
     __attribute__((always_inline)) int _n() const { return _e._n(); }
     __attribute__((always_inline)) int size() const { return _n(); }
+    __attribute__((always_inline)) int _parent_extent(int d) const {
+        if constexpr (is_f2c_array_v<E>) return _ew_node_parent_extent(_e, d);
+        else return 0;
+    }
     __attribute__((always_inline)) value_type flat_elem(int i) const { return _lin() ? _at(i) : _atg(i); }
     __attribute__((always_inline)) value_type _at(int i) const { return -_e._at(i); }
     value_type _atg(int i) const { return -_e._atg(i); }
@@ -7238,23 +7208,270 @@ struct _ew_neg {
         else        { for (int i = 0; i < n; ++i) o[i] = _atg(i); }
         return r;
     }
+    template<int SR = (_f2c_rank > 0 ? _f2c_rank : 1)>
+    arr<value_type, SR> to_arr_ranked() const {
+        std::array<int, SR> dims{};
+        const int rr = array_traits<_ew_neg>::runtime_rank(*this);
+        if (rr == SR) {
+            for (int d = 0; d < SR; ++d)
+                dims[d] = static_cast<int>(array_traits<_ew_neg>::extent(*this, d));
+        } else {
+            for (int d = 0; d < SR; ++d)
+                dims[d] = _parent_extent(d);
+        }
+        arr<value_type, SR> r(dims);
+        const int n = _n();
+        const int cap = r.capacity();
+        const int m = n < cap ? n : cap;
+        value_type* o = r.data();
+        if (_lin()) { for (int i = 0; i < m; ++i) o[i] = _at(i); }
+        else        { for (int i = 0; i < m; ++i) o[i] = _atg(i); }
+        return r;
+    }
     operator arr<value_type, 1>() const { return to_arr(); }
 };
 
-// Which operands build a tree.  Only arithmetic element types: COMPLEX and
-// LOGICAL sections keep the eager operators, whose element rules differ.
-//   1 = a tree node        2 = a section-times-scalar chain (one or two leaves)
-//   3 = a bare section     0 = not ours
+// ── array_traits for arrs_section, vector_subscript_proxy, and _ew_* nodes ──
+template<typename A>
+struct array_traits<vector_subscript_proxy<A>> {
+    static constexpr bool is_array = true;
+    using value_type = typename vector_subscript_proxy<A>::T;
+    static constexpr int static_parent_rank = vector_subscript_proxy<A>::N;
+    static constexpr int static_result_rank = dynamic_rank;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const vector_subscript_proxy<A>&) {
+        return vector_subscript_proxy<A>::N;
+    }
+    static std::size_t size(const vector_subscript_proxy<A>& a) {
+        const long long n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const vector_subscript_proxy<A>& a, int d) {
+        if (d < 0 || d >= vector_subscript_proxy<A>::N) return 0;
+        return static_cast<std::ptrdiff_t>(a.lists_[d].size());
+    }
+    static std::ptrdiff_t lbound(const vector_subscript_proxy<A>&, int) { return 1; }
+    static bool runtime_contiguous(const vector_subscript_proxy<A>&) { return false; }
+    static value_type& flat_elem(const vector_subscript_proxy<A>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static value_type& flat_elem_mut(vector_subscript_proxy<A>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const vector_subscript_proxy<A>& a) {
+        const int n = a.size() > 0 ? static_cast<int>(a.size()) : 0;
+        arr<value_type, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
 template<typename T, int R>
-struct _ew_kind<arrs_section<T, R>> { static constexpr int value = std::is_arithmetic_v<T> ? 3 : 0; };
-template<typename T, int R, typename E, typename S, int Op, bool Rev>
-struct _ew_kind<arrs_section_scalar_op<T, R, E, S, Op, Rev>> {
-    static constexpr int value = std::is_arithmetic_v<T> ? 2 : 0;
+struct array_traits<arrs_section<T, R>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = R;
+    static constexpr int static_result_rank = (R == 1 ? 1 : dynamic_rank);
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const arrs_section<T, R>& a) { return a.section_rank(); }
+    static std::size_t size(const arrs_section<T, R>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const arrs_section<T, R>& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.section_extent(d + 1));
+    }
+    static std::ptrdiff_t lbound(const arrs_section<T, R>&, int) { return 1; }
+    static bool runtime_contiguous(const arrs_section<T, R>& a) { return a.contiguous(); }
+    static T& flat_elem(const arrs_section<T, R>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static T& flat_elem_mut(arrs_section<T, R>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const arrs_section<T, R>& a) { return a.to_arr(); }
 };
-template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
-struct _ew_kind<arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>> {
-    static constexpr int value = std::is_arithmetic_v<T> ? 2 : 0;
+
+template<typename T, int R>
+struct array_traits<_ew_sec<T, R>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = R;
+    static constexpr int static_result_rank = (R == 1 ? 1 : dynamic_rank);
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_sec<T, R>& a) {
+        return a._lf.section_rank();
+    }
+    static std::size_t size(const _ew_sec<T, R>& a) {
+        return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_sec<T, R>& a, int d) {
+        return static_cast<std::ptrdiff_t>(a._lf.section_extent(d + 1));
+    }
+    static std::ptrdiff_t lbound(const _ew_sec<T, R>&, int) { return 1; }
+    static bool runtime_contiguous(const _ew_sec<T, R>&) { return false; }
+    static T flat_elem(const _ew_sec<T, R>& a, std::size_t i) {
+        return a._lin() ? a._at(static_cast<int>(i)) : a._atg(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const _ew_sec<T, R>& a) { return a.to_arr(); }
 };
+
+template<typename L, typename Rt, int Op>
+struct array_traits<_ew_bin<L, Rt, Op>> {
+    static constexpr bool is_array = true;
+    using value_type = typename _ew_bin<L, Rt, Op>::value_type;
+    static constexpr int static_parent_rank =
+        is_f2c_array_v<L> ? f2c_parent_rank_v<L> : f2c_parent_rank_v<Rt>;
+    static constexpr int static_result_rank =
+        is_f2c_array_v<L> ? f2c_result_rank_v<L> : f2c_result_rank_v<Rt>;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_bin<L, Rt, Op>& a) {
+        if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::runtime_rank(a._l);
+        else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::runtime_rank(a._r);
+        else return 1;
+    }
+    static std::size_t size(const _ew_bin<L, Rt, Op>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_bin<L, Rt, Op>& a, int d) {
+        if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::extent(a._l, d);
+        else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::extent(a._r, d);
+        else return d == 0 ? static_cast<std::ptrdiff_t>(a.size()) : 0;
+    }
+    static std::ptrdiff_t lbound(const _ew_bin<L, Rt, Op>& a, int d) {
+        if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::lbound(a._l, d);
+        else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::lbound(a._r, d);
+        else return 1;
+    }
+    static bool runtime_contiguous(const _ew_bin<L, Rt, Op>&) { return false; }
+    static value_type flat_elem(const _ew_bin<L, Rt, Op>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _ew_bin<L, Rt, Op>& a) { return a.to_arr(); }
+};
+
+template<typename E>
+struct array_traits<_ew_neg<E>> {
+    static constexpr bool is_array = true;
+    using value_type = typename _ew_neg<E>::value_type;
+    static constexpr int static_parent_rank = f2c_parent_rank_v<E>;
+    static constexpr int static_result_rank = f2c_result_rank_v<E>;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_neg<E>& a) {
+        if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::runtime_rank(a._e);
+        else return 1;
+    }
+    static std::size_t size(const _ew_neg<E>& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_neg<E>& a, int d) {
+        if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::extent(a._e, d);
+        else return d == 0 ? static_cast<std::ptrdiff_t>(a.size()) : 0;
+    }
+    static std::ptrdiff_t lbound(const _ew_neg<E>& a, int d) {
+        if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::lbound(a._e, d);
+        else return 1;
+    }
+    static bool runtime_contiguous(const _ew_neg<E>&) { return false; }
+    static value_type flat_elem(const _ew_neg<E>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _ew_neg<E>& a) { return a.to_arr(); }
+};
+
+template<typename T, int N, typename E, int Op>
+struct array_traits<arr_accum_section<T, N, E, Op>> {
+    static constexpr bool is_array = true;
+    using value_type = typename arr_accum_section<T, N, E, Op>::value_type;
+    static constexpr int static_parent_rank = N;
+    static constexpr int static_result_rank = N;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const arr_accum_section<T, N, E, Op>&) { return N; }
+    static std::size_t size(const arr_accum_section<T, N, E, Op>& a) {
+        const int n = a._cap < a._count() ? a._cap : a._count();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const arr_accum_section<T, N, E, Op>& a, int d) {
+        return (d >= 0 && d < N) ? static_cast<std::ptrdiff_t>(a._dim[d]) : 0;
+    }
+    static std::ptrdiff_t lbound(const arr_accum_section<T, N, E, Op>&, int) { return 1; }
+    static bool runtime_contiguous(const arr_accum_section<T, N, E, Op>&) { return false; }
+    static value_type flat_elem(const arr_accum_section<T, N, E, Op>& a, std::size_t i) {
+        const auto av = a._dst[static_cast<std::ptrdiff_t>(i) * a._step];
+        const auto v = a._rhs._lin() ? a._rhs._at(static_cast<int>(i))
+                                     : a._rhs._atg(static_cast<int>(i));
+        if constexpr (Op == 0) return av + v;
+        else return av - v;
+    }
+    static arr<value_type, 1> copy_owned_flat(const arr_accum_section<T, N, E, Op>& a) {
+        const std::size_t n = size(a);
+        arr<value_type, 1> r(std::array<int, 1>{static_cast<int>(n)});
+        for (std::size_t i = 0; i < n; ++i) r.data()[i] = flat_elem(a, i);
+        return r;
+    }
+};
+
+template<typename Func, typename T>
+struct array_traits<
+    implied_do<Func, T>,
+    std::enable_if_t<!is_implied_do<std::decay_t<typename implied_do<Func, T>::value_type>>::value>> {
+    static constexpr bool is_array = true;
+    using value_type = typename implied_do<Func, T>::leaf_type;
+    static constexpr int static_parent_rank = 1;
+    static constexpr int static_result_rank = 1;
+    static constexpr bool is_contiguous_static = true;
+    static constexpr bool has_data = true;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const implied_do<Func, T>&) { return 1; }
+    static std::size_t size(const implied_do<Func, T>& a) {
+        const int n = a.capacity();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const implied_do<Func, T>& a, int d) {
+        return d == 0 ? static_cast<std::ptrdiff_t>(a.capacity()) : 0;
+    }
+    static std::ptrdiff_t lbound(const implied_do<Func, T>&, int) { return 1; }
+    static bool runtime_contiguous(const implied_do<Func, T>&) { return true; }
+    static const value_type* data(const implied_do<Func, T>& a) { return a.data(); }
+    static value_type flat_elem(const implied_do<Func, T>& a, std::size_t i) {
+        return a.data()[i];
+    }
+    static arr<value_type, 1> copy_owned_flat(const implied_do<Func, T>& a) { return a.to_arr(); }
+};
+
+// Which operands build a tree.  Only arithmetic (non-bool) element types:
+// COMPLEX and LOGICAL sections keep the eager operators, whose element rules
+// differ.
+//   1 = a tree node (_ew_*)   3 = a bare arrs_section (specialized above)
+//   4 = a descriptor section (_ew_leaf())   0 = not ours
 template<typename T, int R> struct _ew_kind<_ew_sec<T, R>> { static constexpr int value = 1; };
 template<typename S> struct _ew_kind<_ew_scl<S>> { static constexpr int value = 1; };
 template<typename L, typename Rt, int Op> struct _ew_kind<_ew_bin<L, Rt, Op>> { static constexpr int value = 1; };
@@ -7264,9 +7481,7 @@ template<typename A, typename B>
 struct _ew_pair_ok {
     static constexpr int a = _ew_kind<std::decay_t<A>>::value;
     static constexpr int b = _ew_kind<std::decay_t<B>>::value;
-    static constexpr bool value = (a == 1 && b >= 1) || (b == 1 && a >= 2) || (a == 2 && b == 2)
-                                  || (a == 3 && b == 3) || (a == 2 && b == 3)
-                                  || (a == 4 && b >= 1) || (b == 4 && a >= 1);
+    static constexpr bool value = (a >= 1) && (b >= 1);
 };
 
 template<typename X, std::enable_if_t<_ew_kind<std::decay_t<X>>::value == 4, int> = 0>
@@ -7276,20 +7491,6 @@ __attribute__((always_inline)) inline auto _ew_wrap_sec(const X& x) {
 template<typename T, int R>
 inline _ew_sec<T, R> _ew_wrap_sec(const arrs_section<T, R>& x) {
     return _ew_sec<T, R>(x);
-}
-// ``sec OP k`` / ``k OP sec`` chains: each scalar becomes a by-value leaf.
-template<typename T, int R, typename E, typename S, int Op, bool Rev>
-inline auto _ew_wrap_sec(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& x) {
-    auto w = _ew_wrap_sec(x._e);
-    using W = decltype(w);
-    if constexpr (Rev) return _ew_bin<_ew_scl<S>, W, Op>{_ew_scl<S>{x._k}, w};
-    else               return _ew_bin<W, _ew_scl<S>, Op>{w, _ew_scl<S>{x._k}};
-}
-template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
-inline auto _ew_wrap_sec(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& x) {
-    auto wa = _ew_wrap_sec(x._a);
-    auto wb = _ew_wrap_sec(x._b);
-    return _ew_bin<decltype(wa), decltype(wb), Op>{wa, wb};
 }
 template<typename S>
 inline constexpr bool _is_ew_scalar_v =
@@ -7332,6 +7533,42 @@ F2C_EW_OPERATOR(*, 2)
 F2C_EW_OPERATOR(/, 3)
 #undef F2C_EW_OPERATOR
 
+// ── scalar_ptr<T> paired with any array operand ────────────────────────
+// A scalar POINTER / ALLOCATABLE denotes its pointee's value (F2018
+// 10.1.4.1), but every array-vs-scalar operator template deduces S
+// directly, so scalar_ptr's implicit ``operator const T&()`` never fires.
+// Unwrapping once and delegating to the existing operator keeps every
+// array family (arr, farrs, arrs_section, fortran_array, _ew_* trees)
+// on a single rule and loads the pointee into the scalar leaf by value.
+template<typename A>
+inline constexpr bool _is_arr_or_ew_v =
+    is_f2c_array_v<A> || _has_to_arr<std::decay_t<A>>::value || _ew_operand_v<std::decay_t<A>>;
+
+#define F2C_SCALAR_PTR_ARRAY_OP(SYM)                                          \
+    template<typename T, typename A,                                          \
+             std::enable_if_t<_is_arr_or_ew_v<A>                              \
+                              && !is_scalar_ptr<std::decay_t<A>>::value,      \
+                              int> = 0>                                       \
+    __attribute__((always_inline)) inline auto operator SYM(                  \
+        const scalar_ptr<T>& s, const A& a)                                   \
+        -> decltype(static_cast<const T&>(s) SYM a) {                         \
+        return static_cast<const T&>(s) SYM a;                                \
+    }                                                                         \
+    template<typename A, typename T,                                          \
+             std::enable_if_t<_is_arr_or_ew_v<A>                              \
+                              && !is_scalar_ptr<std::decay_t<A>>::value,      \
+                              int> = 0>                                       \
+    __attribute__((always_inline)) inline auto operator SYM(                  \
+        const A& a, const scalar_ptr<T>& s)                                   \
+        -> decltype(a SYM static_cast<const T&>(s)) {                         \
+        return a SYM static_cast<const T&>(s);                                \
+    }
+F2C_SCALAR_PTR_ARRAY_OP(+)
+F2C_SCALAR_PTR_ARRAY_OP(-)
+F2C_SCALAR_PTR_ARRAY_OP(*)
+F2C_SCALAR_PTR_ARRAY_OP(/)
+#undef F2C_SCALAR_PTR_ARRAY_OP
+
 template<typename A, std::enable_if_t<_ew_operand_v<A>, int> = 0>
 __attribute__((always_inline)) inline auto operator-(const A& a) {
     auto w = _ew_wrap(a);
@@ -7353,18 +7590,15 @@ template<typename T, int R>
 inline auto value_of(const _ew_sec<T, R>& v) { return v.to_arr(); }
 template<typename T, int R>
 inline auto value_of(const arrs_section<T, R>& v) { return v.to_arr(); }
-template<typename T, int R, typename E, typename S, int Op, bool Rev>
-inline auto value_of(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& v) { return v.to_arr(); }
-template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
-inline auto value_of(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& v) { return v.to_arr(); }
-template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
-inline auto value_of(const arr_accum_section<T, N, R, E, S, SOp, SRev, Op>& v) { return v.to_arr(); }
+template<typename T, int N, typename E, int Op>
+inline auto value_of(const arr_accum_section<T, N, E, Op>& v) { return v.to_arr(); }
 
-template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
-inline arr<T, N> arr_accum_section<T, N, R, E, S, SOp, SRev, Op>::to_arr() const {
+template<typename T, int N, typename E, int Op>
+inline arr<typename arr_accum_section<T, N, E, Op>::value_type, N>
+arr_accum_section<T, N, E, Op>::to_arr() const {
     std::array<int, N> dims;
     for (int d = 0; d < N; ++d) dims[d] = _dim[d];
-    arr<T, N> res(dims);
+    arr<value_type, N> res(dims);
     res = *this;
     return res;
 }

@@ -467,6 +467,41 @@ struct _is_part_ref : std::false_type {};
 template<typename Base, typename Acc>
 struct _is_part_ref<part_ref_view<Base, Acc>> : std::true_type {};
 
+template<typename Base, typename Acc>
+struct array_traits<part_ref_view<Base, Acc>> {
+    using _pv = part_ref_view<Base, Acc>;
+    static constexpr bool is_array = true;
+    using value_type = typename _pv::value_type;
+    static constexpr int static_parent_rank = _part_rank<Base>::value;
+    static constexpr int static_result_rank = _part_rank<Base>::value;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable =
+        std::is_assignable_v<decltype(std::declval<const _pv&>().flat_elem(0)), value_type>;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const _pv&) { return static_result_rank; }
+    static std::size_t size(const _pv& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _pv& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.extent(d));
+    }
+    static std::ptrdiff_t lbound(const _pv& a, int d) {
+        return static_cast<std::ptrdiff_t>(a.lbound(d));
+    }
+    static bool runtime_contiguous(const _pv&) { return false; }
+    static decltype(auto) flat_elem(const _pv& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    template<bool W = is_writable, std::enable_if_t<W, int> = 0>
+    static decltype(auto) flat_elem_mut(_pv& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _pv& a) { return a.to_arr(); }
+};
+
 #define F2C_PART_REF_CMP_SCALAR(OP)                                           \
     template<typename Base, typename Acc, typename S,                          \
              std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \

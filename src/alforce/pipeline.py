@@ -746,15 +746,94 @@ def _split_paths_by_abi_group_with_overlap(
         return [(default_abi, paths)], False
 
     import re
+    from alforce.hir.source_normalization import (
+        _is_fixed_format,
+        _join_fixed_format,
+        _strip_inline_comment,
+    )
+    from alforce.lexer.lexer import FortranLexer
 
     mod_def_re = re.compile(
-        r"^\s*module\s+(?!procedure\b)([a-zA-Z_]\w*)\b",
-        re.IGNORECASE | re.MULTILINE,
+        r"^\s*(?:\d+\s+)?module\s+(?!procedure\b)([a-zA-Z_]\w*)\b",
+        re.IGNORECASE,
     )
     use_re = re.compile(
-        r"^\s*use(?:\s*,\s*(?:non_)?intrinsic)?\s*(?:::\s*)?([a-zA-Z_]\w*)\b",
-        re.IGNORECASE | re.MULTILINE,
+        r"^\s*(?:\d+\s+)?use(?:\s*,\s*(?:non_)?intrinsic)?\s*(?:::\s*)?([a-zA-Z_]\w*)\b",
+        re.IGNORECASE,
     )
+
+    def _split_semicolons(stmt_line: str) -> list[str]:
+        parts: list[str] = []
+        buf: list[str] = []
+        in_str = False
+        quote = ""
+        i = 0
+        n = len(stmt_line)
+        while i < n:
+            ch = stmt_line[i]
+            if in_str:
+                buf.append(ch)
+                if ch == quote:
+                    if i + 1 < n and stmt_line[i + 1] == quote:
+                        buf.append(stmt_line[i + 1])
+                        i += 2
+                        continue
+                    in_str = False
+            elif ch in ("'", '"'):
+                in_str = True
+                quote = ch
+                buf.append(ch)
+            elif ch == ";":
+                part = "".join(buf).strip()
+                if part:
+                    parts.append(part)
+                buf.clear()
+            else:
+                buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    def _logical_statements(text: str, path_str: str) -> list[str]:
+        raw_lines = text.splitlines()
+        if _is_fixed_format(path_str, text):
+            logical = _join_fixed_format(raw_lines)
+        else:
+            lexer = FortranLexer("", free_format=True)
+            logical = []
+            buf = ""
+            for raw_line in raw_lines:
+                stripped = raw_line.strip()
+                if not stripped or (stripped.startswith("!") and not stripped.lower().startswith("!$omp")):
+                    continue
+                if stripped.startswith("#"):
+                    if buf:
+                        logical.append(buf)
+                        buf = ""
+                    continue
+                in_str, quote = lexer._string_state_at_end(buf)
+                cleaned = lexer._remove_inline_comments(stripped, in_str, quote)
+                trailing = cleaned.endswith("&")
+                if stripped.startswith("&"):
+                    cleaned = cleaned[1:]
+                if trailing:
+                    buf += cleaned[:-1]
+                else:
+                    buf += cleaned
+                    logical.append(buf)
+                    buf = ""
+            if buf:
+                logical.append(buf)
+        stmts: list[str] = []
+        for ln in logical:
+            clean = _strip_inline_comment(ln).strip()
+            if not clean:
+                continue
+            stmts.extend(_split_semicolons(clean))
+        return stmts
+
     mod_to_file: dict[str, str] = {}
     file_defs: dict[str, set[str]] = {}
     file_uses: dict[str, set[str]] = {}
@@ -765,8 +844,16 @@ def _split_paths_by_abi_group_with_overlap(
             file_defs[p] = set()
             file_uses[p] = set()
             continue
-        defs = {m.lower() for m in mod_def_re.findall(text)}
-        uses = {m.lower() for m in use_re.findall(text)}
+        defs: set[str] = set()
+        uses: set[str] = set()
+        for stmt in _logical_statements(text, p):
+            m_def = mod_def_re.match(stmt)
+            if m_def:
+                defs.add(m_def.group(1).lower())
+                continue
+            m_use = use_re.match(stmt)
+            if m_use:
+                uses.add(m_use.group(1).lower())
         file_defs[p] = defs
         file_uses[p] = uses
         for m in defs:

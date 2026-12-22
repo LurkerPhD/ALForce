@@ -4288,7 +4288,10 @@ inline bool _is_dense_unit_span(const fortran_array<T, Rank>& a) {
     return a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                                      || std::is_same_v<T, f2c_c8>
+                                      || std::is_same_v<T, f2c_c16>>>
 inline T sum(const fortran_array<T, Rank>& a) {
     T s = T(0);
     const ptrdiff_t n = a.size();
@@ -4301,7 +4304,10 @@ inline T sum(const fortran_array<T, Rank>& a) {
     return s;
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                                      || std::is_same_v<T, f2c_c8>
+                                      || std::is_same_v<T, f2c_c16>>>
 inline T product(const fortran_array<T, Rank>& a) {
     T p = T(1);
     const ptrdiff_t n = a.size();
@@ -4314,7 +4320,9 @@ inline T product(const fortran_array<T, Rank>& a) {
     return p;
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>>>
 inline T maxval(const fortran_array<T, Rank>& a) {
     // Empty array: the reduction's IDENTITY, read from the one authority the
     // v2 counterparts read (``reduce_ident_maxval``).  Spelling it here as
@@ -4339,7 +4347,9 @@ inline T maxval(const fortran_array<T, Rank>& a) {
     return m;
 }
 
-template <typename T, int Rank>
+template <typename T, int Rank,
+          typename = std::enable_if_t<!std::is_same_v<T, f2c_c8>
+                                      && !std::is_same_v<T, f2c_c16>>>
 inline T minval(const fortran_array<T, Rank>& a) {
     const ptrdiff_t n = a.size();
     if (n <= 0) return reduce_ident_minval<T>();
@@ -4585,11 +4595,14 @@ struct array_traits<fortran_array<T, Rank>> {
     }
     static std::ptrdiff_t extent(const _desc& a, int d) { return a.extent(d); }
     static std::ptrdiff_t lbound(const _desc& a, int d) { return a.lbound(d); }
-    static bool runtime_contiguous(const _desc& a) { return a.contiguous(); }
+    static bool runtime_contiguous(const _desc& a) {
+        if constexpr (_desc::_is_char_marker) return false;
+        else return a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
+    }
     template<typename U = T, std::enable_if_t<!fortran_array<U, Rank>::_is_char_marker, int> = 0>
-    static const U* data(const _desc& a) { return a.data(); }
+    static const U* data(const _desc& a) { return a.base(); }
     template<typename U = T, std::enable_if_t<!fortran_array<U, Rank>::_is_char_marker, int> = 0>
-    static U* data(_desc& a) { return a.data(); }
+    static U* data(_desc& a) { return a.base(); }
     static decltype(auto) flat_elem(const _desc& a, std::size_t i) {
         return a.flat_elem(static_cast<int>(i));
     }

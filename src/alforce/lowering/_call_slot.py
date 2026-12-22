@@ -939,14 +939,7 @@ def _slot_parts(
     # would try to copy the wrapper, whose copy is deleted by design (the
     # copy-in/copy-back lifetime is one object).
     section_adapted = False
-    if (binding.parenthesized and arg.actual_rank == 0 and isinstance(arg.actual_type, IntrinsicTypeExpr)
-            and arg.actual_type.category is IntrinsicCategory.CHARACTER):
-        name = slot + "_value"
-        before.append(CppVarDecl(name=name, type=CppNamedType(name=fstring_dyn_type_name()),
-                                 init_expr=CppFunctionCall(name=fstring_dyn_type_name(), args=[
-                                     CppFunctionCall(name=char_value_fn_name(), args=[expr])])))
-        expr = CppVariableRef(name=name)
-    elif ((arg.actual_is_noncontiguous or (binding.parenthesized and arg.actual_rank > 0)
+    if ((arg.actual_is_noncontiguous or (binding.parenthesized and arg.actual_rank > 0)
            or (arg.actual_is_substring and arg.actual_rank > 0))
           and (arg.representation is PassingKind.BY_REFERENCE or binding.parenthesized
                or (arg.actual_is_substring and arg.actual_rank > 0))):
@@ -1180,8 +1173,17 @@ def _slot_parts(
 
     if binding.parenthesized:
         name = slot + "_value"
-        before.append(CppVarDecl(name=name, type=CppFundamentalType("auto", 0),
-                                 init_expr=CppFunctionCall(name=value_of_fn_name(), args=[expr])))
+        if (
+            arg.actual_rank == 0
+            and isinstance(arg.actual_type, IntrinsicTypeExpr)
+            and arg.actual_type.category is IntrinsicCategory.CHARACTER
+        ):
+            before.append(CppVarDecl(name=name, type=CppNamedType(name=fstring_dyn_type_name()),
+                                     init_expr=CppFunctionCall(name=fstring_dyn_type_name(), args=[
+                                         CppFunctionCall(name=char_value_fn_name(), args=[expr])])))
+        else:
+            before.append(CppVarDecl(name=name, type=CppFundamentalType("auto", 0),
+                                     init_expr=CppFunctionCall(name=value_of_fn_name(), args=[expr])))
         expr = CppVariableRef(name=name)
     elif (
         act_is_ptr_var

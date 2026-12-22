@@ -2306,7 +2306,15 @@ def _project_value(
                                 active_guard, active_arm_path, projected, "indices",
                             )
                     elif node.syntax_class is SourceSyntaxClass.ARRAYREF and id(node) in lhs_member_array_ids:
-                        pass
+                        if expr_sink is not None and type(fields.get("indices")) is SyntaxSequence:
+                            actual_seq = SyntaxActualArgumentSequence(tuple(
+                                ActualArgumentProductionResult(it, SyntaxAbsent(), False)
+                                for it in fields["indices"].items
+                            ))
+                            expr_sink(
+                                "expr_list", projected.indices, actual_seq,
+                                active_guard, active_arm_path, projected, "indices",
+                            )
                     elif node.syntax_class in _EXPRESSION_SYNTAX_CLASSES and (
                             node.syntax_class is not SourceSyntaxClass.LITERAL or bool(node.source_tokens)):
                         if expr_sink is not None:

@@ -280,6 +280,9 @@ struct _has_to_arr<V, std::void_t<decltype(std::declval<const V&>().to_arr())>>
 template <typename V> struct _is_arr_type : std::false_type {};
 template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
 
+template <typename V> struct _is_ptr_array_type : std::false_type {};
+template <typename T> struct _is_ptr_array_type<ptr_array<T>> : std::true_type {};
+
 // A LAZY element-wise section expression (the ``_ew_*`` family defined at the
 // end of this header): ``c1*sec1 + c2*sec2 + ...`` stays a small value tree
 // that the destination walks ONCE, instead of allocating one temporary per
@@ -5312,10 +5315,29 @@ inline long long _vs_elem_count(const A& a) {
         return static_cast<long long>(a.size());
 }
 
-template<typename A>
+// ``f2c::ptr_array<T>`` is rank-erased in C++ (its static ``_f2c_rank`` is
+// always 1 while its runtime ``ndim_`` and variadic ``operator()`` accept
+// any Fortran rank).  In a vector-subscript call, ``sizeof...(Sel)`` IS the
+// Fortran rank of the reference, so ``ptr_array`` accepts any selector count
+// at least ``PtrMinRank`` (1 for ``vector_subscript_ref``; 2 for gather
+// candidate 5, leaving the 1-selector gather to candidate 3).  Every other
+// array type still requires an exact match against ``_f2c_rank``.
+template<typename A, int NSel, int PtrMinRank = 1, typename = void>
+struct _vs_rank_ok : std::false_type {};
+template<typename A, int NSel, int PtrMinRank>
+struct _vs_rank_ok<A, NSel, PtrMinRank,
+                   std::enable_if_t<_is_ptr_array_type<std::decay_t<A>>::value>>
+    : std::bool_constant<(NSel >= PtrMinRank)> {};
+template<typename A, int NSel, int PtrMinRank>
+struct _vs_rank_ok<A, NSel, PtrMinRank,
+                   std::enable_if_t<!_is_ptr_array_type<std::decay_t<A>>::value
+                                    && (NSel == std::decay_t<A>::_f2c_rank)>>
+    : std::true_type {};
+
+template<typename A, int Rank = A::_f2c_rank>
 struct vector_subscript_proxy {
     using T = std::decay_t<decltype(_vs_elem_ptr(std::declval<A&>())[0])>;
-    static constexpr int N = A::_f2c_rank;
+    static constexpr int N = Rank;
     A& a_;
     std::array<std::vector<int>, N> lists_;
     long long total_ = 0;
@@ -5411,9 +5433,13 @@ struct vector_subscript_proxy {
 // constructor's value).  Read through ``flat_elem`` so a stepped section's
 // stride is honoured.
 template<typename A, typename... Sel,
-         std::enable_if_t<sizeof...(Sel) == A::_f2c_rank, int> = 0>
-inline vector_subscript_proxy<A> vector_subscript_ref(A& a, Sel... sel) {
-    vector_subscript_proxy<A> p{a, {}, 0};
+         std::enable_if_t<
+             _vs_rank_ok<A, static_cast<int>(sizeof...(Sel)), 1>::value,
+             int> = 0>
+inline vector_subscript_proxy<A, static_cast<int>(sizeof...(Sel))>
+vector_subscript_ref(A& a, Sel... sel) {
+    constexpr int N = static_cast<int>(sizeof...(Sel));
+    vector_subscript_proxy<A, N> p{a, {}, 0};
     int k = 0;
     auto add = [&](auto s) {
         using S = std::decay_t<decltype(s)>;
@@ -5427,7 +5453,7 @@ inline vector_subscript_proxy<A> vector_subscript_ref(A& a, Sel... sel) {
     };
     (add(sel), ...);
     long long total = 1;
-    for (int d = 0; d < A::_f2c_rank; ++d)
+    for (int d = 0; d < N; ++d)
         total *= static_cast<long long>(p.lists_[d].size());
     p.total_ = total;
     return p;
@@ -5604,14 +5630,14 @@ template<typename A, typename... Sel,
          std::enable_if_t<
              !_is_arr_type<std::decay_t<A>>::value
              && (_vs_rank_n<Sel...>::value > 0)
-             && (sizeof...(Sel) == std::decay_t<A>::_f2c_rank)
+             && _vs_rank_ok<A, static_cast<int>(sizeof...(Sel)), 2>::value
              && !(sizeof...(Sel) == 1
                   && _f2c_vs_has_flat_elem<A>::value
                   && (is_f2c_array_v<Sel> && ...)),
              int> = 0>
 inline auto vector_subscript(const A& a, Sel... sel) {
     using T = std::decay_t<decltype(a.flat_elem(0))>;
-    constexpr int N = std::decay_t<A>::_f2c_rank;
+    constexpr int N = static_cast<int>(sizeof...(Sel));
     constexpr int R = _vs_rank_n<Sel...>::value;
     std::vector<int> lists[N];
     bool scalar_dim[N] = {};
@@ -6915,37 +6941,37 @@ struct _ew_neg {
 };
 
 // ── array_traits for arrs_section, vector_subscript_proxy, and _ew_* nodes ──
-template<typename A>
-struct array_traits<vector_subscript_proxy<A>> {
+template<typename A, int Rank>
+struct array_traits<vector_subscript_proxy<A, Rank>> {
     static constexpr bool is_array = true;
-    using value_type = typename vector_subscript_proxy<A>::T;
-    static constexpr int static_parent_rank = vector_subscript_proxy<A>::N;
+    using value_type = typename vector_subscript_proxy<A, Rank>::T;
+    static constexpr int static_parent_rank = vector_subscript_proxy<A, Rank>::N;
     static constexpr int static_result_rank = dynamic_rank;
     static constexpr bool is_contiguous_static = false;
     static constexpr bool has_data = false;
     static constexpr bool is_writable = true;
     static constexpr bool is_section = true;
     static constexpr bool is_lazy_expr = false;
-    static int runtime_rank(const vector_subscript_proxy<A>&) {
-        return vector_subscript_proxy<A>::N;
+    static int runtime_rank(const vector_subscript_proxy<A, Rank>&) {
+        return vector_subscript_proxy<A, Rank>::N;
     }
-    static std::size_t size(const vector_subscript_proxy<A>& a) {
+    static std::size_t size(const vector_subscript_proxy<A, Rank>& a) {
         const long long n = a.size();
         return n > 0 ? static_cast<std::size_t>(n) : 0;
     }
-    static std::ptrdiff_t extent(const vector_subscript_proxy<A>& a, int d) {
-        if (d < 0 || d >= vector_subscript_proxy<A>::N) return 0;
+    static std::ptrdiff_t extent(const vector_subscript_proxy<A, Rank>& a, int d) {
+        if (d < 0 || d >= vector_subscript_proxy<A, Rank>::N) return 0;
         return static_cast<std::ptrdiff_t>(a.lists_[d].size());
     }
-    static std::ptrdiff_t lbound(const vector_subscript_proxy<A>&, int) { return 1; }
-    static bool runtime_contiguous(const vector_subscript_proxy<A>&) { return false; }
-    static value_type& flat_elem(const vector_subscript_proxy<A>& a, std::size_t i) {
+    static std::ptrdiff_t lbound(const vector_subscript_proxy<A, Rank>&, int) { return 1; }
+    static bool runtime_contiguous(const vector_subscript_proxy<A, Rank>&) { return false; }
+    static value_type& flat_elem(const vector_subscript_proxy<A, Rank>& a, std::size_t i) {
         return a.flat_elem(static_cast<int>(i));
     }
-    static value_type& flat_elem_mut(vector_subscript_proxy<A>& a, std::size_t i) {
+    static value_type& flat_elem_mut(vector_subscript_proxy<A, Rank>& a, std::size_t i) {
         return a.flat_elem(static_cast<int>(i));
     }
-    static arr<value_type, 1> copy_owned_flat(const vector_subscript_proxy<A>& a) {
+    static arr<value_type, 1> copy_owned_flat(const vector_subscript_proxy<A, Rank>& a) {
         const int n = a.size() > 0 ? static_cast<int>(a.size()) : 0;
         arr<value_type, 1> r(std::array<int, 1>{n});
         for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);

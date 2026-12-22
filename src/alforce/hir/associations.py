@@ -9,6 +9,7 @@ from typing import Literal
 from alforce.hir.semantic_values import (
     ConstArrayValue,
     DefaultKind,
+    DerivedTypeExpr,
     EntityID,
     EntityKind,
     ExpansionID,
@@ -26,6 +27,8 @@ from alforce.hir.semantic_values import (
     ScopeKind,
     SemanticConstValue,
     SourceSpan,
+    TypeExpr,
+    TypeID,
 )
 from alforce.intrinsics import (
     INTRINSIC_MODULE_CONSTANTS,
@@ -67,7 +70,7 @@ class IntrinsicModuleEntitySpec:
     module_name: str
     entity_name: str
     kind_category: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc", "intrinsic_type"]
-    fortran_type: IntrinsicTypeExpr
+    fortran_type: TypeExpr
     const_value: SemanticConstValue | None
     cpp_runtime_ref: str | None
     entity_id: EntityID
@@ -169,12 +172,12 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
         mod_name: str,
         ent_name: str,
         cat: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc", "intrinsic_type"],
-        ftype: IntrinsicTypeExpr,
+        ftype: TypeExpr,
         cval: SemanticConstValue | None,
         cref: str | None,
         *,
         width_only: bool = False,
-    ) -> None:
+    ) -> EntityID:
         nonlocal idx
         idx += 1
         file_id = FileID(("intrinsic_module", mod_name))
@@ -201,6 +204,7 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
             entity_id=eid,
             is_width_only=width_only,
         )
+        return eid
 
     for mod_name, kinds in INTRINSIC_MODULE_KINDS.items():
         for ent_name, kind_val in kinds.items():
@@ -240,11 +244,22 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
             ftype = real_default if mod_name == "IEEE_ARITHMETIC" else int_default
             reg(mod_name, ent_name, "const_ref", ftype, None, cpp_ref)
 
-    reg("ISO_C_BINDING", "c_null_ptr", "const_ref", int_default, None, "nullptr")
-    reg("ISO_C_BINDING", "c_null_funptr", "const_ref", int_default, None, "nullptr")
     int64_t = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(8, DefaultKind())), NoCharacterLength())
-    reg("ISO_C_BINDING", "c_ptr", "intrinsic_type", int64_t, None, "void*")
-    reg("ISO_C_BINDING", "c_funptr", "intrinsic_type", int64_t, None, "void*")
+    c_ptr_eid = reg("ISO_C_BINDING", "c_ptr", "intrinsic_type", int64_t, None, "void*")
+    c_funptr_eid = reg("ISO_C_BINDING", "c_funptr", "intrinsic_type", int64_t, None, "void*")
+    # F2018 18.2.2: C_NULL_PTR has type C_PTR and C_NULL_FUNPTR has type C_FUNPTR.
+    c_ptr_type = DerivedTypeExpr(
+        type_id=TypeID(defining_entity=c_ptr_eid, declaration_node=c_ptr_eid.declaration_node),
+        polymorphic=False,
+        parameters=(),
+    )
+    c_funptr_type = DerivedTypeExpr(
+        type_id=TypeID(defining_entity=c_funptr_eid, declaration_node=c_funptr_eid.declaration_node),
+        polymorphic=False,
+        parameters=(),
+    )
+    reg("ISO_C_BINDING", "c_null_ptr", "const_ref", c_ptr_type, None, "nullptr")
+    reg("ISO_C_BINDING", "c_null_funptr", "const_ref", c_funptr_type, None, "nullptr")
     logical_default = IntrinsicTypeExpr(IntrinsicCategory.LOGICAL, DefaultKind(), NoCharacterLength())
     for proc_name, ptype in (
         ("c_loc", int64_t),

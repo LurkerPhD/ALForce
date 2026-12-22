@@ -55,6 +55,7 @@ from alforce.cpp_ir._emit_stmts import (
     _bind_c_pointer_type,
     _emit_function,
     _emit_function_name,
+    _emit_omp_directive,
     _emit_statement,
     _render_function_return_type,
     _render_guarded_params,
@@ -610,7 +611,13 @@ def emit_fwd_decl(func: CppFunction,
     params = _render_guarded_params(
         func.params, lambda p, used: _fmt_fwd_param(p, used, param_void_ptr_name, func.is_bind_c))
     fname = _abi_fwd_decl_name(func)
-    return f"{ret} {fname}({params});"
+    decl = f"{ret} {fname}({params});"
+    if not func.omp_directives:
+        return decl
+    pragma_lines: list[str] = []
+    for omp_dir in func.omp_directives:
+        _emit_omp_directive(omp_dir, pragma_lines, 0)
+    return "\n".join([*pragma_lines, decl])
 
 
 class CppEmitter:

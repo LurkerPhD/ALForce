@@ -62,7 +62,7 @@ _OMP_DIRECTIVE_NAMES = frozenset((
     "parallel", "do", "sections", "workshare", "simd", "target", "teams",
     "distribute", "taskloop", "loop", "masked", "scope", "critical",
     "master", "barrier", "atomic", "task", "taskyield", "taskwait",
-    "ordered", "single", "flush", "cancel", "end",
+    "ordered", "single", "flush", "cancel", "declare", "end",
 ))
 
 _OMP_SAME_SPELLING = _OMP_DIRECTIVE_NAMES - frozenset(("workshare", "do", "end"))
@@ -95,7 +95,8 @@ def _omp_construct_words(payload: str) -> tuple[str, ...]:
 def _is_loop_omp(stmt: CppStatement) -> bool:
     """Return True if *stmt* is a loop OpenMP directive or choice containing one."""
     if isinstance(stmt, CppOmpDirective):
-        return bool(set(_omp_construct_words(stmt.payload)) & _OMP_LOOP_NAMES)
+        words = _omp_construct_words(stmt.payload)
+        return bool(words) and words[0] != "declare" and bool(set(words) & _OMP_LOOP_NAMES)
     if isinstance(stmt, CppPreprocessorChoice):
         return any(_is_loop_omp(s) for arm in stmt.arms for s in arm.body)
     return False
@@ -123,6 +124,7 @@ _OMP_CLAUSE_KEYWORDS = frozenset((
     "defaultmap", "num_tasks", "grainsize", "nogroup", "proc_bind",
     "master", "close", "spread", "novariants", "nocontext", "indirect",
     "filter", "use_device_ptr", "is_device_ptr",
+    "inbranch", "notinbranch", "uniform",
 ))
 
 
@@ -157,12 +159,25 @@ def _translate_reduction_operators(tail: str) -> str:
     return _OMP_REDUCTION_OP_RE.sub(_replace, tail)
 
 
+def _strip_declare_simd_proc_name(text: str) -> str:
+    """Remove Fortran's optional ``(proc-name)`` from a ``declare simd`` directive.
+
+    C/C++ ``#pragma omp declare simd`` attaches directly to the following
+    function declaration or definition and does not accept a procedure name.
+    """
+    match = re.match(r"^(declare\s+simd)\s*\([^)]*\)\s*(.*)$", text)
+    if match is None:
+        return text
+    head, tail = match.group(1), match.group(2)
+    return f"{head} {tail}" if tail else head
+
+
 def omp_payload_to_c(
     payload: str,
     name_map: Mapping[str, str] | None = None,
 ) -> tuple[str | None, bool]:
     """Translate a Fortran OpenMP directive payload into ``(c_payload, mapped)``."""
-    text = " ".join(payload.split()).lower()
+    text = _strip_declare_simd_proc_name(" ".join(payload.split()).lower())
     if text:
         name_end = 0
         for tok in text.split():
@@ -959,6 +974,32 @@ def resolve_omp_scope_names(
             if mapped and _IDENTIFIER_RE.match(mapped):
                 names[key] = mapped
     return names
+
+
+def is_omp_function_directive(stmt: CppStatement) -> bool:
+    """Return True for OpenMP declarative pragmas that attach to a function.
+
+    In C/C++, ``#pragma omp declare simd`` must immediately precede a function
+    declaration or definition rather than appearing inside its body.
+    """
+    return (
+        isinstance(stmt, CppOmpDirective)
+        and _omp_construct_words(stmt.payload)[:2] == ("declare", "simd")
+    )
+
+
+def extract_function_omp_directives(
+    stmts: Sequence[CppStatement],
+) -> tuple[list[CppOmpDirective], list[CppStatement]]:
+    """Split function-level OpenMP directives out of *stmts*."""
+    fn_dirs: list[CppOmpDirective] = []
+    rest: list[CppStatement] = []
+    for st in stmts:
+        if isinstance(st, CppOmpDirective) and is_omp_function_directive(st):
+            fn_dirs.append(st)
+        else:
+            rest.append(st)
+    return fn_dirs, rest
 
 
 def lower_omp_directive(
@@ -1858,7 +1899,12 @@ def _wrap_omp_blocks(
         cur = frames[-1][2] if frames else result
         if isinstance(st, CppOmpDirective):
             words = _omp_construct_words(st.payload)
-            if words and words[0] not in _OMP_STANDALONE_DIRECTIVES and not (set(words) & _OMP_LOOP_NAMES):
+            if (
+                words
+                and words[0] not in _OMP_STANDALONE_DIRECTIVES
+                and words[0] != "declare"
+                and not (set(words) & _OMP_LOOP_NAMES)
+            ):
                 frames.append((words, st, []))
             else:
                 cur.append(st)

@@ -1796,6 +1796,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
         elif entry_index >= 0:
             execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
         from alforce.lowering.bound_omp import (
+            extract_function_omp_directives,
             omp_abi_companions,
             omp_constant_names_for_scope,
             reattach_pending_omp_directives,
@@ -1805,6 +1806,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             constant_names=omp_constant_names_for_scope(program, active_plan.owner),
             abi_companions=omp_abi_companions(program, state.optional_bindings),
         )
+        fn_omp_directives, execution = extract_function_omp_directives(execution)
     else:
         raise ValueError('procedure has no source-order body')
     implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted, state=state)
@@ -1955,6 +1957,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             is_static_helper=True,
             source_file=source_path,
             source_unit=unit_name,
+            omp_directives=fn_omp_directives,
         )
         if guarded_return_type is not None and guarded_return_cases:
             from alforce.lowering.bound_guards import guard_function_if_partial_return
@@ -1966,7 +1969,8 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                      body=[*assign_decls, *scalar_bindings, *ordered_array_bindings, *result_bindings,
                            *static_spec, *result_post_slot_stmts, *non_static_spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
                      is_program=False, is_bind_c=is_bind_c,
-                     source_file=source_path, source_unit=unit_name)
+                     source_file=source_path, source_unit=unit_name,
+                     omp_directives=fn_omp_directives)
     if guarded_return_type is not None and guarded_return_cases:
         from alforce.lowering.bound_guards import guard_function_if_partial_return
         fn = guard_function_if_partial_return(program, arena, domain, fn, guarded_return_cases)

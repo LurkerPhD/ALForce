@@ -712,10 +712,10 @@ def _lower_do_loop(
 ) -> list[CppStatement]:
     from alforce.lowering.bound_stmt import _DoExitFrame
 
-    cname = source_scalar_str(syntax, "construct_name").strip()
+    cname = source_scalar_str(syntax, "construct_name").strip().lower()
     if cname:
         exit_label = f"f2c_exit_{cname}"
-        state.reserved_exit_labels.add(exit_label.lower())
+        state.reserved_exit_labels.add(exit_label)
     else:
         while True:
             state.do_exit_counter += 1

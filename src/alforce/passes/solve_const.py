@@ -350,6 +350,31 @@ class GuardConstEvaluator(
             node_id, scope_id, active_guard, local_env=local_env, local_types=local_types,
         ))
 
+    def eval_const_array_shape_under_guard(
+        self,
+        node_id: NodeID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+    ) -> list[tuple[GuardID, tuple[int, ...], tuple[OriginID, ...]]]:
+        """Return (guard, shape, provenance) for a constant array expression.
+
+        Handles both intrinsic constants (ConstArrayValue) and derived-type
+        constants (_ConstStructArray).
+        """
+        folded = self.eval_const_under_guard(node_id, scope_id, active_guard)
+        if folded:
+            return [
+                (fg, fv.shape, fp)
+                for fg, fv, fp in folded
+                if isinstance(fv, ConstArrayValue)
+            ]
+        dfolded = self._eval_derived_const_under_guard(node_id, scope_id, active_guard)
+        return [
+            (dg, dv.shape, dp)
+            for dg, dv, dp in dfolded
+            if isinstance(dv, _ConstStructArray)
+        ]
+
     def eval_parameter_initializer(
         self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID, *,
         allow_macro_operand: bool,

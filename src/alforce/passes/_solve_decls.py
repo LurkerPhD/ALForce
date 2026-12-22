@@ -41,7 +41,6 @@ from alforce.hir.semantic_values import (
     BoundReference,
     ConfigDomainStatus,
     BuildConstantExpression,
-    ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
     DeferredCharacterLength,
@@ -886,9 +885,9 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 and arm.initializer_node is not None
                 and any(d.form_hint == "assumed_size" for d in arm.dim_specs)
             ):
-                p_consts = evaluator.eval_const_under_guard(arm.initializer_node, arm.scope_id, arm.guard)
-                if p_consts and isinstance(p_consts[0][1], ConstArrayValue):
-                    implied_param_shape = p_consts[0][1].shape
+                p_shapes = evaluator.eval_const_array_shape_under_guard(arm.initializer_node, arm.scope_id, arm.guard)
+                if p_shapes:
+                    implied_param_shape = p_shapes[0][1]
 
             for d_idx, dspec in enumerate(arm.dim_specs):
                 lower_scalar = dspec.lower_scalar

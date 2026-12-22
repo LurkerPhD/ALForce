@@ -601,6 +601,7 @@ def _slot_parts(
         if not ptr_name and not value_flag:
             raise ValueError("optional forwarding has no sealed ABI slot")
         opt_alloc_char_handled = False
+        opt_fwd_presence_cond: CppExpression | None = None
         if arg.representation is PassingKind.BY_VALUE:
             value = (CppPtrDeref(ptr_name=ptr_name, target_type=emit_type(dummy_type))
                      if ptr_name else _cast_by_value_expr(dummy_type, expr, arg.actual_type))
@@ -612,44 +613,69 @@ def _slot_parts(
             before.append(CppVarDecl(name=fwd_name, type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
                                      init_expr=CppLiteral(value="nullptr")))
             if eff_actual_is_descriptor and arg.representation is PassingKind.BY_REFERENCE:
-                copy_name = slot + "_copy"
-                if arg.actual_is_char_array:
-                    extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
-                        name=elem_extent_of_fn_name(), args=[expr, CppLiteral(value=str(dim))]))
-                        for dim in range(arg.actual_rank)])
-                    before.append(CppVarDecl(name=copy_name,
-                                             type=CppTemplateType(kind="optional", name=f"std::optional<{char_array_pack_type_name()}>")))
-                    then_stmts: list[CppStatement] = [
-                        CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=copy_name), method="emplace",
-                                                            args=[expr, extents, _length(expr, arg)])),
-                        CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=fwd_name), op=" = ",
-                                                         right=CppF2CArg(inner=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
-                                                                         int_width=int_width, real_width=real_width))),
-                    ]
-                    if AdaptationKind.COPY_OUT in arg.suffix_copyback:
-                        after.append(CppIf(cond_obj=condition, then_body=[
-                            CppExprStmt(expr_obj=CppMethodCall(
-                                target=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
-                                method="copy_to", args=[expr]))]))
+                if arg.actual_rank == 0:
+                    # F2023 15.5.2.13: a scalar ALLOCATABLE/POINTER/CLASS
+                    # descriptor forwarded to a non-descriptor optional dummy
+                    # passes its target object directly (nullptr when either
+                    # the outer dummy is absent or the descriptor is
+                    # unallocated/disassociated).
+                    from alforce.abi.names import target_object_fn_name
+
+                    before.append(CppIf(cond_obj=condition, then_body=[
+                        CppExprStmt(expr_obj=CppBinaryOp(
+                            left=CppVariableRef(name=fwd_name),
+                            op=" = ",
+                            right=CppFunctionCall(
+                                name=target_object_fn_name(),
+                                args=[expr],
+                                is_intrinsic=True,
+                            ),
+                        ))
+                    ]))
+                    opt_fwd_presence_cond = CppBinaryOp(
+                        left=CppVariableRef(name=fwd_name),
+                        op=" != ",
+                        right=CppLiteral(value="nullptr"),
+                    )
                 else:
-                    elem_cpp = emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program))
-                    rank = arg.actual_rank or arg.dummy_rank
-                    from alforce.type_mapping import arr_type_name
-                    before.append(CppVarDecl(name=copy_name,
-                                             type=CppTemplateType(kind="optional", name=f"std::optional<{arr_type_name(elem_cpp, rank)}>")))
-                    then_stmts = [
-                        CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=copy_name), method="emplace",
-                                                            args=[CppMethodCall(target=expr, method="to_arr", args=[])])),
-                        CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=fwd_name), op=" = ",
-                                                         right=CppF2CArg(inner=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
-                                                                         int_width=int_width, real_width=real_width))),
-                    ]
-                    if AdaptationKind.COPY_OUT in arg.suffix_copyback:
-                        after.append(CppIf(cond_obj=condition, then_body=[
-                            CppExprStmt(expr_obj=CppMethodCall(
-                                target=expr, method="assign_conforming",
-                                args=[CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name))]))]))
-                before.append(CppIf(cond_obj=condition, then_body=then_stmts))
+                    copy_name = slot + "_copy"
+                    if arg.actual_is_char_array:
+                        extents = CppInitializerList(elements=[CppStaticCast(target_type="ptrdiff_t", inner=CppFunctionCall(
+                            name=elem_extent_of_fn_name(), args=[expr, CppLiteral(value=str(dim))]))
+                            for dim in range(arg.actual_rank)])
+                        before.append(CppVarDecl(name=copy_name,
+                                                 type=CppTemplateType(kind="optional", name=f"std::optional<{char_array_pack_type_name()}>")))
+                        then_stmts: list[CppStatement] = [
+                            CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=copy_name), method="emplace",
+                                                                args=[expr, extents, _length(expr, arg)])),
+                            CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=fwd_name), op=" = ",
+                                                             right=CppF2CArg(inner=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
+                                                                             int_width=int_width, real_width=real_width))),
+                        ]
+                        if AdaptationKind.COPY_OUT in arg.suffix_copyback:
+                            after.append(CppIf(cond_obj=condition, then_body=[
+                                CppExprStmt(expr_obj=CppMethodCall(
+                                    target=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
+                                    method="copy_to", args=[expr]))]))
+                    else:
+                        elem_cpp = emit_type(_cpp_type(arg.actual_type, int_width, real_width, program=program))
+                        rank = arg.actual_rank or arg.dummy_rank
+                        from alforce.type_mapping import arr_type_name
+                        before.append(CppVarDecl(name=copy_name,
+                                                 type=CppTemplateType(kind="optional", name=f"std::optional<{arr_type_name(elem_cpp, rank)}>")))
+                        then_stmts = [
+                            CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=copy_name), method="emplace",
+                                                                args=[CppMethodCall(target=expr, method="to_arr", args=[])])),
+                            CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=fwd_name), op=" = ",
+                                                             right=CppF2CArg(inner=CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name)),
+                                                                             int_width=int_width, real_width=real_width))),
+                        ]
+                        if AdaptationKind.COPY_OUT in arg.suffix_copyback:
+                            after.append(CppIf(cond_obj=condition, then_body=[
+                                CppExprStmt(expr_obj=CppMethodCall(
+                                    target=expr, method="assign_conforming",
+                                    args=[CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name))]))]))
+                    before.append(CppIf(cond_obj=condition, then_body=then_stmts))
             else:
                 rank = arg.actual_rank or arg.dummy_rank
                 elem_type = (fstring_type_name(0) if arg.actual_is_char_array
@@ -747,10 +773,13 @@ def _slot_parts(
                 actual_value = CppConditional(condition=condition, when_true=value,
                                               when_false=CppLiteral(value="nullptr"))
         if arg.hidden_presence_needed:
-            flag = condition
+            flag = opt_fwd_presence_cond if opt_fwd_presence_cond is not None else condition
         if not opt_alloc_char_handled and length is not None:
-            length = CppConditional(condition=condition, when_true=length,
-                                    when_false=CppLiteral(value="0"))  # type: ignore[arg-type]
+            length = CppConditional(
+                condition=opt_fwd_presence_cond if opt_fwd_presence_cond is not None else condition,
+                when_true=length,
+                when_false=CppLiteral(value="0"),  # type: ignore[arg-type]
+            )
         opt_dealloc = (
             _IntentOutDealloc(
                 target=expr,

@@ -92,7 +92,9 @@ def _state_for_stems(state: dict[str, str], by_stem: dict) -> dict[str, str]:
     if not state:
         return {}
     by_tail: dict[str, list[tuple[str, list[str]]]] = {}
-    for stem in by_stem:
+    for stem, forms in by_stem.items():
+        if isinstance(forms, dict) and forms and 'fortran' not in forms:
+            continue
         comps = [c.lower() for c in _comps(stem)]
         by_tail.setdefault(comps[-1], []).append((stem, comps))
     out: dict[str, str] = {}
@@ -265,10 +267,47 @@ class Selection:
                     new_ids.append(raw)  # unresolved: keep the recorded id
             return replace(prod, object_ids=tuple(new_ids)) if changed else prod
 
+        def _remapped_generated(g: dict) -> dict:
+            deps = g.get('depends')
+            if not deps:
+                return g
+            new_deps: list = []
+            changed = False
+            for raw in deps:
+                ident = _object_key(str(raw))
+                stem = source_stem.get(ident)
+                if not stem:
+                    new_deps.append(raw)
+                    continue
+                chosen = chosen_objects.get(stem, set())
+                mapped = obj_map.get(ident)
+                if ident in chosen:
+                    new_deps.append(ident)
+                    if ident != raw:
+                        changed = True
+                elif mapped and mapped in chosen:
+                    new_deps.append(mapped)
+                    changed = True
+                elif len(chosen) == 1:
+                    new_deps.append(next(iter(chosen)))
+                    changed = True
+                elif chosen:
+                    new_deps.extend(sorted(chosen))
+                    changed = True
+                else:
+                    new_deps.append(raw)
+            if not changed:
+                return g
+            out = dict(g)
+            out['depends'] = list(dict.fromkeys(new_deps))
+            return out
+
         return Protocol(
             compilation=list(self.entries),
             products=[_remapped(p) for p in source.products],
-            generated_inputs=list(source.generated_inputs),
+            generated_inputs=[
+                _remapped_generated(g) for g in source.generated_inputs
+            ],
             own_roots=tuple(source.own_roots),
             tests=list(source.tests),
             support_files=list(source.support_files),

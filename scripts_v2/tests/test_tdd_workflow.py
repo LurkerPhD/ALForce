@@ -1291,10 +1291,15 @@ def test_tdd_verify_activities_record_test_counts(tmp_path, monkeypatch):
     db2 = tmp_path / 'cnt_unit.db'
     with Store(db2) as s:
         s.todo.replace_all([todo_v2.Entry(id='gap_u', status='open', kind='unit')], updated='t0')
+    _real_run = subprocess.run
     monkeypatch.setattr(
         verify.subprocess,
         'run',
-        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout='5 passed, 1 skipped in 0.12s\n', stderr=''),
+        lambda *a, **kw: (
+            subprocess.CompletedProcess(a[0], 0, stdout='5 passed, 1 skipped in 0.12s\n', stderr='')
+            if a and isinstance(a[0], (list, tuple)) and 'pytest' in a[0]
+            else _real_run(*a, **kw)
+        ),
     )
     res_unit = tdd_activities.u_tdd_targeted_verify(TddTargetedVerifyInput(
         entry_id='gap_u', entry_kind='unit', test_name='gap_u',
@@ -2295,6 +2300,78 @@ def test_default_config_diagnostic_test_runs_use_no_sync() -> None:
                 assert re.search(r'test\.py\s+run\s+--no-sync\b', line), (
                     f'{key} missing --no-sync: {line}'
                 )
+
+
+def test_verify_cache_invalidates_when_flow_or_config_changes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """H5: identical src/tests hashes must not reuse PASS across flow/config edits."""
+    from orch import tdd_activities
+
+    repo = _init_tdd_repo(tmp_path / 'h5_repo')
+    cfg = repo / 'configs' / 'default_config.json'
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text('{"v": 1}\n', encoding='utf-8')
+    flow = repo / 'scripts_v2' / 'flow' / 'flow_cmake.cmake'
+    flow.parent.mkdir(parents=True, exist_ok=True)
+    flow.write_text('# v1\n', encoding='utf-8')
+    db = tmp_path / 'h5.db'
+    with Store(db) as s:
+        s.todo.replace_all([todo_v2.Entry(id='gap_h5', status='open', kind='unit')])
+
+    calls = 0
+
+    def _run_unit(_tf):
+        nonlocal calls
+        calls += 1
+        return True
+
+    monkeypatch.setattr(verify, 'verify_unit_test_passes', _run_unit)
+    inp = TddTargetedVerifyInput(
+        entry_id='gap_h5', entry_kind='unit', test_name='gap_h5',
+        repo_root=str(repo), db_path=str(db),
+        src_worktree_hash='s1', tests_worktree_hash='t1',
+    )
+    r1 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert r1.passed and not r1.skipped and calls == 1
+
+    # Identical inputs stay idempotent.
+    r2 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert r2.passed and r2.skipped and calls == 1
+
+    # Changing config or flow script must re-run verification.
+    cfg.write_text('{"v": 2}\n', encoding='utf-8')
+    r3 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert r3.passed and not r3.skipped and calls == 2
+
+    flow.write_text('# v2\n', encoding='utf-8')
+    r4 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert r4.passed and not r4.skipped and calls == 3
+
+    # Full regression also rejects stale cached PASS after flow change.
+    full_calls = 0
+
+    def _fake_full(**_kw):
+        nonlocal full_calls
+        full_calls += 1
+        with Store(db) as s:
+            s.todo.replace_all([todo_v2.Entry(id='gap_h5', status='done', kind='unit')])
+        return True
+
+    monkeypatch.setattr(verify, 'run_full_regression', _fake_full)
+    finp = TddFullRegInput(
+        entry_id='gap_h5', entry_kind='unit',
+        repo_root=str(repo), db_path=str(db),
+        src_worktree_hash='s1', tests_worktree_hash='t1',
+    )
+    fr1 = tdd_activities.u_tdd_full_regression(finp)
+    assert fr1.passed and not fr1.skipped and full_calls == 1
+    fr2 = tdd_activities.u_tdd_full_regression(finp)
+    assert fr2.passed and fr2.skipped and full_calls == 1
+    flow.write_text('# v3\n', encoding='utf-8')
+    fr3 = tdd_activities.u_tdd_full_regression(finp)
+    assert fr3.passed and not fr3.skipped and full_calls == 2
+
 
 
 

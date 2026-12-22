@@ -323,13 +323,19 @@ def _format_array_spec(arr_spec: list[Any], *, is_dummy: bool = False) -> str:
             lb = _eval_simple_int(lb_node)
             ub = _eval_simple_int(ub_node)
             if ub is None:
-                explicit_dims.append(":" if is_dummy else "*")
+                if is_dummy and idx == rank - 1:
+                    explicit_dims.append("*")
+                else:
+                    raise ValueError(
+                        f"cannot represent non-constant explicit array bound "
+                        f"at dim {idx + 1}/{rank} (is_dummy={is_dummy})"
+                    )
             elif lb is None or lb == 1:
                 explicit_dims.append(str(ub))
             else:
                 explicit_dims.append(f"{lb}:{ub}")
         return f"dimension({','.join(explicit_dims)})"
-    return f"dimension({','.join(':' for _ in range(rank))})"
+    raise ValueError(f"unknown gfortran array spec type {arr_type!r} (rank={rank})")
 
 
 def _eval_simple_int(node: Any) -> int | None:
@@ -484,10 +490,9 @@ def _format_procedure_stub(
     for fid in sym.formal_ids:
         fsym = symbols.get(fid)
         if fsym is None:
-            arg_name = f"arg_{fid}"
-            arg_names.append(arg_name)
-            arg_decls.append(f"    integer :: {arg_name}")
-            continue
+            raise ValueError(
+                f"missing formal argument symbol id {fid} in procedure '{pname}'"
+            )
         aname = fsym.name.lower()
         if _is_internal_name(aname):
             continue
@@ -701,10 +706,20 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
 
     # Module procedures
     proc_blocks: list[list[str]] = []
+    skipped_notes: list[str] = []
     for ps in proc_syms:
-        block = _format_procedure_stub(ps, symbols)
+        try:
+            block = _format_procedure_stub(ps, symbols)
+        except ValueError as exc:
+            skipped_notes.append(
+                f"  ! alforce: skipped procedure '{ps.name.lower()}' in module '{mod_name}': {exc}"
+            )
+            continue
         if block:
             proc_blocks.append(block)
+
+    if skipped_notes:
+        lines.extend(skipped_notes)
 
     if proc_blocks:
         lines.append("contains")

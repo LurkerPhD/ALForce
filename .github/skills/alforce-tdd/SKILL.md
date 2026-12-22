@@ -38,7 +38,7 @@ When an automated `tdd_agent_fix` task runs (`prompt.tdd` in `configs/config.jso
 1. Inspect the failing entry (`python3 scripts_v2/test.py run --no-sync <entry_id>`) and `src/alforce/` root cause (pass `--no-sync` so diagnostic runs do not mutate the queue).
 2. Modify ONLY `src/` (never edit/weaken `tests/`, never create new test files, never run `git commit`, never run `test.py run` without `--no-sync`, and never modify `.alforce/state.db`).
 3. Write the report contract `tdd_log/<entry_id>_report.json` (`schema_version`, `id`, `conclusion: fixed|not_fixed|need_help`, `root_cause`, `files_changed` listing only modified `src/...` paths, `verification`) and stop.
-4. Orchestration (`u_tdd_verify_entry` → `u_tdd_full_regression` via `scripts_v2/test.py run` across all 4 configs → `u_tdd_commit_src`) handles regression gating and `git commit --only` (`ALForce-Unit:` trailer).
+4. Orchestration (`u_tdd_targeted_verify` → `u_tdd_full_regression` via `scripts_v2/test.py run` across all 4 configs → `u_tdd_commit_src`) handles regression gating and `git commit --only` (`ALForce-Unit:` trailer).
 
 If regression fails or another test breaks, `TddWorkflow` keeps the entry `open` for retry (up to `max_iterations`). If `conclusion == "need_help"` (test-infra defect), `TddWorkflow` dispatches [`repair-test-case`](../repair-test-case/SKILL.md).
 

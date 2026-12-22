@@ -104,6 +104,56 @@ def _safe_git_head(root: Path) -> str:
         return ''
 
 
+def _verify_env_hash(root: Path) -> str:
+    """Fingerprint verification inputs outside ``src/`` and ``tests/``.
+
+    Covers flow scripts/CMake, runner/verify drivers, default config,
+    ``ALCorpora`` submodule gitlink, and installed compiler version lines so
+    changing any of them invalidates cached PASS verification results (H5).
+    """
+    import hashlib
+    import shutil
+    import subprocess
+
+    h = hashlib.sha256()
+    if (root / '.git').exists():
+        h.update(b'flow\0')
+        h.update(worktree_hash(root, 'scripts_v2/flow').encode('utf-8'))
+        h.update(b'\0')
+        sub_proc = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', '--verify', '-q', 'HEAD:ALCorpora'],
+            capture_output=True, text=True, check=False,
+        )
+        h.update(b'alcorpora\0')
+        h.update((sub_proc.stdout.strip() if sub_proc.returncode == 0 else '').encode('utf-8'))
+        h.update(b'\0')
+    for rel in (
+        'scripts_v2/test.py',
+        'scripts_v2/edd/verify.py',
+        'scripts_v2/edd/runner.py',
+        'configs/default_config.json',
+    ):
+        p = root / rel
+        h.update(rel.encode('utf-8') + b'\0')
+        if p.is_file():
+            h.update(p.read_bytes())
+        h.update(b'\0')
+    for tool in ('g++', 'gfortran', 'ifort'):
+        exe = shutil.which(tool)
+        first = ''
+        if exe:
+            try:
+                proc = subprocess.run(
+                    [exe, '--version'], capture_output=True, text=True,
+                    timeout=5, check=False,
+                )
+                first = ((proc.stdout or proc.stderr).splitlines() or [''])[0]
+            except (OSError, subprocess.SubprocessError):
+                first = ''
+        h.update(f'{tool}:{first}\0'.encode('utf-8'))
+    return h.hexdigest()
+
+
 def _get_entry(s: store_mod.Store, entry_id: str) -> todo_v2.Entry:
     return s.todo.get(entry_id) or todo_v2.Entry(id=entry_id)
 
@@ -828,6 +878,7 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
     """Fast targeted verification: ``unit_pytest`` or single-case ``verify_regression``."""
     root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:targeted:{inp.entry_id}:{inp.src_worktree_hash}:{inp.tests_worktree_hash}'
+    env_hash = _verify_env_hash(root)
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         s = handle.store
@@ -851,6 +902,7 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
             res = TddVerifyResult(passed=True, outcome='next', **count_kw)
 
         out = asdict(res)
+        out['verify_env_hash'] = env_hash
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
@@ -860,7 +912,11 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
     with store_mod.Store(dpath) as s:
         existing_tgt = s.units.get_completed(unit_key)
     tgt_res = existing_tgt.get('result') if existing_tgt is not None else None
-    can_skip_tgt = isinstance(tgt_res, dict) and tgt_res.get('passed') is True
+    can_skip_tgt = (
+        isinstance(tgt_res, dict)
+        and tgt_res.get('passed') is True
+        and tgt_res.get('verify_env_hash') == env_hash
+    )
     unit_res = run_unit(
         unit_key,
         _body,
@@ -1152,6 +1208,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
     """
     root, dpath = _resolve_paths(inp.repo_root, inp.db_path)
     unit_key = f'tdd:fullreg:{inp.entry_id}:{inp.src_worktree_hash}:{inp.tests_worktree_hash}'
+    env_hash = _verify_env_hash(root)
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         s = handle.store
@@ -1262,6 +1319,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
             else TddVerifyResult(passed=False, outcome='retry', reason=reason, **count_kw)
         )
         out = asdict(res)
+        out['verify_env_hash'] = env_hash
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
@@ -1271,7 +1329,11 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
     with store_mod.Store(dpath) as s:
         existing_fullreg = s.units.get_completed(unit_key)
     fullreg_res = existing_fullreg.get('result') if existing_fullreg is not None else None
-    can_skip_fullreg = isinstance(fullreg_res, dict) and fullreg_res.get('passed') is True
+    can_skip_fullreg = (
+        isinstance(fullreg_res, dict)
+        and fullreg_res.get('passed') is True
+        and fullreg_res.get('verify_env_hash') == env_hash
+    )
     unit_res = run_unit(
         unit_key,
         _body,

@@ -37,7 +37,7 @@ user-invocable: true
 ## Procedure
 
 1. **Inspect** — `git status --porcelain -- <paths>` to confirm which explicitly authorized test files exist under `tests/`.
-2. **Verify each test individually** — run `python3 scripts_v2/test.py run <name>` (plus Fortran reference check) and classify each candidate into three buckets:
+2. **Verify each test individually (read-only diagnostic)** — run `python3 scripts_v2/test.py run --no-sync <name>` (plus Fortran reference check) so candidate inspection does not mutate cached results or enqueue rows in `.alforce/state.db`. (Omit `--no-sync` only when you intentionally want to update the formal queue/cache.) Classify each candidate into three buckets:
    - **Committable (valid repro)**: passes Fortran reference baseline and actually FAILs on current `src/`.
    - **Non-reproducing (PASS)**: passes on current `src/` (does not prove file ownership or safe deletion).
    - **Invalid baseline (FORTRAN_FAIL)**: broken Fortran baseline.
@@ -54,10 +54,10 @@ user-invocable: true
 
 ```bash
 # new test gap_foo.f currently PASSes on src/ → report under non-reproducing (do not delete by default)
-python3 scripts_v2/test.py run gap_foo   # → PASS
+python3 scripts_v2/test.py run --no-sync gap_foo   # → PASS
 
 # new test gap_bar.f FAILs → commit ONLY that explicit path
-python3 scripts_v2/test.py run gap_bar   # → FAIL (BUILD_FAIL / DIFF / ...)
+python3 scripts_v2/test.py run --no-sync gap_bar   # → FAIL (BUILD_FAIL / DIFF / ...)
 git add -- tests/e2e_single/gap_bar.f
 git commit --only -m "gap: bar — <failure reason>" -- tests/e2e_single/gap_bar.f
 ```
@@ -65,8 +65,9 @@ git commit --only -m "gap: bar — <failure reason>" -- tests/e2e_single/gap_bar
 ## Constraints
 
 - **Verification before commit** — never commit without first running
-  `python3 scripts_v2/test.py run <name>` for each candidate test; only FAILing
-  tests are committable.
+  `python3 scripts_v2/test.py run --no-sync <name>` for each candidate test;
+  only FAILing tests are committable. Omit `--no-sync` only when intentionally
+  syncing the formal queue in `.alforce/state.db`.
 - **Preserve others' staging and files** — never run `git reset` on unrelated
   staged entries and never delete existing directories by default.
 - **Never modify test files** — verification and commit only; fixing the test

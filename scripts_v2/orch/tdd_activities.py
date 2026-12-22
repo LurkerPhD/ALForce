@@ -857,12 +857,17 @@ def u_tdd_targeted_verify(inp: TddTargetedVerifyInput) -> TddVerifyResult:
     eff_corpus, eff_stage = _resolve_tdd_corpus_stage(
         dpath, inp.entry_id, inp.corpus, inp.stage, inp.parent_workflow_id,
     )
+    with store_mod.Store(dpath) as s:
+        existing_tgt = s.units.get_completed(unit_key)
+    tgt_res = existing_tgt.get('result') if existing_tgt is not None else None
+    can_skip_tgt = isinstance(tgt_res, dict) and tgt_res.get('passed') is True
     unit_res = run_unit(
         unit_key,
         _body,
         kind='tdd_targeted_verify',
         db_path=dpath,
         repo_root=root,
+        skip_if_completed=can_skip_tgt,
         corpus=eff_corpus,
         stage=eff_stage,
         parent_workflow_id=inp.parent_workflow_id,
@@ -1266,26 +1271,7 @@ def u_tdd_full_regression(inp: TddFullRegInput) -> TddVerifyResult:
     with store_mod.Store(dpath) as s:
         existing_fullreg = s.units.get_completed(unit_key)
     fullreg_res = existing_fullreg.get('result') if existing_fullreg is not None else None
-    wf_id, _, _ = _activity_meta()
-    cur_parent_wf = inp.parent_workflow_id or ''
-    same_failed_scope = not (
-        existing_fullreg is not None
-        and (
-            (
-                wf_id
-                and existing_fullreg.get('workflow_id')
-                and existing_fullreg['workflow_id'] != wf_id
-            )
-            or (
-                cur_parent_wf
-                and existing_fullreg.get('parent_workflow_id')
-                and existing_fullreg['parent_workflow_id'] != cur_parent_wf
-            )
-        )
-    )
-    can_skip_fullreg = (
-        isinstance(fullreg_res, dict) and fullreg_res.get('passed') is True
-    ) or same_failed_scope
+    can_skip_fullreg = isinstance(fullreg_res, dict) and fullreg_res.get('passed') is True
     unit_res = run_unit(
         unit_key,
         _body,

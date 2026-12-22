@@ -1351,25 +1351,19 @@ def test_tdd_verify_activities_record_test_counts(tmp_path, monkeypatch):
 
 
 def test_full_regression_cached_failure_reopens_done_entry(tmp_path, monkeypatch):
-    """Replaying a cached failed u_tdd_full_regression reopens an entry marked done."""
+    """Defensive guard: if run_unit replays a skipped failed result, reopen entry."""
+    from orch import tdd_activities
+    from orch.unit import UnitResult
+
     repo = _init_tdd_repo(tmp_path / 'cached_fail_repo')
     db = tmp_path / 'cached_fail.db'
     with Store(db) as s:
         s.todo.replace_all([
-            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
-            todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
-        ], updated='t0')
+            todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+            todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                          fail_type='OTHER', configs=['i4_gfortran']),
+        ], updated='t2')
 
-    def _broken_other(**_kw):
-        with Store(db) as s:
-            s.todo.replace_all([
-                todo_v2.Entry(id='gap_target', status='done', kind='unit'),
-                todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
-                              fail_type='OTHER', configs=['i4_gfortran']),
-            ], updated='t1')
-        return True
-
-    monkeypatch.setattr(verify, 'run_full_regression', _broken_other)
     inp = TddFullRegInput(
         entry_id='gap_target',
         entry_kind='unit',
@@ -1378,24 +1372,129 @@ def test_full_regression_cached_failure_reopens_done_entry(tmp_path, monkeypatch
         src_worktree_hash='same_src_hash',
         tests_worktree_hash='same_tests_hash',
     )
+    monkeypatch.setattr(
+        tdd_activities,
+        'run_unit',
+        lambda unit_key, *_a, **_kw: UnitResult(
+            unit_key=unit_key,
+            status='completed',
+            data={'passed': False, 'outcome': 'retry', 'reason': 'stale fail'},
+            skipped=True,
+        ),
+    )
+    res = u_tdd_full_regression(inp)
+    assert res.skipped is True
+    assert res.passed is False
+    with Store(db) as s:
+        assert s.todo.get('gap_target').status == 'open'
+
+
+def test_full_regression_failed_cache_does_not_skip_within_same_workflow(tmp_path, monkeypatch):
+    """Failed fullreg is re-run on retry within the same workflow; passing fullreg is skipped."""
+    from orch import tdd_activities as tdd_act_mod, unit as unit_mod
+
+    repo = _init_tdd_repo(tmp_path / 'fullreg_same_wf')
+    db = tmp_path / 'fullreg_same_wf.db'
+    with Store(db) as s:
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+            todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+        ], updated='t0')
+
+    calls = {'n': 0}
+
+    def _flaky_once(**kw):
+        calls['n'] += 1
+        with Store(db) as s:
+            if calls['n'] == 1:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_target', status='open', kind='unit'),
+                    todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
+                                  fail_type='OTHER', configs=['i4_gfortran']),
+                ], updated='t1')
+            else:
+                s.todo.replace_all([
+                    todo_v2.Entry(id='gap_target', status='done', kind='unit'),
+                    todo_v2.Entry(id='other_case', status='done', kind='e2e_single'),
+                ], updated='t2')
+                if isinstance(kw.get('passed_ids'), set):
+                    kw['passed_ids'].add('gap_target')
+        return True
+
+    monkeypatch.setattr(verify, 'run_full_regression', _flaky_once)
+    monkeypatch.setattr(tdd_act_mod, '_activity_meta', lambda: ('wf-same', 'r1', 1))
+    monkeypatch.setattr(unit_mod, '_activity_meta', lambda: ('wf-same', 'r1', 1))
+    inp = TddFullRegInput(
+        entry_id='gap_target',
+        entry_kind='unit',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='src1',
+        tests_worktree_hash='tst1',
+        parent_workflow_id='parent-wf',
+    )
+
     res1 = u_tdd_full_regression(inp)
     assert res1.skipped is False
     assert res1.passed is False
-    assert 'other_case' in res1.reason
-
-    # Simulate an intervening test run marking gap_target done before a cached retry replay.
-    with Store(db) as s:
-        s.todo.replace_all([
-            todo_v2.Entry(id='gap_target', status='done', kind='unit'),
-            todo_v2.Entry(id='other_case', status='open', kind='e2e_single',
-                          fail_type='OTHER', configs=['i4_gfortran']),
-        ], updated='t2')
+    assert calls['n'] == 1
 
     res2 = u_tdd_full_regression(inp)
-    assert res2.skipped is True
-    assert res2.passed is False
+    assert res2.skipped is False
+    assert res2.passed is True
+    assert calls['n'] == 2
+
+    res3 = u_tdd_full_regression(inp)
+    assert res3.skipped is True
+    assert res3.passed is True
+    assert calls['n'] == 2
+
+
+def test_targeted_verify_failed_cache_does_not_skip_on_retry(tmp_path, monkeypatch):
+    """Failed targeted verify is re-run on retry; passing targeted verify is skipped."""
+    from orch import tdd_activities, unit as unit_mod
+
+    repo = _init_tdd_repo(tmp_path / 'tgt_same_wf')
+    db = tmp_path / 'tgt_same_wf.db'
     with Store(db) as s:
-        assert s.todo.get('gap_target').status == 'open'
+        s.todo.replace_all([
+            todo_v2.Entry(id='gap_u', status='open', kind='unit'),
+        ], updated='t0')
+
+    calls = {'n': 0}
+
+    def _flaky_unit(_path):
+        calls['n'] += 1
+        return calls['n'] >= 2
+
+    monkeypatch.setattr(verify, 'verify_unit_test_passes', _flaky_unit)
+    monkeypatch.setattr(tdd_activities, '_activity_meta', lambda: ('wf-same', 'r1', 1))
+    monkeypatch.setattr(unit_mod, '_activity_meta', lambda: ('wf-same', 'r1', 1))
+    inp = TddTargetedVerifyInput(
+        entry_id='gap_u',
+        entry_kind='unit',
+        test_name='gap_u',
+        repo_root=str(repo),
+        db_path=str(db),
+        src_worktree_hash='src1',
+        tests_worktree_hash='tst1',
+        parent_workflow_id='parent-wf',
+    )
+
+    res1 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert res1.skipped is False
+    assert res1.passed is False
+    assert calls['n'] == 1
+
+    res2 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert res2.skipped is False
+    assert res2.passed is True
+    assert calls['n'] == 2
+
+    res3 = tdd_activities.u_tdd_targeted_verify(inp)
+    assert res3.skipped is True
+    assert res3.passed is True
+    assert calls['n'] == 2
 
 
 def test_tdd_workflow_drops_stale_supervisor_hint_on_retry_and_passes_regression_reason(

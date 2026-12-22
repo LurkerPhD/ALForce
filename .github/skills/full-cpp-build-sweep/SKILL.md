@@ -41,7 +41,7 @@ python3 scripts_v2/full_cpp_sweep.py -c configs/f2c_nastran95.json --all-pass \
 - **Temporal 编排模式**（`edd_activities.py:762-787`）：仅在内存中覆写 `PASS` 视图做全量探测，不覆盖磁盘状态文件。
 - 构建成功且未启用 `--benchmark` 直接退出 `0`；启用 `--benchmark` 时须全部 benchmark PASS 才退出 `0`。
 
-> ⚠️ `--all-pass` 会写入 `<target>/f2c_state.sweep_backup.json` 作为离线备份，而正式状态库位于 `.alforce/state.db`（`edd/state.py` 仅对名为 `f2c_state.json` 的路径读写 SQLite Store，其他文件名只读写 JSON）。**仅复制 `f2c_state.sweep_backup.json` 到 `f2c_state.json` 不会恢复 `.alforce/state.db`**；排查完请通过 `edd/state.py`（`save_state`）或 `alforce_cli.py` 恢复并核对 `alforce_cli.py status`，**不要直接删除状态文件再强行 `--reset` 清洗全语料**（`--reset` 属于重置全部进度的高危动作，详见 `edd-loop`）。
+> ⚠️ `--all-pass` 会写入 `<target>/f2c_state.sweep_backup.json` 作为离线备份，而正式状态库位于 `.alforce/state.db`（`edd/state.py` 仅对名为 `f2c_state.json` 的路径读写 SQLite Store，其他文件名只读写 JSON）。**仅复制 `f2c_state.sweep_backup.json` 到 `f2c_state.json` 不会恢复 `.alforce/state.db`**；`alforce_cli.py` 当前不提供从离线备份恢复 Store 的子命令。排查完请通过 `edd/state.py`（`save_state`）写入 `.alforce/state.db` 并用 `alforce_cli.py status` 复核，**不要直接删除状态文件再强行 `--reset` 清洗全语料**（`--reset` 属于重置全部进度的高危动作，详见 `edd-loop`）。
 
 ## 要点
 

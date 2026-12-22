@@ -3291,6 +3291,52 @@ public:
 #endif
     }
 
+    // F2018 10.2.2.3 (bounds-remapping-list): ``p(lo1:hi1, ...) => target``.
+    // Mirrors ``ptr_array::remap_bounds`` for a native-Fortran pointer array
+    // descriptor: the binding has already established the storage base,
+    // element length, and leading element step, so this replaces each
+    // dimension's lower bound, extent, and column-major stride without
+    // changing the descriptor's ABI layout.
+    void remap_bounds(std::initializer_list<int> lbs,
+                      std::initializer_list<int> ubs) {
+        if constexpr (Rank > 0) {
+            const ptrdiff_t base_step =
+                (_stride_elems(0) != 0) ? _stride_elems(0) : 1;
+            auto li = lbs.begin();
+            auto ui = ubs.begin();
+            ptrdiff_t st = base_step;
+#ifdef F2C_ABI_IFORT
+            const ptrdiff_t el_len = _elem_span();
+            for (int k = 0; k < Rank; ++k) {
+                const ptrdiff_t lo = (li != lbs.end()) ? static_cast<ptrdiff_t>(*li++) : 1;
+                const ptrdiff_t hi = (ui != ubs.end()) ? static_cast<ptrdiff_t>(*ui++) : lo;
+                const ptrdiff_t ext = hi >= lo ? (hi - lo + 1) : 0;
+                dim[k].extent = ext;
+                dim[k].stride_bytes = st * el_len;
+                dim[k].lower_bound = ext > 0 ? lo : 1;
+                st *= ext;
+            }
+#else
+            ptrdiff_t offset_base = 0;
+            for (int k = 0; k < Rank; ++k) {
+                const ptrdiff_t lo = (li != lbs.end()) ? static_cast<ptrdiff_t>(*li++) : 1;
+                const ptrdiff_t hi = (ui != ubs.end()) ? static_cast<ptrdiff_t>(*ui++) : lo;
+                const ptrdiff_t ext = hi >= lo ? (hi - lo + 1) : 0;
+                dim[k].stride = st;
+                const ptrdiff_t eff_lo = ext > 0 ? lo : 1;
+                dim[k].lbound = eff_lo;
+                dim[k].ubound = eff_lo + ext - 1;
+                offset_base += st * eff_lo;
+                st *= ext;
+            }
+            offset = -offset_base;
+#endif
+        } else {
+            (void)lbs;
+            (void)ubs;
+        }
+    }
+
     // DEALLOCATE me → me.deallocate(): release storage and reset to the
     // unallocated state so native ``allocated()`` reports false.  Elements
     // that _resize_impl value-constructed are destroyed first (see
@@ -4142,6 +4188,38 @@ inline void ptr_array_bind_section(
     }
     p.rebind_from(fortran_array<T, N>::from_contiguous(
         const_cast<T*>(target.data()), extents, lbs));
+}
+
+// Mirror of ptr_array_bind_section for a native-Fortran pointer array
+// descriptor bound to a descriptor slice_view (including rank remapping
+// where N != SV::_f2c_rank, e.g. obj%view(0:m, 1:n) => obj%mem(1:len)).
+// SFINAE matches the ptr_array overload above: only slice_view carries _arr.
+template <int N, typename SV,
+          typename = decltype(std::declval<SV&>()._arr)>
+inline void ptr_array_bind_section(
+        fortran_array<typename SV::value_type, N>& p, SV s) {
+    using T = typename SV::value_type;
+    constexpr int R = SV::_f2c_rank;
+    static_assert(R > 0, "a section view states its rank");
+    static_assert(N > 0, "a section target binds an array descriptor");
+    if constexpr (N == R) {
+        p.rebind_from(s.to_descriptor());
+    } else {
+        ptrdiff_t extents[N];
+        ptrdiff_t lbs[N];
+        ptrdiff_t steps[N];
+        const ptrdiff_t base_step = (R == 1) ? s.assoc_step(0) : 1;
+        ptrdiff_t run = base_step;
+        for (int k = 0; k < N; ++k) {
+            extents[k] = (k == 0) ? s.size() : 1;
+            lbs[k] = 1;
+            steps[k] = run;
+            run *= extents[k];
+        }
+        const ptrdiff_t sp = s.assoc_elem_span();
+        p.rebind_from(fortran_array<T, N>::from_strides(
+            s.assoc_base(), extents, lbs, steps, static_cast<size_t>(sp)));
+    }
 }
 
 // ── DOT_PRODUCT over a native-Fortran descriptor slice view ──

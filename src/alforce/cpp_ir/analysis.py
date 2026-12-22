@@ -15,7 +15,7 @@ from typing import Any, List, Set
 from alforce.cpp_ir.expressions import (
     CppExpression, CppNamedBase, CppVariableRef, CppFortranArrayRef, CppArrayRef,
     CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef,
-    CppColRef, CppVoidPtrRef,
+    CppColRef, CppVoidPtrRef, CppFunctionCall,
 )
 from alforce.cpp_ir.nodes import (
     CppStatement, CppPreprocessorChoice, CppGoto, CppLabel, CppWriteStmt, CppReadStmt, CppOpenStmt,
@@ -173,6 +173,9 @@ def collect_cpp_reference_bases(stmts: List[CppStatement]) -> Set[str]:
             if base:
                 bases.add(base)
         elif isinstance(val, CppVoidPtrRef):
+            if val.name:
+                bases.add(val.name)
+        elif isinstance(val, CppFunctionCall) and not val.is_intrinsic:
             if val.name:
                 bases.add(val.name)
         if isinstance(val, (list, tuple)):

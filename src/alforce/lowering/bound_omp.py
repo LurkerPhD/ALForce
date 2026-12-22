@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from alforce.cpp_ir.cpp_types import CppArrayType
     from alforce.hir.bound_program import BoundProgram
     from alforce.hir.guards import GuardArena
-    from alforce.hir.semantic_values import EntityID, GuardID, NodeID, ScopeID
+    from alforce.hir.semantic_values import EntityID, GuardID, NodeID, Role, ScopeID
     from alforce.hir.semantic_plans import NamePlan
     from alforce.lowering.bound_context import OptionalBindings
     from alforce.lowering.bound_stmt import BoundLoweringState
@@ -1100,23 +1100,40 @@ def _scope_unit_node(scope_id: "ScopeID | None") -> "NodeID | None":
     return None
 
 
+def _is_dummy_procedure_entity(eid: "EntityID", roles: Sequence["Role"]) -> bool:
+    """True for a non-pointer Fortran dummy procedure (not a variable)."""
+    from alforce.hir.semantic_values import EntityKind
+
+    return (
+        all(role.dummy for role in roles)
+        and not any(role.pointer for role in roles)
+        and (
+            eid.kind is EntityKind.PROCEDURE
+            or all(role.external for role in roles)
+        )
+    )
+
+
 def omp_constant_names_for_scope(
     program: "BoundProgram",
     scope_id: "ScopeID | None",
 ) -> frozenset[str]:
-    """C++ reference bases of named constants referenced in the unit of *scope_id*.
+    """C++ reference bases of non-variable entities referenced in *scope_id*'s unit.
 
-    A Fortran named constant is not a variable (F2018 8.5.13) and needs no
-    data-sharing attribute.  The generated C++ may nevertheless materialize it
-    as a ``static`` variable (``_make_cpp_var_decl``) or a module-mangled
-    global (``F2C_ABI_MODULE(mod, name)`` for cross-file module PARAMETER
-    arrays), which g++ requires to be named in a ``default(none)`` region.
-    This set is the authority those names derive from: only entities whose
-    role is PARAMETER throughout qualify; module-mangled symbols use
-    ``DEFAULT_TARGET.module_symbol(...)`` to match
+    Fortran named constants (F2018 8.5.13) and non-pointer dummy procedures
+    are not variables and need no data-sharing attribute in OpenMP
+    ``default(none)`` regions (unlike procedure pointers, which are variables).
+    The generated C++ may nevertheless materialize a named constant as a
+    ``static`` variable (``_make_cpp_var_decl``) or a module-mangled global
+    (``F2C_ABI_MODULE(mod, name)`` for cross-file module PARAMETER arrays), and
+    a dummy procedure as a local lambda object (``bound_proc.py``), which g++
+    requires to be named in a ``default(none)`` region.  This set is the
+    authority those names derive from: only entities whose role is PARAMETER
+    throughout or non-pointer dummy procedure throughout qualify;
+    module-mangled symbols use ``DEFAULT_TARGET.module_symbol(...)`` to match
     ``CppNamedBase.reference_base()``, while plain identifiers are lowercased;
-    a reference base also emitted for a non-constant entity in the same unit
-    is excluded to keep shadowing safe.
+    a reference base also emitted for a variable entity in the same unit is
+    excluded to keep shadowing safe.
     """
     if scope_id is None:
         return frozenset()
@@ -1130,7 +1147,7 @@ def omp_constant_names_for_scope(
 
     from alforce.abi.target import DEFAULT_TARGET
     from alforce.hir.bound_program import MissingBoundRecord
-    from alforce.hir.semantic_values import EntityKind
+    from alforce.hir.semantic_values import EntityKind, ScopeKind
     from alforce.lowering._expr_helpers import local_mod_param_array_eids
 
     local_mpa = local_mod_param_array_eids(program)
@@ -1163,7 +1180,7 @@ def omp_constant_names_for_scope(
             ]
             if not roles:
                 continue
-            is_param = all(role.parameter for role in roles)
+            is_non_var = all(role.parameter for role in roles) or _is_dummy_procedure_entity(eid, roles)
             try:
                 plans = program.names_for(eid)
             except MissingBoundRecord:
@@ -1177,10 +1194,34 @@ def omp_constant_names_for_scope(
                     )
                 else:
                     name = plan.emitted_name.lower()
-                if is_param:
+                if is_non_var:
                     param_names.add(name)
                 else:
                     other_names.add(name)
+
+    cur_scope: ScopeID | None = scope_id
+    while cur_scope is not None:
+        if cur_scope.kind is ScopeKind.PROCEDURE:
+            for ent in program.entities_in_scope(cur_scope):
+                eid = ent.entity_id
+                if not ent.declarations:
+                    continue
+                roles = [
+                    rc.value
+                    for decl in ent.declarations
+                    for rc in decl.role.cases
+                ]
+                if not roles or not _is_dummy_procedure_entity(eid, roles):
+                    continue
+                try:
+                    plans = program.names_for(eid)
+                except MissingBoundRecord:
+                    continue
+                for plan in plans:
+                    if not plan.emitted_name:
+                        continue
+                    param_names.add(plan.emitted_name.lower())
+        cur_scope = cur_scope.parent
 
     result = frozenset(param_names - other_names)
     if len(_OMP_CONSTANT_NAMES_CACHE) > 64:

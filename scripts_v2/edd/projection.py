@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
@@ -21,6 +22,62 @@ _TS_FMT = '%Y-%m-%d %H:%M:%S'
 STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
 _BUILT_RAW_STATUSES = frozenset({'DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'})
 _NOT_BUILT_RAW_STATUSES = frozenset({'F2C_FAIL', 'CONVERT_FAIL', 'BUILD_FAIL'})
+_ABI_SHARD_RE = re.compile(r'^_abi_i\d+_r\d+/')
+
+
+def _count_compiled_cpp_stems(target_dir: str) -> int:
+    """Count candidate stems whose output object(s) exist and are fresh vs ``.cpp``."""
+    td = Path(target_dir)
+    obj_dir = td / 'curr' / 'obj'
+    cand_dir = td / 'curr' / 'cpp_candidates'
+    if not cand_dir.is_dir():
+        cand_dir = td / 'cpp_candidates'
+    if not obj_dir.is_dir() or not cand_dir.is_dir():
+        return 0
+
+    by_stem: dict[str, list[tuple[str, Path]]] = {}
+    try:
+        candidates = list(cand_dir.rglob('*.cpp'))
+    except OSError:
+        return 0
+
+    for cpp_path in candidates:
+        if '.f2c_work' in cpp_path.parts or cpp_path.name == 'common_blocks.cpp':
+            continue
+        try:
+            rel_posix = cpp_path.relative_to(cand_dir).as_posix()
+        except ValueError:
+            continue
+        norm = _ABI_SHARD_RE.sub('', rel_posix)
+        stem_key = Path(norm).with_suffix('').as_posix().lower()
+        by_stem.setdefault(stem_key, []).append((rel_posix, cpp_path))
+
+    compiled = 0
+    for items in by_stem.values():
+        all_fresh = True
+        for rel_posix, cpp_path in items:
+            try:
+                cpp_mtime = cpp_path.stat().st_mtime
+            except OSError:
+                all_fresh = False
+                break
+            rel_path = Path(rel_posix)
+            obj_cpp = obj_dir / rel_path.with_suffix('.cpp.o')
+            obj_stem = obj_dir / rel_path.with_suffix('.o')
+            found_fresh = False
+            for obj_path in (obj_cpp, obj_stem):
+                try:
+                    if obj_path.is_file() and obj_path.stat().st_mtime >= cpp_mtime:
+                        found_fresh = True
+                        break
+                except OSError:
+                    continue
+            if not found_fresh:
+                all_fresh = False
+                break
+        if all_fresh:
+            compiled += 1
+    return compiled
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
@@ -543,7 +600,8 @@ def _corpus_gate_flags(
 
 
 def _corpus_progress(conn: sqlite3.Connection, corpus: str,
-                     counts: dict[str, int]) -> dict[str, int]:
+                     counts: dict[str, int],
+                     target_dir: str = '') -> dict[str, int]:
     """Count stems with evidence for each phase, excluding the baseline."""
     total = sum(counts.values())
     runtime = counts.get('PASS', 0)
@@ -556,6 +614,9 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
         converted += counts.get('TODO', 0) + counts.get('WIP', 0)
     if all_built:
         built = converted - counts.get('BUILD_FAIL', 0)
+    elif scanned and target_dir:
+        compiled = _count_compiled_cpp_stems(target_dir)
+        built = min(max(0, converted - counts.get('BUILD_FAIL', 0)), max(built, compiled))
     return {'convert': converted, 'build': built, 'runtime': runtime}
 
 
@@ -1029,7 +1090,7 @@ def collect_snapshot(
             corpora[cname] = {
                 'total': sum(scounts.values()),
                 'counts': scounts,
-                'progress': _corpus_progress(conn, cname, scounts),
+                'progress': _corpus_progress(conn, cname, scounts, target_dir=target_dir),
                 'target_dir': target_dir,
                 'dependency_layers': _corpus_dependency_layers(conn, cname, target_dir),
                 'origin_ok': bool(cr['origin_ok']),

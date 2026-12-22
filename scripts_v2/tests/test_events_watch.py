@@ -1583,6 +1583,83 @@ def test_corpus_progress_distinguishes_conversion_build_and_runtime(tmp_path):
             assert label in rendered
 
 
+def test_corpus_progress_counts_fresh_compiled_cpp_objects(tmp_path):
+    import os
+    from edd import projection, store, watch
+
+    target = tmp_path / 'build_sample'
+    cand = target / 'curr' / 'cpp_candidates'
+    obj = target / 'curr' / 'obj'
+
+    def _touch(path: Path, mtime: float) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('// gen\n', encoding='utf-8')
+        os.utime(path, (mtime, mtime))
+
+    # Ignored helper files
+    _touch(cand / 'common_blocks.cpp', 100)
+    _touch(obj / 'common_blocks.cpp.o', 200)
+    _touch(cand / '.f2c_work' / 'scratch.cpp', 100)
+    _touch(obj / '.f2c_work' / 'scratch.cpp.o', 200)
+
+    # 1) Fresh .cpp.o -> counted
+    _touch(cand / 'src' / 'fresh.cpp', 100)
+    _touch(obj / 'src' / 'fresh.cpp.o', 150)
+    # 2) Stale .cpp.o -> NOT counted
+    _touch(cand / 'src' / 'stale.cpp', 200)
+    _touch(obj / 'src' / 'stale.cpp.o', 150)
+    # 3) Dual-ABI: both shards fresh -> counted
+    _touch(cand / '_abi_i4_r4' / 'src' / 'dual_ok.cpp', 100)
+    _touch(obj / '_abi_i4_r4' / 'src' / 'dual_ok.cpp.o', 110)
+    _touch(cand / '_abi_i4_r8' / 'src' / 'dual_ok.cpp', 100)
+    _touch(obj / '_abi_i4_r8' / 'src' / 'dual_ok.cpp.o', 110)
+    # 4) Dual-ABI: one shard stale -> NOT counted
+    _touch(cand / '_abi_i4_r4' / 'src' / 'dual_half.cpp', 100)
+    _touch(obj / '_abi_i4_r4' / 'src' / 'dual_half.cpp.o', 110)
+    _touch(cand / '_abi_i4_r8' / 'src' / 'dual_half.cpp', 200)
+    _touch(obj / '_abi_i4_r8' / 'src' / 'dual_half.cpp.o', 110)
+    # 5) object_rule='stem' fallback (.o) -> counted
+    _touch(cand / 'src' / 'stem_rule.cpp', 100)
+    _touch(obj / 'src' / 'stem_rule.o', 120)
+
+    db_path = tmp_path / 'state.db'
+    with store.Store(db_path) as db:
+        db.corpus.ensure('sample', target_dir=str(target))
+        db.stems.replace_all('sample', {
+            'src/fresh.f90': 'TODO',
+            'src/stale.f90': 'TODO',
+            'src/dual_ok.f90': 'TODO',
+            'src/dual_half.f90': 'TODO',
+            'src/stem_rule.f90': 'TODO',
+        })
+        eid = db.units.start('conv', corpus='sample', kind='u_convert_candidates')
+        db.units.finish('conv', exec_id=eid, result={'ok': True})
+
+        snap = projection.collect_snapshot(db_path)
+        assert snap['corpora']['sample']['progress'] == {
+            'convert': 5, 'build': 3, 'runtime': 0,
+        }
+        rendered = watch._build_corpus_text(snap, 'zh').plain
+        assert 'cpp编译问题排查进度' in rendered
+        assert '3/5' in rendered
+
+        # Bounds invariant: clamped to converted - BUILD_FAIL
+        db.stems.replace_all('sample', {
+            'src/fresh.f90': 'TODO',
+            'src/stale.f90': 'BUILD_FAIL',
+            'src/dual_ok.f90': 'TODO',
+        })
+        assert projection.collect_snapshot(db_path)['corpora']['sample']['progress'] == {
+            'convert': 3, 'build': 2, 'runtime': 0,
+        }
+
+        # Active reconversion (scanned=False) must NOT count disk .cpp.o
+        db.units.start('conv2', corpus='sample', kind='u_convert_candidates')
+        assert projection.collect_snapshot(db_path)['corpora']['sample']['progress'] == {
+            'convert': 1, 'build': 0, 'runtime': 0,
+        }
+
+
 def test_usage_latest_report_is_scoped_by_run_and_corpus(tmp_path):
     path = tmp_path / 'state.db'
     with _make_store(tmp_path) as db:

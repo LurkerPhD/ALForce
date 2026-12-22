@@ -84,6 +84,13 @@ def resolve_actual_decls(
     if not comps:
         for _anc_g, anc_dt in builder.derived_type_ancestors(tgt_fact.type_expr.type_id, guard):
             anc_eff = arena.and_(guard, _anc_g)
+            if anc_dt.name == member_name:
+                # F2018 7.5.7.2: An extended type has an implicit scalar,
+                # nonpointer, nonallocatable parent/ancestor component named
+                # after the ancestor type.  Do not fall back to entity_decls
+                # of the base object (which may carry pointer/allocatable/
+                # polymorphic attributes that do not apply to the subobject).
+                return ()
             comps = [
                 m for m in anc_dt.members
                 if m.name == member_name and arena.satisfiable(arena.and_(anc_eff, m.guard)) is not Proof.NO

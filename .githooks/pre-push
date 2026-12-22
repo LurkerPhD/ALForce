@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Auto-push submodule commits referenced by a superproject push to the SAME
+# remote name (e.g. `origin` or `github`) before allowing the superproject push.
+#
+# Why: this repository uses dual remotes (`origin` on Gitee, `github` on
+# GitHub) and keeps `submodule.recurse=false`, so `push.recurseSubmodules`
+# either skips submodules or pushes to the wrong upstream — breaking GitHub
+# Actions `actions/checkout@v4` with `submodules: recursive`.
+#
+# Opt out deliberately: ALFORCE_SKIP_SUBMODULE_PUSH=1 git push ...
+set -euo pipefail
+
+if [ "${ALFORCE_SKIP_SUBMODULE_PUSH:-0}" = "1" ]; then
+    exit 0
+fi
+
+remote_name="${1:-}"
+if [ -z "$remote_name" ]; then
+    exit 0
+fi
+
+[ -f .gitmodules ] || exit 0
+
+sub_entries="$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)"
+[ -n "$sub_entries" ] || exit 0
+
+zero_sha='0000000000000000000000000000000000000000'
+declare -A seen_sub=()
+
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+    if [ -z "${local_sha:-}" ] || [ "$local_sha" = "$zero_sha" ]; then
+        continue
+    fi
+
+    while read -r key sub_path; do
+        [ -n "${key:-}" ] && [ -n "${sub_path:-}" ] || continue
+        sub_name="${key#submodule.}"
+        sub_name="${sub_name%.path}"
+
+        sub_sha="$(git ls-tree "$local_sha" -- "$sub_path" | awk '$1=="160000" && $2=="commit" {print $3}')"
+        [ -n "$sub_sha" ] || continue
+
+        dedup_key="${sub_path}:${sub_sha}"
+        if [ -n "${seen_sub[$dedup_key]+x}" ]; then
+            continue
+        fi
+        seen_sub["$dedup_key"]=1
+
+        sub_branch="$(git config --file .gitmodules --get "submodule.${sub_name}.branch" 2>/dev/null || true)"
+        if [ -z "$sub_branch" ]; then
+            sub_branch='master'
+        fi
+
+        if [ ! -e "${sub_path}/.git" ]; then
+            echo "pre-push: submodule '${sub_path}' is not initialized locally; cannot verify/push ${sub_sha}." >&2
+            exit 1
+        fi
+
+        if ! git -C "$sub_path" cat-file -e "${sub_sha}^{commit}" 2>/dev/null; then
+            echo "pre-push: submodule '${sub_path}' is missing commit ${sub_sha} locally." >&2
+            exit 1
+        fi
+
+        if ! git -C "$sub_path" remote get-url "$remote_name" >/dev/null 2>&1; then
+            echo "pre-push: submodule '${sub_path}' has no remote named '${remote_name}'; aborting superproject push." >&2
+            exit 1
+        fi
+
+        remote_sub_sha="$(git -C "$sub_path" ls-remote --heads "$remote_name" "$sub_branch" | awk 'NR==1 {print $1}')"
+        if [ "$remote_sub_sha" = "$sub_sha" ]; then
+            continue
+        fi
+        if [ -n "$remote_sub_sha" ] && git -C "$sub_path" merge-base --is-ancestor "$sub_sha" "$remote_sub_sha" 2>/dev/null; then
+            continue
+        fi
+
+        echo "pre-push: pushing submodule '${sub_path}' (${sub_sha:0:9}) -> ${remote_name}/${sub_branch}" >&2
+        if ! git -C "$sub_path" push "$remote_name" "${sub_sha}:refs/heads/${sub_branch}"; then
+            echo "pre-push: failed to push submodule '${sub_path}' to '${remote_name}/${sub_branch}' (fast-forward only); aborting superproject push." >&2
+            exit 1
+        fi
+    done <<< "$sub_entries"
+done

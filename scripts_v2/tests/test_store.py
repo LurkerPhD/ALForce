@@ -458,3 +458,49 @@ def test_units_append_only_preserves_history_and_tracks_completed(tmp_path):
             (id2, 'wf-2', 'completed'),
         ]
         assert db.units.get_completed('fix:et_agent:demo:a.F:1:1')['id'] == id2
+
+
+def test_units_max_fix_round_and_completed_tdd_commit(tmp_path):
+    path = tmp_path / 'rounds.db'
+    with store.Store(path) as db:
+        assert db.units.max_fix_round('demo', 'baseline/baseline') == 0
+
+        db.units.start('fix:begin:demo:baseline/baseline:2', kind='fix_begin')
+        db.units.start('fix:et_commit:demo:baseline/baseline:4', kind='et_commit_gap')
+        db.units.start('fix:et_exhausted:demo:baseline/baseline:6', kind='et_check_extracted')
+        db.units.start('fix:finalize:demo:baseline/baseline:9', kind='fix_finalize_stem')
+        # Deeper sub-key and different key/corpus must be ignored.
+        db.units.start('fix:et_agent:demo:baseline/baseline:1:99', kind='et_agent')
+        db.units.start('fix:begin:demo:other/a.f:50', kind='fix_begin')
+        db.units.start('fix:begin:demo_x:baseline/baseline:77', kind='fix_begin')
+        assert db.units.max_fix_round('demo', 'baseline/baseline') == 9
+        assert db.units.max_fix_round('demo_x', 'baseline/baseline') == 77
+
+        # Underscore boundary must not match wildcard characters in LIKE.
+        assert db.units.max_fix_round('demox', 'baseline/baseline') == 0
+
+        assert db.units.has_completed_tdd_commit('gap_alpha') is False
+        db.units.start('tdd:commit:gap_alpha:1', kind='tdd_commit')
+        db.units.finish(
+            'tdd:commit:gap_alpha:1',
+            status='completed',
+            result={'committed': True, 'marked_done': False},
+        )
+        assert db.units.has_completed_tdd_commit('gap_alpha') is False
+
+        db.units.start('tdd:commit:gap_alpha:2', kind='tdd_commit')
+        db.units.finish(
+            'tdd:commit:gap_alpha:2',
+            status='failed',
+            result={'committed': True, 'marked_done': True},
+        )
+        assert db.units.has_completed_tdd_commit('gap_alpha') is False
+
+        db.units.start('tdd:commit:gap_alpha:3', kind='tdd_commit')
+        db.units.finish(
+            'tdd:commit:gap_alpha:3',
+            status='completed',
+            result={'committed': True, 'marked_done': True},
+        )
+        assert db.units.has_completed_tdd_commit('gap_alpha') is True
+        assert db.units.has_completed_tdd_commit('gapXalpha') is False

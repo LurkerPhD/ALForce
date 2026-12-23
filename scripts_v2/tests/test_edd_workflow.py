@@ -1489,6 +1489,64 @@ def test_next_unfinalized_fix_round_advances_when_et_exhausted(tmp_path: Path):
     assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 2
 
 
+def test_next_unfinalized_fix_round_monotonic_past_orphan_hole_and_missing_todo(tmp_path: Path):
+    import orch.edd_activities as edd_acts
+    from edd import todo_v2
+
+    probe_db = tmp_path / 'monotonic.db'
+    with Store(probe_db) as ps:
+        # Round 1: orphaned fix:et_commit (todo missing, no fix:finalize).
+        ps.units.start('fix:et_commit:demo:baseline/baseline:1', corpus='demo', kind='et_commit_gap')
+        ps.units.finish(
+            'fix:et_commit:demo:baseline/baseline:1',
+            status='completed',
+            outcome='ok',
+            result={'et_entry_id': 'orphan_gap', 'et_entry_ids': ['orphan_gap']},
+        )
+        # Round 2: finalized.
+        ps.units.start('fix:finalize:demo:baseline/baseline:2', corpus='demo', kind='fix_finalize_stem')
+        ps.units.finish('fix:finalize:demo:baseline/baseline:2', status='completed', outcome='ok')
+        # Round 3: done_gap missing from todo, but settled via completed tdd:commit.
+        ps.units.start('fix:et_commit:demo:baseline/baseline:3', corpus='demo', kind='et_commit_gap')
+        ps.units.finish(
+            'fix:et_commit:demo:baseline/baseline:3',
+            status='completed',
+            outcome='ok',
+            result={'et_entry_id': 'done_gap', 'et_entry_ids': ['done_gap']},
+        )
+        ps.units.start('tdd:commit:done_gap:1', corpus='demo', kind='tdd_commit')
+        ps.units.finish(
+            'tdd:commit:done_gap:1',
+            status='completed',
+            outcome='ok',
+            result={'committed': True, 'marked_done': True},
+        )
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 4
+
+    # Round 4: live_gap present and open -> resumable at round 4.
+    with Store(probe_db) as ps:
+        ps.todo.upsert(todo_v2.Entry(id='live_gap', status='open', kind='unit', corpus='demo'))
+        ps.units.start('fix:et_commit:demo:baseline/baseline:4', corpus='demo', kind='et_commit_gap')
+        ps.units.finish(
+            'fix:et_commit:demo:baseline/baseline:4',
+            status='completed',
+            outcome='ok',
+            result={'et_entry_id': 'live_gap', 'et_entry_ids': ['live_gap']},
+        )
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 4
+
+    # Round 5: crash-backfill fix:et_commit with empty et_entry_ids -> resumable at round 5.
+    with Store(probe_db) as ps:
+        ps.units.start('fix:et_commit:demo:baseline/baseline:5', corpus='demo', kind='et_commit_gap')
+        ps.units.finish(
+            'fix:et_commit:demo:baseline/baseline:5',
+            status='completed',
+            outcome='ok',
+            result={'et_entry_id': '', 'et_entry_ids': []},
+        )
+    assert edd_acts._next_unfinalized_fix_round(probe_db, 'demo', 'baseline/baseline') == 5
+
+
 def test_edd_sweep_build_failure_blocks_runtime_stage(
     temporal_server,
     tmp_path: Path,

@@ -601,6 +601,57 @@ class _UnitsRepo:
         ).fetchone()
         return self._row_to_dict(row) if row is not None else None
 
+    @staticmethod
+    def _escape_like(text: str) -> str:
+        return text.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+    def max_fix_round(self, corpus: str, key: str) -> int:
+        prefixes = (
+            f'fix:begin:{corpus}:{key}:',
+            f'fix:et_commit:{corpus}:{key}:',
+            f'fix:et_exhausted:{corpus}:{key}:',
+            f'fix:finalize:{corpus}:{key}:',
+        )
+        where = " OR ".join("unit_key LIKE ? ESCAPE '\\'" for _ in prefixes)
+        params = tuple(f'{self._escape_like(p)}%' for p in prefixes)
+        rows = self._s.conn.execute(
+            f'SELECT unit_key FROM units WHERE {where}',
+            params,
+        ).fetchall()
+        max_r = 0
+        for row in rows:
+            uk = str(row['unit_key'] or '')
+            for p in prefixes:
+                if uk.startswith(p):
+                    suffix = uk[len(p):]
+                    if suffix.isdigit():
+                        max_r = max(max_r, int(suffix))
+                    break
+        return max_r
+
+    def has_completed_tdd_commit(self, entry_id: str) -> bool:
+        prefix = f'tdd:commit:{entry_id}:'
+        rows = self._s.conn.execute(
+            "SELECT result_json FROM units "
+            "WHERE unit_key LIKE ? ESCAPE '\\' AND status = 'completed'",
+            (f'{self._escape_like(prefix)}%',),
+        ).fetchall()
+        for row in rows:
+            raw = row['result_json']
+            if not raw:
+                continue
+            try:
+                res = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if (
+                isinstance(res, dict)
+                and bool(res.get('committed'))
+                and bool(res.get('marked_done'))
+            ):
+                return True
+        return False
+
     def list_by_workflow(self, workflow_id: str,
                          run_id: str | None = None) -> list[dict[str, Any]]:
         if run_id is None:

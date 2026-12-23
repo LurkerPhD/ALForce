@@ -76,6 +76,7 @@ from orch.fix_activities import (  # noqa: E402
     u_et_verify_fortran_safe,
     u_et_verify_structure,
     u_et_verify_tdd,
+    u_fix_begin,
     u_fix_finalize_stem,
 )
 from orch.fix_types import (  # noqa: E402
@@ -83,6 +84,7 @@ from orch.fix_types import (  # noqa: E402
     EtVerifyFortranSafeInput,
     EtVerifyStructureInput,
     EtVerifyTddInput,
+    FixBeginInput,
     FixFinalizeStemInput,
     FixWorkflowInput,
     FixWorkflowResult,
@@ -1722,4 +1724,67 @@ def test_et_verify_tdd_does_not_cache_failure(tmp_path):
     assert res2.ok is True
     assert res2.skipped is False
     assert res2.fix_outcome == 'done'
+
+
+def test_fix_begin_marks_orphaned_et_commit_stale(tmp_path):
+    """Cached fix:et_commit referencing missing todo rows must return stale, not replay."""
+    repo, cfg_path = _init_fix_repo(tmp_path / 'repo')
+    db_path = repo / '.alforce' / 'state.db'
+
+    with Store(db_path) as s:
+        s.units.start('fix:et_commit:demo:baseline/baseline:1', corpus='demo', kind='et_commit_gap')
+        s.units.finish(
+            'fix:et_commit:demo:baseline/baseline:1',
+            status='completed',
+            outcome='ok',
+            result={'et_entry_id': 'orphan_gap', 'et_entry_ids': ['orphan_gap']},
+        )
+
+    res = u_fix_begin(
+        FixBeginInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            key='baseline/baseline',
+            stem='baseline',
+            baseline=True,
+            fail_status='BUILD_FAIL',
+            fail_details='synthetic build error',
+            max_fix_attempts=5,
+            fix_round=1,
+        )
+    )
+    assert res.et_already_committed is False
+    assert res.failure_stale is True
+    assert 'orphaned et_commit' in res.reason
+    assert 'orphan_gap' in res.reason
+
+    with Store(db_path) as s:
+        s.units.start('tdd:commit:orphan_gap:1', corpus='demo', kind='tdd_commit')
+        s.units.finish(
+            'tdd:commit:orphan_gap:1',
+            status='completed',
+            outcome='ok',
+            result={'committed': True, 'marked_done': True},
+        )
+
+    res2 = u_fix_begin(
+        FixBeginInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            key='baseline/baseline',
+            stem='baseline',
+            baseline=True,
+            fail_status='BUILD_FAIL',
+            fail_details='synthetic build error',
+            max_fix_attempts=5,
+            fix_round=1,
+        )
+    )
+    assert res2.et_already_committed is False
+    assert res2.failure_stale is True
+    assert 'already settled via tdd:commit' in res2.reason
 

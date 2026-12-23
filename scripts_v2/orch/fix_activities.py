@@ -462,11 +462,13 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
         events.emit_unit_finish(sink, unit_key, status='completed', result=out)
         return out
 
-    # A stale request consumed no attempt. Re-evaluate it if the same round
-    # is resumed after another conversion, while preserving charged attempts.
+    # A stale or budget-exhausted request consumed no attempt. Re-evaluate it if
+    # the same round is resumed after another conversion or raised budget, while
+    # preserving charged attempts.
     with store_mod.Store(dpath) as s:
         prior = s.units.get(unit_key)
-        retry_stale = bool(prior and (prior.get('result') or {}).get('failure_stale'))
+        prior_res = (prior.get('result') or {}) if prior else {}
+        retry_stale = bool(prior_res.get('failure_stale') or prior_res.get('budget_exhausted'))
 
     unit_res = run_unit(
         unit_key,
@@ -495,12 +497,29 @@ def u_fix_begin(inp: FixBeginInput) -> FixBeginResult:
                 data.update(failure_stale=True, reason=reason)
         commit_row = s.units.get_completed(commit_unit_key)
         if commit_row is not None:
-            data['et_already_committed'] = True
             commit_data = dict(commit_row.get('result') or {})
             eid = str(commit_data.get('et_entry_id') or '')
-            data['et_entry_id'] = eid
             eids = [str(x) for x in (commit_data.get('et_entry_ids') or []) if x]
-            data['et_entry_ids'] = eids or ([eid] if eid else [])
+            eids = eids or ([eid] if eid else [])
+            missing = [x for x in eids if s.todo.get(x) is None] if eids else []
+            if missing:
+                all_committed = all(s.units.has_completed_tdd_commit(x) for x in missing)
+                data['et_already_committed'] = False
+                data['failure_stale'] = True
+                if all_committed:
+                    data['reason'] = (
+                        f'cached et_commit {commit_unit_key} references todo '
+                        f'entry/entries already settled via tdd:commit: {", ".join(missing)}'
+                    )
+                else:
+                    data['reason'] = (
+                        f'orphaned et_commit {commit_unit_key} references missing '
+                        f'todo entry/entries: {", ".join(missing)}'
+                    )
+            else:
+                data['et_already_committed'] = True
+                data['et_entry_id'] = eid
+                data['et_entry_ids'] = eids
 
     return FixBeginResult(**{k: v for k, v in data.items() if k in FixBeginResult.__dataclass_fields__})
 

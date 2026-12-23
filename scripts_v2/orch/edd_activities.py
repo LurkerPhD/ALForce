@@ -732,17 +732,24 @@ def _is_fix_round_settled(s: store_mod.Store, corpus: str, key: str, r: int) -> 
         return False
     for eid in entry_ids:
         entry = s.todo.get(eid)
-        if entry is None or entry.status != 'done':
+        if entry is None:
+            # u_et_commit_gap inserts todo and finishes fix:et_commit atomically,
+            # so a missing row means eid was already settled and dropped by sync
+            # or pruned; resuming this round cannot pass u_et_verify_tdd.
+            continue
+        if entry.status != 'done':
             return False
     return True
 
 
 def _next_unfinalized_fix_round_with_store(s: store_mod.Store, corpus: str, key: str) -> int:
-    """Return the lowest fix_round not finalized, exhausted, or settled in todo."""
-    r = 1
-    while _is_fix_round_settled(s, corpus, key, r):
-        r += 1
-    return r
+    """Return the monotonic next fix_round, resuming only the latest unsettled round."""
+    max_r = s.units.max_fix_round(corpus, key)
+    if max_r <= 0:
+        return 1
+    if _is_fix_round_settled(s, corpus, key, max_r):
+        return max_r + 1
+    return max_r
 
 
 def _next_unfinalized_fix_round(db_path: Path, corpus: str, key: str) -> int:

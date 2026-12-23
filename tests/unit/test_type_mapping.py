@@ -187,6 +187,8 @@ class TestTypeNameHelpers:
 
     def test_ptr_array_type_name(self):
         assert ptr_array_type_name("f2c_real") == "f2c::ptr_array<f2c_real>"
+        assert ptr_array_type_name("f2c_real", rank=1) == "f2c::ptr_array<f2c_real, 1>"
+        assert ptr_array_type_name("f2c_real", rank=2) == "f2c::ptr_array<f2c_real, 2>"
 
     def test_scalar_ptr_type_name(self):
         assert scalar_ptr_type_name("f2c_real") == "f2c::scalar_ptr<f2c_real>"

@@ -1373,7 +1373,7 @@ def _slot_parts(
                     else emit_type(_cpp_type(eff_dummy_t, int_width, real_width, program=program))
                 )
                 np_t = (
-                    _patn_pa(np_elem)
+                    _patn_pa(np_elem, rank=arg.dummy_rank)
                     if arg.dummy_rank > 0
                     else _sptn_pa(np_elem)
                 )
@@ -1396,7 +1396,7 @@ def _slot_parts(
                     if arg.actual_is_char_array
                     else emit_type(_cpp_type(eff_dummy_t, int_width, real_width, program=program))
                 )
-                _cpa_type = _patn_cpa(_cpa_elem)
+                _cpa_type = _patn_cpa(_cpa_elem, rank=arg.dummy_rank)
                 before.append(
                     CppVarDecl(
                         name=_cpa_name,

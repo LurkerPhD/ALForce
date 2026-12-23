@@ -2178,30 +2178,63 @@ inline arr<T, Rank> value_of(const fortran_array<T, Rank>& v) {
 // PTR to a block of storage is).  Without SHAPE the pointer is a scalar, so
 // the association is one element.
 namespace f2c {
-template<typename T>
-inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, std::initializer_list<int> shape) {
+template<typename T, int Rank>
+inline void c_f_pointer(void* cptr, ptr_array<T, Rank>& fptr, std::initializer_list<int> shape) {
+    int ext[7] = {0, 0, 0, 0, 0, 0, 0};
+    int r = 0;
     std::size_t n = 1;
-    for (int d : shape) n *= static_cast<std::size_t>(d < 0 ? 0 : d);
-    T* first = static_cast<T*>(cptr);
-    fptr.assign(first, first + n);
-}
-
-template<typename T, typename ShapeArr,
-         std::enable_if_t<std::is_integral_v<typename std::decay_t<ShapeArr>::value_type>, int> = 0>
-inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, const ShapeArr& shape) {
-    std::size_t n = 1;
-    for (ptrdiff_t d = 0; d < shape.size(); ++d) {
-        auto v = shape(static_cast<int>(d + 1));
-        n *= static_cast<std::size_t>(v < 0 ? 0 : v);
+    for (int d : shape) {
+        const int e = d < 0 ? 0 : d;
+        if (r < 7) ext[r++] = e;
+        n *= static_cast<std::size_t>(e);
     }
     T* first = static_cast<T*>(cptr);
-    fptr.assign(first, first + n);
+    fptr.data_ = first;
+    fptr.size_ = n;
+    fptr.assoc_ = first != nullptr;
+    fptr.owns_ = false;
+    fptr.stride_ = 1;
+    fptr.lb_ = 1;
+    for (int k = 0; k < 7; ++k) fptr.lbs_[k] = 1;
+    fptr.set_shape(r > 0 ? r : 1, ext);
 }
 
-template<typename T>
-inline void c_f_pointer(void* cptr, ptr_array<T>& fptr) {
+template<typename T, int Rank, typename ShapeArr,
+         std::enable_if_t<std::is_integral_v<typename std::decay_t<ShapeArr>::value_type>, int> = 0>
+inline void c_f_pointer(void* cptr, ptr_array<T, Rank>& fptr, const ShapeArr& shape) {
+    int ext[7] = {0, 0, 0, 0, 0, 0, 0};
+    const int nd = static_cast<int>(shape.size());
+    int r = 0;
+    std::size_t n = 1;
+    for (int d = 0; d < nd; ++d) {
+        const int v = static_cast<int>(shape(d + 1));
+        const int e = v < 0 ? 0 : v;
+        if (r < 7) ext[r++] = e;
+        n *= static_cast<std::size_t>(e);
+    }
     T* first = static_cast<T*>(cptr);
-    fptr.assign(first, first + 1);
+    fptr.data_ = first;
+    fptr.size_ = n;
+    fptr.assoc_ = first != nullptr;
+    fptr.owns_ = false;
+    fptr.stride_ = 1;
+    fptr.lb_ = 1;
+    for (int k = 0; k < 7; ++k) fptr.lbs_[k] = 1;
+    fptr.set_shape(r > 0 ? r : 1, ext);
+}
+
+template<typename T, int Rank>
+inline void c_f_pointer(void* cptr, ptr_array<T, Rank>& fptr) {
+    T* first = static_cast<T*>(cptr);
+    fptr.data_ = first;
+    fptr.size_ = first != nullptr ? 1 : 0;
+    fptr.assoc_ = first != nullptr;
+    fptr.owns_ = false;
+    fptr.stride_ = 1;
+    fptr.lb_ = 1;
+    for (int k = 0; k < 7; ++k) fptr.lbs_[k] = 1;
+    int ext[7] = {static_cast<int>(fptr.size_), 0, 0, 0, 0, 0, 0};
+    fptr.set_shape(1, ext);
 }
 
 // The SCALAR case: ``type(t), pointer :: img`` is a ``scalar_ptr<T>``

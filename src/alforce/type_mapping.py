@@ -1080,8 +1080,10 @@ def common_ref_type_name(inner_name: str) -> str:
     return f"f2c::common_ref<{inner_name}>"
 
 
-def ptr_array_type_name(elem_name: str) -> str:
+def ptr_array_type_name(elem_name: str, rank: int = 0) -> str:
     """C++ runtime type name for a Fortran POINTER array."""
+    if rank > 0:
+        return f"f2c::ptr_array<{elem_name}, {rank}>"
     return f"f2c::ptr_array<{elem_name}>"
 
 
@@ -2181,7 +2183,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             cpp_elem = ptr_array_element_type(cpp_elem)
             elem_name = type_to_string(cpp_elem)
             ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
-                                       name=ptr_array_type_name(elem_name),
+                                       name=ptr_array_type_name(elem_name, rank=len(extents)),
                                        element_type=cpp_elem,
                                        rank=len(extents),
                                        char_len_deferred=_len_deferred)

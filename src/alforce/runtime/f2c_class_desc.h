@@ -3670,8 +3670,8 @@ struct array_traits<poly_array<N, T>> {
 // The sibling overloads bind an ``arr`` section and a descriptor
 // ``slice_view``; without this one the call had no candidate (measured:
 // gap_dg_pointer_array_4).
-template <typename T, int N, typename P>
-inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N, P>& s) {
+template <typename T, int Rank, int N, typename P>
+inline void ptr_array_bind_section(ptr_array<T, Rank>& p, const poly_array<N, P>& s) {
     const std::size_t n = s.capacity();
     p.data_ = n > 0 ? static_cast<T*>(s.data()) : nullptr;
     p.size_ = n;
@@ -3873,8 +3873,8 @@ inline void poly_bind_ptr_section(poly_array<N, T>& p,
 //: The slice is taken with the POLYMORPHIC descriptor's own bounds (the elided
 //: sentinels resolve against ITS span), then bound with the typed binder,
 //: which is the rule the two-sided spellings already use.
-template<int N, typename T, typename P>
-inline void poly_bind_ptr_section(ptr_array<T>& p, const poly_array<N, P>& t,
+template<int N, typename T, int Rank, typename P>
+inline void poly_bind_ptr_section(ptr_array<T, Rank>& p, const poly_array<N, P>& t,
                                   int lo, int hi, int st) {
     const int lb = static_cast<int>(t.lbound(0));
     const int ub = static_cast<int>(t.lbound(0) + t.extent(0) - 1);

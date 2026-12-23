@@ -1881,8 +1881,8 @@ template<typename T, int N>
 inline int rank(const arr<T, N>&) { return N; }
 template<typename T, int N>
 inline int rank(const arrs_section<T, N>& a) { return a.section_rank(); }
-template<typename T>
-inline int rank(const ptr_array<T>& a) { return a.rank(); }
+template<typename T, int Rank>
+inline int rank(const ptr_array<T, Rank>& a) { return a.rank(); }
 
 // ── PRODUCT (unified over array_traits<A>) ──────────────────────
 template<typename A,
@@ -2036,8 +2036,8 @@ F2C_CHAR_DESC_REDUCTION(minval)
 // The generic ``_f2c_rank`` forms do not serve this type — its constant is
 // 1 — which is why this overload exists at all, and why it must ask the
 // object like they do.
-template<typename R = f2c_i4, typename T>
-inline arr<R, 1> shape(const ptr_array<T>& a) {
+template<typename R = f2c_i4, typename T, int Rank>
+inline arr<R, 1> shape(const ptr_array<T, Rank>& a) {
     const int N = a.rank() > 0 ? a.rank() : 1;
     arr<R, 1> r(std::array<int, 1>{N});
     for (int d = 0; d < N; ++d) r.data()[d] = static_cast<R>(a.extent(d));
@@ -5649,7 +5649,7 @@ inline arr<R, 1> ubound(const arr<T, N>& a) {
 // above stay more specialized, so this cannot take their calls.
 template<typename R = f2c_i4, typename A,
          typename = array_like_bounds<A>,
-         typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0)>>
+         typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0 || is_f2c_array_v<A>)>>
 inline arr<R, 1> lbound(const A& a) {
     const int Rank = _f2c_array_rank(a);
     arr<R, 1> r(std::array<int, 1>{Rank});
@@ -5659,7 +5659,7 @@ inline arr<R, 1> lbound(const A& a) {
 
 template<typename R = f2c_i4, typename A,
          typename = array_like_bounds<A>,
-         typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0)>>
+         typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0 || is_f2c_array_v<A>)>>
 inline arr<R, 1> ubound(const A& a) {
     const int Rank = _f2c_array_rank(a);
     arr<R, 1> r(std::array<int, 1>{Rank});

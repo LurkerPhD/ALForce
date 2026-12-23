@@ -5036,8 +5036,8 @@ struct write_builder {
     }
 
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
-    template<typename T>
-    write_builder& operator,(const f2c::ptr_array<T>& parr) {
+    template<typename T, int Rank>
+    write_builder& operator,(const f2c::ptr_array<T, Rank>& parr) {
         if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
@@ -5045,7 +5045,7 @@ struct write_builder {
             // are appended one at a time — the same walk the formatted
             // branches below take.  A contiguous association keeps the bulk
             // record it has always written.
-            if (parr.elem_stride() == 1) {
+            if (parr.contiguous()) {
                 _unf_append_bytes(parr.data(), sizeof(T) * parr.size());
             } else {
                 for (size_t _i = 0; _i < parr.size(); ++_i) {
@@ -7642,8 +7642,8 @@ struct sprintf_builder {
     }
 
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
-    template<typename T>
-    sprintf_builder& operator,(const f2c::ptr_array<T>& parr) {
+    template<typename T, int Rank>
+    sprintf_builder& operator,(const f2c::ptr_array<T, Rank>& parr) {
         for (size_t _i = 0; _i < parr.size(); ++_i) {
             (*this), parr.flat_elem(_i);
         }

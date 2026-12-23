@@ -3033,32 +3033,35 @@ inline fstrs_view& fstrs_view::operator=(const fstrs_view& x) {
 // one are stated here, where the string family is complete — the same
 // arrangement ``fstrs_view::to_arr`` and ``char_array_elem_len`` use for the
 // descriptor spelling of the same array.
+template<int Rank>
+struct _ptr_to_arr_type<fstring<0>, Rank> {
+    using type = arr<fstring_dyn, (Rank > 0 ? Rank : 1)>;
+};
 template<>
-struct _ptr_to_arr_type<fstring<0>> { using type = arr<fstring_dyn, 1>; };
+struct _ptr_flat_arr_type<fstring<0>> { using type = arr<fstring_dyn, 1>; };
 
-template<typename T>
+template<typename T, int Rank>
 template<typename U, std::enable_if_t<_ptr_runtime_char_v<U>, int>>
-inline fstring_view ptr_array<T>::elem_view(const T* at) const {
+inline fstring_view ptr_array<T, Rank>::elem_view(const T* at) const {
     return fstring_view(const_cast<char*>(reinterpret_cast<const char*>(at)),
                         _elem_span());
 }
 
-// The association as an OWNING rank-1 array of CHARACTER values — the
-// materialization every shared array operator asks an operand for.  Each
-// element takes ITS OWN declared length, exactly as ``fstrs_view::to_arr``
-// states for the assumed-length dummy over the same bytes.
-template<typename T>
-inline typename _ptr_to_arr_type<T>::type ptr_array<T>::to_arr() const {
+// The association as an OWNING rank-1 array of CHARACTER/element values.
+template<typename T, int Rank>
+inline typename _ptr_flat_arr_type<T>::type ptr_array<T, Rank>::to_arr_flat() const {
     if constexpr (_ptr_runtime_char_v<T>) {
         const int n = static_cast<int>(size_);
         const std::size_t w = _elem_span();
         arr<fstring_dyn, 1> r(n);
-        for (int i = 0; i < n; ++i) {
-            const char* at =
-                reinterpret_cast<const char*>(data_)
-                + i * static_cast<std::size_t>(stride_) * w;
-            r.data()[i].resize(w);
-            r.data()[i].assign(at, w);
+        if (data_ != nullptr) {
+            for (int i = 0; i < n; ++i) {
+                const char* at =
+                    reinterpret_cast<const char*>(data_)
+                    + _flat_byte_off(static_cast<std::size_t>(i));
+                r.data()[i].resize(w);
+                r.data()[i].assign(at, w);
+            }
         }
         return r;
     } else {
@@ -3070,14 +3073,66 @@ inline typename _ptr_to_arr_type<T>::type ptr_array<T>::to_arr() const {
     }
 }
 
+// Rank-preserving materialization at compile-time rank SR.
+template<typename T, int Rank>
+template<int SR>
+inline typename _ptr_to_arr_type<T, SR>::type ptr_array<T, Rank>::to_arr_ranked() const {
+    static_assert(SR > 0, "to_arr_ranked requires positive rank");
+    std::array<int, SR> dims{};
+    if (ndim_ >= SR) {
+        for (int k = 0; k < SR; ++k) {
+            const int e = extent(k);
+            dims[k] = e > 0 ? e : 0;
+        }
+    } else if constexpr (SR == 1) {
+        dims[0] = static_cast<int>(size_);
+    } else {
+        const int n = static_cast<int>(size_);
+        dims[0] = n > 0 ? n : 0;
+        for (int k = 1; k < SR; ++k) dims[k] = n > 0 ? 1 : 0;
+    }
+    if constexpr (_ptr_runtime_char_v<T>) {
+        const std::size_t w = _elem_span();
+        arr<fstring_dyn, SR> r(dims);
+        const int total = r.capacity();
+        const int n = static_cast<int>(size_) < total ? static_cast<int>(size_) : total;
+        if (data_ != nullptr) {
+            for (int i = 0; i < n; ++i) {
+                const char* at =
+                    reinterpret_cast<const char*>(data_)
+                    + _flat_byte_off(static_cast<std::size_t>(i));
+                r.data()[i].resize(w);
+                r.data()[i].assign(at, w);
+            }
+        }
+        return r;
+    } else {
+        arr<T, SR> r(dims);
+        const int total = r.capacity();
+        const std::size_t n = static_cast<std::size_t>(total) < size_
+                                  ? static_cast<std::size_t>(total) : size_;
+        if (data_ != nullptr)
+            for (std::size_t i = 0; i < n; ++i)
+                _assign_elem(r.data()[i], flat_elem(i));
+        return r;
+    }
+}
+
+// The association as an OWNING array of values at its declared rank (rank 1
+// when Rank == 0) — the materialization every shared array operator asks for.
+template<typename T, int Rank>
+inline typename _ptr_to_arr_type<T, Rank>::type ptr_array<T, Rank>::to_arr() const {
+    return to_arr_ranked<(Rank > 0 ? Rank : 1)>();
+}
+
 // ``p => x`` where x is the assumed-length / assumed-shape CHARACTER array a
 // dummy is bound as (``fstrs_view``).  The pointer's LEN is the TARGET's
 // (F2018 7.4.4.2 — for a DEFERRED length parameter; a declared one was fixed
 // at procedure entry and ``len_bound_`` says so), and the target's shape is
 // the association's shape.
-template<typename T>
+template<typename T, int Rank>
 template<typename U, std::enable_if_t<_ptr_runtime_char_v<U>, int>>
-inline void ptr_array<T>::bind_to(const fstrs_view& target) {
+inline void ptr_array<T, Rank>::bind_to(const fstrs_view& target) {
     data_ = reinterpret_cast<T*>(const_cast<char*>(target.data()));
     size_ = target.count();
     assoc_ = target.data() != nullptr;
@@ -3099,9 +3154,9 @@ inline void ptr_array<T>::bind_to(const fstrs_view& target) {
 // first one's address and width, and the byte distance between consecutive
 // ones, which the view answers through the same per-element interface the
 // I/O runtime walks.  See the declaration in f2c_ptr_array.h.
-template<typename T>
+template<typename T, int Rank>
 template<typename S>
-inline void ptr_array<T>::bind_to(const elem_substr_view<S>& target) {
+inline void ptr_array<T, Rank>::bind_to(const elem_substr_view<S>& target) {
     static_assert(_ptr_is_packed_char_v<T>,
                   "a substring association is a strided CHARACTER window; "
                   "only a CHARACTER element type can designate one");

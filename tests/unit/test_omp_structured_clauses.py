@@ -14,6 +14,7 @@ from alforce.cpp_ir.nodes import (
     CppExprStmt,
     CppExternBlock,
     CppFunction,
+    CppOmpClauseSet,
     CppOmpDirective,
     CppOmpReductionClause,
     CppTranslationUnit,
@@ -369,3 +370,117 @@ end module omp_synth_mod
         capture_output=True, text=True,
     )
     assert check.returncode == 0, check.stderr
+
+
+def test_block_shadow_preserves_outer_loop_constant_and_unclassified_refs(tmp_path: Path) -> None:
+    from alforce.lowering.bound_omp import OmpScopeContext, _resolve_omp_region_clauses
+
+    # Unit check: inner BLOCK declares local `x`, outer code after BLOCK uses
+    # outer `x` as (a) an unclassified free ref and (b) a Fortran PARAMETER.
+    directive = CppOmpDirective(
+        payload="parallel do default(none) shared(a) private(i)",
+        clauses=CppOmpClauseSet(
+            construct="parallel for",
+            default="none",
+            shared=("a",),
+            private=("i",),
+        ),
+    )
+    block = CppCompound(stmts=[
+        CppVarDecl(name="x", type=CppFundamentalType("int", 4)),
+        CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name="x"), op=" = ", right=CppLiteral(value="1"),
+        )),
+    ])
+    outer_use = CppExprStmt(expr_obj=CppBinaryOp(
+        left=CppVariableRef(name="a"), op=" = ", right=CppVariableRef(name="x"),
+    ))
+    body = CppCompound(stmts=[block, outer_use])
+
+    resolved_unclass = _resolve_omp_region_clauses(
+        directive, body, scope_ctx=OmpScopeContext(),
+    )
+    assert resolved_unclass.clauses is not None
+    assert "x" in resolved_unclass.clauses.unclassified_refs
+
+    resolved_const = _resolve_omp_region_clauses(
+        directive, body, scope_ctx=OmpScopeContext(constant_names=frozenset({"x"})),
+    )
+    assert resolved_const.clauses is not None
+    assert "x" in resolved_const.clauses.shared
+    assert "x" not in resolved_const.clauses.unclassified_refs
+
+    # Fortran end-to-end compile check: BLOCK-local j before/after outer loop j,
+    # strictly block-local loop k (must NOT appear in outer private), shadowed
+    # outer PARAMETER, nested task with block-local variable, and g++ -fopenmp -c.
+    src = """\
+program omp_shadow_all
+  implicit none
+  integer, parameter :: bias = 5
+  integer :: a(4), b(4), c(4), i, j, m
+
+  a = 0
+  !$omp parallel do default(none) shared(a) private(i)
+  do i = 1, 4
+    block
+      integer :: j
+      j = i + 1
+      a(i) = j
+    end block
+    do j = 1, 3
+      a(i) = a(i) + j
+    end do
+  end do
+  !$omp end parallel do
+
+  b = 0
+  !$omp parallel do default(none) shared(b) private(i)
+  do i = 1, 4
+    do j = 1, 3
+      b(i) = b(i) + j
+    end do
+    block
+      integer :: j, k, bias
+      bias = i
+      do k = 1, 2
+        b(i) = b(i) + k + bias
+      end do
+      j = i + 1
+      b(i) = b(i) + j
+    end block
+    b(i) = b(i) + bias
+  end do
+  !$omp end parallel do
+
+  c = 0
+  !$omp parallel default(none) shared(c) private(i)
+  !$omp single
+  do i = 1, 4
+    !$omp task default(none) shared(c) firstprivate(i)
+    do m = 1, 1
+      block
+        integer :: j
+        j = i
+        c(i) = j
+      end block
+      do j = 1, 2
+        c(i) = c(i) + j
+      end do
+    end do
+    !$omp end task
+  end do
+  !$omp end single
+  !$omp end parallel
+
+  print *, a, b, c
+end program omp_shadow_all
+"""
+    cpp, _ = _compile_and_compare_gfortran(tmp_path, "omp_shadow_all", src, num_threads=4)
+    pragmas = [ln for ln in cpp.splitlines() if ln.startswith("#pragma omp ")]
+    p_a = next(ln for ln in pragmas if "shared(a)" in ln)
+    p_b = next(ln for ln in pragmas if "shared(b" in ln)
+    p_task = next(ln for ln in pragmas if "omp task default(none)" in ln)
+    assert "private(i, j)" in p_a, p_a
+    assert "private(i, j)" in p_b, p_b
+    assert "k" not in p_b.split("private(", 1)[1].split(")", 1)[0], p_b
+    assert "private(j, m)" in p_task, p_task

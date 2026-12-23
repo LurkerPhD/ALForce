@@ -35,6 +35,7 @@ from alforce.cpp_ir.nodes import (
     CppExprStmt,
     CppFor,
     CppForallStmt,
+    CppLambda,
     CppOmpArrayReduction,
     CppOmpClauseSet,
     CppOmpDirective,
@@ -1413,7 +1414,7 @@ class OmpScopeContext:
     abi_companions: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-_OMP_UNIT_SYMBOLS_CACHE: dict[tuple[object, object], OmpScopeContext] = {}
+_OMP_UNIT_SYMBOLS_CACHE: dict[tuple[object, object, object], OmpScopeContext] = {}
 _COLLAPSE_RE = re.compile(r"\bcollapse\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
 _OMP_RUNTIME_PREFIXES = (
     RUNTIME_NAMESPACE_PREFIX, "std::", "omp_", "F2C_ABI_PROC(", "_f2c_omp_",
@@ -1460,7 +1461,7 @@ def _build_unit_scope_context(
     unit_node = _scope_unit_node(scope_id)
     if unit_node is None:
         return OmpScopeContext()
-    key = (program.compilation_id, unit_node)
+    key = (program.compilation_id, unit_node, scope_id)
     cached = _OMP_UNIT_SYMBOLS_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1541,6 +1542,8 @@ def _build_unit_scope_context(
             ]
             if not roles:
                 continue
+            if eid.scope.kind is ScopeKind.BLOCK:
+                continue
             if all(role.parameter for role in roles):
                 _record_entity(eid, "parameter")
             elif _is_dummy_procedure_entity(eid, roles):
@@ -1550,7 +1553,7 @@ def _build_unit_scope_context(
 
     cur_scope: ScopeID | None = scope_id
     while cur_scope is not None:
-        if cur_scope.kind is ScopeKind.PROCEDURE:
+        if cur_scope.kind in (ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.BLOCK):
             for ent in program.entities_in_scope(cur_scope):
                 eid = ent.entity_id
                 if not ent.declarations:
@@ -1564,7 +1567,10 @@ def _build_unit_scope_context(
                     continue
                 if _is_dummy_procedure_entity(eid, roles):
                     _record_entity(eid, "dummy_procedure")
-                elif eid.kind is EntityKind.DATA and not all(role.parameter for role in roles):
+                elif eid.kind is EntityKind.DATA and all(role.parameter for role in roles):
+                    if cur_scope.kind is ScopeKind.BLOCK:
+                        _record_entity(eid, "parameter")
+                elif eid.kind is EntityKind.DATA:
                     _record_entity(eid, "variable")
         cur_scope = cur_scope.parent
 
@@ -1977,7 +1983,10 @@ def _associated_loops(
     return assoc_vars, extra_stmts
 
 
-def _collect_sequential_loop_vars(stmts: Sequence[CppStatement]) -> set[str]:
+def _collect_sequential_loop_vars(
+    stmts: Sequence[CppStatement],
+    scope_locals: frozenset[str] = frozenset(),
+) -> set[str]:
     """Iteration variables of sequential loops in a construct's statement list.
 
     A pragma at index *i* governs the statement at *i + 1*.  A privatizing
@@ -1989,15 +1998,25 @@ def _collect_sequential_loop_vars(stmts: Sequence[CppStatement]) -> set[str]:
     its inner sequential loops are still collected for the enclosing region.
     Other directives (``single``, ``critical``, ...) do not create a
     data-sharing environment; their target is walked normally.
+
+    ``scope_locals`` tracks variables declared in enclosing lexical scopes of
+    the current region so a block-local loop variable is excluded without
+    shadowing an outer loop of the same name after the block exits.
     """
     names: set[str] = set()
+    cur_locals = set(scope_locals)
     i = 0
     n = len(stmts)
     while i < n:
         st = stmts[i]
         directives = _omp_directive_stmts(st)
         if directives is None:
-            names |= _collect_stmt_loop_vars(st)
+            if isinstance(st, CppVarDecl):
+                if st.name:
+                    cur_locals.add(st.name.lower())
+                i += 1
+                continue
+            names |= _collect_stmt_loop_vars(st, frozenset(cur_locals))
             i += 1
             continue
         i += 1
@@ -2020,27 +2039,45 @@ def _collect_sequential_loop_vars(stmts: Sequence[CppStatement]) -> set[str]:
         ]
         if loop_clauses:
             max_clause = max(loop_clauses, key=_collapse_depth_of_clauses)
-            _assoc, inner_stmts = _associated_loops(max_clause, target)
+            assoc, inner_stmts = _associated_loops(max_clause, target)
             if inner_stmts:
-                names |= _collect_sequential_loop_vars(inner_stmts)
+                inner_locals = frozenset(cur_locals) | frozenset(
+                    v.lower() for v in assoc
+                )
+                names |= _collect_sequential_loop_vars(inner_stmts, inner_locals)
             else:
-                names |= _collect_stmt_loop_vars(target)
+                names |= _collect_stmt_loop_vars(target, frozenset(cur_locals))
             continue
-        names |= _collect_stmt_loop_vars(target)
+        names |= _collect_stmt_loop_vars(target, frozenset(cur_locals))
     return names
 
 
-def _collect_stmt_loop_vars(stmt: CppStatement) -> set[str]:
+def _collect_stmt_loop_vars(
+    stmt: CppStatement,
+    scope_locals: frozenset[str] = frozenset(),
+) -> set[str]:
     """Iteration variables of sequential loops nested inside *stmt*."""
+    from alforce.cpp_ir.analysis import _FOR_LOCAL_DECL_RE
+
     names: set[str] = set()
+    if isinstance(stmt, CppLambda):
+        return names
+    if isinstance(stmt, CppCompound):
+        return _collect_sequential_loop_vars(stmt.stmts, scope_locals)
     if isinstance(stmt, CppFor):
+        child_locals = set(scope_locals)
         if stmt.iter_var:
-            names.add(stmt.iter_var)
-        names |= _collect_sequential_loop_vars(stmt.body)
+            if stmt.iter_var.lower() not in scope_locals:
+                names.add(stmt.iter_var)
+        else:
+            m = _FOR_LOCAL_DECL_RE.match(stmt.init.strip())
+            if m is not None:
+                child_locals.add(m.group(1).lower())
+        names |= _collect_sequential_loop_vars(stmt.body, frozenset(child_locals))
         return names
     if isinstance(stmt, CppPreprocessorChoice):
         for arm in stmt.arms:
-            names |= _collect_sequential_loop_vars(arm.body)
+            names |= _collect_sequential_loop_vars(arm.body, scope_locals)
         return names
     for attr in cpp_stmt_body_attrs(stmt):
         children = getattr(stmt, attr, None)
@@ -2050,9 +2087,9 @@ def _collect_stmt_loop_vars(stmt: CppStatement) -> set[str]:
             for case in children:
                 body = getattr(case, "body", None)
                 if body:
-                    names |= _collect_sequential_loop_vars(body)
+                    names |= _collect_sequential_loop_vars(body, scope_locals)
         else:
-            names |= _collect_sequential_loop_vars(children)
+            names |= _collect_sequential_loop_vars(children, scope_locals)
     return names
 
 
@@ -2065,12 +2102,10 @@ def _directive_loop_vars(
     if not _omp_words_privatize(words):
         return set()
     if set(words) & _OMP_LOOP_NAMES:
-        _assoc, inner_stmts = _associated_loops(clauses, target)
-        return _collect_sequential_loop_vars(inner_stmts)
-    if isinstance(target, CppFor):
-        own = {target.iter_var} if target.iter_var else set()
-        return own | _collect_sequential_loop_vars(target.body)
-    return _collect_stmt_loop_vars(target)
+        assoc, inner_stmts = _associated_loops(clauses, target)
+        assoc_locals = frozenset(v.lower() for v in assoc)
+        return _collect_sequential_loop_vars(inner_stmts, assoc_locals)
+    return _collect_stmt_loop_vars(target, frozenset())
 
 
 def _is_runtime_helper_name(name: str) -> bool:
@@ -2096,24 +2131,26 @@ def _resolve_omp_region_clauses(
     clauses = orig_clauses
     region_stmts = target.stmts if isinstance(target, CppCompound) else [target]
     region_refs = collect_cpp_region_refs(list(region_stmts))
-    local_lower = {n.lower() for n in region_refs.local_decls}
     assoc_vars, _ = _associated_loops(clauses, target)
     assoc_lower = {v.lower() for v in assoc_vars}
 
     # Step 1/2: explicit attributes stay untouched; predetermined sequential
     # loop iteration variables inside a privatizing construct become private.
+    # ``_directive_loop_vars`` already excludes lexically bound local loops,
+    # so only associated loop indices are filtered here.
     seq_loop_vars = _directive_loop_vars(clauses, target)
     if seq_loop_vars:
         filtered_loops = sorted(
-            v
-            for v in seq_loop_vars
-            if v.lower() not in local_lower and v.lower() not in assoc_lower
+            v for v in seq_loop_vars if v.lower() not in assoc_lower
         )
         if filtered_loops:
             clauses = _add_clause_items(clauses, "private", filtered_loops)
 
     explicit_lower = _explicit_clause_names_lower(clauses)
-    covered_lower = explicit_lower | assoc_lower | local_lower
+    # ``region_refs.external_refs`` / ``proc_calls`` already exclude references
+    # bound by enclosing local declarations at their reference point, so a
+    # region-wide flat local set must not mask outer names shadowed in a BLOCK.
+    covered_lower = explicit_lower | assoc_lower
 
     unclassified: tuple[str, ...] = ()
     if clauses.default == "none":

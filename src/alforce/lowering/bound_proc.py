@@ -1796,15 +1796,15 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
         elif entry_index >= 0:
             execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
         from alforce.lowering.bound_omp import (
+            build_omp_scope_context,
             extract_function_omp_directives,
-            omp_abi_companions,
-            omp_constant_names_for_scope,
             reattach_pending_omp_directives,
         )
         execution = reattach_pending_omp_directives(
             execution,
-            constant_names=omp_constant_names_for_scope(program, active_plan.owner),
-            abi_companions=omp_abi_companions(program, state.optional_bindings),
+            scope_ctx=build_omp_scope_context(
+                program, active_plan.owner, state.optional_bindings,
+            ),
         )
         fn_omp_directives, execution = extract_function_omp_directives(execution)
     else:

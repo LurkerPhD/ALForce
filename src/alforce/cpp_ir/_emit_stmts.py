@@ -13,6 +13,7 @@ from alforce.cpp_ir.nodes import (
     CppFunction,
     CppStatement, CppCompound, CppPreprocessorChoice, CppVarDecl, CppExprStmt, CppUsingStmt, CppReturn, CppParam,
     CppPreprocDirective,
+    CppOmpClauseSet,
     CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
     CppLambda,
@@ -685,18 +686,80 @@ def _emit_preproc_directive(stmt: CppPreprocDirective, lines: List[str],
     lines.append(stmt.text)
 
 
+def _format_omp_clause_slot(
+    clauses: CppOmpClauseSet,
+    slot: str,
+    idx: int,
+) -> Optional[str]:
+    if slot == "default":
+        return f"default({clauses.default})" if clauses.default else None
+    if slot == "shared":
+        return f"shared({', '.join(clauses.shared)})" if clauses.shared else None
+    if slot == "private":
+        return f"private({', '.join(clauses.private)})" if clauses.private else None
+    if slot == "firstprivate":
+        return f"firstprivate({', '.join(clauses.firstprivate)})" if clauses.firstprivate else None
+    if slot == "lastprivate":
+        return f"lastprivate({', '.join(clauses.lastprivate)})" if clauses.lastprivate else None
+    if slot == "reduction":
+        if 0 <= idx < len(clauses.reductions):
+            red = clauses.reductions[idx]
+            if not red.items:
+                return None
+            mod = f"{red.modifier}, " if red.modifier else ""
+            return f"{red.kind}({mod}{red.operator}:{', '.join(red.items)})"
+        return None
+    if slot == "extra":
+        if 0 <= idx < len(clauses.extra_clauses):
+            return clauses.extra_clauses[idx]
+        return None
+    return None
+
+
+def render_omp_clauses(clauses: CppOmpClauseSet) -> str:
+    """Render a structured ``CppOmpClauseSet`` into C/C++ pragma text."""
+    parts: List[str] = []
+    if clauses.construct:
+        parts.append(clauses.construct)
+    emitted: Set[tuple[str, int]] = set()
+    for slot, idx in clauses.order:
+        key = (slot, idx)
+        if key in emitted:
+            continue
+        rendered = _format_omp_clause_slot(clauses, slot, idx)
+        if rendered is not None:
+            parts.append(rendered)
+            emitted.add(key)
+    canonical_slots: List[tuple[str, int]] = [
+        ("default", 0),
+        ("shared", 0),
+        ("private", 0),
+        ("firstprivate", 0),
+        ("lastprivate", 0),
+        *[("reduction", i) for i in range(len(clauses.reductions))],
+        *[("extra", i) for i in range(len(clauses.extra_clauses))],
+    ]
+    for key in canonical_slots:
+        if key in emitted:
+            continue
+        rendered = _format_omp_clause_slot(clauses, key[0], key[1])
+        if rendered is not None:
+            parts.append(rendered)
+            emitted.add(key)
+    return " ".join(parts)
+
+
 def _emit_omp_directive(stmt: CppOmpDirective, lines: List[str],
                         indent: int) -> None:
     """Emit an OpenMP pragma at column 0.
 
     Column 0 for the same reason a cpp directive is emitted there: the pragma
     is not part of the C++ statement sequence, and the source spelling is what
-    the compiler is expected to see.  ``payload`` already carries the C
-    spelling (the Fortran->C translation happens once, in lowering), so this
-    adds only the keyword — a second translation here would be a second
-    answer.
+    the compiler is expected to see.  Structured ``clauses`` are authoritative
+    when present; ``payload`` is the fallback for directly constructed nodes.
     """
-    lines.append(f"#pragma omp {stmt.payload}")
+    text = render_omp_clauses(stmt.clauses) if stmt.clauses is not None else stmt.payload
+    lines.append(f"#pragma omp {text}")
 
 
 def _emit_return(stmt: CppReturn, lines: List[str], indent: int) -> None:

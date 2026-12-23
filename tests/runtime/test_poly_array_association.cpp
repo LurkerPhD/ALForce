@@ -39,7 +39,7 @@ struct ExtWithAlloc {
 void check_traits_truth_table() {
     using namespace f2c;
 
-    static_assert(sizeof(poly_array<2>) == 288);
+    static_assert(sizeof(poly_array<2>) == 416);
 
     auto get_r = [](OuterPart& o) -> f2c_i4& { return o.der.r; };
     using part_t = part_ref_view<arr<OuterPart, 1>, decltype(get_r)>;
@@ -350,6 +350,132 @@ void check_assign_poly_deep_copy_and_strided_clone() {
     cstrided.deallocate();
 }
 
+void check_2d_strided_reversed_deep_copy_and_bind() {
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+
+    // 1) 2D strided (2, 2) with strides (1, 4): simulates a(1:2, :) on a(4, 2)
+    f2c_i4 buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    f2c::poly_array<2> v;
+    v._data = buf;
+    v.type = i4_tag;
+    v.len = 0;
+    v._ext[0] = 2;
+    v._ext[1] = 2;
+    v._lb[0] = 1;
+    v._lb[1] = 1;
+    const ptrdiff_t st_pos[2] = {1, 4};
+    v._set_strides(st_pos, 2);
+    v.has_lower = true;
+    v.owns = false;
+
+    CHECK(!v.contiguous());
+    CHECK_EQ(v.elem_stride(0), static_cast<ptrdiff_t>(1));
+    CHECK_EQ(v.elem_stride(1), static_cast<ptrdiff_t>(4));
+
+    auto x = v.view<f2c_i4>();
+    CHECK_EQ(x(1, 1), 1);
+    CHECK_EQ(x(2, 1), 2);
+    CHECK_EQ(x(1, 2), 5);
+    CHECK_EQ(x(2, 2), 6);
+    x(1, 2) = 99;
+    CHECK_EQ(buf[4], 99);
+    CHECK_EQ(buf[2], 3);
+    CHECK_EQ(buf[3], 4);
+    CHECK_EQ(buf[5], 6);
+    CHECK_EQ(buf[6], 7);
+    CHECK_EQ(buf[7], 8);
+    buf[4] = 5;
+
+    // 2) Reversed 2nd dim (2, 2) with strides (1, -4) and non-1 lower bounds {-1, 10}
+    // Start at buf[4] (5): ( -1, 10) -> 5, (0, 10) -> 6, (-1, 11) -> 1, (0, 11) -> 2
+    f2c::poly_array<2> vr;
+    vr._data = buf + 4;
+    vr.type = i4_tag;
+    vr.len = 0;
+    vr._ext[0] = 2;
+    vr._ext[1] = 2;
+    vr._lb[0] = -1;
+    vr._lb[1] = 10;
+    const ptrdiff_t st_rev[2] = {1, -4};
+    vr._set_strides(st_rev, 2);
+    vr.has_lower = true;
+    vr.owns = false;
+
+    CHECK(!vr.contiguous());
+    CHECK_EQ(vr.elem_stride(0), static_cast<ptrdiff_t>(1));
+    CHECK_EQ(vr.elem_stride(1), static_cast<ptrdiff_t>(-4));
+    auto xr = vr.view<f2c_i4>();
+    CHECK_EQ(xr(-1, 10), 5);
+    CHECK_EQ(xr(0, 10), 6);
+    CHECK_EQ(xr(-1, 11), 1);
+    CHECK_EQ(xr(0, 11), 2);
+    xr(-1, 11) = 222;
+    CHECK_EQ(buf[0], 222);
+    CHECK_EQ(buf[2], 3);
+    CHECK_EQ(buf[4], 5);
+
+    // 3) ptr_array_bind_section(ptr_array, poly_array) preserves 2D strides (1, 4)
+    f2c::ptr_array<f2c_i4, 2> pv;
+    f2c::ptr_array_bind_section(pv, v);
+    CHECK_EQ(pv.steps_[0], 1);
+    CHECK_EQ(pv.steps_[1], 4);
+    CHECK_EQ(pv(1, 2), 5);
+    pv(1, 2) = 555;
+    CHECK_EQ(buf[4], 555);
+    CHECK_EQ(buf[2], 3);
+
+    // 4) Deep-copy independence via clone() and assign_poly() on 2D strided
+    //    poly_array<2, ExtWithAlloc>
+    auto ext_tag = f2c::poly_tag_derived<ExtWithAlloc>();
+    ExtWithAlloc src_buf[8];
+    for (int i = 0; i < 8; ++i) {
+        src_buf[i].k = (i + 1) * 10;
+        src_buf[i].vals.resize(2);
+        src_buf[i].vals(1) = i + 101;
+        src_buf[i].vals(2) = i + 201;
+    }
+    f2c::poly_array<2, ExtWithAlloc> ev;
+    ev._data = src_buf;
+    ev.type = ext_tag;
+    ev.len = 0;
+    ev._ext[0] = 2;
+    ev._ext[1] = 2;
+    ev._lb[0] = 1;
+    ev._lb[1] = 1;
+    ev._set_strides(st_pos, 2);
+    ev.has_lower = true;
+    ev.owns = false;
+
+    f2c::poly_array<2, ExtWithAlloc> ecl = ev.clone();
+    f2c::poly_array<2, ExtWithAlloc> eas;
+    eas.assign_poly(ev);
+
+    // Mutate and free source allocatables; cloned/assigned copies must stay intact
+    src_buf[4].k = -999;
+    src_buf[4].vals(1) = -888;
+    for (int i = 0; i < 8; ++i) src_buf[i].vals.deallocate();
+
+    CHECK(ecl.owns);
+    CHECK(ecl.contiguous());
+    CHECK_EQ(ecl.flat_elem(0).k, 10);
+    CHECK_EQ(ecl.flat_elem(1).k, 20);
+    CHECK_EQ(ecl.flat_elem(2).k, 50);
+    CHECK_EQ(ecl.flat_elem(2).vals(1), 105);
+    CHECK_EQ(ecl.flat_elem(3).k, 60);
+    CHECK_EQ(ecl.flat_elem(3).vals(2), 206);
+
+    CHECK(eas.owns);
+    CHECK(eas.contiguous());
+    CHECK_EQ(eas.flat_elem(2).k, 50);
+    CHECK_EQ(eas.flat_elem(2).vals(1), 105);
+    CHECK_EQ(eas.flat_elem(3).vals(2), 206);
+
+    ecl.reset_elements();
+    ecl.deallocate();
+    eas.reset_elements();
+    eas.deallocate();
+}
+
 }  // namespace
 
 int main() {
@@ -360,5 +486,6 @@ int main() {
     check_poly_bind_ptr_on_sections();
     check_ptr_array_bind_section_from_poly_array();
     check_assign_poly_deep_copy_and_strided_clone();
+    check_2d_strided_reversed_deep_copy_and_bind();
     return rt_check::done();
 }

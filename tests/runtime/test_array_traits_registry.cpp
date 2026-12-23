@@ -101,7 +101,7 @@ int main() {
 #else
     static_assert(sizeof(fortran_array<int, 2>) == 88);
 #endif
-    static_assert(sizeof(poly_array<2>) == 288);
+    static_assert(sizeof(poly_array<2>) == 416);
 
     // ── Probe B: parent rank vs result rank on arrs_section ──
     using sec2_traits = array_traits<arrs_section<int, 2>>;

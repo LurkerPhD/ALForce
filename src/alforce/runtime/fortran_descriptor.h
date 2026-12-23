@@ -1458,7 +1458,8 @@ public:
     void bind_to(const part_ref_view<Base, Acc>& target);
     // Pointer array target (including rvalue returns from pointer-valued
     // functions): preserves lower bounds and per-dimension strides.
-    void bind_to(const ptr_array<T>& target) {
+    template <int R2>
+    void bind_to(const ptr_array<T, R2>& target) {
         if (!target.assoc_) {
             _rebind_from(fortran_array{});
             return;
@@ -1474,8 +1475,12 @@ public:
         _rebind_from(from_strides(
             const_cast<T*>(target.data()), extents, lbs, steps));
     }
-    void bind_to(ptr_array<T>& target) {
-        bind_to(static_cast<const ptr_array<T>&>(target));
+    template <int R2>
+    void bind_to(ptr_array<T, R2>& target) {
+        bind_to(static_cast<const ptr_array<T, R2>&>(target));
+    }
+    void bind_to(null_ptr_t) {
+        _rebind_from(fortran_array{});
     }
     // Native Fortran descriptor target of the same rank: rebind directly to
     // the target's storage, preserving lower bounds, strides, and element
@@ -4082,8 +4087,8 @@ public:
 // ambiguity for every ``p => a(lo:hi)`` (measured: gap_dg_is_contiguous_4).
 // The constraint that actually distinguishes the two is the descriptor the
 // view walks (``_arr``), which only a ``fortran_array`` section has.
-template <typename SV, typename = decltype(std::declval<SV&>()._arr)>
-inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
+template <int PtrRank, typename SV, typename = decltype(std::declval<SV&>()._arr)>
+inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& p,
                                    SV s) {
     using T = typename SV::value_type;
     constexpr int R = SV::_f2c_rank;
@@ -4220,6 +4225,102 @@ struct _desc_assoc_elems<A, std::void_t<decltype(std::declval<const A&>().base()
     static const void* get(const A& a) { return a.base(); }
 };
 
+// Structural shape & stride probes for fortran_array ASSOCIATED(P, TARGET).
+template<typename A, typename = void> struct _desc_assoc_has_section_rank : std::false_type {};
+template<typename A> struct _desc_assoc_has_section_rank<A, std::void_t<decltype(std::declval<const A&>().section_rank())>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_assoc_rank : std::false_type {};
+template<typename A> struct _desc_assoc_has_assoc_rank<A, std::void_t<decltype(std::declval<const A&>().assoc_rank())>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_rank_fn : std::false_type {};
+template<typename A> struct _desc_assoc_has_rank_fn<A, std::void_t<decltype(std::declval<const A&>().rank())>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_static_rank : std::false_type {};
+template<typename A> struct _desc_assoc_has_static_rank<A, std::void_t<decltype(A::_f2c_rank)>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_size_fn : std::false_type {};
+template<typename A> struct _desc_assoc_has_size_fn<A, std::void_t<decltype(std::declval<const A&>().size())>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_section_extent : std::false_type {};
+template<typename A> struct _desc_assoc_has_section_extent<A, std::void_t<decltype(std::declval<const A&>().section_extent(1))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_assoc_extent : std::false_type {};
+template<typename A> struct _desc_assoc_has_assoc_extent<A, std::void_t<decltype(std::declval<const A&>().assoc_extent(0))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_extent_fn : std::false_type {};
+template<typename A> struct _desc_assoc_has_extent_fn<A, std::void_t<decltype(std::declval<const A&>().extent(0))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_elem_stride_dim : std::false_type {};
+template<typename A> struct _desc_assoc_has_elem_stride_dim<A, std::void_t<decltype(std::declval<const A&>().elem_stride(0))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_section_step : std::false_type {};
+template<typename A> struct _desc_assoc_has_section_step<A, std::void_t<decltype(std::declval<const A&>().section_step(1))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_assoc_step : std::false_type {};
+template<typename A> struct _desc_assoc_has_assoc_step<A, std::void_t<decltype(std::declval<const A&>().assoc_step(0))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_stride_elems : std::false_type {};
+template<typename A> struct _desc_assoc_has_stride_elems<A, std::void_t<decltype(std::declval<const A&>()._stride_elems(0))>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_elem_step : std::false_type {};
+template<typename A> struct _desc_assoc_has_elem_step<A, std::void_t<decltype(std::declval<const A&>().elem_step())>> : std::true_type {};
+template<typename A, typename = void> struct _desc_assoc_has_stride_field : std::false_type {};
+template<typename A> struct _desc_assoc_has_stride_field<A, std::void_t<decltype(std::declval<const A&>()._stride)>> : std::true_type {};
+
+template<typename A>
+inline int _desc_assoc_target_rank(const A& t) {
+    using D = std::decay_t<A>;
+    if constexpr (_desc_assoc_has_section_rank<D>::value) {
+        const int r = static_cast<int>(t.section_rank());
+        return r > 0 ? r : 0;
+    } else if constexpr (_desc_assoc_has_assoc_rank<D>::value) {
+        return static_cast<int>(t.assoc_rank());
+    } else if constexpr (_desc_assoc_has_rank_fn<D>::value) {
+        return static_cast<int>(t.rank());
+    } else if constexpr (_desc_assoc_has_static_rank<D>::value) {
+        if constexpr (D::_f2c_rank > 0) return static_cast<int>(D::_f2c_rank);
+        else return 0;
+    } else if constexpr (_desc_assoc_has_size_fn<D>::value) {
+        return 1;
+    } else {
+        (void)t;
+        return 0;
+    }
+}
+
+template<typename A>
+inline ptrdiff_t _desc_assoc_target_extent(const A& t, int k) {
+    using D = std::decay_t<A>;
+    if constexpr (_desc_assoc_has_section_extent<D>::value) {
+        return static_cast<ptrdiff_t>(t.section_extent(k + 1));
+    } else if constexpr (_desc_assoc_has_assoc_extent<D>::value) {
+        return static_cast<ptrdiff_t>(t.assoc_extent(k));
+    } else if constexpr (_desc_assoc_has_extent_fn<D>::value) {
+        return static_cast<ptrdiff_t>(t.extent(k));
+    } else if constexpr (_desc_assoc_has_size_fn<D>::value) {
+        return k == 0 ? static_cast<ptrdiff_t>(t.size()) : 0;
+    } else {
+        (void)t; (void)k;
+        return -1;
+    }
+}
+
+template<typename A>
+inline ptrdiff_t _desc_assoc_target_stride(const A& t, int k) {
+    using D = std::decay_t<A>;
+    if constexpr (_desc_assoc_has_elem_stride_dim<D>::value) {
+        return static_cast<ptrdiff_t>(t.elem_stride(k));
+    } else if constexpr (_desc_assoc_has_section_step<D>::value) {
+        return static_cast<ptrdiff_t>(t.section_step(k + 1));
+    } else if constexpr (_desc_assoc_has_assoc_step<D>::value) {
+        return static_cast<ptrdiff_t>(t.assoc_step(k));
+    } else if constexpr (_desc_assoc_has_stride_elems<D>::value) {
+        return static_cast<ptrdiff_t>(t._stride_elems(k));
+    } else if constexpr (_desc_assoc_has_stride_field<D>::value) {
+        return k == 0 ? static_cast<ptrdiff_t>(t._stride) : 0;
+    } else {
+        ptrdiff_t run = 1;
+        for (int d = 0; d < k; ++d) {
+            const ptrdiff_t e = _desc_assoc_target_extent(t, d);
+            if (e <= 0) return 0;
+            run *= e;
+        }
+        if constexpr (_desc_assoc_has_elem_step<D>::value) {
+            return run * static_cast<ptrdiff_t>(t.elem_step());
+        } else {
+            return run;
+        }
+    }
+}
+
 template<typename T, int Rank, typename A,
          typename = decltype(_desc_assoc_elems<A>::get(std::declval<const A&>()))>
 inline f2c_l4 associated(const fortran_array<T, Rank>& p, const A& target) {
@@ -4231,7 +4332,28 @@ inline f2c_l4 associated(const fortran_array<T, Rank>& p, const A& target) {
         if (p.elem_len_bytes() == 0) return f2c_l4(0);
     }
     const void* tt = _desc_assoc_elems<A>::get(target);
-    return f2c_l4(pt == tt ? F2C_LOGICAL_TRUE_4 : 0);
+    if (pt != tt) return f2c_l4(0);
+    const int pr = p.rank();
+    const int tr = _desc_assoc_target_rank(target);
+    if (tr > 0) {
+        if (pr != tr) return f2c_l4(0);
+        if constexpr (_desc_assoc_has_size_fn<std::decay_t<A>>::value) {
+            if (static_cast<std::size_t>(p.size()) != static_cast<std::size_t>(target.size()))
+                return f2c_l4(0);
+        }
+        for (int k = 0; k < pr; ++k) {
+            const ptrdiff_t pe = static_cast<ptrdiff_t>(p._extent(k));
+            const ptrdiff_t te = _desc_assoc_target_extent(target, k);
+            if (te < 0 || pe != te) return f2c_l4(0);
+#if !defined(F2C_ABI_IFORT)
+            if (pe > 1) {
+                if (p._stride_elems(k) != _desc_assoc_target_stride(target, k))
+                    return f2c_l4(0);
+            }
+#endif
+        }
+    }
+    return f2c_l4(F2C_LOGICAL_TRUE_4);
 }
 
 // ── SIZE intrinsic for a native-Fortran array descriptor ──

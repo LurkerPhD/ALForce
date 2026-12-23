@@ -67,6 +67,28 @@ struct _ptr_array_rank<A, std::void_t<decltype(A::_f2c_rank)>>
 template<typename A>
 inline constexpr int _rank_of() { return _ptr_array_rank<std::decay_t<A>>::value; }
 
+template<typename A, typename = void>
+struct _ptr_has_rank_fn : std::false_type {};
+template<typename A>
+struct _ptr_has_rank_fn<A, std::void_t<decltype(std::declval<const A&>().rank())>>
+    : std::true_type {};
+template<typename A, typename = void>
+struct _ptr_has_extent_fn : std::false_type {};
+template<typename A>
+struct _ptr_has_extent_fn<A, std::void_t<decltype(std::declval<const A&>().extent(0))>>
+    : std::true_type {};
+template<typename A>
+inline int _ptr_runtime_rank_of(const A& a) {
+    if constexpr (_ptr_has_rank_fn<std::decay_t<A>>::value)
+        return static_cast<int>(a.rank());
+    return 0;
+}
+
+template<typename T, int Rank = 0> struct ptr_array;
+template<typename X> struct _is_ptr_array : std::false_type {};
+template<typename U, int R> struct _is_ptr_array<ptr_array<U, R>> : std::true_type {};
+template<typename X> inline constexpr bool _is_ptr_array_v = _is_ptr_array<std::decay_t<X>>::value;
+
 // The NULL() sentinel (defined in common.h, after this header); see the
 // constructor below for why the descriptor names it directly.
 struct null_ptr_t;
@@ -104,11 +126,19 @@ template<typename T> struct _ptr_elem_width {
 };
 
 // The VALUE type an association materializes to.  For every compiled-width
-// element it is ``arr<T,1>``; for the runtime-length CHARACTER marker it is
-// an array of CHARACTER VALUES (``fstring_dyn``), because a zero-width
-// CHARACTER is not the value of anything.  Specialised beside the string
-// family, where that type is complete.
-template<typename T> struct _ptr_to_arr_type { using type = arr<T, 1>; };
+// element it is ``arr<T, R>`` (rank 1 when Rank is erased/0); for the
+// runtime-length CHARACTER marker it is an array of CHARACTER VALUES
+// (``fstring_dyn``), because a zero-width CHARACTER is not the value of
+// anything.  Specialised beside the string family, where that type is
+// complete.
+template<typename T, int Rank = 0>
+struct _ptr_to_arr_type {
+    using type = arr<T, (Rank > 0 ? Rank : 1)>;
+};
+template<typename T>
+struct _ptr_flat_arr_type {
+    using type = arr<T, 1>;
+};
 
 // A NON-DEDUCED spelling of a template parameter: it keeps the parameter's
 // default (the element type) in force, so an operand still converts to it
@@ -187,7 +217,7 @@ struct _ptr_src_elem_width<A, std::void_t<
     }
 };
 
-template<typename T>
+template<typename T, int Rank>
 struct ptr_array {
     // The element type, stated as every array-shaped operand in the runtime
     // states it: a POINTER array IS an array to Fortran, so a consumer that
@@ -252,7 +282,7 @@ struct ptr_array {
     // descriptor of {1200, 0}).  ``ndim_ == 0`` means "shape not recorded" and
     // falls back to the flat rank-1 answer, so nothing else changes.
     int ndim_ = 0;
-    int decl_rank_ = 1;
+    int decl_rank_ = (Rank > 0 ? Rank : 1);
     int ext_[7] = {0, 0, 0, 0, 0, 0, 0};
     // ── Per-dimension ELEMENT STEPS of a strided association ──────
     // A pointer may designate a section whose elements are not adjacent in
@@ -830,12 +860,15 @@ struct ptr_array {
     // lets every shared array operator (``==``, ``SUM``, ``WRITE``) reach a
     // runtime-length pointer by the route it already uses for
     // ``character(len=*), dimension(:)``.  The choice is ``_ptr_to_arr_type``.
-    typename _ptr_to_arr_type<T>::type to_arr() const;
+    typename _ptr_to_arr_type<T, Rank>::type to_arr() const;
+    typename _ptr_flat_arr_type<T>::type to_arr_flat() const;
+    template<int SR = (Rank > 0 ? Rank : 1)>
+    typename _ptr_to_arr_type<T, SR>::type to_arr_ranked() const;
 
-    // The container's own RANK — the constant every array-shaped type states
-    // (``arr``, ``fortran_array``, a section), so a helper that must answer
-    // "what rank is this operand" has one spelling for all of them.
-    static constexpr int _f2c_rank = 1;
+    // The container's own compile-time RANK (0 when rank-erased; >0 when
+    // declared with an explicit Fortran rank).
+    static constexpr int _f2c_rank = Rank;
+    static constexpr int _f2c_static_rank = Rank;
 
     // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
     // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
@@ -960,7 +993,8 @@ struct ptr_array {
     // (measured: gap_dg_where_operator_assign_1's ``a1%vect = a2%vect`` in
     // an ELEMENTAL subroutine bound over ``pv(i)%vect => ia(2i-1:2i)`` left
     // ``ia`` at zero).
-    void assign_elements(const ptr_array& v);
+    template<int R2>
+    void assign_elements(const ptr_array<T, R2>& v);
 
     // Element write into the CURRENT association (the value form; defined in
     // array_v2.h, where ``arr`` is complete).
@@ -982,12 +1016,17 @@ struct ptr_array {
     // Alias to [first, last) — non-owning view
     void assign(T* first, T* last) {
         data_ = first;
-        size_ = last - first;
+        size_ = (first && last) ? static_cast<std::size_t>(last - first) : 0;
         assoc_ = true;
         owns_ = false;
         stride_ = 1;
         lb_ = 1;
-        for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+        for (int k = 0; k < 7; ++k) {
+            lbs_[k] = 1;
+            steps_[k] = 0;
+        }
+        ndim_ = 1;
+        ext_[0] = static_cast<int>(size_);
     }
 
     // Alias count elements (compatibility with codegen fallback)
@@ -1091,10 +1130,23 @@ struct ptr_array {
         constexpr int _sr = _rank_of<A>();
         int e[7] = {0, 0, 0, 0, 0, 0, 0};
         std::size_t n = 1;
+        int _rr = _sr;
         if constexpr (_sr > 0) {
             for (int k = 0; k < _sr && k < 7; ++k) {
                 e[k] = static_cast<int>(a.extent(k));
                 n *= static_cast<std::size_t>(e[k] > 0 ? e[k] : 0);
+            }
+        } else if constexpr (_ptr_has_rank_fn<std::decay_t<A>>::value
+                             && _ptr_has_extent_fn<std::decay_t<A>>::value) {
+            _rr = _ptr_runtime_rank_of(a);
+            if (_rr > 0) {
+                for (int k = 0; k < _rr && k < 7; ++k) {
+                    e[k] = static_cast<int>(a.extent(k));
+                    n *= static_cast<std::size_t>(e[k] > 0 ? e[k] : 0);
+                }
+            } else {
+                e[0] = av.capacity();
+                n = static_cast<std::size_t>(e[0] > 0 ? e[0] : 0);
             }
         } else {
             e[0] = av.capacity();
@@ -1107,7 +1159,7 @@ struct ptr_array {
                 if (w > 0) resize_each(w);
             }
         }
-        set_shape(_sr > 0 ? _sr : 1, e);
+        set_shape(_rr > 0 ? _rr : 1, e);
         return st;
     }
 
@@ -1141,6 +1193,7 @@ struct ptr_array {
         // A disassociated pointer designates no object, so it has no shape
         // to report — the same reason ``size_`` goes to zero.
         ndim_ = 0;
+        for (int k = 0; k < 7; ++k) steps_[k] = 0;
     }
 
     // Fortran DEALLOCATE — frees only what ``resize`` allocated.  A pointer
@@ -1161,6 +1214,8 @@ struct ptr_array {
         assoc_ = false;
         owns_ = false;
         stride_ = 1;
+        ndim_ = 0;
+        for (int k = 0; k < 7; ++k) steps_[k] = 0;
         return was ? 0 : 1;
     }
 
@@ -1292,7 +1347,7 @@ struct ptr_array {
     // have their own overloads and are unchanged.
     template <typename Arr,
               typename = std::enable_if_t<
-                  !std::is_same_v<std::decay_t<Arr>, ptr_array<T>> && !std::is_same_v<std::decay_t<Arr>, T>>,
+                  !_is_ptr_array_v<Arr> && !std::is_same_v<std::decay_t<Arr>, T>>,
               typename = decltype(std::declval<const Arr&>().data()),
               typename = decltype(std::declval<const Arr&>().capacity()),
               typename = decltype(std::declval<const Arr&>().extent(0)),
@@ -1376,7 +1431,8 @@ struct ptr_array {
     // array API every intrinsic in this runtime is written against).  Without
     // it ``q => p`` on two pointer arrays had no candidate at all (measured:
     // gap_dg_associated_target_2).
-    void bind_to(const ptr_array<T>& target) {
+    template<int R2>
+    void bind_to(const ptr_array<T, R2>& target) {
         // A pointer binding takes the TARGET, and ``target`` may be a
         // temporary (a section's materialization): its ``data()`` is the
         // const overload, while the binding designates the same mutable
@@ -1406,7 +1462,9 @@ struct ptr_array {
         lb_ = target.lb_;
         for (int k = 0; k < 7; ++k) lbs_[k] = target.lbs_[k];
         set_shape(target.ndim_, target.ext_);
+        for (int k = 0; k < 7; ++k) steps_[k] = target.steps_[k];
     }
+    void bind_to(null_ptr_t) { nullify(); }
 
     // ── IS_CONTIGUOUS of a SECTION of this pointer ──
     //
@@ -1458,6 +1516,7 @@ struct ptr_array {
         owns_ = false;
         stride_ = 1;
         ndim_ = 0;
+        for (int k = 0; k < 7; ++k) steps_[k] = 0;
     }
 
     // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
@@ -1653,8 +1712,8 @@ struct ptr_array {
 // FALSE for a step of 3).  Routing the designator through the value
 // accessor therefore both gathered (a copy) and lost the step, and the
 // gather is what the "materialized array value" guard refused.
-template<typename T>
-void ptr_array_bind_ptr_section(ptr_array<T>& p, const ptr_array<T>& t,
+template<typename T, int R1, int R2>
+void ptr_array_bind_ptr_section(ptr_array<T, R1>& p, const ptr_array<T, R2>& t,
                                 int lo, int hi, int st);
 
 // ── A pointer array ASSOCIATED WITH an array value ──────────────
@@ -1671,13 +1730,21 @@ void ptr_array_bind_ptr_section(ptr_array<T>& p, const ptr_array<T>& t,
 // The result is passed through ``f2c_arg``, whose address-of-a-temporary form
 // keeps it alive for the full call expression — the same lifetime the
 // runtime already relies on for a literal actual.
-template<typename T, typename A>
-inline ptr_array<T> ptr_array_view(const A& a) {
-    ptr_array<T> r;
+template<typename T, int Rank = 0, typename A>
+inline ptr_array<T, Rank> ptr_array_view(const A& a) {
+    ptr_array<T, Rank> r;
     r.data_ = const_cast<T*>(static_cast<const T*>(a.data()));
     r.size_ = static_cast<std::size_t>(a.size());
+    r.assoc_ = true;
     r.owns_ = false;
     r.stride_ = 1;
+    constexpr int _ar = _rank_of<A>();
+    if constexpr (_ar > 1) {
+        int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+        for (int k = 0; k < _ar && k < 7; ++k)
+            _e[k] = static_cast<int>(a.extent(k));
+        r.set_shape(_ar, _e);
+    }
     return r;
 }
 

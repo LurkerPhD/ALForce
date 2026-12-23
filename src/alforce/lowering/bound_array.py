@@ -366,7 +366,7 @@ def decl_cpp_type(
             p_elem = ptr_array_element_type(elem_cpp)
             return CppTemplateType(
                 kind=KIND_PTR_ARRAY,
-                name=ptr_array_type_name(type_to_string(p_elem)),
+                name=ptr_array_type_name(type_to_string(p_elem), rank=rank),
                 element_type=p_elem,
                 rank=rank,
                 char_len_deferred=len_def,

@@ -975,8 +975,8 @@ inline f2c_l4 associated(const std::vector<T>& v) {
 // a pointer bound to a zero-SIZED target is associated (F2018 16.9.160 p1)
 // and has no element address at all (gap_dg_associated_5's
 // ``ptr => ILA1`` with ILA1(2,4:3), gap_dg_associated_2's ``a(2,0,2)``).
-template<typename T>
-inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
+template<typename T, int Rank>
+inline f2c_l4 associated(const f2c::ptr_array<T, Rank>& p) {
     return f2c_l4(p.assoc_ ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
@@ -1022,14 +1022,136 @@ template<typename P>
 struct _ptr_states_elem_len<P, std::void_t<decltype(
     std::declval<const P&>().elem_len())>> : std::true_type {};
 
-template<typename T>
-inline bool _ptr_zero_sized(const f2c::ptr_array<T>& p) {
+template<typename T, int Rank>
+inline bool _ptr_zero_sized(const f2c::ptr_array<T, Rank>& p) {
     if (p.size() == 0) return true;
-    if constexpr (_ptr_states_elem_len<f2c::ptr_array<T>>::value) {
+    if constexpr (_ptr_states_elem_len<f2c::ptr_array<T, Rank>>::value) {
         // The CONTAINER's recorded width is the authority where it states one.
         return p.elem_len() == 0;
     }
     return _ptr_elem_len<T>::get(p.flat_elem(0)) == 0;
+}
+
+// Structural shape & stride probes for F2018 16.9.16 ASSOCIATED(POINTER, TARGET).
+// Kept local to intrinsics.h because array_v2.h (and array_traits specializations)
+// are included after this header.
+template<typename A, typename = void> struct _assoc_has_section_rank : std::false_type {};
+template<typename A> struct _assoc_has_section_rank<A, std::void_t<decltype(std::declval<const A&>().section_rank())>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_assoc_rank : std::false_type {};
+template<typename A> struct _assoc_has_assoc_rank<A, std::void_t<decltype(std::declval<const A&>().assoc_rank())>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_rank_fn : std::false_type {};
+template<typename A> struct _assoc_has_rank_fn<A, std::void_t<decltype(std::declval<const A&>().rank())>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_static_rank : std::false_type {};
+template<typename A> struct _assoc_has_static_rank<A, std::void_t<decltype(A::_f2c_rank)>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_size_fn : std::false_type {};
+template<typename A> struct _assoc_has_size_fn<A, std::void_t<decltype(std::declval<const A&>().size())>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_section_extent : std::false_type {};
+template<typename A> struct _assoc_has_section_extent<A, std::void_t<decltype(std::declval<const A&>().section_extent(1))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_assoc_extent : std::false_type {};
+template<typename A> struct _assoc_has_assoc_extent<A, std::void_t<decltype(std::declval<const A&>().assoc_extent(0))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_extent_fn : std::false_type {};
+template<typename A> struct _assoc_has_extent_fn<A, std::void_t<decltype(std::declval<const A&>().extent(0))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_elem_stride_dim : std::false_type {};
+template<typename A> struct _assoc_has_elem_stride_dim<A, std::void_t<decltype(std::declval<const A&>().elem_stride(0))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_section_step : std::false_type {};
+template<typename A> struct _assoc_has_section_step<A, std::void_t<decltype(std::declval<const A&>().section_step(1))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_assoc_step : std::false_type {};
+template<typename A> struct _assoc_has_assoc_step<A, std::void_t<decltype(std::declval<const A&>().assoc_step(0))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_stride_elems : std::false_type {};
+template<typename A> struct _assoc_has_stride_elems<A, std::void_t<decltype(std::declval<const A&>()._stride_elems(0))>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_elem_step : std::false_type {};
+template<typename A> struct _assoc_has_elem_step<A, std::void_t<decltype(std::declval<const A&>().elem_step())>> : std::true_type {};
+template<typename A, typename = void> struct _assoc_has_stride_field : std::false_type {};
+template<typename A> struct _assoc_has_stride_field<A, std::void_t<decltype(std::declval<const A&>()._stride)>> : std::true_type {};
+
+template<typename A>
+inline int _assoc_target_rank(const A& t) {
+    using D = std::decay_t<A>;
+    if constexpr (_assoc_has_section_rank<D>::value) {
+        const int r = static_cast<int>(t.section_rank());
+        return r > 0 ? r : 0;
+    } else if constexpr (_assoc_has_assoc_rank<D>::value) {
+        return static_cast<int>(t.assoc_rank());
+    } else if constexpr (_assoc_has_rank_fn<D>::value) {
+        return static_cast<int>(t.rank());
+    } else if constexpr (_assoc_has_static_rank<D>::value) {
+        if constexpr (D::_f2c_rank > 0) return static_cast<int>(D::_f2c_rank);
+        else return 0;
+    } else if constexpr (_assoc_has_size_fn<D>::value) {
+        return 1;
+    } else {
+        (void)t;
+        return 0;
+    }
+}
+
+template<typename A>
+inline ptrdiff_t _assoc_target_extent(const A& t, int k) {
+    using D = std::decay_t<A>;
+    if constexpr (_assoc_has_section_extent<D>::value) {
+        return static_cast<ptrdiff_t>(t.section_extent(k + 1));
+    } else if constexpr (_assoc_has_assoc_extent<D>::value) {
+        return static_cast<ptrdiff_t>(t.assoc_extent(k));
+    } else if constexpr (_assoc_has_extent_fn<D>::value) {
+        return static_cast<ptrdiff_t>(t.extent(k));
+    } else if constexpr (_assoc_has_size_fn<D>::value) {
+        return k == 0 ? static_cast<ptrdiff_t>(t.size()) : 0;
+    } else {
+        (void)t; (void)k;
+        return -1;
+    }
+}
+
+template<typename A>
+inline ptrdiff_t _assoc_target_stride(const A& t, int k) {
+    using D = std::decay_t<A>;
+    if constexpr (_assoc_has_elem_stride_dim<D>::value) {
+        return static_cast<ptrdiff_t>(t.elem_stride(k));
+    } else if constexpr (_assoc_has_section_step<D>::value) {
+        return static_cast<ptrdiff_t>(t.section_step(k + 1));
+    } else if constexpr (_assoc_has_assoc_step<D>::value) {
+        return static_cast<ptrdiff_t>(t.assoc_step(k));
+    } else if constexpr (_assoc_has_stride_elems<D>::value) {
+        return static_cast<ptrdiff_t>(t._stride_elems(k));
+    } else if constexpr (_assoc_has_stride_field<D>::value) {
+        return k == 0 ? static_cast<ptrdiff_t>(t._stride) : 0;
+    } else {
+        ptrdiff_t run = 1;
+        for (int d = 0; d < k; ++d) {
+            const ptrdiff_t e = _assoc_target_extent(t, d);
+            if (e <= 0) return 0;
+            run *= e;
+        }
+        if constexpr (_assoc_has_elem_step<D>::value) {
+            return run * static_cast<ptrdiff_t>(t.elem_step());
+        } else {
+            return run;
+        }
+    }
+}
+
+template<typename Ptr, typename A>
+inline bool _ptr_assoc_matches_shape_and_stride(const Ptr& p, const A& target) {
+    const int pr = p.rank();
+    const int tr = _assoc_target_rank(target);
+    if (tr <= 0) return true;
+    if (pr != tr) return false;
+    if constexpr (_assoc_has_size_fn<std::decay_t<A>>::value) {
+        if (p.size() != static_cast<std::size_t>(target.size())) return false;
+    }
+    for (int k = 0; k < pr; ++k) {
+        const ptrdiff_t pe = static_cast<ptrdiff_t>(p.extent(k));
+        const ptrdiff_t te = _assoc_target_extent(target, k);
+        if (te < 0) return false;
+        if (pe != te) return false;
+#if !defined(F2C_ABI_IFORT)
+        if (pe > 1) {
+            if (p.elem_stride(k) != _assoc_target_stride(target, k))
+                return false;
+        }
+#endif
+    }
+    return true;
 }
 
 // ASSOCIATED(P, TARGET) with both operands a POINTER ARRAY — the same rule the
@@ -1039,14 +1161,15 @@ inline bool _ptr_zero_sized(const f2c::ptr_array<T>& p) {
 // ``associated(a, a)`` on a ``ptr_array`` had no candidate at all
 // (gap_dg_associated_2) — the one-argument overload cannot take two operands
 // and the scalar-descriptor pair does not accept a ptr_array.
-template<typename T>
-inline f2c_l4 associated(const f2c::ptr_array<T>& p,
-                         const f2c::ptr_array<T>& target) {
+template<typename T, int R1, int R2>
+inline f2c_l4 associated(const f2c::ptr_array<T, R1>& p,
+                         const f2c::ptr_array<T, R2>& target) {
     // TARGET present: a zero-sized target answers FALSE (16.9.160 case ii)
     // even when both pointers designate the same — empty — object.
-    if (_ptr_zero_sized(p)) return f2c_l4(0);
-    return f2c_l4(p.assoc_ && p.assoc_ == target.assoc_
-                      && p.data() == target.data()
+    if (_ptr_zero_sized(p) || _ptr_zero_sized(target)) return f2c_l4(0);
+    if (!(p.assoc_ && target.assoc_ && p.data() == target.data()))
+        return f2c_l4(0);
+    return f2c_l4(_ptr_assoc_matches_shape_and_stride(p, target)
                       ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
@@ -1085,9 +1208,9 @@ struct _array_elems<A, std::void_t<decltype(std::declval<const A&>().base())>> {
 // two element-pointer spellings), so a container, a native descriptor view
 // and a section all answer through one rule; the pointer-array,pointer-array
 // overload above keeps its own (more specialized) candidate.
-template<typename T, typename A,
+template<typename T, int Rank, typename A,
          typename = decltype(_array_elems<A>::get(std::declval<const A&>()))>
-inline f2c_l4 associated(const f2c::ptr_array<T>& p, const A& target) {
+inline f2c_l4 associated(const f2c::ptr_array<T, Rank>& p, const A& target) {
     // Compared as const void*: the TARGET may be a temporary (a section's
     // materialization), whose pointer spelling is the const one — and the
     // question here is identity of the designated object, not writability.
@@ -1098,7 +1221,9 @@ inline f2c_l4 associated(const f2c::ptr_array<T>& p, const A& target) {
     if (_ptr_zero_sized(p)) return f2c_l4(0);
     const void* pt = p.data();
     const void* tt = _array_elems<A>::get(target);
-    return f2c_l4(p.assoc_ && pt == tt ? F2C_LOGICAL_TRUE_4 : 0);
+    if (!(p.assoc_ && pt == tt)) return f2c_l4(0);
+    return f2c_l4(_ptr_assoc_matches_shape_and_stride(p, target)
+                      ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for scalar pointers (f2c_r4*, f2c_i4*, etc.)

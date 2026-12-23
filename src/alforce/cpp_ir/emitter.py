@@ -278,48 +278,9 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
             f"{_global_var_name(gv)}[{size_expr}]{init_suffix};")
         return
     if isinstance(gv_type, CppArrayType) and gv_type.extents:
-        # ── Inline-storage fixed_arr for rank-1 owning static SAVE arrays ──
-        # A file-scope static f2c::arr stores its data in heap
-        # Matrix; for a static object g++ cannot keep the data pointer in a
-        # register (a store could modify the object), so every element access
-        # reloads the object's members (measured 3.8x penalty on the NASTRAN
-        # scattered-access pattern).  f2c::fixed_arr<T, N> stores elements
-        # inline (std::array member) so the base is compile-time known →
-        # plain-C speed.  Convert a static owning rank-1 array whose single
-        # extent is a compile-time literal and whose lower bound is standard
-        # (1): the access sites use 1-D operator()(int), which fixed_arr
-        # mirrors exactly.  Rank-2+ arrays and non-1 lower bounds stay on the
-        # f2c::arr path below (they need arr's variadic 2-D operator() and
-        # lb-carrying constructors).
         dim_args = ", ".join(gv_type.extents)
         lbs = gv_type.lower_bounds or []
         has_non_std_lb = any(lb != "1" for lb in lbs)
-        # fixed_arr (inline-storage SAVE-local arrays) is OPT-IN via
-        # F2C_FIXED_ARR=1.  It delivers a large instruction-count win on
-        # NASTRAN, but blanket conversion of arrays used as I/O format specs
-        # or in output modules regresses 8 NASTRAN tests (bulk-card read
-        # path, SYSTEM FATAL IMHERE=205).  The all-arr emission is the
-        # validated-safe default; F2C_FIXED_ARR enables the experimental
-        # conversion for A/B performance work.
-        import os as _os
-        _f2c_fixed = _os.environ.get("F2C_FIXED_ARR")
-        if (_f2c_fixed is not None
-                and gv.is_static
-                and not gv_type.is_c_array
-                and len(gv_type.extents) == 1
-                and str(gv_type.extents[0]).strip().isdigit()
-                and not has_non_std_lb):
-            elem = emit_type(gv_type.element_type)
-            total_n = str(gv_type.extents[0]).strip()
-            if gv.init and gv.init != "{0}":
-                lines.append(
-                    f"{prefix}f2c::fixed_arr<{elem}, {total_n}> "
-                    f"{_global_var_name(gv)} = {gv.init};")
-            else:
-                lines.append(
-                    f"{prefix}f2c::fixed_arr<{elem}, {total_n}> "
-                    f"{_global_var_name(gv)};")
-            return
         # Non-standard lower bounds (e.g. ``REAL :: B(0:5)``) must be
         # carried into the arr constructor: a file-scope static has no place
         # to emit ``set_lbound()`` (the local-decl path's normalisation),

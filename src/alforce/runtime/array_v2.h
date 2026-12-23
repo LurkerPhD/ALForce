@@ -3570,30 +3570,32 @@ struct array_traits<arr<T, N>> {
     }
 };
 
-template<typename T>
-struct array_traits<ptr_array<T>> {
+template<typename T, int Rank>
+struct array_traits<ptr_array<T, Rank>> {
     static constexpr bool is_array = true;
-    using value_type = typename _ptr_to_arr_type<T>::type::value_type;
-    static constexpr int static_parent_rank = dynamic_rank;
-    static constexpr int static_result_rank = dynamic_rank;
+    using value_type = typename _ptr_flat_arr_type<T>::type::value_type;
+    static constexpr int static_parent_rank = (Rank > 0 ? Rank : dynamic_rank);
+    static constexpr int static_result_rank = (Rank > 0 ? Rank : dynamic_rank);
     static constexpr bool is_contiguous_static = false;
     static constexpr bool has_data = !_ptr_runtime_char_v<T>;
     static constexpr bool is_writable = !_ptr_runtime_char_v<T>;
     static constexpr bool is_section = false;
     static constexpr bool is_lazy_expr = false;
-    static int runtime_rank(const ptr_array<T>& a) { return a.rank(); }
-    static std::size_t size(const ptr_array<T>& a) { return a.size(); }
-    static std::ptrdiff_t extent(const ptr_array<T>& a, int d) { return static_cast<std::ptrdiff_t>(a.extent(d)); }
-    static std::ptrdiff_t lbound(const ptr_array<T>& a, int d) { return static_cast<std::ptrdiff_t>(a.lbound(d)); }
-    static bool runtime_contiguous(const ptr_array<T>& a) { return a.contiguous(); }
+    static int runtime_rank(const ptr_array<T, Rank>& a) { return a.rank(); }
+    static std::size_t size(const ptr_array<T, Rank>& a) { return a.size(); }
+    static std::ptrdiff_t extent(const ptr_array<T, Rank>& a, int d) { return static_cast<std::ptrdiff_t>(a.extent(d)); }
+    static std::ptrdiff_t lbound(const ptr_array<T, Rank>& a, int d) { return static_cast<std::ptrdiff_t>(a.lbound(d)); }
+    static bool runtime_contiguous(const ptr_array<T, Rank>& a) { return a.contiguous(); }
     template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
-    static const U* data(const ptr_array<T>& a) { return a.data(); }
+    static const U* data(const ptr_array<T, Rank>& a) { return a.data(); }
     template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
-    static U* data(ptr_array<T>& a) { return a.data(); }
-    static decltype(auto) flat_elem(const ptr_array<T>& a, std::size_t i) { return a.flat_elem(i); }
+    static U* data(ptr_array<T, Rank>& a) { return a.data(); }
+    static decltype(auto) flat_elem(const ptr_array<T, Rank>& a, std::size_t i) { return a.flat_elem(i); }
     template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
-    static decltype(auto) flat_elem_mut(ptr_array<T>& a, std::size_t i) { return a.flat_elem(i); }
-    static auto copy_owned_flat(const ptr_array<T>& a) { return a.to_arr(); }
+    static decltype(auto) flat_elem_mut(ptr_array<T, Rank>& a, std::size_t i) { return a.flat_elem(i); }
+    static auto copy_owned_flat(const ptr_array<T, Rank>& a) { return a.to_arr_flat(); }
+    template<int R = Rank, std::enable_if_t<(R > 0), int> = 0>
+    static auto copy_owned_ranked(const ptr_array<T, Rank>& a) { return a.to_arr(); }
 };
 
 // ═══════════════════════════════════════════════════════════════════
@@ -6319,66 +6321,6 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                       [&](T& v) { v = src(++out); });
 }
 
-// ── fixed_arr: inline-storage fixed-size array for SAVE locals ──
-// A file-static f2c::arr stores its data in heap storage, so for a
-// static object g++ cannot keep the data pointer in registers (a store could
-// modify the object) — every element access reloads the object's members.
-// Measured 13.2G vs 3.45G instr on the NASTRAN scattered-access pattern
-// (3.8x).  fixed_arr stores elements INLINE (std::array member) so the base
-// is compile-time known → plain-C speed.  Mirrors the f2c::arr surface
-// generated code uses on SAVE arrays.  NOT for views/COMMON-overlay arrays
-// (those need f2c::arr's _view_ptr/owning) — only for fixed-size owning
-// file-scope SAVE locals.
-template<typename T, int N>
-struct fixed_arr {
-    std::array<T, N> _d{};
-    std::array<int, 1> _lb = {1};
-    fixed_arr() = default;
-    explicit fixed_arr(int) {}
-    fixed_arr(std::initializer_list<T> il) { int i = 0; for (auto v : il) if (i < N) _d[i++] = v; }
-    T& operator()(int i) { return _d[i - _lb[0]]; }
-    const T& operator()(int i) const { return _d[i - _lb[0]]; }
-    T& flat_elem(int i) { return _d[i]; }
-    const T& flat_elem(int i) const { return _d[i]; }
-    T* data() { return _d.data(); }
-    const T* data() const { return _d.data(); }
-    size_t size() const { return N; }
-    int capacity() const { return N; }
-    void setConstant(const T& v) { _d.fill(v); }
-    void fill(const T& v) { _d.fill(v); }
-    fixed_arr& operator=(const T& v) { _d.fill(v); return *this; }
-    fixed_arr& operator=(const fixed_arr& o) { _d = o._d; return *this; }
-};
-
-template<typename T, int N>
-struct array_traits<fixed_arr<T, N>> {
-    static constexpr bool is_array = true;
-    using value_type = T;
-    static constexpr int static_parent_rank = 1;
-    static constexpr int static_result_rank = 1;
-    static constexpr bool is_contiguous_static = true;
-    static constexpr bool has_data = true;
-    static constexpr bool is_writable = true;
-    static constexpr bool is_section = false;
-    static constexpr bool is_lazy_expr = false;
-    static int runtime_rank(const fixed_arr<T, N>&) { return 1; }
-    static std::size_t size(const fixed_arr<T, N>&) { return N > 0 ? static_cast<std::size_t>(N) : 0; }
-    static std::ptrdiff_t extent(const fixed_arr<T, N>&, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(N) : 0; }
-    static std::ptrdiff_t lbound(const fixed_arr<T, N>& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._lb[0]) : 1; }
-    static bool runtime_contiguous(const fixed_arr<T, N>&) { return true; }
-    static const T* data(const fixed_arr<T, N>& a) { return a.data(); }
-    static T* data(fixed_arr<T, N>& a) { return a.data(); }
-    static const T& flat_elem(const fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-    static T& flat_elem_mut(fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-    static arr<T, 1> copy_owned_flat(const fixed_arr<T, N>& a) {
-        constexpr int n = N > 0 ? N : 0;
-        arr<T, 1> r(std::array<int, 1>{n});
-        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-        return r;
-    }
-};
-
-
 // ── A writable SECTION of a column-major array ─────────────────────────
 // ``A(2:4, 3:5) = X`` must reach the caller's storage, so a brace subscript
 // has to yield something writable rather than a copy (``slice()`` returns
@@ -7775,9 +7717,9 @@ inline arr<T, 1> ptr_array_open_section_impl(const T* base, std::size_t size,
 // Bounds are expressed in ``tt``'s own elements, like every other section
 // spelling here; ``0`` markers are ELIDED bounds resolved against ``tt``'s
 // span (the same contract ``ptr_array_section`` states).
-template<typename T>
-inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
-                                       const ptr_array<T>& t,
+template<typename T, int R1, int R2>
+inline void ptr_array_bind_ptr_section(ptr_array<T, R1>& p,
+                                       const ptr_array<T, R2>& t,
                                        int lo, int hi, int st) {
     const int lb = t.lbound(0);
     if (lo == sec_elided) lo = lb;
@@ -7805,24 +7747,24 @@ inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
 
 // The open-bound tag form of the same operation: the elided bound is
 // ``tt``'s own, resolved exactly the way ``arr``'s section resolves it.
-template<typename T>
-inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
-                                       const ptr_array<T>& t,
+template<typename T, int R1, int R2>
+inline void ptr_array_bind_ptr_section(ptr_array<T, R1>& p,
+                                       const ptr_array<T, R2>& t,
                                        all_bound, int st = 1) {
     const int lb = t.lbound(0);
     ptr_array_bind_ptr_section(
         p, t, lb, lb + static_cast<int>(t.size()) - 1, st);
 }
-template<typename T>
-inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
-                                       const ptr_array<T>& t,
+template<typename T, int R1, int R2>
+inline void ptr_array_bind_ptr_section(ptr_array<T, R1>& p,
+                                       const ptr_array<T, R2>& t,
                                        upto_bound u, int st = 1) {
     ptr_array_bind_ptr_section(
         p, t, t.lbound(0), u.hi, st);
 }
-template<typename T>
-inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
-                                       const ptr_array<T>& t,
+template<typename T, int R1, int R2>
+inline void ptr_array_bind_ptr_section(ptr_array<T, R1>& p,
+                                       const ptr_array<T, R2>& t,
                                        from_bound f, int st = 1) {
     const int lb = t.lbound(0);
     ptr_array_bind_ptr_section(
@@ -7835,8 +7777,8 @@ inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
 // and the target's own storage keeps them alive.  A MATERIALIZED section (a
 // stepped one, or a value) owns the buffer it hands over and would leave the
 // pointer dangling, so it is refused — loudly, at the call site.
-template<typename T, int N>
-inline void ptr_array_bind_section(ptr_array<T>& p, const arr<T, N>& target) {
+template<typename T, int Rank, int N>
+inline void ptr_array_bind_section(ptr_array<T, Rank>& p, const arr<T, N>& target) {
     if (!target._is_view() && target.capacity() > 0)
         throw std::invalid_argument(
             "pointer assignment to a materialized array value: the "
@@ -7887,8 +7829,8 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const arr<T, N>& target) {
 // first selected element, which for a stepped section IS its stride.  The
 // general rank-N form keeps one entry per dimension instead, so a consumer
 // that asks ``extent(d)`` gets the section's.
-template<typename T, int N>
-inline void ptr_array_bind_sec_designator(ptr_array<T>& p,
+template<typename T, int Rank, int N>
+inline void ptr_array_bind_sec_designator(ptr_array<T, Rank>& p,
                                           const arrs_section<T, N>& target) {
     // The section's own SHAPE: one entry per KEPT dimension, in the order the
     // section walks them (a scalar subscript's dimension is dropped, F2018
@@ -7930,8 +7872,8 @@ inline void ptr_array_bind_sec_designator(ptr_array<T>& p,
         p.steps_[k] = target.section_step(k + 1);
 }
 
-template<typename T, int N>
-inline void ptr_array_bind_section(ptr_array<T>& p,
+template<typename T, int Rank, int N>
+inline void ptr_array_bind_section(ptr_array<T, Rank>& p,
                                    const arrs_section<T, N>& target) {
     ptr_array_bind_sec_designator(p, target);
 }
@@ -7951,9 +7893,9 @@ inline void ptr_array_bind_section(ptr_array<T>& p,
 // so the association records it rather than refusing the program.  Measured
 // by the reference compiler: ``p => a(1:9:2)`` gives ``size(p) == 5`` with
 // ``is_contiguous(p)`` false, i.e. the pointer keeps the section's stride.
-template<typename T>
+template<typename T, int Rank>
 inline void ptr_array_bind_section(
-        ptr_array<T>& p, typename arr<T, 1>::slice_proxy target) {
+        ptr_array<T, Rank>& p, typename arr<T, 1>::slice_proxy target) {
     p.data_ = target._start;
     p.size_ = static_cast<std::size_t>(target._count);
     p.owns_ = false;
@@ -7985,15 +7927,15 @@ inline void ptr_array_bind_section(
 // ``type(t) :: x(*)`` — the callee read the dense run from the association's
 // first element (1 5 9 13) where gfortran's internal pack gives
 // 1 9 3 11.
-template<typename T>
-inline arr<T, 1> pointer_actual_elems(const ptr_array<T>& p) {
+template<typename T, int Rank>
+inline arr<T, 1> pointer_actual_elems(const ptr_array<T, Rank>& p) {
     if (p.size() == 0) return arr<T, 1>();
     if (p.contiguous()) {
         arr<T, 1> v(const_cast<T*>(p.data()),
                     std::array<int, 1>{static_cast<int>(p.size())});
         return v;
     }
-    return p.to_arr();
+    return p.to_arr_flat();
 }
 
 // Fortran array pointer to a WHOLE section of every dimension
@@ -8005,13 +7947,14 @@ inline arr<T, 1> pointer_actual_elems(const ptr_array<T>& p) {
 // ``to_arr()`` + ``bind_to`` materialized a temporary the pointer outlived,
 // which the materialized-value guard below refuses by design
 // (measured: gap_dg_pointer_assign_4's ``ptr => b(:,:,:)``).
-template<typename T, typename A,
+template<typename T, int Rank, typename A,
          typename = decltype(std::declval<const A&>().data()),
          typename = decltype(std::declval<const A&>().capacity()),
          typename = decltype(std::declval<const A&>().extent(0))>
-inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
+inline void ptr_array_bind_whole(ptr_array<T, Rank>& p, const A& target) {
     p.data_ = const_cast<T*>(target.data());
     p.size_ = static_cast<std::size_t>(target.capacity());
+    p.assoc_ = true;
     p.owns_ = false;
     p.stride_ = 1;
     p.lb_ = 1;
@@ -8032,12 +7975,13 @@ inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
 // separately because this header is included before the descriptor's, so
 // the shape is matched structurally, exactly as ``ptr_array::bind_to``'s
 // descriptor overload does.
-template<typename T, typename A,
+template<typename T, int Rank, typename A,
          typename = decltype(std::declval<const A&>().base()),
          typename = decltype(std::declval<const A&>().extent(0))>
-inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
+inline void ptr_array_bind_whole(ptr_array<T, Rank>& p, const A& target) {
     p.data_ = const_cast<T*>(target.base());
     p.size_ = static_cast<std::size_t>(target.size());
+    p.assoc_ = true;
     p.owns_ = false;
     p.stride_ = 1;
     p.lb_ = 1;
@@ -8051,16 +7995,16 @@ inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
     p.set_shape(_r, _e);
 }
 
-template<typename T>
-inline arr<T, 1> ptr_array<T>::operator()(all_bound t) const {
+template<typename T, int Rank>
+inline arr<T, 1> ptr_array<T, Rank>::operator()(all_bound t) const {
     return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
-template<typename T>
-inline arr<T, 1> ptr_array<T>::operator()(upto_bound t) const {
+template<typename T, int Rank>
+inline arr<T, 1> ptr_array<T, Rank>::operator()(upto_bound t) const {
     return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
-template<typename T>
-inline arr<T, 1> ptr_array<T>::operator()(from_bound t) const {
+template<typename T, int Rank>
+inline arr<T, 1> ptr_array<T, Rank>::operator()(from_bound t) const {
     return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
 
@@ -8071,84 +8015,84 @@ inline arr<T, 1> ptr_array<T>::operator()(from_bound t) const {
 // the pointer's storage; the pointer's rank-N associations are dense and
 // column-major (``stride_`` is 1 for every one of them, and only a rank-1
 // association ever sets it), which is what the handle walks.
-template<typename T>
+template<typename T, int Rank>
 struct _ptr_array_shape {
-    const ptr_array<T>* p;
+    const ptr_array<T, Rank>* p;
     int ext(int d) const { return p->extent(d); }
     int lb(int d) const { return p->lbound(d); }
 };
 
-template<typename T, int R, typename... Sels>
-inline arrs_section<T, R> _ptr_array_sec(const ptr_array<T>& p, Sels... sel) {
+template<typename T, int R, int Rank, typename... Sels>
+inline arrs_section<T, R> _ptr_array_sec(const ptr_array<T, Rank>& p, Sels... sel) {
     int _o[R], _s[R], _c[R], _e[R];
-    _sec_scan<R>(_ptr_array_shape<T>{&p}, _o, _s, _c, _e,
+    _sec_scan<R>(_ptr_array_shape<T, Rank>{&p}, _o, _s, _c, _e,
                  arr<T, R>::_as_range(sel)...);
     return arrs_section<T, R>(const_cast<T*>(p.data()), _o, _s, _c, _e);
 }
 
-template<typename T>
-inline arrs_section<T, 2> ptr_array<T>::operator()(
+template<typename T, int Rank>
+inline arrs_section<T, 2> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, std::initializer_list<int> x2) const {
     return _ptr_array_sec<T, 2>(*this, x1, x2);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A2>
-inline arrs_section<T, 2> ptr_array<T>::operator()(
+inline arrs_section<T, 2> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, A2 x2) const {
     return _ptr_array_sec<T, 2>(*this, x1, x2);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1>
-inline arrs_section<T, 2> ptr_array<T>::operator()(
+inline arrs_section<T, 2> ptr_array<T, Rank>::operator()(
         A1 x1, std::initializer_list<int> x2) const {
     return _ptr_array_sec<T, 2>(*this, x1, x2);
 }
-template<typename T>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+template<typename T, int Rank>
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, std::initializer_list<int> x2,
         std::initializer_list<int> x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A3>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, std::initializer_list<int> x2,
         A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A2>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, A2 x2,
         std::initializer_list<int> x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         A1 x1, std::initializer_list<int> x2,
         std::initializer_list<int> x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A2, typename A3>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, A2 x2, A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1, typename A3>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         A1 x1, std::initializer_list<int> x2, A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1, typename A2>
-inline arrs_section<T, 3> ptr_array<T>::operator()(
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(
         A1 x1, A2 x2, std::initializer_list<int> x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1, typename A2,
          std::enable_if_t<
              (std::is_integral_v<std::decay_t<A1>>
@@ -8165,10 +8109,10 @@ template<typename A1, typename A2,
                  || std::is_same_v<std::decay_t<A2>, all_bound>
                  || std::is_same_v<std::decay_t<A2>, upto_bound>
                  || std::is_same_v<std::decay_t<A2>, from_bound>), int>>
-inline arrs_section<T, 2> ptr_array<T>::operator()(A1 x1, A2 x2) const {
+inline arrs_section<T, 2> ptr_array<T, Rank>::operator()(A1 x1, A2 x2) const {
     return _ptr_array_sec<T, 2>(*this, x1, x2);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1, typename A2, typename A3,
          std::enable_if_t<
              (std::is_integral_v<std::decay_t<A1>>
@@ -8192,30 +8136,30 @@ template<typename A1, typename A2, typename A3,
                  || std::is_same_v<std::decay_t<A3>, all_bound>
                  || std::is_same_v<std::decay_t<A3>, upto_bound>
                  || std::is_same_v<std::decay_t<A3>, from_bound>), int>>
-inline arrs_section<T, 3> ptr_array<T>::operator()(A1 x1, A2 x2, A3 x3) const {
+inline arrs_section<T, 3> ptr_array<T, Rank>::operator()(A1 x1, A2 x2, A3 x3) const {
     return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
-template<typename T>
-inline arrs_section<T, 4> ptr_array<T>::operator()(
+template<typename T, int Rank>
+inline arrs_section<T, 4> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, std::initializer_list<int> x2,
         std::initializer_list<int> x3, std::initializer_list<int> x4) const {
     return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A3, typename A4>
-inline arrs_section<T, 4> ptr_array<T>::operator()(
+inline arrs_section<T, 4> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, std::initializer_list<int> x2,
         A3 x3, A4 x4) const {
     return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A4>
-inline arrs_section<T, 4> ptr_array<T>::operator()(
+inline arrs_section<T, 4> ptr_array<T, Rank>::operator()(
         std::initializer_list<int> x1, std::initializer_list<int> x2,
         std::initializer_list<int> x3, A4 x4) const {
     return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
 }
-template<typename T>
+template<typename T, int Rank>
 template<typename A1, typename A2, typename A3, typename A4,
          std::enable_if_t<
              (std::is_integral_v<std::decay_t<A1>>
@@ -8246,16 +8190,17 @@ template<typename A1, typename A2, typename A3, typename A4,
                  || std::is_same_v<std::decay_t<A4>, all_bound>
                  || std::is_same_v<std::decay_t<A4>, upto_bound>
                  || std::is_same_v<std::decay_t<A4>, from_bound>), int>>
-inline arrs_section<T, 4> ptr_array<T>::operator()(A1 x1, A2 x2, A3 x3, A4 x4) const {
+inline arrs_section<T, 4> ptr_array<T, Rank>::operator()(A1 x1, A2 x2, A3 x3, A4 x4) const {
     return _ptr_array_sec<T, 4>(*this, x1, x2, x3, x4);
 }
 
 // The pointer-valued form of the same statement (declared in
 // f2c_ptr_array.h): ``a%vect = b%vect`` writes the elements the target
 // designates, never re-associating ``a%vect`` with ``b%vect``'s buffer.
-template<typename T>
-inline void ptr_array<T>::assign_elements(const ptr_array& v) {
-    assign_elements(v.to_arr());
+template<typename T, int Rank>
+template<int R2>
+inline void ptr_array<T, Rank>::assign_elements(const ptr_array<T, R2>& v) {
+    assign_elements(v.to_arr_flat());
 }
 
 // Two things the standard states here that C++ conversion-construction does
@@ -8350,9 +8295,9 @@ inline void _assign_elem(D&& d, const S& s) {
 // DISASSOCIATED pointer — or one whose extent cannot hold the value — takes
 // new storage, which is Fortran's conformability requirement failing visibly
 // instead of writing out of bounds.
-template<typename T>
+template<typename T, int Rank>
 template<typename U, int M>
-inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
+inline void ptr_array<T, Rank>::assign_elements(const arr<U, M>& a) {
     const int n = a.capacity();
     const bool _can_write_in_place =
         data_ != nullptr && (owns_ || static_cast<int>(size_) == n);
@@ -8366,7 +8311,10 @@ inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
         // new storage by a step that only the OLD target had.
         stride_ = 1;
         lb_ = 1;
-        for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+        for (int k = 0; k < 7; ++k) {
+            lbs_[k] = 1;
+            steps_[k] = 0;
+        }
     }
     if (data_) {
         // The source's run may be a VIEW over the very storage this pointer
@@ -8378,18 +8326,30 @@ inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
         // comes from THIS association's own stride, which may be strided.
         const int m = n < static_cast<int>(size_) ? n
                                                   : static_cast<int>(size_);
-        uintptr_t lo, hi;
+        const ptrdiff_t a_step = a.elem_step();
+        uintptr_t lo, hi, slo, shi;
         _run_span(data_, m, stride_, lo, hi);
-        if (!_run_hits(lo, hi, a.data(), m)) {
-            for (int i = 0; i < m; ++i)
-                _assign_elem(flat_elem(static_cast<std::size_t>(i)),
-                             a.data()[i]);
+        _run_span(a.data(), m, static_cast<int>(a_step), slo, shi);
+        const bool hits = (m > 0) && (lo < shi + sizeof(U) && slo < hi + sizeof(T));
+        if (!hits) {
+            if (a_step == 1) {
+                for (int i = 0; i < m; ++i)
+                    _assign_elem(flat_elem(static_cast<std::size_t>(i)),
+                                 a.data()[i]);
+            } else {
+                for (int i = 0; i < m; ++i)
+                    _assign_elem(flat_elem(static_cast<std::size_t>(i)),
+                                 a.flat_elem(i));
+            }
             return;
         }
         // Overlapping: the value is taken first, element by element (each
         // element's own store may rebind a view or resize a string, so this
         // copies through the same ``_assign_elem`` the direct path uses).
-        std::vector<U> tmp(a.data(), a.data() + m);
+        std::vector<U> tmp;
+        tmp.reserve(static_cast<std::size_t>(m));
+        for (int i = 0; i < m; ++i)
+            tmp.push_back(a_step == 1 ? a.data()[i] : a.flat_elem(i));
         for (int i = 0; i < m; ++i)
             _assign_elem(flat_elem(static_cast<std::size_t>(i)),
                          tmp[static_cast<std::size_t>(i)]);

@@ -557,9 +557,9 @@ inline f2c_l4 allocated(const part_ref_view<Base, Acc>& a) {
 // is the base's storage walked at that stride — which is exactly what
 // ``ptr_array`` records.  Declared in f2c_ptr_array.h, beside the other
 // bindings, and defined here where the view's element access is complete.
-template<typename T>
+template<typename T, int Rank>
 template<typename Base, typename Acc, typename Elem, typename>
-inline void ptr_array<T>::bind_to(
+inline void ptr_array<T, Rank>::bind_to(
         const part_ref_view<Base, Acc>& target) {
     using _Elem = std::decay_t<decltype(target.flat_elem(0))>;
     const int n = target.capacity();

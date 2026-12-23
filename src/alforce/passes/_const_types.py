@@ -658,6 +658,10 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             arr_parts = source_array_subscripts(node)
             if arr_parts is not None and arr_parts[0] is not None:
                 bname = arr_parts[0].lower()
+                if local_types is not None and bname in local_types:
+                    lt = local_types[bname]
+                    if isinstance(lt, IntrinsicTypeExpr):
+                        return [(active_guard, lt, (node.origin,))]
                 if self._entity_is_array(scope_id, bname, active_guard):
                     return self._resolve_entity_intrinsic_types(
                         scope_id, bname, active_guard, node.origin
@@ -667,9 +671,13 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             base_name, base_target_id, lo_id, hi_id = sub_parts
             base_cases: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             if base_name is not None:
-                base_cases = self._resolve_entity_intrinsic_types(
-                    scope_id, base_name.lower(), active_guard, node.origin
-                )
+                bname_sub = base_name.lower()
+                if local_types is not None and bname_sub in local_types and isinstance(local_types[bname_sub], IntrinsicTypeExpr):
+                    base_cases = [(active_guard, local_types[bname_sub], (node.origin,))]
+                else:
+                    base_cases = self._resolve_entity_intrinsic_types(
+                        scope_id, bname_sub, active_guard, node.origin
+                    )
             elif base_target_id is not None:
                 base_cases = self.infer_expr_type_under_guard(
                     base_target_id, scope_id, active_guard, local_types=local_types

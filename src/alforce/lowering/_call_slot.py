@@ -2125,13 +2125,19 @@ def _adapt_poly_dummy_arg(
         CppFunctionCall,
         CppIifeExpr,
         CppLiteral,
+        CppMemberAccess,
         CppMethodCall,
         CppSliceRef,
         CppVariableRef,
     )
-    from alforce.cpp_ir.nodes import CppExprStmt, CppVarDecl
+    from alforce.cpp_ir.nodes import CppExprStmt, CppIf, CppVarDecl
     from alforce.hir.semantic_plans import ShapeSpec
-    from alforce.hir.semantic_values import DerivedTypeExpr, UnlimitedPolymorphicTypeExpr
+    from alforce.hir.semantic_values import (
+        DerivedTypeExpr,
+        IntrinsicCategory,
+        IntrinsicTypeExpr,
+        UnlimitedPolymorphicTypeExpr,
+    )
     from alforce.type_mapping import class_desc_type_name, unlimited_polymorphic_cpp_type
 
     arg = ctx.arg
@@ -2252,28 +2258,41 @@ def _adapt_poly_dummy_arg(
     ):
         poly_desc_name = ctx.slot + "_poly_desc"
         before.append(CppVarDecl(name=poly_desc_name, type=CppFundamentalType("auto", 0), init_expr=out_arg.inner))
+        is_char_act = (
+            isinstance(arg.actual_type, IntrinsicTypeExpr)
+            and arg.actual_type.category is IntrinsicCategory.CHARACTER
+        )
         if (
             out_arg.inner != expr
             and arg.actual_rank > 0
             and arg.actual_is_definable
-            and (arg.actual_is_noncontiguous or arg.actual_is_section)
+            and (arg.actual_is_noncontiguous or arg.actual_is_section or is_char_act)
             and arg.dummy_intent is not IntentMode.IN
         ):
-            if isinstance(arg.dummy_type, UnlimitedPolymorphicTypeExpr) or not (
+            if is_char_act:
+                cb_rhs: CppExpression = CppMethodCall(
+                    target=CppVariableRef(name=poly_desc_name),
+                    method="char_view",
+                    args=[],
+                )
+            elif isinstance(arg.dummy_type, UnlimitedPolymorphicTypeExpr) or not (
                 isinstance(arg.actual_type, DerivedTypeExpr)
                 and arg.actual_type.polymorphic
                 and not actual_is_non_ptr_shadow
             ):
                 cb_view_t = emit_type(_cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program))
                 cb_rank = arg.dummy_rank or arg.actual_rank
-                cb_rhs: CppExpression = CppMethodCall(
+                cb_rhs = CppMethodCall(
                     target=CppVariableRef(name=poly_desc_name),
                     method=f"view<{cb_view_t}, {cb_rank}>",
                     args=[],
                 )
             else:
                 cb_rhs = CppMethodCall(target=CppVariableRef(name=poly_desc_name), method="to_arr", args=[])
-            after.append(CppExprStmt(expr_obj=CppBinaryOp(left=expr, op=" = ", right=cb_rhs)))
+            after.append(CppIf(
+                cond_obj=CppMemberAccess(target=CppVariableRef(name=poly_desc_name), member="owns"),
+                then_body=[CppExprStmt(expr_obj=CppBinaryOp(left=expr, op=" = ", right=cb_rhs))],
+            ))
         out_arg = CppF2CArg(
             inner=CppVariableRef(name=poly_desc_name), int_width=ctx.int_width, real_width=ctx.real_width
         )

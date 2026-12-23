@@ -7339,6 +7339,23 @@ arr_accum_section<T, N, E, Op>::to_arr() const {
 // (see each class's ``_shape_of``), so one scan serves arr and farrs_view.
 // A brace is a range (0 in lo/hi means "the array's own bound"); a fixed
 // subscript contributes one element and folds into the offset.
+template<typename Shape, typename = void>
+struct _shape_has_dim_stride : std::false_type {};
+template<typename Shape>
+struct _shape_has_dim_stride<Shape, std::void_t<decltype(
+    std::declval<const Shape&>().dim_stride(0))>> : std::true_type {};
+
+template<typename Shape>
+inline int _shape_dim_stride(const Shape& shape, int d) {
+    if constexpr (_shape_has_dim_stride<Shape>::value) {
+        return shape.dim_stride(d);
+    } else {
+        int fs = 1;
+        for (int q = 0; q < d; ++q) fs *= shape.ext(q);
+        return fs;
+    }
+}
+
 template<int R, typename Shape>
 inline void _sec_scan(const Shape& shape, int* /*off*/, int* /*step*/, int* /*cnt*/, int* ext) {
     for (int d = 0; d < R; ++d) ext[d] = shape.ext(d);
@@ -7348,8 +7365,7 @@ template<int R, typename Shape, typename A0, typename... An>
 inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
                       int* ext, A0 a0, An... an) {
     const int d = R - 1 - (int)sizeof...(An);
-    int fs = 1;
-    for (int q = 0; q < d; ++q) fs *= shape.ext(q);
+    const int fs = _shape_dim_stride(shape, d);
     const int lb = shape.lb(d), ub = lb + shape.ext(d) - 1;
     using AT = std::decay_t<A0>;
     int lo, hi, st;
@@ -7799,16 +7815,15 @@ inline arr<T, 1> ptr_array<T, Rank>::operator()(from_bound t) const {
 
 // The rank-N section (declared in f2c_ptr_array.h).  The scan is the ONE
 // implemented by ``arr`` (``_sec_scan``), fed this pointer's own recorded
-// shape, so a pointer section and a plain-array section resolve their
-// subscripts by the same rule.  The result is the lazy section handle over
-// the pointer's storage; the pointer's rank-N associations are dense and
-// column-major (``stride_`` is 1 for every one of them, and only a rank-1
-// association ever sets it), which is what the handle walks.
+// shape and per-dimension signed element strides so non-contiguous and
+// reversed multi-rank associations (e.g. SELECT TYPE views over a(1:2,:))
+// address the parent's true elements.
 template<typename T, int Rank>
 struct _ptr_array_shape {
     const ptr_array<T, Rank>* p;
     int ext(int d) const { return p->extent(d); }
     int lb(int d) const { return p->lbound(d); }
+    int dim_stride(int d) const { return static_cast<int>(p->elem_stride(d)); }
 };
 
 template<typename T, int R, int Rank, typename... Sels>

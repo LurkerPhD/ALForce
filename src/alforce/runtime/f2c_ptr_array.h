@@ -390,7 +390,6 @@ struct ptr_array {
                 static_cast<long long>(elem_stride(k));
             if (st != run) return false;
             const long long e = static_cast<long long>(extent(k));
-            if (e <= 0) return true;   // a zero extent: no elements to split
             run *= e;
         }
         return true;

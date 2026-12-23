@@ -476,6 +476,152 @@ void check_2d_strided_reversed_deep_copy_and_bind() {
     eas.deallocate();
 }
 
+void check_phase_b_sections_char_view_and_ptr_slice() {
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+    auto ch_tag = f2c::poly_tag_scalar<char, f2c::poly_character, 1>();
+
+    // 1) poly_array_view<2> and assign_from on arr<f2c_i4, 2> sections
+    //    (must stay clean under -O3 -Werror=array-bounds).
+    f2c::arr<f2c_i4, 2> mat(4, 2);
+    for (int i = 0; i < 8; ++i) mat.flat_elem(i) = i + 1;
+
+    auto sec2d = mat({1, 2}, f2c::sec::all);
+    auto r2 = f2c::value_of<2>(sec2d);
+    CHECK_EQ(r2.extent(0), 2);
+    CHECK_EQ(r2.extent(1), 2);
+    CHECK_EQ(r2(1, 2), 5);
+
+    auto pv2 = f2c::poly_array_view<2>(sec2d, i4_tag, {1, 1});
+    CHECK(!pv2.owns);
+    CHECK(!pv2.contiguous());
+    CHECK_EQ(pv2.extent(0), static_cast<size_t>(2));
+    CHECK_EQ(pv2.extent(1), static_cast<size_t>(2));
+    CHECK_EQ(pv2.elem_stride(0), static_cast<ptrdiff_t>(1));
+    CHECK_EQ(pv2.elem_stride(1), static_cast<ptrdiff_t>(4));
+    pv2.view<f2c_i4>()(1, 2) = 91;
+    CHECK_EQ(mat(1, 2), 91);
+    CHECK_EQ(mat(3, 1), 3);
+    mat(1, 2) = 5;
+
+    // Explicit assign_from on a 2D section must keep shape (2, 2) and copy densely.
+    f2c::poly_array<2> assigned;
+    assigned.assign_from(sec2d, i4_tag);
+    CHECK(assigned.owns);
+    CHECK(assigned.contiguous());
+    CHECK_EQ(assigned.extent(0), static_cast<size_t>(2));
+    CHECK_EQ(assigned.extent(1), static_cast<size_t>(2));
+    CHECK_EQ(assigned.view<f2c_i4>()(1, 2), 5);
+    assigned.deallocate();
+
+    // Rank-reducing section mat(1, :) -> poly_array_view<1>
+    auto sec1d = mat(1, f2c::sec::all);
+    auto pv1 = f2c::poly_array_view<1>(sec1d, i4_tag, {1});
+    CHECK(!pv1.owns);
+    CHECK_EQ(pv1.extent(0), static_cast<size_t>(2));
+    CHECK_EQ(pv1.elem_stride(0), static_cast<ptrdiff_t>(4));
+    CHECK_EQ(pv1.view<f2c_i4>()(2), 5);
+
+    // Reversed section mat(2:1:-1, :)
+    auto secrev = mat({2, 1, -1}, f2c::sec::all);
+    auto pvr = f2c::poly_array_view<2>(secrev, i4_tag, {1, 1});
+    CHECK(!pvr.owns);
+    CHECK_EQ(pvr.extent(0), static_cast<size_t>(2));
+    CHECK_EQ(pvr.extent(1), static_cast<size_t>(2));
+    CHECK_EQ(pvr.elem_stride(0), static_cast<ptrdiff_t>(-1));
+    CHECK_EQ(pvr.elem_stride(1), static_cast<ptrdiff_t>(4));
+    CHECK_EQ(pvr.view<f2c_i4>()(1, 1), 2);
+    CHECK_EQ(pvr.view<f2c_i4>()(2, 2), 5);
+
+    // Zero-sized sections matching native gfortran/ifort stride-product rule
+    auto sec0 = mat({2, 1}, f2c::sec::all);
+    auto pv0 = f2c::poly_array_view<2>(sec0, i4_tag, {1, 1});
+    CHECK_EQ(pv0.extent(0), static_cast<size_t>(0));
+    CHECK_EQ(pv0.extent(1), static_cast<size_t>(2));
+    CHECK(!pv0.contiguous());
+    auto sec0_c = mat(f2c::sec::all, {2, 1});
+    auto pv0_c = f2c::poly_array_view<2>(sec0_c, i4_tag, {1, 1});
+    CHECK_EQ(pv0_c.extent(0), static_cast<size_t>(4));
+    CHECK_EQ(pv0_c.extent(1), static_cast<size_t>(0));
+    CHECK(pv0_c.contiguous());
+
+    // 2) Slicing a strided ptr_array<f2c_i4, 2> obtained from poly_array::view()
+    f2c_i4 buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    auto fa = f2c::fortran_array<f2c_i4, 2>::from_strides(buf, {2, 2}, {1, 1}, {1, 4});
+    auto va = f2c::poly_array_view<2>(fa, i4_tag, {1, 1});
+    auto px = va.view<f2c_i4>();
+    auto col = px(f2c::sec::all, 2);
+    CHECK_EQ(col.flat_elem(0), 5);
+    col = 99;
+    CHECK_EQ(buf[4], 99);
+    CHECK_EQ(buf[5], 99);
+    CHECK_EQ(buf[2], 3);
+    CHECK_EQ(buf[3], 4);
+    auto rect = px({1, 2}, {2, 2});
+    rect = 77;
+    CHECK_EQ(buf[4], 77);
+    CHECK_EQ(buf[5], 77);
+    CHECK_EQ(buf[2], 3);
+    CHECK_EQ(buf[3], 4);
+
+    // Reversed 2nd dim with non-1 lower bounds on ptr_array slice
+    f2c_i4 buf_r[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    auto far = f2c::fortran_array<f2c_i4, 2>::from_strides(buf_r + 4, {2, 2}, {-1, 10}, {1, -4});
+    auto var = f2c::poly_array_view<2>(far, i4_tag, {-1, 10});
+    auto pxr = var.view<f2c_i4>();
+    auto rcol = pxr(f2c::sec::all, 11);
+    CHECK_EQ(rcol.flat_elem(0), 1);
+    CHECK_EQ(rcol.flat_elem(1), 2);
+    rcol = 55;
+    CHECK_EQ(buf_r[0], 55);
+    CHECK_EQ(buf_r[1], 55);
+    CHECK_EQ(buf_r[4], 5);
+
+    // 3) poly_array::char_view() on 2D strided/reversed/non-1-lbound and
+    //    poly_array_view<2> on 2D strided & zero-sized fstrs_view
+    char cdata[] = "aaabbbcccdddeeefffggghhh";
+    f2c::fstrs_view cv(cdata, 3, {2, 2}, {-1, 10});
+    const ptrdiff_t cbs[2] = {3, 12};
+    cv.set_byte_strides(cbs, 2);
+    auto pcv = f2c::poly_array_view<2>(cv, ch_tag);
+    CHECK(!pcv.owns);
+    CHECK(!pcv.contiguous());
+    CHECK_EQ(pcv.len, static_cast<size_t>(3));
+    CHECK_EQ(pcv.extent(0), static_cast<size_t>(2));
+    CHECK_EQ(pcv.extent(1), static_cast<size_t>(2));
+    CHECK_EQ(pcv.lbound(0), static_cast<ptrdiff_t>(-1));
+    CHECK_EQ(pcv.lbound(1), static_cast<ptrdiff_t>(10));
+    CHECK_EQ(pcv.elem_stride(0), static_cast<ptrdiff_t>(1));
+    CHECK_EQ(pcv.elem_stride(1), static_cast<ptrdiff_t>(4));
+    auto chars = pcv.char_view();
+    CHECK(chars(-1, 11) == "eee");
+    chars(-1, 11) = "XYZ";
+    CHECK(std::memcmp(cdata + 12, "XYZ", 3) == 0);
+    CHECK(std::memcmp(cdata + 6, "ccc", 3) == 0);
+
+    // Reversed char_view
+    f2c::poly_array<2> cpr;
+    cpr._data = cdata + 12;
+    cpr.type = ch_tag;
+    cpr.len = 3;
+    cpr._ext[0] = 2;
+    cpr._ext[1] = 2;
+    cpr._lb[0] = 1;
+    cpr._lb[1] = 1;
+    const ptrdiff_t crst[2] = {1, -4};
+    cpr._set_strides(crst, 2);
+    cpr.has_lower = true;
+    cpr.owns = false;
+    auto rchars = cpr.char_view();
+    CHECK(rchars(1, 2) == "aaa");
+    rchars(1, 2) = "QQQ";
+    CHECK(std::memcmp(cdata, "QQQ", 3) == 0);
+    CHECK(std::memcmp(cdata + 6, "ccc", 3) == 0);
+
+    // Zero-sized fstrs_view preserves declared LEN
+    f2c::fstrs_view cv0(cdata, 3, {0, 2});
+    CHECK_EQ(f2c::poly_first_elem_len(cv0), static_cast<size_t>(3));
+}
+
 }  // namespace
 
 int main() {
@@ -487,5 +633,6 @@ int main() {
     check_ptr_array_bind_section_from_poly_array();
     check_assign_poly_deep_copy_and_strided_clone();
     check_2d_strided_reversed_deep_copy_and_bind();
+    check_phase_b_sections_char_view_and_ptr_slice();
     return rt_check::done();
 }

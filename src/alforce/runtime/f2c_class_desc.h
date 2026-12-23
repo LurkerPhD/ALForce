@@ -2459,7 +2459,7 @@ template<typename A, typename = void> struct poly_has_section_step : std::false_
 template<typename A> struct poly_has_section_step<A, std::void_t<decltype(
     std::declval<const A&>().section_step(1))>> : std::true_type {};
 
-// ── (1) Read-only extent lookup (via unified array_traits) ──
+// ── (1) Read-only extent, lbound, and result-rank lookup (via unified array_traits) ──
 template<typename A>
 inline ptrdiff_t elem_extent_of(const A& a, int d) {
     using D = std::decay_t<A>;
@@ -2467,6 +2467,26 @@ inline ptrdiff_t elem_extent_of(const A& a, int d) {
         return array_traits<D>::extent(a, d);
     } else {
         return static_cast<ptrdiff_t>(a.extent(d));
+    }
+}
+
+template<typename A>
+inline ptrdiff_t elem_lbound_of(const A& a, int d) {
+    using D = std::decay_t<A>;
+    if constexpr (is_f2c_array_v<D>) {
+        return array_traits<D>::lbound(a, d);
+    } else {
+        return static_cast<ptrdiff_t>(a.lbound(d));
+    }
+}
+
+template<typename A>
+inline int _poly_result_rank(const A& a) {
+    using D = std::decay_t<A>;
+    if constexpr (is_f2c_array_v<D>) {
+        return array_traits<D>::runtime_rank(a);
+    } else {
+        return static_cast<int>(_f2c_array_rank(a));
     }
 }
 
@@ -2622,12 +2642,17 @@ inline size_t poly_count_of(const A& a) {
 template<typename A>
 inline size_t poly_first_elem_len(const A& a) {
     using D = std::decay_t<A>;
-    if (poly_count_of(a) == 0) return 0;
     if constexpr (poly_has_len_fn<D>::value) {
         return a.len();
-    } else if constexpr (poly_has_assoc_base<D>::value
-                         || poly_has_first_elem<D>::value
-                         || poly_has_base<D>::value) {
+    } else if constexpr (poly_has_assoc_base<D>::value && poly_has_assoc_step<D>::value) {
+        if constexpr (std::is_same_v<typename D::value_type, fstring<0>>) {
+            return static_cast<size_t>(a.assoc_elem_span());
+        }
+    }
+    if (poly_count_of(a) == 0) return 0;
+    if constexpr (poly_has_assoc_base<D>::value
+                  || poly_has_first_elem<D>::value
+                  || poly_has_base<D>::value) {
         return poly_value_len(elem_ptr_of(a)[0]);
     } else {
         return poly_value_len(a.data()[0]);
@@ -2790,16 +2815,14 @@ struct poly_array {
         for (int d = 0; d < f2c_max_rank; ++d) _strides[d] = 0;
     }
 
-    // IS_CONTIGUOUS's answer for this descriptor (F2018 16.9.96): each
-    // dimension's element stride must equal the running product of the
-    // extents before it.
+    // IS_CONTIGUOUS's answer for this descriptor, matching native gfortran and
+    // ifort stride-product checks (including zero-sized slices).
     bool contiguous() const {
         const int nd = _nd();
         if (nd <= 0) return _stride == 1;
         ptrdiff_t run = 1;
         for (int d = 0; d < nd; ++d) {
             if (elem_stride(d) != run) return false;
-            if (_ext[d] <= 0) return true;
             run *= _ext[d];
         }
         return true;
@@ -3207,8 +3230,8 @@ struct poly_array {
     // every intrinsic assignment whose element type the DESCRIPTOR already
     // states (``assign_from`` and ``mould_from``), so the two cannot derive
     // the shape or the storage twice.
-    template<typename E, typename A>
-    void _assign_dense(const A& a, const poly_type* tag) {
+    template<typename E, typename Src, typename A>
+    void _assign_dense(const Src& src, const A& a, const poly_type* tag) {
         const size_t n = poly_count_of(a);
         if (_data != nullptr && type != nullptr && owns) {
             _destroy_storage();
@@ -3216,11 +3239,13 @@ struct poly_array {
         type = tag;
         len = 0;
         _reset_dense_strides();
-        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
+        const int src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : src_rank;
         if (N == 0) _rank = nd;
-        for (int d = 0; d < nd; ++d) {
-            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool from_src = d < src_rank;
+            _ext[d] = from_src ? elem_extent_of(src, d) : static_cast<ptrdiff_t>(1);
+            _lb[d] = from_src ? elem_lbound_of(src, d) : static_cast<ptrdiff_t>(1);
         }
         if constexpr (N == 0) {
             for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
@@ -3272,9 +3297,9 @@ struct poly_array {
             // storage is a flat character buffer whose width is the
             // descriptor's ``len``, not a per-element object.
             if constexpr (std::is_same_v<SE, char>) {
-                _assign_dense<T>(a, tag);
+                _assign_dense<T>(src, a, tag);
             } else {
-                _assign_dense<SE>(a, tag);
+                _assign_dense<SE>(src, a, tag);
             }
             (void)elen;
             return;
@@ -3289,18 +3314,17 @@ struct poly_array {
         // SOURCE's association was — a materialized copy is contiguous by
         // construction (F2018 15.5.5.2's temporary).
         _reset_dense_strides();
-        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
+        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(src)
                                             : elen;
-        // The SHAPE's rank: this object's when it has a compile-time one,
-        // else the SOURCE's — a rank-erased dummy takes the array's rank
-        // from the array it is assigned (F2018 10.2.1.3 makes the
-        // allocatable take the expression's shape, rank included).
-        const int nd = N > 0 ? N
-                             : static_cast<int>(_f2c_array_rank(a));
+        // Shape comes from *src* (the rank-preserving operand), never from *a*
+        // (which poly_arr_of may flatten to a rank-1 temporary).
+        const int src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : src_rank;
         if (N == 0) _rank = nd;
-        for (int d = 0; d < nd; ++d) {
-            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool from_src = d < src_rank;
+            _ext[d] = from_src ? elem_extent_of(src, d) : static_cast<ptrdiff_t>(1);
+            _lb[d] = from_src ? elem_lbound_of(src, d) : static_cast<ptrdiff_t>(1);
         }
         // A rank-erased object may be assigned a LOWER-rank array than the
         // last one it held, so the entries past the new rank are cleared.  A
@@ -3346,7 +3370,6 @@ struct poly_array {
     template<typename A>
     void mould_from(const A& src, const poly_type* tag,
                     size_t elen = POLY_LEN_FROM_VALUE) {
-        const auto& a = poly_arr_of(src);
         if (_data != nullptr && type != nullptr && owns) {
             _destroy_storage();
         }
@@ -3355,15 +3378,15 @@ struct poly_array {
         // just takes the operand's TYPE PARAMETERS and shape — so the
         // descriptor states that whatever the source's association was.
         _reset_dense_strides();
-        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a) : elen;
-        // The rank: this object's when it has a compile-time one, else the
-        // SOURCE's — a rank-erased target takes the rank of the array it was
-        // moulded from, exactly as ``assign_from`` states.
-        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
+        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(src) : elen;
+        // Shape comes from *src* directly (never from a flattened temporary).
+        const int src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : src_rank;
         if (N == 0) _rank = nd;
-        for (int d = 0; d < nd; ++d) {
-            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool from_src = d < src_rank;
+            _ext[d] = from_src ? elem_extent_of(src, d) : static_cast<ptrdiff_t>(1);
+            _lb[d] = from_src ? elem_lbound_of(src, d) : static_cast<ptrdiff_t>(1);
         }
         if constexpr (N == 0) {
             for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
@@ -3569,10 +3592,19 @@ struct poly_array {
         return slice({t.lo, static_cast<int>(_lb[0] + _ext[0] - 1)});
     }
 
-    // The CHARACTER view: an element length that is a run-time value is
-    // exactly what ``fstrs_view`` carries.
+    // The CHARACTER view: preserves runtime rank, lower bounds, and
+    // per-dimension signed byte strides.
     fstrs_view char_view() const {
-        return fstrs_view(static_cast<char*>(_data), len, _ext, N);
+        const int nd = _nd();
+        fstrs_view v(static_cast<char*>(_data), len, _ext, nd, _lb, nd);
+        if (_has_strides || _stride != 1) {
+            ptrdiff_t bs[f2c_max_rank] = {};
+            for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+                bs[d] = elem_stride(d) * static_cast<ptrdiff_t>(len);
+            }
+            v.set_byte_strides(bs, nd);
+        }
+        return v;
     }
 
     // A TYPED view over the storage — what a SELECT TYPE branch binds the
@@ -4497,67 +4529,110 @@ inline poly_array<N> poly_array_view(
         static_cast<const arr<U, R>&>(src), tag, lbs, elen, extents);
 }
 
+template<typename A>
+inline bool _poly_can_borrow_in_place(const A& src) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_storage_in_place<D>::value) {
+        return true;
+    } else if constexpr (std::is_same_v<D, fstrs_view>) {
+        if (src.data() == nullptr) return false;
+        const size_t el = src.size();
+        if (el == 0) return true;
+        const ptrdiff_t pel = static_cast<ptrdiff_t>(el);
+        const int r = src.rank();
+        for (int d = 0; d < r; ++d) {
+            if (src.stride_bytes(d) % pel != 0) return false;
+        }
+        return true;
+    } else if constexpr (poly_has_section_step<D>::value && poly_has_first_elem<D>::value) {
+        return src.first_elem() != nullptr && src.section_rank() > 0;
+    } else if constexpr (poly_has_assoc_base<D>::value && poly_has_assoc_step<D>::value) {
+        if (src._arr == nullptr || !src._arr->is_allocated()) return false;
+        if constexpr (std::is_same_v<typename D::value_type, fstring<0>>) {
+            const ptrdiff_t es = src.assoc_elem_span();
+            if (es == 0) return true;
+            for (int k = 0; k < D::assoc_rank(); ++k) {
+                if (src.assoc_stride_bytes(k) % es != 0) return false;
+            }
+            return true;
+        } else {
+            return src.assoc_elem_span() == static_cast<ptrdiff_t>(sizeof(typename D::value_type));
+        }
+    } else {
+        return false;
+    }
+}
+
+template<typename A>
+inline bool _poly_can_borrow_compile_time(const A& src) {
+    return _poly_can_borrow_in_place(src);
+}
+
 template<int N, typename A>
 inline poly_array<N> poly_array_view(
         const A& src, const poly_type* tag,
         std::initializer_list<ptrdiff_t> lbs = {},
         size_t elen = POLY_LEN_FROM_VALUE,
         std::initializer_list<ptrdiff_t> extents = {}) {
-    if constexpr (!poly_storage_in_place<A>::value) {
-        // A SECTION (or any array value the container materializes): Fortran
-        // associates it through a copy-in temporary (F2018 15.5.5.2), so the
-        // descriptor owns that temporary — a pointer into a copy would dangle
-        // as soon as the view was built.
+    using D = std::decay_t<A>;
+    constexpr bool can_borrow_type =
+        poly_storage_in_place<D>::value
+        || std::is_same_v<D, fstrs_view>
+        || (poly_has_section_step<D>::value && poly_has_first_elem<D>::value)
+        || (poly_has_assoc_base<D>::value && poly_has_assoc_step<D>::value);
+    if constexpr (!can_borrow_type) {
         poly_array<N> r;
         r.assign_from(src, tag, elen);
         auto li0 = lbs.begin();
         for (int d = 0; d < N && li0 != lbs.end(); ++d) r._lb[d] = *li0++;
+        auto ei0 = extents.begin();
+        for (int d = 0; d < N && ei0 != extents.end(); ++d) r._ext[d] = *ei0++;
         return r;
-    }
-    const auto& a = poly_arr_of(src);
-    poly_array<N> p;
-    // The association's ELEMENT STEP travels with it: the actual may be a
-    // stepped section's pointer, and F2018 15.5.2.4 makes the dummy denote
-    // that actual's elements, not a dense copy of them (measured:
-    // gap_dg_is_contiguous_4's ``sub_star``, where the callee answered
-    // present-and-contiguous for a stride-3 association).  Read from the
-    // OBJECT by the same helper the caller uses for the native descriptor —
-    // one answer, two descriptors.
-    p._data = const_cast<void*>(poly_data_of(a));
-    p.type = tag;
-    p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
-                                          : elen;
-    auto li = lbs.begin();
-    auto ei = extents.begin();
-    const int _src_rank = static_cast<int>(_f2c_array_rank(a));
-    const int nd = N > 0 ? N : _src_rank;
-    if constexpr (N == 0) p._rank = nd;
-    for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
-        const bool _from_src = d < _src_rank;
-        p._ext[d] = (ei != extents.end()) ? *ei++
-                                         : (_from_src
-                                            ? static_cast<ptrdiff_t>(
-                                                  a.extent(d))
-                                            : static_cast<ptrdiff_t>(1));
-        p._lb[d] = (li != lbs.end()) ? *li++
-                                     : (_from_src
-                                        ? static_cast<ptrdiff_t>(
-                                              a.lbound(d))
-                                        : static_cast<ptrdiff_t>(1));
-    }
-    ptrdiff_t st[f2c_max_rank] = {};
-    for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
-        if (d < _src_rank) {
-            st[d] = elem_stride_of(a, d);
-        } else {
-            st[d] = (d == 0) ? 1
-                             : st[d - 1] * (p._ext[d - 1] > 0 ? p._ext[d - 1] : 1);
+    } else {
+        if (!_poly_can_borrow_in_place(src)) {
+            poly_array<N> r;
+            r.assign_from(src, tag, elen);
+            auto li0 = lbs.begin();
+            for (int d = 0; d < N && li0 != lbs.end(); ++d) r._lb[d] = *li0++;
+            auto ei0 = extents.begin();
+            for (int d = 0; d < N && ei0 != extents.end(); ++d) r._ext[d] = *ei0++;
+            return r;
         }
+        poly_array<N> p;
+        p._data = const_cast<void*>(poly_data_of(src));
+        p.type = tag;
+        p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(src)
+                                              : elen;
+        auto li = lbs.begin();
+        auto ei = extents.begin();
+        const int _src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : _src_rank;
+        if constexpr (N == 0) p._rank = nd;
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool _from_src = d < _src_rank;
+            p._ext[d] = (ei != extents.end()) ? *ei++
+                                             : (_from_src
+                                                ? elem_extent_of(src, d)
+                                                : static_cast<ptrdiff_t>(1));
+            p._lb[d] = (li != lbs.end()) ? *li++
+                                         : (_from_src
+                                            ? elem_lbound_of(src, d)
+                                            : static_cast<ptrdiff_t>(1));
+        }
+        ptrdiff_t st[f2c_max_rank] = {};
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            if (d < _src_rank) {
+                st[d] = elem_stride_of(src, d);
+            } else {
+                st[d] = (d == 0) ? 1
+                                 : st[d - 1] * (p._ext[d - 1] > 0 ? p._ext[d - 1] : 1);
+            }
+        }
+        p._set_strides(st, nd);
+        p.has_lower = true;
+        p.owns = false;
+        return p;
     }
-    p._set_strides(st, nd);
-    p.has_lower = true;
-    p.owns = false;
-    return p;
 }
 
 // ── Construct association (F2018 19.5.1.6) ─────────────────────

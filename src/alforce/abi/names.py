@@ -1072,6 +1072,11 @@ def intent_out_fn_name() -> str:
     return "f2c::intent_out"
 
 
+def abi_ref_fn_name() -> str:
+    """Return the C++ adapter marking a by-reference scalar argument (e.g. C_PTR)."""
+    return "f2c::abi_ref"
+
+
 def alloc_char_res_params_macro_name() -> str:
     """Return the ABI macro declaring deferred-length ALLOCATABLE CHARACTER result params."""
     return "F2C_ABI_ALLOC_CHAR_RES_PARAMS"

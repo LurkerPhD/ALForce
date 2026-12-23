@@ -1111,15 +1111,9 @@ def _call_parts(
                         call_lengths.append(CppLiteral(value="0", lit_type="INTEGER"))
             from alforce.abi.target import DEFAULT_TARGET as _ABI_T_call
             abi_fn_sym = _ABI_T_call.source_symbol(abi_symbol)
-            def _is_abi_call_pointer_scalar_arg(idx_s: int, a: CppExpression) -> bool:
-                """True when *a* is a ``CppF2CArg`` over a scalar ISO-C pointer (``void*``).
 
-                ``f2c::abi_call`` unwraps ``CppF2CArg`` and passes the inner expression to
-                ``f2c::detail::to_abi_arg``, which forwards any ``std::is_pointer_v`` value
-                as-is instead of taking its address.  For a scalar ``C_PTR`` / ``C_FUNPTR``
-                passed by reference, that drops one level of indirection relative to
-                ``f2c_arg`` (which takes ``&val`` for every non-character pointer).
-                """
+            def _is_pointer_scalar_by_ref(idx_s: int, a: CppExpression) -> bool:
+                """True when *a* is a ``CppF2CArg`` over a by-reference scalar ISO-C pointer."""
                 if not isinstance(a, CppF2CArg) or len(call_args) != len(plan.argument_slots):
                     return False
                 ap_s = _first_live_arg_plan(plan.argument_slots[idx_s], domain, arena)
@@ -1136,7 +1130,6 @@ def _call_parts(
                 and not used_fallback_budget
                 and (not isinstance(variant.result, ResultProtocol) or variant.result.kind is ResultKind.VALUE)
                 and any(isinstance(a, CppF2CArg) for a in call_args)
-                and not any(_is_abi_call_pointer_scalar_arg(idx_a, a) for idx_a, a in enumerate(call_args))
             )
             if can_abi_call and call_lengths:
                 can_abi_call = False
@@ -1190,7 +1183,7 @@ def _call_parts(
                 ):
                     can_abi_call = False
             if can_abi_call:
-                from alforce.abi.names import abi_call_fn_name, intent_out_fn_name
+                from alforce.abi.names import abi_call_fn_name, abi_ref_fn_name, intent_out_fn_name
 
                 use_intent_out_adapter = _can_use_intent_out_abi_call(
                     program, domain, slot_deallocs, guarded_deallocs, call_args, int_width, real_width
@@ -1204,6 +1197,8 @@ def _call_parts(
                     if isinstance(a, CppF2CArg):
                         widened = a.widened_inner()
                         if widened is not None:
+                            if _is_pointer_scalar_by_ref(idx_a, a):
+                                return CppFunctionCall(name=abi_ref_fn_name(), args=[widened])
                             return widened
                     return a
 

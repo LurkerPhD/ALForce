@@ -517,6 +517,19 @@ inline intent_out_arg<T> intent_out(T& ref) noexcept {
     return {ref};
 }
 
+// Tag a by-reference scalar argument (notably void* / C_PTR / C_FUNPTR)
+// so f2c::detail::to_abi_arg takes the variable's address via f2c_arg
+// instead of forwarding the pointer value as an already-addressed ABI slot.
+template <typename T>
+struct abi_ref_arg {
+    T&& ref;
+};
+
+template <typename T>
+inline abi_ref_arg<T> abi_ref(T&& ref) noexcept {
+    return {std::forward<T>(ref)};
+}
+
 namespace detail {
 
 template <typename T>
@@ -524,6 +537,12 @@ struct is_intent_out_arg : std::false_type {};
 
 template <typename T>
 struct is_intent_out_arg<intent_out_arg<T>> : std::true_type {};
+
+template <typename T>
+struct is_abi_ref_arg : std::false_type {};
+
+template <typename T>
+struct is_abi_ref_arg<abi_ref_arg<T>> : std::true_type {};
 
 template <typename T>
 struct is_abi_char : std::false_type {};
@@ -598,6 +617,8 @@ inline void* to_abi_arg(Arg&& arg) {
     using Dec = std::decay_t<Arg>;
     if constexpr (is_intent_out_arg<Dec>::value) {
         return to_abi_arg(arg.ref);
+    } else if constexpr (is_abi_ref_arg<Dec>::value) {
+        return f2c_arg(arg.ref);
     } else if constexpr (std::is_array_v<Raw>) {
         return f2c_arg(arg);
     } else if constexpr (std::is_null_pointer_v<Dec>) {

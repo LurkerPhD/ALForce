@@ -2390,746 +2390,11 @@ struct arr {
         offset += static_cast<int>(sizeof(T)) * size();
     }
 
-    // ── Row/column proxy for strided assignment ──
-    struct row_proxy {
-        T* _row_start;
-        int _stride;
-        int _count;
-        row_proxy(T* start, int stride, int count) : _row_start(start), _stride(stride), _count(count) {}
-        row_proxy& operator=(std::initializer_list<T> il) {
-            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            auto it = il.begin();
-            for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
-            return *this;
-        }
-        // Assign from a 1D array (result of an element-wise expression like
-        // a(i,:) = b(i,:) / c) — writes along the row's stride.
-        row_proxy& operator=(const arr<T, 1>& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _row_start[i * _stride] = src(i + 1);
-            return *this;
-        }
-        // Assign from any other 1-D slice-shaped operand (``a(i,:) = c``
-        // where c is a fixed-size module array or any other array type).
-        // Mirrors col_proxy's generic overload — see the note there.
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<std::decay_t<Src>>
-            && !std::is_same_v<std::decay_t<Src>, row_proxy>, int> = 0>
-        row_proxy& operator=(const Src& src) {
-            auto av = src.to_arr();
-            int n = static_cast<int>(av.size()) < _count
-                ? static_cast<int>(av.size()) : _count;
-            for (int i = 0; i < n; i++) _row_start[i * _stride] = av(i + 1);
-            return *this;
-        }
-        // Scalar assignment: a(1,:) = val → broadcasts scalar to all elements
-        row_proxy& operator=(T val) {
-            for (int i = 0; i < _count; i++) _row_start[i * _stride] = val;
-            return *this;
-        }
-        // Copy from another ROW SECTION (``a(2,:) = b(3,:)``).  WITHOUT this
-        // the compiler's IMPLICIT copy assignment wins over every template
-        // below — a non-template exact match beats a template that needs a
-        // deduction — and merely re-points this proxy's members at the
-        // source's memory, leaving the destination's own elements untouched.
-        row_proxy& operator=(const row_proxy& src) {
-            if (this == &src) return *this;
-            int n = src._count < _count ? src._count : _count;
-            for (int i = 0; i < n; i++)
-                _row_start[i * _stride] = src._row_start[i * src._stride];
-            return *this;
-        }
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<Src>, int> = 0>
-        row_proxy& operator+=(const Src& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++)
-                _row_start[i * _stride] += static_cast<T>(src(i + 1));
-            return *this;
-        }
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<Src>, int> = 0>
-        row_proxy& operator-=(const Src& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++)
-                _row_start[i * _stride] -= static_cast<T>(src(i + 1));
-            return *this;
-        }
-        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-        row_proxy& operator+=(S val) {
-            T v = static_cast<T>(val);
-            for (int i = 0; i < _count; i++) _row_start[i * _stride] += v;
-            return *this;
-        }
-        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-        row_proxy& operator-=(S val) {
-            T v = static_cast<T>(val);
-            for (int i = 0; i < _count; i++) _row_start[i * _stride] -= v;
-            return *this;
-        }
-        int size() const { return _count; }
-        int capacity() const { return _count; }
-        T* data() { return _row_start; }
-        const T* data() const { return _row_start; }
-        T& flat_elem(int i) { return _row_start[i * _stride]; }
-        const T& flat_elem(int i) const { return _row_start[i * _stride]; }
-
-        struct _f2c_nested_array_traits {
-            static constexpr bool is_array = true;
-            using value_type = T;
-            static constexpr int static_parent_rank = N;
-            static constexpr int static_result_rank = 1;
-            static constexpr bool is_contiguous_static = false;
-            static constexpr bool has_data = false;
-            static constexpr bool is_writable = true;
-            static constexpr bool is_section = true;
-            static constexpr bool is_lazy_expr = false;
-            static int runtime_rank(const row_proxy&) { return 1; }
-            static std::size_t size(const row_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
-            static std::ptrdiff_t extent(const row_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
-            static std::ptrdiff_t lbound(const row_proxy&, int) { return 1; }
-            static bool runtime_contiguous(const row_proxy& a) { return a._stride == 1; }
-            static const T& flat_elem(const row_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static T& flat_elem_mut(row_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static arr<T, 1> copy_owned_flat(const row_proxy& a) {
-                const int n = a._count > 0 ? a._count : 0;
-                arr<T, 1> r(std::array<int, 1>{n});
-                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-                return r;
-            }
-        };
-    };
-    struct col_proxy {
-        T* _col_start;
-        int _count;
-        col_proxy(T* start, int count) : _col_start(start), _count(count) {}
-        col_proxy& operator=(std::initializer_list<T> il) {
-            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            std::copy(il.begin(), il.begin() + n, _col_start);
-            return *this;
-        }
-        // Assign from a 1D array (result of an element-wise expression like
-        // a(:,j) = b(:,j) * c) — the column is contiguous storage.
-        col_proxy& operator=(const arr<T, 1>& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _col_start[i] = src(i + 1);
-            return *this;
-        }
-        // Assign from any other 1-D slice-shaped operand (``a(:,j) = c``
-        // where c is a fixed-size module array or any other array type —
-        // the rhs is not an arr<T,1>).  Same contract and same placement
-        // rule as range_proxy's generic overload: after the arr<T,1> case
-        // so the common path stays exact, and constrained away from
-        // arithmetic so ``a(:,j) = 1.0`` still broadcasts.  Without it,
-        // ``STRESS_RAW(:,M) = STRESS(:)`` with STRESS a module array of
-        // literal extent (f2c::farrs<double,9,1>) failed to compile.
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<std::decay_t<Src>>
-            && !std::is_same_v<std::decay_t<Src>, col_proxy>, int> = 0>
-        col_proxy& operator=(const Src& src) {
-            auto av = src.to_arr();
-            int n = static_cast<int>(av.size()) < _count
-                ? static_cast<int>(av.size()) : _count;
-            for (int i = 0; i < n; i++) _col_start[i] = av(i + 1);
-            return *this;
-        }
-        // Scalar assignment: a(:,1) = val → broadcasts scalar to all elements
-        col_proxy& operator=(T val) {
-            for (int i = 0; i < _count; i++) _col_start[i] = val;
-            return *this;
-        }
-        // Copy from another COLUMN SECTION (``a(:,2) = b(:,4)``) — see the
-        // note on row_proxy: the implicit copy assignment would win over the
-        // templates below and copy the proxy, not the elements.
-        col_proxy& operator=(const col_proxy& src) {
-            if (this == &src) return *this;
-            int n = src._count < _count ? src._count : _count;
-            for (int i = 0; i < n; i++) _col_start[i] = src._col_start[i];
-            return *this;
-        }
-        // Compound assignment (a(:,j) = a(:,j) + expr lowered to
-        // a.col(j) += expr): fused read-modify-write on the column's own
-        // storage — no RHS slice view or result temporary.  Array RHS
-        // walks elementwise; arithmetic RHS broadcasts (a(:,j) += val).
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<Src>, int> = 0>
-        col_proxy& operator+=(const Src& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _col_start[i] += static_cast<T>(src(i + 1));
-            return *this;
-        }
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<Src>, int> = 0>
-        col_proxy& operator-=(const Src& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _col_start[i] -= static_cast<T>(src(i + 1));
-            return *this;
-        }
-        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-        col_proxy& operator+=(S val) {
-            T v = static_cast<T>(val);
-            for (int i = 0; i < _count; i++) _col_start[i] += v;
-            return *this;
-        }
-        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-        col_proxy& operator-=(S val) {
-            T v = static_cast<T>(val);
-            for (int i = 0; i < _count; i++) _col_start[i] -= v;
-            return *this;
-        }
-        int size() const { return _count; }
-        int capacity() const { return _count; }
-        T* data() { return _col_start; }
-        const T* data() const { return _col_start; }
-        T& flat_elem(int i) { return _col_start[i]; }
-        const T& flat_elem(int i) const { return _col_start[i]; }
-
-        struct _f2c_nested_array_traits {
-            static constexpr bool is_array = true;
-            using value_type = T;
-            static constexpr int static_parent_rank = N;
-            static constexpr int static_result_rank = 1;
-            static constexpr bool is_contiguous_static = true;
-            static constexpr bool has_data = true;
-            static constexpr bool is_writable = true;
-            static constexpr bool is_section = true;
-            static constexpr bool is_lazy_expr = false;
-            static int runtime_rank(const col_proxy&) { return 1; }
-            static std::size_t size(const col_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
-            static std::ptrdiff_t extent(const col_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
-            static std::ptrdiff_t lbound(const col_proxy&, int) { return 1; }
-            static bool runtime_contiguous(const col_proxy&) { return true; }
-            static const T* data(const col_proxy& a) { return a.data(); }
-            static T* data(col_proxy& a) { return a.data(); }
-            static const T& flat_elem(const col_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static T& flat_elem_mut(col_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static arr<T, 1> borrow_view(const col_proxy& a) {
-                return arr<T, 1>(const_cast<T*>(a._col_start), a._count > 0 ? a._count : 0);
-            }
-            static arr<T, 1> copy_owned_flat(const col_proxy& a) {
-                const int n = a._count > 0 ? a._count : 0;
-                arr<T, 1> r(std::array<int, 1>{n});
-                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-                return r;
-            }
-        };
-    };
-
-    // ── Partial row/column range proxy ──
-    // Fortran a(i, lo:hi) = rhs / a(lo:hi, j) = rhs write only the
-    // lo..hi section of a row/column (row strides by _dims[0], column
-    // is contiguous) — mirroring row_proxy/col_proxy but keeping the
-    // range bounds.  Assignment from a 1D array (matmul / element-wise
-    // result), a scalar (broadcast) or an initializer list.
-    struct range_proxy {
-        T* _start;      // first element of the section
-        int _stride;    // flat-storage step between section elements
-        int _count;     // number of section elements
-        range_proxy(T* start, int stride, int count)
-            : _start(start), _stride(stride), _count(count) {}
-        range_proxy& operator=(std::initializer_list<T> il) {
-            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            auto it = il.begin();
-            for (int i = 0; i < n; i++) _start[i * _stride] = *it++;
-            return *this;
-        }
-        // Assign from a 1D array (result of an element-wise expression
-        // like a(i, 2:5) = matmul(...) / b(i, 2:5) * c) — writes the
-        // section in Fortran order.
-        range_proxy& operator=(const arr<T, 1>& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _start[i * _stride] = src(i + 1);
-            return *this;
-        }
-        // Assign from any other 1-D slice-shaped operand (a section read:
-        // ``a(2:4,5) = c(1:3)`` — the rhs lowers to a slice_proxy, which is
-        // not an arr<T,1>).  Materialize through the same to_arr() hook every
-        // other array operand uses and write it in Fortran order.  Placing
-        // this AFTER the arr<T,1> overload keeps the common case exact; the
-        // constraint excludes arithmetic/scalar types so
-        // ``a(i, 2:5) = 1.0`` still selects the broadcast overload.
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<std::decay_t<Src>>
-            && !std::is_same_v<std::decay_t<Src>, range_proxy>, int> = 0>
-        range_proxy& operator=(const Src& src) {
-            auto av = src.to_arr();
-            int n = static_cast<int>(av.size()) < _count
-                ? static_cast<int>(av.size()) : _count;
-            for (int i = 0; i < n; i++) _start[i * _stride] = av(i + 1);
-            return *this;
-        }
-        // Scalar assignment: a(i, 2:5) = val → broadcasts to all elements
-        range_proxy& operator=(T val) {
-            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
-            return *this;
-        }
-        // Copy from another RANGE SECTION (``a(i, 2:5) = b(j, 1:4)``) — see
-        // the note on row_proxy: the implicit copy assignment would win over
-        // the templates below and copy the proxy, not the elements.
-        range_proxy& operator=(const range_proxy& src) {
-            if (this == &src) return *this;
-            int n = src._count < _count ? src._count : _count;
-            // Fortran evaluates the right-hand side before storing any
-            // element, so an in-place walk is only legal when the two runs
-            // do NOT overlap (see _sec_overlaps).  Both strides 1: each side
-            // is a flat run, so memmove IS the temporary semantics and costs
-            // what a plain copy did whenever they are disjoint.
-            if (_stride == 1 && src._stride == 1) {
-                std::memmove(_start, src._start, sizeof(T) * (size_t)n);
-                return *this;
-            }
-            // Strided: the extents live on the base array, not here, so this
-            // operator cannot tell a disjoint pair from a self-overlap.
-            // Compare the address spans instead (gaps included, i.e.
-            // conservative) and snapshot only when they may share storage.
-            uintptr_t a_lo, a_hi, b_lo, b_hi;
-            _run_span<T>(_start, n, _stride, a_lo, a_hi);
-            _run_span<T>(src._start, n, src._stride, b_lo, b_hi);
-            if (!(a_hi < b_lo || b_hi < a_lo)) {
-                std::vector<T> tmp((size_t)n);
-                for (int i = 0; i < n; i++)
-                    tmp[(size_t)i] = src._start[i * src._stride];
-                for (int i = 0; i < n; i++)
-                    _start[i * _stride] = tmp[(size_t)i];
-                return *this;
-            }
-            for (int i = 0; i < n; i++)
-                _start[i * _stride] = src._start[i * src._stride];
-            return *this;
-        }
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<Src>, int> = 0>
-        range_proxy& operator+=(const Src& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++)
-                _start[i * _stride] += static_cast<T>(src(i + 1));
-            return *this;
-        }
-        template<typename Src, std::enable_if_t<
-            !std::is_arithmetic_v<Src>, int> = 0>
-        range_proxy& operator-=(const Src& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++)
-                _start[i * _stride] -= static_cast<T>(src(i + 1));
-            return *this;
-        }
-        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-        range_proxy& operator+=(S val) {
-            T v = static_cast<T>(val);
-            for (int i = 0; i < _count; i++) _start[i * _stride] += v;
-            return *this;
-        }
-        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-        range_proxy& operator-=(S val) {
-            T v = static_cast<T>(val);
-            for (int i = 0; i < _count; i++) _start[i * _stride] -= v;
-            return *this;
-        }
-        int size() const { return _count; }
-        int capacity() const { return _count; }
-        T& flat_elem(int i) { return _start[i * _stride]; }
-        const T& flat_elem(int i) const { return _start[i * _stride]; }
-
-        struct _f2c_nested_array_traits {
-            static constexpr bool is_array = true;
-            using value_type = T;
-            static constexpr int static_parent_rank = N;
-            static constexpr int static_result_rank = 1;
-            static constexpr bool is_contiguous_static = false;
-            static constexpr bool has_data = false;
-            static constexpr bool is_writable = true;
-            static constexpr bool is_section = true;
-            static constexpr bool is_lazy_expr = false;
-            static int runtime_rank(const range_proxy&) { return 1; }
-            static std::size_t size(const range_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
-            static std::ptrdiff_t extent(const range_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
-            static std::ptrdiff_t lbound(const range_proxy&, int) { return 1; }
-            static bool runtime_contiguous(const range_proxy& a) { return a._stride == 1; }
-            static const T& flat_elem(const range_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static T& flat_elem_mut(range_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static arr<T, 1> copy_owned_flat(const range_proxy& a) {
-                const int n = a._count > 0 ? a._count : 0;
-                arr<T, 1> r(std::array<int, 1>{n});
-                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-                return r;
-            }
-        };
-    };
-
-    // ── Slice proxy for range assignment ──
-    struct slice_proxy {
-        static constexpr bool _f2c_is_array_section = true;
-        // The element type, stated as every array-shaped operand in this
-        // runtime states it.  A section is an ARRAY VALUE (F2018 9.5.3.2),
-        // so a consumer that must name its element — the implied-DO's
-        // materialization takes the generator's leaf type — reads this same
-        // member it reads on ``arr`` (measured: gap_dg_array_simplify_3's
-        // ``(/(a(i:j), ...)/)``, whose leaf is a section).
-        using value_type = T;
-        T* _start;
-        int _count;
-        // Flat distance between consecutive section elements.  Defaults to 1,
-        // so a contiguous section (``slice({2,4})``) is unchanged and stays a
-        // plain run of storage.  A STEPPED section (``a(1:9:2)``) is the same
-        // walk with a wider stride — which is what lets it keep the readable
-        // section notation instead of dropping to the flat
-        // ``raw_array_slice_write`` helper, whose extents/bounds/lo/hi/step
-        // argument list appears nowhere in the Fortran.
-        int _stride;
-        slice_proxy(T* start, int count, int stride = 1)
-            : _start(start), _count(count), _stride(stride) {}
-        // The i-th ELEMENT of the section (0-based).  Every operation below
-        // walks the section through this, because a stepped section's
-        // elements are ``_stride`` apart — reading ``_start[i]`` directly
-        // produced the CONTIGUOUS run instead.  Measured: ``a(1:9) =
-        // a(9:1:-1) + 1`` (gap_dg_dependency_22) computed the descending
-        // section's elements from the ascending storage.
-        T& _at(int i) const { return _start[i * _stride]; }
-        slice_proxy& operator=(std::initializer_list<T> il) {
-            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            for (int i = 0; i < n; i++) _at(i) = il.begin()[i];
-            return *this;
-        }
-        // Assign from a 1D array (result of element-wise expression like a(1:3) = b(1:3) + c(1:3))
-        slice_proxy& operator=(const arr<T, 1>& src) {
-            int n = src.size() < _count ? src.size() : _count;
-            // ``src`` may be a VIEW over this very run (``a(1:5) = b`` where
-            // ``b`` aliases ``a``), so the store follows Fortran's RHS-first
-            // rule — see ``_assign_run_at``.
-            uintptr_t lo, hi;
-            _run_span(_start, n, _stride, lo, hi);
-            _assign_run_at([this](int i) -> T& { return _at(i); }, n,
-                           src.data(), lo, hi);
-            return *this;
-        }
-        // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
-        slice_proxy& operator=(T val) {
-            for (int i = 0; i < _count; i++) _at(i) = val;
-            return *this;
-        }
-        // Copy from another SECTION SLICE (``x(1:n) = y(1:n)``).  WITHOUT this
-        // the compiler's IMPLICIT copy assignment wins over the templates
-        // below — a non-template exact match beats a template that needs a
-        // deduction — so the statement merely re-points THIS proxy at the
-        // source's memory and copies no elements at all.  Corpus:
-        // `dchkdmd.f90:385 SINGVX(1:N) = WORK(1:N)` left SINGVX holding
-        // uninitialised heap (read back as 5.13E-310), failing every DGEDMD
-        // check and, through the pass branch's `READ(5,*)`, the whole `dmd`
-        // driver with `End of file`.
-        slice_proxy& operator=(const slice_proxy& src) {
-            if (this == &src) return *this;
-            int n = src._count < _count ? src._count : _count;
-            // Fortran evaluates the right-hand side before storing any
-            // element, so an in-place forward walk is only legal while the
-            // two runs do not overlap (see _sec_overlaps).  Both strides 1
-            // makes each side a flat run: memmove is the temporary semantics
-            // and costs what the plain copy did when they are disjoint.
-            if (_stride == 1 && src._stride == 1) {
-                std::memmove(_start, src._start, sizeof(T) * (size_t)n);
-                return *this;
-            }
-            uintptr_t a_lo, a_hi, b_lo, b_hi;
-            _run_span<T>(_start, n, _stride, a_lo, a_hi);
-            _run_span<T>(src._start, n, src._stride, b_lo, b_hi);
-            if (!(a_hi < b_lo || b_hi < a_lo)) {
-                std::vector<T> tmp((size_t)n);
-                for (int i = 0; i < n; i++)
-                    tmp[(size_t)i] = src._start[i * src._stride];
-                for (int i = 0; i < n; i++)
-                    _at(i) = tmp[(size_t)i];
-                return *this;
-            }
-            for (int i = 0; i < n; i++) _at(i) = src._start[i * src._stride];
-            return *this;
-        }
-        // Assign from a rank-1 slice-like view (e.g.
-        // fortran_array<T,1>::slice_view<1> — a USE-imported or own-module
-        // ALLOCATABLE array section, ``x(lo:hi) = r(lo:hi)``).  The view
-        // exposes to_arr() returning a 1-based arr<T,1> in column-major
-        // element order — the same order this proxy writes — so a
-        // section-to-section copy is one runtime call.  Template: array_v2.h
-        // is included BY fortran_descriptor.h, so it cannot name slice_view
-        // directly.  Constrained to class types (never scalar / initializer
-        // list) so it cannot shadow the non-template overloads above: on i8
-        // builds T is long and a plain int literal like ``arr(1:2) = 133``
-        // would otherwise select the template by exact match over the
-        // conversion-to-T scalar overload.
-        template <typename SliceLike,
-                  std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
-                      && !std::is_same_v<std::decay_t<SliceLike>,
-                                         std::initializer_list<T>>, int> = 0>
-        slice_proxy& operator=(const SliceLike& src) {
-            // ``auto``, not ``arr<T,1>``: the source's element type is the
-            // source's own (a CHARACTER-array assignment between two declared
-            // LENGTHS is the ordinary F2018 10.2.1.3 padding case, and each
-            // element converts through its own assignment).  Naming this
-            // side's element type forced a whole-container conversion no
-            // array has (measured: gap_dg_associate_23's
-            // ``character(15) :: should_work(3)`` := ``character(14)``
-            // values).
-            auto av = src.to_arr();
-            int n = static_cast<int>(av.size()) < _count
-                ? static_cast<int>(av.size()) : _count;
-            // ``av`` may be a non-owning VIEW of this very storage, so the
-            // store follows Fortran's RHS-first rule (see ``_assign_run_at``).
-            uintptr_t lo, hi;
-            _run_span(_start, n, _stride, lo, hi);
-            _assign_run_at([this](int i) -> T& { return _at(i); }, n,
-                           av.data(), lo, hi);
-            return *this;
-        }
-        int size() const { return _count; }
-        int capacity() const { return _count; }
-        // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96).  The
-        // section's elements lie ``_stride`` flat elements apart, so they
-        // are adjacent exactly when that step is 1 — and this is the ONLY
-        // place the fact survives: materializing the section (``to_arr()``)
-        // produces a fresh dense run, whose contiguity says nothing about
-        // the section's (measured: ``is_contiguous(a(::2))`` must be false).
-        bool contiguous() const { return _stride == 1; }
-        // Rank-1 shape inquiries.  A slice_proxy IS an array of one
-        // dimension (the section the bracket notation denotes), and the
-        // runtime's generic ``size(a, dim)`` reads ``extent`` from every
-        // array-shaped operand — without these a section had no candidate
-        // for ``SIZE(a(1:3))`` (measured: gap_dg_char_length_5).
-        int extent(int d) const { return d == 0 ? _count : 0; }
-        int elem_stride(int d) const { return d == 0 ? _stride : 0; }
-        int lbound(int) const { return 1; }
-        static constexpr int _f2c_rank = 1;
-        T* data() { return _start; }
-        const T* data() const { return _start; }
-        // Materialize this contiguous section as a 1-based arr<T,1> — the
-        // "slice-like" protocol consumed by fortran_array::slice_view's
-        // generic operator=, so a section-to-section copy works in both
-        // directions (``x(lo:hi) = r(lo:hi)`` and ``r(lo:hi) = x(lo:hi)``).
-        arr<T, 1> to_arr() const {
-            arr<T, 1> result(_count);
-            for (int i = 0; i < _count; i++) result(i + 1) = _at(i);
-            return result;
-        }
-        T& flat_elem(int i) { return _at(i); }
-        const T& flat_elem(int i) const { return _at(i); }
-        template<typename I, std::enable_if_t<std::is_integral_v<std::decay_t<I>>, int> = 0>
-        T& operator()(I i) const { return _at(static_cast<int>(i) - 1); }
-        slice_proxy operator()(all_bound) const { return *this; }
-        slice_proxy operator()(std::initializer_list<int> il) const {
-            int lo = 1, hi = 0, step = 1;
-            auto it = il.begin();
-            if (it != il.end()) lo = *it++;
-            if (it != il.end()) hi = *it++;
-            else hi = lo;
-            if (it != il.end()) step = *it;
-            if (lo == sec_elided) lo = step < 0 ? _count : 1;
-            if (hi == sec_elided) hi = step < 0 ? 1 : _count;
-            int cnt = 0;
-            if (step > 0 && hi >= lo) cnt = (hi - lo) / step + 1;
-            else if (step < 0 && lo >= hi) cnt = (lo - hi) / (-step) + 1;
-            if (cnt < 0) cnt = 0;
-            if (lo < 1) lo = 1;
-            T* start = cnt > 0 ? (_start + (lo - 1) * _stride) : _start;
-            return slice_proxy(start, cnt, _stride * step);
-        }
-
-        struct _f2c_nested_array_traits {
-            static constexpr bool is_array = true;
-            using value_type = T;
-            static constexpr int static_parent_rank = N;
-            static constexpr int static_result_rank = 1;
-            static constexpr bool is_contiguous_static = false;
-            static constexpr bool has_data = false;
-            static constexpr bool is_writable = true;
-            static constexpr bool is_section = true;
-            static constexpr bool is_lazy_expr = false;
-            static int runtime_rank(const slice_proxy&) { return 1; }
-            static std::size_t size(const slice_proxy& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
-            static std::ptrdiff_t extent(const slice_proxy& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
-            static std::ptrdiff_t lbound(const slice_proxy&, int) { return 1; }
-            static bool runtime_contiguous(const slice_proxy& a) { return a.contiguous(); }
-            static const T& flat_elem(const slice_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static T& flat_elem_mut(slice_proxy& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static arr<T, 1> copy_owned_flat(const slice_proxy& a) {
-                const int n = a._count > 0 ? a._count : 0;
-                arr<T, 1> r(std::array<int, 1>{n});
-                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-                return r;
-            }
-        };
-    };
-
-    // ── slice_proxy arithmetic operators (return arr<T,1>) ──
-    friend arr<T, 1> operator-(const slice_proxy& a, const slice_proxy& b) {
-        int n = std::min(a._count, b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) - b._at(i);
-        return result;
-    }
-    friend arr<T, 1> operator+(const slice_proxy& a, const slice_proxy& b) {
-        int n = std::min(a._count, b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) + b._at(i);
-        return result;
-    }
-    friend arr<T, 1> operator*(const slice_proxy& a, const slice_proxy& b) {
-        int n = std::min(a._count, b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) * b._at(i);
-        return result;
-    }
-    friend arr<T, 1> operator/(const slice_proxy& a, const slice_proxy& b) {
-        int n = std::min(a._count, b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) / b._at(i);
-        return result;
-    }
-
-    // ── slice_proxy mixed arithmetic ──
-    // Fortran array-section expressions combine the section view with a
-    // whole-array operand (the materialized form of any array expression
-    // the lowering emits, e.g. ``A(K+1:K+3) = A(K+1:K+3) + NORMAL*PSH*4.0``
-    // → ``a.slice(...) + normal * psh * 4.0``) or with a scalar broadcast
-    // (``A(4:6) = A(4:6) / 2.0``).  Both are element-wise and return a
-    // fresh owning arr — the same semantics as the slice∘slice friends
-    // above.  Both operand orders occur (``A(1:3) + B`` / ``B + A(1:3)``,
-    // ``2.0 * A(1:3)`` / ``A(1:3) * 2.0``).
-    // ── slice ∘ arr<T,1> ──
-    friend arr<T, 1> operator+(const slice_proxy& a, const arr<T, 1>& b) {
-        int n = std::min(a._count, b.capacity());
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) + b.data()[i];
-        return result;
-    }
-    friend arr<T, 1> operator-(const slice_proxy& a, const arr<T, 1>& b) {
-        int n = std::min(a._count, b.capacity());
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) - b.data()[i];
-        return result;
-    }
-    friend arr<T, 1> operator*(const slice_proxy& a, const arr<T, 1>& b) {
-        int n = std::min(a._count, b.capacity());
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) * b.data()[i];
-        return result;
-    }
-    friend arr<T, 1> operator/(const slice_proxy& a, const arr<T, 1>& b) {
-        int n = std::min(a._count, b.capacity());
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a._at(i) / b.data()[i];
-        return result;
-    }
-    // ── arr<T,1> ∘ slice ──
-    friend arr<T, 1> operator+(const arr<T, 1>& a, const slice_proxy& b) {
-        int n = std::min(a.capacity(), b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] + b._at(i);
-        return result;
-    }
-    friend arr<T, 1> operator-(const arr<T, 1>& a, const slice_proxy& b) {
-        int n = std::min(a.capacity(), b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] - b._at(i);
-        return result;
-    }
-    friend arr<T, 1> operator*(const arr<T, 1>& a, const slice_proxy& b) {
-        int n = std::min(a.capacity(), b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] * b._at(i);
-        return result;
-    }
-    friend arr<T, 1> operator/(const arr<T, 1>& a, const slice_proxy& b) {
-        int n = std::min(a.capacity(), b._count);
-        arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data.data()[i] = a.data()[i] / b._at(i);
-        return result;
-    }
-    // ── slice ∘ scalar / scalar ∘ slice (broadcast) ──
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator+(const slice_proxy& a, S s)
-        -> arr<std::decay_t<decltype(std::declval<T>() + s)>, 1> {
-        using R = std::decay_t<decltype(std::declval<T>() + s)>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) + s;
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator-(const slice_proxy& a, S s)
-        -> arr<std::decay_t<decltype(std::declval<T>() - s)>, 1> {
-        using R = std::decay_t<decltype(std::declval<T>() - s)>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) - s;
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator*(const slice_proxy& a, S s)
-        -> arr<std::decay_t<decltype(std::declval<T>() * s)>, 1> {
-        using R = std::decay_t<decltype(std::declval<T>() * s)>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) * s;
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator/(const slice_proxy& a, S s)
-        -> arr<std::decay_t<decltype(std::declval<T>() / s)>, 1> {
-        using R = std::decay_t<decltype(std::declval<T>() / s)>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = a._at(i) / s;
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator+(S s, const slice_proxy& a)
-        -> arr<std::decay_t<decltype(s + std::declval<T>())>, 1> {
-        using R = std::decay_t<decltype(s + std::declval<T>())>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = s + a._at(i);
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator-(S s, const slice_proxy& a)
-        -> arr<std::decay_t<decltype(s - std::declval<T>())>, 1> {
-        using R = std::decay_t<decltype(s - std::declval<T>())>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = s - a._at(i);
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator*(S s, const slice_proxy& a)
-        -> arr<std::decay_t<decltype(s * std::declval<T>())>, 1> {
-        using R = std::decay_t<decltype(s * std::declval<T>())>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = s * a._at(i);
-        return result;
-    }
-    template<typename S, std::enable_if_t<
-        std::is_arithmetic_v<std::decay_t<S>>
-        || std::is_same_v<std::decay_t<S>, f2c_c8>
-        || std::is_same_v<std::decay_t<S>, f2c_c16>, int> = 0>
-    friend auto operator/(S s, const slice_proxy& a)
-        -> arr<std::decay_t<decltype(s / std::declval<T>())>, 1> {
-        using R = std::decay_t<decltype(s / std::declval<T>())>;
-        arr<R, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result.data()[i] = s / a._at(i);
-        return result;
-    }
+    // ── Unified 1-D section view aliases (Phase 3) ──
+    using row_proxy   = section_view_1d<T, N, false>;
+    using col_proxy   = section_view_1d<T, N, true>;
+    using range_proxy = section_view_1d<T, N, false>;
+    using slice_proxy = section_view_1d<T, N, false>;
 
     // ── slice range resolution ──
     // A 0 bound is the full-range marker (start==0 → lbound, end==0 →
@@ -3167,74 +2432,18 @@ struct arr {
         return arr<T, 1>(base + start_flat, (int)count);
     }
 
-    // The write-handle for a 1-D section [s, e].  Shared by every 1-D
-    // section entry point so ``A(l:h)``, ``A(:h)`` and ``A(l:)`` cannot
-    // disagree about where the section starts or how long it is.
-    slice_proxy _slice_proxy_of(int s, int e, int st = 1) {
-        int idx = s - _lb[0];
-        int cnt = section_count(s, e, st);
-        if (_is_view()) return {_view_ptr + idx, cnt, st};
-        return {_data.data() + idx, cnt, st};
-    }
-
-    // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous).
-    // Takes a range, a brace pair, OR one of the open-bound tags (f2c::sec).
-    // The range form is a separate NON-DEDUCED overload on purpose: a
-    // braced-init-list never participates in template argument deduction, so
-    // ``slice({1, n})`` can only bind to a parameter whose TYPE is concrete.
-    // Folding these into one deduced template accepted ``slice(f2c::range{..})``
-    // and rejected ``slice({1, n})``.
+    // 1-D section factory declarations (defined out-of-line after section_view_1d).
+    slice_proxy _slice_proxy_of(int s, int e, int st = 1);
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
-    slice_proxy slice(range r) {
-        _resolve_elided(r, 0);
-        int s, e;
-        _bound_of(r, 0, s, e);
-        return _slice_proxy_of(s, e);
-    }
-
-    // Open-bound tag (``A(:)`` / ``A(:hi)`` / ``A(lo:)``): only the array
-    // knows the elided bound, so it is resolved here, not by the lowering.
+    slice_proxy slice(range r);
     template<int M = N, typename Tag,
              std::enable_if_t<M == 1
                               && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
-    slice_proxy slice(Tag t) {
-        int s, e;
-        _bound_of(t, 0, s, e);
-        return _slice_proxy_of(s, e);
-    }
-
-    // Brace form: ``slice({lo, hi})``.  Forwards to the range overload after
-    // the list is materialized (``_as_range``), which is also where a
-    // ``{lo, hi, step}`` triple is rejected/reduced the way it always was.
+    slice_proxy slice(Tag t);
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
-    slice_proxy slice(std::initializer_list<int> il) {
-        return this->slice(_as_range(il));
-    }
-
-    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10;
-    // a descending step ({9, 1, -2}) → 9, 7, 5, 3, 1 (audit round 12 F1).
-    // Walks in the stride's own direction: ascending from s up to e, or a
-    // negative step descending from s down to e.  A wrong-direction section
-    // (e.g. {1, 9, -2} — lo<hi with a negative step) is legal-Fortran EMPTY
-    // and yields zero elements (count clamps to 0).
-    // Returning the SECTION (not a materialised copy) is what lets a stepped
-    // section keep the readable ``a({1,9,2}) = x`` spelling: a copy would
-    // make the assignment write into a temporary and silently drop it.
-    // The proxy's stride is signed, so a descending section
-    // (``a({9,1,-2})`` → elements 9,7,5,3,1) is the same walk.  A
-    // wrong-direction section (``{1,9,-2}`` — lo<hi with a negative step) is
-    // legal-Fortran EMPTY and yields a zero-count proxy.
+    slice_proxy slice(std::initializer_list<int> il);
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
-    slice_proxy slice_stride(range r) {
-        _resolve_elided(r, 0);
-        int s, e;
-        _bound_of(r, 0, s, e);
-        int st = r.step;
-        if (st == 0) return _slice_proxy_of(s, s - 1);          // no elements
-        if (st > 0 && s > e) return _slice_proxy_of(s, s - 1);  // ascending, empty
-        if (st < 0 && s < e) return _slice_proxy_of(s, s - 1);  // descending, empty
-        return _slice_proxy_of(s, e, st);
-    }
+    slice_proxy slice_stride(range r);
 
     // ── All-range slice: one variadic template (any rank >= 2) ──
     // arr.slice({1,3}, {2,4}) / ({1,3},{2,4},{5,6}) / ... — every
@@ -3399,68 +2608,25 @@ struct arr {
         return result;
     }
 
-    // Fortran 1-based row/column access (2D only)
+    // Fortran 1-based row/column access declarations (2D only; defined after section_view_1d).
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    row_proxy row(int i) {
-        T* base = _is_view() ? _view_ptr : _data.data();
-        return row_proxy(base + (i - _lb[0]), _dims[0], _dims[1]);
-    }
+    row_proxy row(int i);
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    col_proxy col(int j) {
-        T* base = _is_view() ? _view_ptr : _data.data();
-        return col_proxy(base + (j - _lb[1]) * _dims[0], _dims[0]);
-    }
-    // Partial row/column section write: a(i, lo:hi) = rhs /
-    // a(lo:hi, j) = rhs → the range_proxy keeps the lo..hi bounds
-    // (a plain row(i)/col(j) would write from the section's first
-    // column/row onward and land in the wrong place).
-    // Partial row/column section: row ``i`` over columns [lo, hi] stepping
-    // ``st`` (and the transposed form for ``col``).  Shared by the range and
-    // open-bound-tag entry points so the two cannot disagree about where the
-    // section starts or how many elements it spans.
-    range_proxy _row_section(int i, int lo, int hi, int st) {
-        T* base = _is_view() ? _view_ptr : _data.data();
-        return range_proxy(
-            base + (i - _lb[0]) + (lo - _lb[1]) * _dims[0],
-            _dims[0] * st, section_count(lo, hi, st));
-    }
-    range_proxy _col_section(int j, int lo, int hi, int st) {
-        T* base = _is_view() ? _view_ptr : _data.data();
-        return range_proxy(
-            base + (j - _lb[1]) * _dims[0] + (lo - _lb[0]),
-            st, section_count(lo, hi, st));
-    }
+    col_proxy col(int j);
+    range_proxy _row_section(int i, int lo, int hi, int st);
+    range_proxy _col_section(int j, int lo, int hi, int st);
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    range_proxy row(int i, range r) {
-        int lo, hi;
-        _bound_of(r, 1, lo, hi);
-        return _row_section(i, lo, hi, r.step);
-    }
-    // The same section with an ELIDED bound (``b(i, :)`` / ``b(i, 3:)``):
-    // the missing bound is resolved against THIS array's own extent, which is
-    // the whole reason it cannot be spelled as a value (or as a 0) upstream.
+    range_proxy row(int i, range r);
     template<int M = N, typename Tag,
              std::enable_if_t<M == 2
                               && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
-    range_proxy row(int i, Tag t) {
-        int lo, hi;
-        _bound_of(t, 1, lo, hi);
-        return _row_section(i, lo, hi, 1);
-    }
+    range_proxy row(int i, Tag t);
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    range_proxy col(int j, range r) {
-        int lo, hi;
-        _bound_of(r, 0, lo, hi);
-        return _col_section(j, lo, hi, r.step);
-    }
+    range_proxy col(int j, range r);
     template<int M = N, typename Tag,
              std::enable_if_t<M == 2
                               && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
-    range_proxy col(int j, Tag t) {
-        int lo, hi;
-        _bound_of(t, 0, lo, hi);
-        return _col_section(j, lo, hi, 1);
-    }
+    range_proxy col(int j, Tag t);
 
     // Compound assignment (arithmetic types only).
     //
@@ -3534,6 +2700,579 @@ private:
         return resize(d[Is]...);
     }
 };
+
+// ═══════════════════════════════════════════════════════════════════
+//  section_view_1d — unified 1-D section view (Phase 3)
+//
+//  Replaces arr::{row_proxy,col_proxy,range_proxy,slice_proxy} and
+//  ptr_array::slice_view.  Contiguous=true stores only {_start, _count}
+//  with constexpr stride 1 so column hot paths carry zero stride multiply.
+// ═══════════════════════════════════════════════════════════════════
+template<typename T, bool Contiguous>
+struct _section_view_1d_storage;
+
+template<typename T>
+struct _section_view_1d_storage<T, true> {
+    T* _start;
+    int _count;
+    _section_view_1d_storage(T* start, int count, int = 1)
+        : _start(start), _count(count) {}
+    static constexpr int _step() { return 1; }
+};
+
+template<typename T>
+struct _section_view_1d_storage<T, false> {
+    T* _start;
+    int _count;
+    int _stride;
+    _section_view_1d_storage(T* start, int count, int stride = 1)
+        : _start(start), _count(count), _stride(stride) {}
+    constexpr int _step() const { return _stride; }
+};
+
+template<typename X> struct _is_section_view_1d : std::false_type {};
+template<typename T, int PR, bool C>
+struct _is_section_view_1d<section_view_1d<T, PR, C>> : std::true_type {};
+template<typename X>
+inline constexpr bool _is_section_view_1d_v =
+    _is_section_view_1d<std::decay_t<X>>::value;
+
+template<typename T, int ParentRank, bool Contiguous>
+struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
+    using Base = _section_view_1d_storage<T, Contiguous>;
+    static constexpr bool _f2c_is_array_section = true;
+    static constexpr int _f2c_rank = 1;
+    using value_type = T;
+
+    section_view_1d(T* start, int count, int stride = 1)
+        : Base(start, count, stride) {}
+    section_view_1d(const section_view_1d&) = default;
+    section_view_1d(section_view_1d&&) = default;
+
+    T& _at(int i) const {
+        if constexpr (Contiguous) return this->_start[i];
+        else return this->_start[i * this->_stride];
+    }
+
+    int size() const { return this->_count; }
+    int capacity() const { return this->_count; }
+    bool contiguous() const { return this->_step() == 1; }
+    int extent(int d) const { return d == 0 ? this->_count : 0; }
+    int elem_stride(int d) const { return d == 0 ? this->_step() : 0; }
+    int lbound(int) const { return 1; }
+    T* data() { return this->_start; }
+    const T* data() const { return this->_start; }
+    T& flat_elem(int i) { return _at(i); }
+    const T& flat_elem(int i) const { return _at(i); }
+
+    template<typename I, std::enable_if_t<std::is_integral_v<std::decay_t<I>>, int> = 0>
+    T& operator()(I i) const { return _at(static_cast<int>(i) - 1); }
+
+    section_view_1d<T, ParentRank, false> operator()(all_bound) const {
+        return section_view_1d<T, ParentRank, false>(
+            this->_start, this->_count, this->_step());
+    }
+    section_view_1d<T, ParentRank, false> operator()(std::initializer_list<int> il) const {
+        int lo = 1, hi = 0, step = 1;
+        auto it = il.begin();
+        if (it != il.end()) lo = *it++;
+        if (it != il.end()) hi = *it++;
+        else hi = lo;
+        if (it != il.end()) step = *it;
+        if (lo == sec_elided) lo = step < 0 ? this->_count : 1;
+        if (hi == sec_elided) hi = step < 0 ? 1 : this->_count;
+        int cnt = 0;
+        if (step > 0 && hi >= lo) cnt = (hi - lo) / step + 1;
+        else if (step < 0 && lo >= hi) cnt = (lo - hi) / (-step) + 1;
+        if (cnt < 0) cnt = 0;
+        if (lo < 1) lo = 1;
+        const int st = this->_step();
+        T* start = cnt > 0 ? (this->_start + (lo - 1) * st) : this->_start;
+        return section_view_1d<T, ParentRank, false>(start, cnt, st * step);
+    }
+
+    arr<T, 1> to_arr() const {
+        arr<T, 1> result(this->_count);
+        for (int i = 0; i < this->_count; ++i) result(i + 1) = _at(i);
+        return result;
+    }
+
+    section_view_1d& operator=(std::initializer_list<T> il) {
+        const int n = static_cast<int>(il.size()) < this->_count
+            ? static_cast<int>(il.size()) : this->_count;
+        if constexpr (Contiguous) {
+            std::copy(il.begin(), il.begin() + n, this->_start);
+        } else {
+            auto it = il.begin();
+            for (int i = 0; i < n; ++i) _at(i) = *it++;
+        }
+        return *this;
+    }
+
+    section_view_1d& operator=(T val) {
+        if constexpr (Contiguous) {
+            for (int i = 0; i < this->_count; ++i) this->_start[i] = val;
+        } else {
+            for (int i = 0; i < this->_count; ++i) _at(i) = val;
+        }
+        return *this;
+    }
+
+    section_view_1d& operator=(const arr<T, 1>& src) {
+        return _assign_from_ptr(src.data(), src.size(), src.elem_step());
+    }
+
+    section_view_1d& operator=(const section_view_1d& src) {
+        if (this == &src) return *this;
+        return _assign_from_view(src);
+    }
+
+    template<int PR2, bool C2,
+             std::enable_if_t<PR2 != ParentRank || C2 != Contiguous, int> = 0>
+    section_view_1d& operator=(const section_view_1d<T, PR2, C2>& src) {
+        return _assign_from_view(src);
+    }
+
+    template<typename SliceLike,
+             std::enable_if_t<
+                 std::is_class_v<std::decay_t<SliceLike>>
+                 && !std::is_same_v<std::decay_t<SliceLike>, std::initializer_list<T>>
+                 && !std::is_same_v<std::decay_t<SliceLike>, arr<T, 1>>
+                 && !_is_section_view_1d_v<SliceLike>, int> = 0>
+    section_view_1d& operator=(const SliceLike& src) {
+        auto av = src.to_arr();
+        return _assign_from_ptr(av.data(), static_cast<int>(av.size()), av.elem_step());
+    }
+
+    template<typename Src, std::enable_if_t<!std::is_arithmetic_v<std::decay_t<Src>>, int> = 0>
+    section_view_1d& operator+=(const Src& src) {
+        const int n = static_cast<int>(src.size()) < this->_count
+            ? static_cast<int>(src.size()) : this->_count;
+        if constexpr (Contiguous) {
+            for (int i = 0; i < n; ++i) this->_start[i] += static_cast<T>(src(i + 1));
+        } else {
+            for (int i = 0; i < n; ++i) _at(i) += static_cast<T>(src(i + 1));
+        }
+        return *this;
+    }
+
+    template<typename Src, std::enable_if_t<!std::is_arithmetic_v<std::decay_t<Src>>, int> = 0>
+    section_view_1d& operator-=(const Src& src) {
+        const int n = static_cast<int>(src.size()) < this->_count
+            ? static_cast<int>(src.size()) : this->_count;
+        if constexpr (Contiguous) {
+            for (int i = 0; i < n; ++i) this->_start[i] -= static_cast<T>(src(i + 1));
+        } else {
+            for (int i = 0; i < n; ++i) _at(i) -= static_cast<T>(src(i + 1));
+        }
+        return *this;
+    }
+
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<std::decay_t<S>>, int> = 0>
+    section_view_1d& operator+=(S val) {
+        const T v = static_cast<T>(val);
+        if constexpr (Contiguous) {
+            for (int i = 0; i < this->_count; ++i) this->_start[i] += v;
+        } else {
+            for (int i = 0; i < this->_count; ++i) _at(i) += v;
+        }
+        return *this;
+    }
+
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<std::decay_t<S>>, int> = 0>
+    section_view_1d& operator-=(S val) {
+        const T v = static_cast<T>(val);
+        if constexpr (Contiguous) {
+            for (int i = 0; i < this->_count; ++i) this->_start[i] -= v;
+        } else {
+            for (int i = 0; i < this->_count; ++i) _at(i) -= v;
+        }
+        return *this;
+    }
+
+private:
+    template<typename U>
+    section_view_1d& _assign_from_ptr(const U* src, int size, ptrdiff_t step) {
+        const int n = size < this->_count ? size : this->_count;
+        if (n <= 0) return *this;
+        const int dst_step = this->_step();
+        if constexpr (std::is_same_v<T, U>
+                      && std::is_trivially_copyable_v<T>
+                      && std::is_trivially_copy_assignable_v<T>) {
+            if (dst_step == 1 && step == 1) {
+                std::memmove(this->_start, src, static_cast<std::size_t>(n) * sizeof(T));
+                return *this;
+            }
+        }
+        uintptr_t a_lo, a_hi, b_lo, b_hi;
+        _run_span<T>(this->_start, n, dst_step, a_lo, a_hi);
+        _run_span<U>(src, n, static_cast<int>(step), b_lo, b_hi);
+        const bool overlaps = (a_lo < b_hi + sizeof(U)) && (b_lo < a_hi + sizeof(T));
+        if (overlaps) {
+            // Default-construct and copy-ASSIGN (never copy-construct via push_back):
+            // derived types with allocatable components keep a defaulted shallow copy
+            // ctor and perform deep copy inside user-defined operator=.
+            std::vector<T> tmp(static_cast<std::size_t>(n));
+            for (int i = 0; i < n; ++i)
+                tmp[static_cast<std::size_t>(i)] = src[i * step];
+            for (int i = 0; i < n; ++i)
+                _at(i) = tmp[static_cast<std::size_t>(i)];
+        } else if constexpr (Contiguous) {
+            if (step == 1) {
+                for (int i = 0; i < n; ++i) this->_start[i] = src[i];
+            } else {
+                for (int i = 0; i < n; ++i) this->_start[i] = src[i * step];
+            }
+        } else {
+            for (int i = 0; i < n; ++i) _at(i) = src[i * step];
+        }
+        return *this;
+    }
+
+    template<int PR2, bool C2>
+    section_view_1d& _assign_from_view(const section_view_1d<T, PR2, C2>& src) {
+        return _assign_from_ptr(src._start, src._count, src._step());
+    }
+};
+
+// ── section_view_1d arithmetic operators (free templates in f2c) ──
+template<typename T, int PR1, bool C1, int PR2, bool C2>
+inline arr<T, 1> operator+(const section_view_1d<T, PR1, C1>& a,
+                           const section_view_1d<T, PR2, C2>& b) {
+    const int n = std::min(a._count, b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) + b._at(i);
+    return r;
+}
+template<typename T, int PR1, bool C1, int PR2, bool C2>
+inline arr<T, 1> operator-(const section_view_1d<T, PR1, C1>& a,
+                           const section_view_1d<T, PR2, C2>& b) {
+    const int n = std::min(a._count, b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) - b._at(i);
+    return r;
+}
+template<typename T, int PR1, bool C1, int PR2, bool C2>
+inline arr<T, 1> operator*(const section_view_1d<T, PR1, C1>& a,
+                           const section_view_1d<T, PR2, C2>& b) {
+    const int n = std::min(a._count, b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) * b._at(i);
+    return r;
+}
+template<typename T, int PR1, bool C1, int PR2, bool C2>
+inline arr<T, 1> operator/(const section_view_1d<T, PR1, C1>& a,
+                           const section_view_1d<T, PR2, C2>& b) {
+    const int n = std::min(a._count, b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) / b._at(i);
+    return r;
+}
+
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator+(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
+    const int n = std::min(a._count, b.capacity());
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) + b.flat_elem(i);
+    return r;
+}
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator-(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
+    const int n = std::min(a._count, b.capacity());
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) - b.flat_elem(i);
+    return r;
+}
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator*(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
+    const int n = std::min(a._count, b.capacity());
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) * b.flat_elem(i);
+    return r;
+}
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator/(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
+    const int n = std::min(a._count, b.capacity());
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) / b.flat_elem(i);
+    return r;
+}
+
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator+(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
+    const int n = std::min(a.capacity(), b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) + b._at(i);
+    return r;
+}
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator-(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
+    const int n = std::min(a.capacity(), b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) - b._at(i);
+    return r;
+}
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator*(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
+    const int n = std::min(a.capacity(), b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) * b._at(i);
+    return r;
+}
+template<typename T, int PR, bool C>
+inline arr<T, 1> operator/(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
+    const int n = std::min(a.capacity(), b._count);
+    arr<T, 1> r(n);
+    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) / b._at(i);
+    return r;
+}
+
+template<typename S>
+inline constexpr bool _sv1d_scalar_ok_v =
+    std::is_arithmetic_v<std::decay_t<S>>
+    || std::is_same_v<std::decay_t<S>, f2c_c8>
+    || std::is_same_v<std::decay_t<S>, f2c_c16>;
+
+template<typename T, int PR, bool C, typename S,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator+(const section_view_1d<T, PR, C>& a, S s)
+    -> arr<std::decay_t<decltype(std::declval<T>() + s)>, 1> {
+    using R = std::decay_t<decltype(std::declval<T>() + s)>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) + s;
+    return r;
+}
+template<typename T, int PR, bool C, typename S,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator-(const section_view_1d<T, PR, C>& a, S s)
+    -> arr<std::decay_t<decltype(std::declval<T>() - s)>, 1> {
+    using R = std::decay_t<decltype(std::declval<T>() - s)>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) - s;
+    return r;
+}
+template<typename T, int PR, bool C, typename S,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator*(const section_view_1d<T, PR, C>& a, S s)
+    -> arr<std::decay_t<decltype(std::declval<T>() * s)>, 1> {
+    using R = std::decay_t<decltype(std::declval<T>() * s)>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) * s;
+    return r;
+}
+template<typename T, int PR, bool C, typename S,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator/(const section_view_1d<T, PR, C>& a, S s)
+    -> arr<std::decay_t<decltype(std::declval<T>() / s)>, 1> {
+    using R = std::decay_t<decltype(std::declval<T>() / s)>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) / s;
+    return r;
+}
+template<typename S, typename T, int PR, bool C,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator+(S s, const section_view_1d<T, PR, C>& a)
+    -> arr<std::decay_t<decltype(s + std::declval<T>())>, 1> {
+    using R = std::decay_t<decltype(s + std::declval<T>())>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = s + a._at(i);
+    return r;
+}
+template<typename S, typename T, int PR, bool C,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator-(S s, const section_view_1d<T, PR, C>& a)
+    -> arr<std::decay_t<decltype(s - std::declval<T>())>, 1> {
+    using R = std::decay_t<decltype(s - std::declval<T>())>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = s - a._at(i);
+    return r;
+}
+template<typename S, typename T, int PR, bool C,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator*(S s, const section_view_1d<T, PR, C>& a)
+    -> arr<std::decay_t<decltype(s * std::declval<T>())>, 1> {
+    using R = std::decay_t<decltype(s * std::declval<T>())>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = s * a._at(i);
+    return r;
+}
+template<typename S, typename T, int PR, bool C,
+         std::enable_if_t<_sv1d_scalar_ok_v<S>, int> = 0>
+inline auto operator/(S s, const section_view_1d<T, PR, C>& a)
+    -> arr<std::decay_t<decltype(s / std::declval<T>())>, 1> {
+    using R = std::decay_t<decltype(s / std::declval<T>())>;
+    arr<R, 1> r(a._count);
+    for (int i = 0; i < a._count; ++i) r.data()[i] = s / a._at(i);
+    return r;
+}
+
+// ── Single top-level array_traits specialization for section_view_1d ──
+template<typename T, int ParentRank, bool Contiguous>
+struct array_traits<section_view_1d<T, ParentRank, Contiguous>> {
+    using View = section_view_1d<T, ParentRank, Contiguous>;
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = ParentRank;
+    static constexpr int static_result_rank = 1;
+    static constexpr bool is_contiguous_static = Contiguous;
+    static constexpr bool has_data = Contiguous;
+    static constexpr bool is_writable = true;
+    static constexpr bool is_section = true;
+    static constexpr bool is_lazy_expr = false;
+    static int runtime_rank(const View&) { return 1; }
+    static std::size_t size(const View& a) {
+        return a._count > 0 ? static_cast<std::size_t>(a._count) : 0;
+    }
+    static std::ptrdiff_t extent(const View& a, int d) {
+        return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0;
+    }
+    static std::ptrdiff_t lbound(const View&, int) { return 1; }
+    static bool runtime_contiguous(const View& a) {
+        return Contiguous ? true : a.contiguous();
+    }
+    template<bool C = Contiguous, std::enable_if_t<C, int> = 0>
+    static const T* data(const View& a) { return a.data(); }
+    template<bool C = Contiguous, std::enable_if_t<C, int> = 0>
+    static T* data(View& a) { return a.data(); }
+    template<bool C = Contiguous, std::enable_if_t<C, int> = 0>
+    static arr<T, 1> borrow_view(const View& a) {
+        return arr<T, 1>(const_cast<T*>(a._start), a._count > 0 ? a._count : 0);
+    }
+    static const T& flat_elem(const View& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static T& flat_elem_mut(View& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const View& a) {
+        const int n = a._count > 0 ? a._count : 0;
+        arr<T, 1> r(std::array<int, 1>{n});
+        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
+        return r;
+    }
+};
+
+// ── Out-of-line arr<T, N> 1-D section factory definitions ──
+template<typename T, int N>
+inline typename arr<T, N>::slice_proxy arr<T, N>::_slice_proxy_of(int s, int e, int st) {
+    int idx = s - _lb[0];
+    int cnt = section_count(s, e, st);
+    if (_is_view()) return {_view_ptr + idx, cnt, st};
+    return {_data.data() + idx, cnt, st};
+}
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 1, int>>
+inline typename arr<T, N>::slice_proxy arr<T, N>::slice(range r) {
+    _resolve_elided(r, 0);
+    int s, e;
+    _bound_of(r, 0, s, e);
+    return _slice_proxy_of(s, e);
+}
+template<typename T, int N>
+template<int M, typename Tag,
+         std::enable_if_t<M == 1 && _is_open_tag<std::decay_t<Tag>>::value, int>>
+inline typename arr<T, N>::slice_proxy arr<T, N>::slice(Tag t) {
+    int s, e;
+    _bound_of(t, 0, s, e);
+    return _slice_proxy_of(s, e);
+}
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 1, int>>
+inline typename arr<T, N>::slice_proxy arr<T, N>::slice(std::initializer_list<int> il) {
+    return this->slice(_as_range(il));
+}
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 1, int>>
+inline typename arr<T, N>::slice_proxy arr<T, N>::slice_stride(range r) {
+    _resolve_elided(r, 0);
+    int s, e;
+    _bound_of(r, 0, s, e);
+    int st = r.step;
+    if (st == 0) return _slice_proxy_of(s, s - 1);
+    if (st > 0 && s > e) return _slice_proxy_of(s, s - 1);
+    if (st < 0 && s < e) return _slice_proxy_of(s, s - 1);
+    return _slice_proxy_of(s, e, st);
+}
+
+// CRITICAL: section_view_1d takes (start, count, stride) — NOT (start, stride, count)!
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 2, int>>
+inline typename arr<T, N>::row_proxy arr<T, N>::row(int i) {
+    T* base = _is_view() ? _view_ptr : _data.data();
+    return row_proxy(base + (i - _lb[0]), _dims[1], _dims[0]);
+}
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 2, int>>
+inline typename arr<T, N>::col_proxy arr<T, N>::col(int j) {
+    T* base = _is_view() ? _view_ptr : _data.data();
+    return col_proxy(base + (j - _lb[1]) * _dims[0], _dims[0]);
+}
+template<typename T, int N>
+inline typename arr<T, N>::range_proxy arr<T, N>::_row_section(int i, int lo, int hi, int st) {
+    T* base = _is_view() ? _view_ptr : _data.data();
+    return range_proxy(
+        base + (i - _lb[0]) + (lo - _lb[1]) * _dims[0],
+        section_count(lo, hi, st), _dims[0] * st);
+}
+template<typename T, int N>
+inline typename arr<T, N>::range_proxy arr<T, N>::_col_section(int j, int lo, int hi, int st) {
+    T* base = _is_view() ? _view_ptr : _data.data();
+    return range_proxy(
+        base + (j - _lb[1]) * _dims[0] + (lo - _lb[0]),
+        section_count(lo, hi, st), st);
+}
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 2, int>>
+inline typename arr<T, N>::range_proxy arr<T, N>::row(int i, range r) {
+    int lo, hi;
+    _bound_of(r, 1, lo, hi);
+    return _row_section(i, lo, hi, r.step);
+}
+template<typename T, int N>
+template<int M, typename Tag,
+         std::enable_if_t<M == 2 && _is_open_tag<std::decay_t<Tag>>::value, int>>
+inline typename arr<T, N>::range_proxy arr<T, N>::row(int i, Tag t) {
+    int lo, hi;
+    _bound_of(t, 1, lo, hi);
+    return _row_section(i, lo, hi, 1);
+}
+template<typename T, int N>
+template<int M, std::enable_if_t<M == 2, int>>
+inline typename arr<T, N>::range_proxy arr<T, N>::col(int j, range r) {
+    int lo, hi;
+    _bound_of(r, 0, lo, hi);
+    return _col_section(j, lo, hi, r.step);
+}
+template<typename T, int N>
+template<int M, typename Tag,
+         std::enable_if_t<M == 2 && _is_open_tag<std::decay_t<Tag>>::value, int>>
+inline typename arr<T, N>::range_proxy arr<T, N>::col(int j, Tag t) {
+    int lo, hi;
+    _bound_of(t, 0, lo, hi);
+    return _col_section(j, lo, hi, 1);
+}
+
+// ── Out-of-line ptr_array<T, Rank>::slice definitions ──
+template<typename T, int Rank>
+inline typename ptr_array<T, Rank>::slice_view ptr_array<T, Rank>::slice(
+        std::optional<int> lower, std::optional<int> upper, int step) {
+    if (step == 0) throw std::invalid_argument("array section stride cannot be zero");
+    const int ub = lb_ + static_cast<int>(size_) - 1;
+    const int lo = lower.value_or(step > 0 ? lb_ : ub);
+    const int hi = upper.value_or(step > 0 ? ub : lb_);
+    const auto distance = static_cast<ptrdiff_t>(hi) - lo;
+    const int count = (step > 0 ? distance >= 0 : distance <= 0)
+        ? static_cast<int>(distance / step + 1) : 0;
+    return {count > 0 ? data_ + (static_cast<ptrdiff_t>(lo) - lb_) * stride_ : nullptr,
+            count, step * stride_};
+}
+template<typename T, int Rank>
+inline typename ptr_array<T, Rank>::slice_view ptr_array<T, Rank>::slice(
+        std::initializer_list<int> bounds) {
+    if (bounds.size() < 2) return {nullptr, 0};
+    const auto* b = bounds.begin();
+    return slice(b[0], b[1], bounds.size() >= 3 ? b[2] : 1);
+}
 
 // ── array_traits specializations for arr and ptr_array (Phase 1a) ──
 template<typename T, int N>
@@ -7893,14 +7632,14 @@ inline void ptr_array_bind_section(ptr_array<T, Rank>& p,
 // so the association records it rather than refusing the program.  Measured
 // by the reference compiler: ``p => a(1:9:2)`` gives ``size(p) == 5`` with
 // ``is_contiguous(p)`` false, i.e. the pointer keeps the section's stride.
-template<typename T, int Rank>
+template<typename T, int Rank, int PR, bool C>
 inline void ptr_array_bind_section(
-        ptr_array<T, Rank>& p, typename arr<T, 1>::slice_proxy target) {
+        ptr_array<T, Rank>& p, section_view_1d<T, PR, C> target) {
     p.data_ = target._start;
     p.size_ = static_cast<std::size_t>(target._count);
     p.owns_ = false;
     p.assoc_ = true;   // see the arr overload above: the status is its own fact
-    p.stride_ = target._stride;
+    p.stride_ = target._step();
     // A section's own bounds default to 1 (F2018 9.7.1.1).
     p.lb_ = 1;
     p.set_shape(1, &target._count);

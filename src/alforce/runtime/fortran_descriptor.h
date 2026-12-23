@@ -3461,8 +3461,8 @@ public:
     // and writable interface the statement needs.
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
     typename arr<T, Rank>::row_proxy row(int i) {
-        return typename arr<T, Rank>::row_proxy(base() + (i - _lbound(0)), (int)_extent(0),
-                         (int)_extent(1));
+        return typename arr<T, Rank>::row_proxy(base() + (i - _lbound(0)),
+                         (int)_extent(1), (int)_extent(0));
     }
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
     typename arr<T, Rank>::col_proxy col(int j) {
@@ -3475,12 +3475,12 @@ public:
     typename arr<T, Rank>::range_proxy _row_section(int i, int lo, int hi, int st) {
         return typename arr<T, Rank>::range_proxy(base() + (i - _lbound(0))
                                + (lo - _lbound(1)) * _extent(0),
-                           (int)_extent(0) * st, (hi - lo) / st + 1);
+                           (hi - lo) / st + 1, (int)_extent(0) * st);
     }
     typename arr<T, Rank>::range_proxy _col_section(int j, int lo, int hi, int st) {
         return typename arr<T, Rank>::range_proxy(base() + (j - _lbound(1)) * _extent(0)
                                + (lo - _lbound(0)),
-                           st, (hi - lo) / st + 1);
+                           (hi - lo) / st + 1, st);
     }
     void _bound_of(const range& r, int, int& lo, int& hi) const {
         lo = r.start; hi = r.end;

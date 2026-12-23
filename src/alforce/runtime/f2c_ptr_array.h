@@ -27,6 +27,8 @@
 namespace f2c {
 
 template<typename T, int N> struct arr;
+template<typename T, int ParentRank = 1, bool Contiguous = false>
+struct section_view_1d;
 template<typename T, int N> class arrs_section;   // array_v2.h
 struct all_bound;    // array_v2.h: the open-bound section tags
 struct upto_bound;
@@ -1519,115 +1521,13 @@ struct ptr_array {
         for (int k = 0; k < 7; ++k) steps_[k] = 0;
     }
 
-    // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
-    // Compatible with write_builder generic template (has size() and flat_elem).
-    struct slice_view {
-        T* _start;
-        int _count;
-        int _stride;
-        slice_view(T* start, int count, int stride = 1)
-            : _start(start), _count(count), _stride(stride) {}
-        int size() const { return _count; }
-        T& flat_elem(int i) { return _start[i * _stride]; }
-        const T& flat_elem(int i) const { return _start[i * _stride]; }
-        T* data() { return _start; }
-        const T* data() const { return _start; }
-        slice_view& operator=(T val) {
-            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
-            return *this;
-        }
-        slice_view& operator=(std::initializer_list<T> il) {
-            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            for (int i = 0; i < n; i++) _start[i * _stride] = il.begin()[i];
-            return *this;
-        }
-        slice_view& operator=(const slice_view& src) {
-            return assign_elements(src.data(), src.size(), src._stride);
-        }
-        template<typename V, std::enable_if_t<_ptr_has_to_arr_v<V>, int> = 0>
-        slice_view& operator=(const V& v) {
-            const auto& src = v.to_arr();
-            return assign_elements(src.data(), src.capacity(), src.elem_step());
-        }
-
-    private:
-        template<typename U>
-        slice_view& assign_elements(const U* src, int size, ptrdiff_t step) {
-            const int n = std::min(size, _count);
-            if (n <= 0) return *this;
-            // Views into the same storage can have different start pointers.
-            // Compare the byte spans of the elements actually read and written.
-            const T* dst_last = _start + static_cast<ptrdiff_t>(n - 1) * _stride;
-            const U* src_last = src + static_cast<ptrdiff_t>(n - 1) * step;
-            const std::less<const void*> before;
-            const bool overlaps = before(_stride < 0 ? dst_last : _start,
-                                         (step < 0 ? src : src_last) + 1)
-                               && before(step < 0 ? src_last : src,
-                                         (_stride < 0 ? _start : dst_last) + 1);
-            if (overlaps) {
-                if constexpr (std::is_same_v<T, U> && std::is_trivially_copyable_v<T>) {
-                    if (_stride == 1 && step == 1) {
-                        std::memmove(_start, src, static_cast<size_t>(n) * sizeof(T));
-                        return *this;
-                    }
-                }
-                std::vector<T> values;
-                values.reserve(n);
-                for (int i = 0; i < n; ++i) values.emplace_back(src[i * step]);
-                for (int i = 0; i < n; ++i) _start[i * _stride] = values[i];
-            } else {
-                for (int i = 0; i < n; ++i) _start[i * _stride] = static_cast<T>(src[i * step]);
-            }
-            return *this;
-        }
-
-        public:
-        struct _f2c_nested_array_traits {
-            static constexpr bool is_array = true;
-            using value_type = T;
-            static constexpr int static_parent_rank = 1;
-            static constexpr int static_result_rank = 1;
-            static constexpr bool is_contiguous_static = false;
-            static constexpr bool has_data = false;
-            static constexpr bool is_writable = true;
-            static constexpr bool is_section = true;
-            static constexpr bool is_lazy_expr = false;
-            static int runtime_rank(const slice_view&) { return 1; }
-            static std::size_t size(const slice_view& a) { return a._count > 0 ? static_cast<std::size_t>(a._count) : 0; }
-            static std::ptrdiff_t extent(const slice_view& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._count) : 0; }
-            static std::ptrdiff_t lbound(const slice_view&, int) { return 1; }
-            static bool runtime_contiguous(const slice_view& a) { return a._stride == 1; }
-            static const T& flat_elem(const slice_view& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            static T& flat_elem_mut(slice_view& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-            template<typename Dummy = void>
-            static arr<T, 1> copy_owned_flat(const slice_view& a) {
-                (void)sizeof(Dummy);
-                const int n = a._count > 0 ? a._count : 0;
-                arr<T, 1> r(std::array<int, 1>{n});
-                for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-                return r;
-            }
-        };
-    };
+    // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns section_view_1d.
+    using slice_view = section_view_1d<T, (Rank > 0 ? Rank : 1), false>;
 
     // Omitted bounds are distinct from explicit subscripts, including zero.
-    slice_view slice(std::optional<int> lower, std::optional<int> upper, int step = 1) {
-        if (step == 0) throw std::invalid_argument("array section stride cannot be zero");
-        const int ub = lb_ + static_cast<int>(size_) - 1;
-        const int lo = lower.value_or(step > 0 ? lb_ : ub);
-        const int hi = upper.value_or(step > 0 ? ub : lb_);
-        const auto distance = static_cast<ptrdiff_t>(hi) - lo;
-        const int count = (step > 0 ? distance >= 0 : distance <= 0)
-            ? static_cast<int>(distance / step + 1) : 0;
-        return {count > 0 ? data_ + (static_cast<ptrdiff_t>(lo) - lb_) * stride_ : nullptr,
-                count, step * stride_};
-    }
-
-    slice_view slice(std::initializer_list<int> bounds) {
-        if (bounds.size() < 2) return {nullptr, 0};
-        const auto* b = bounds.begin();
-        return slice(b[0], b[1], bounds.size() >= 3 ? b[2] : 1);
-    }
+    // Defined in array_v2.h after section_view_1d is complete.
+    slice_view slice(std::optional<int> lower, std::optional<int> upper, int step = 1);
+    slice_view slice(std::initializer_list<int> bounds);
 
     // Shrink-to-fit no-op (compatibility with codegen fallback)
     void shrink_to_fit() {}

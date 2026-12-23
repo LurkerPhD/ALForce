@@ -1,0 +1,364 @@
+// Track 6A probe: poly_array association protocol, poly_storage_in_place truth
+// table, strided write-back (farrs, fortran_array, ptr_array, part_ref_view,
+// poly_bind_ptr on sections, ptr_array_bind_section from strided poly_array),
+// deep-copy / unit-safe poly_clone_array & poly_alloc_array, and negative
+// stride indexing under both ABIs.
+#include "runtime/common.h"
+#include "check.h"
+
+#include <cstring>
+#include <type_traits>
+
+namespace {
+
+struct InnerPart {
+    f2c_i4 r = 0;
+    f2c_i4 pad = 0;
+};
+
+struct OuterPart {
+    InnerPart der;
+};
+
+struct ExtWithAlloc {
+    f2c_i4 k = 37;
+    f2c::fortran_array<f2c_i4, 1> vals;
+
+    ExtWithAlloc() = default;
+    ExtWithAlloc(const ExtWithAlloc&) = default;
+    ExtWithAlloc& operator=(const ExtWithAlloc& rhs) {
+        if (this == &rhs) return *this;
+        k = rhs.k;
+        vals = rhs.vals;
+        return *this;
+    }
+    ExtWithAlloc& operator=(ExtWithAlloc&&) = default;
+    ~ExtWithAlloc() = default;
+};
+
+void check_traits_truth_table() {
+    using namespace f2c;
+
+    static_assert(sizeof(poly_array<2>) == 288);
+
+    auto get_r = [](OuterPart& o) -> f2c_i4& { return o.der.r; };
+    using part_t = part_ref_view<arr<OuterPart, 1>, decltype(get_r)>;
+
+    // In-place containers
+    static_assert(poly_storage_in_place<arr<f2c_i4, 1>>::value);
+    static_assert(poly_storage_in_place<farrs<f2c_i4, 5, 1>>::value);
+    static_assert(poly_storage_in_place<farrs_view<f2c_i4, 5, 1>>::value);
+    static_assert(poly_storage_in_place<fortran_array<f2c_i4, 1>>::value);
+    static_assert(poly_storage_in_place<fortran_array<fstring<0>, 1>>::value);
+    static_assert(poly_storage_in_place<ptr_array<f2c_i4, 1>>::value);
+    static_assert(poly_storage_in_place<ptr_array<fstring<0>, 1>>::value);
+    static_assert(poly_storage_in_place<poly_array<1>>::value);
+    static_assert(poly_storage_in_place<poly_array<1, ExtWithAlloc>>::value);
+    static_assert(poly_storage_in_place<part_t>::value);
+
+    // Out-of-place views, sections, and lazy expressions
+    static_assert(!poly_storage_in_place<fstrs_view>::value);
+    static_assert(!poly_storage_in_place<arr<f2c_i4, 2>::col_proxy>::value);
+    static_assert(!poly_storage_in_place<arr<f2c_i4, 2>::row_proxy>::value);
+    static_assert(!poly_storage_in_place<arrs_section<f2c_i4, 2>>::value);
+    static_assert(!poly_storage_in_place<fortran_array<f2c_i4, 2>::slice_view<1>>::value);
+    static_assert(!poly_storage_in_place<_ew_neg<_ew_sec<f2c_i4, 1>>>::value);
+}
+
+void check_farrs_in_place_writeback() {
+    f2c::farrs<f2c_i4, 5, 1> fa;
+    for (int i = 1; i <= 5; ++i) fa(i) = i * 10;
+
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+    auto v = f2c::poly_array_view<1>(fa, i4_tag, {static_cast<ptrdiff_t>(1)});
+    CHECK(v.data() == fa.data());
+    CHECK(v.contiguous());
+    CHECK_EQ(v.elem_stride(), static_cast<ptrdiff_t>(1));
+
+    auto tv = v.view<f2c_i4>();
+    tv(3) = 333;
+    CHECK_EQ(fa(3), 333);
+
+    f2c::farrs_view<f2c_i4, 5, 1> fv(fa.data());
+    auto vv = f2c::poly_array_view<1>(fv, i4_tag, {static_cast<ptrdiff_t>(1)});
+    CHECK(vv.data() == fa.data());
+    auto tvv = vv.view<f2c_i4>();
+    tvv(5) = 555;
+    CHECK_EQ(fa(5), 555);
+}
+
+void check_strided_fortran_array_writeback() {
+    f2c_i4 buf[10];
+    for (int i = 0; i < 10; ++i) buf[i] = i + 1;
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+
+    // Positive stride 3: elements buf[0], buf[3], buf[6], buf[9] (1, 4, 7, 10)
+    auto dpos = f2c::fortran_array<f2c_i4, 1>::from_view(
+        buf, {static_cast<ptrdiff_t>(4)}, {static_cast<ptrdiff_t>(1)}, 3);
+    CHECK_EQ(f2c::elem_stride_of(dpos), static_cast<ptrdiff_t>(3));
+
+    auto vpos = f2c::poly_array_view<1>(dpos, i4_tag, {static_cast<ptrdiff_t>(1)});
+    CHECK(!vpos.contiguous());
+    CHECK_EQ(vpos.elem_stride(), static_cast<ptrdiff_t>(3));
+    CHECK_EQ(vpos.elem_stride(0), static_cast<ptrdiff_t>(3));
+    CHECK_EQ(*static_cast<const f2c_i4*>(vpos.element(3).data), 7);
+
+    auto tvpos = vpos.view<f2c_i4>();
+    tvpos(2) = 400;
+    tvpos(4) = 1000;
+    CHECK_EQ(buf[3], 400);
+    CHECK_EQ(buf[9], 1000);
+    CHECK_EQ(buf[1], 2);
+    CHECK_EQ(buf[2], 3);
+
+    // Negative stride -2: elements buf[8], buf[6], buf[4], buf[2] (9, 7, 5, 3)
+    auto dneg = f2c::fortran_array<f2c_i4, 1>::from_view(
+        buf + 8, {static_cast<ptrdiff_t>(4)}, {static_cast<ptrdiff_t>(1)}, -2);
+    CHECK_EQ(f2c::elem_stride_of(dneg), static_cast<ptrdiff_t>(-2));
+
+    auto vneg = f2c::poly_array_view<1>(dneg, i4_tag, {static_cast<ptrdiff_t>(1)});
+    CHECK(!vneg.contiguous());
+    CHECK_EQ(vneg.elem_stride(), static_cast<ptrdiff_t>(-2));
+    CHECK_EQ(*static_cast<const f2c_i4*>(vneg.element(1).data), 9);
+    CHECK_EQ(*static_cast<const f2c_i4*>(vneg.element(3).data), 5);
+    CHECK_EQ(*static_cast<const f2c_i4*>(vneg.element(4).data), 3);
+
+    auto tvneg = vneg.view<f2c_i4>();
+    tvneg(3) = 500;
+    CHECK_EQ(buf[4], 500);
+    CHECK_EQ(buf[5], 6);
+}
+
+void check_ptr_array_and_part_ref_association() {
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+
+    f2c::arr<f2c_i4, 1> a(10);
+    for (int i = 1; i <= 10; ++i) a(i) = i;
+    f2c::ptr_array<f2c_i4, 1> p;
+    f2c::ptr_array_bind_section(p, a({1, 10, 3}));
+    auto vp = f2c::poly_array_view<1>(p, i4_tag, {static_cast<ptrdiff_t>(1)});
+    CHECK(!vp.contiguous());
+    CHECK_EQ(vp.elem_stride(), static_cast<ptrdiff_t>(3));
+    vp.view<f2c_i4>()(2) = 44;
+    CHECK_EQ(a(4), 44);
+    CHECK_EQ(a(2), 2);
+
+    f2c::arr<OuterPart, 1> base(4);
+    for (int i = 1; i <= 4; ++i) {
+        base(i).der.r = i * 10;
+        base(i).der.pad = -i;
+    }
+    auto get_r = [](OuterPart& o) -> f2c_i4& { return o.der.r; };
+    f2c::part_ref_view<f2c::arr<OuterPart, 1>, decltype(get_r)> pref(base, get_r);
+    auto vpref = f2c::poly_array_view<1>(pref, i4_tag, {static_cast<ptrdiff_t>(1)});
+    CHECK(!vpref.contiguous());
+    CHECK_EQ(vpref.elem_stride(), static_cast<ptrdiff_t>(2));
+    auto tvpref = vpref.view<f2c_i4>();
+    CHECK_EQ(tvpref(1), 10);
+    CHECK_EQ(tvpref(3), 30);
+    tvpref(3) = 300;
+    CHECK_EQ(base(3).der.r, 300);
+    CHECK_EQ(base(3).der.pad, -3);
+}
+
+void check_poly_bind_ptr_on_sections() {
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+
+    // Bind directly to fortran_array::slice_view (stride 2)
+    f2c_i4 raw[6] = {10, 20, 30, 40, 50, 60};
+    auto fa = f2c::fortran_array<f2c_i4, 1>::from_view(
+        raw, {static_cast<ptrdiff_t>(6)}, {static_cast<ptrdiff_t>(1)}, 1);
+    auto sv = fa.slice(f2c::range{1, 6, 2}); // 10, 30, 50
+    f2c::poly_array<1> pa;
+    f2c::poly_bind_ptr(pa, sv, i4_tag);
+    CHECK(!pa.owns);
+    CHECK(!pa.contiguous());
+    CHECK_EQ(pa.elem_stride(), static_cast<ptrdiff_t>(2));
+    CHECK_EQ(pa.extent(0), static_cast<size_t>(3));
+    CHECK_EQ(*static_cast<const f2c_i4*>(pa.element(2).data), 30);
+    pa.view<f2c_i4>()(2) = 305;
+    CHECK_EQ(raw[2], 305);
+    CHECK_EQ(raw[1], 20);
+
+    // Bind directly to arrs_section (stride 2)
+    f2c_i4 raw2[6] = {1, 2, 3, 4, 5, 6};
+    int off[] = {0};
+    int step[] = {2};
+    int cnt[] = {3};
+    int ext[] = {6};
+    f2c::arrs_section<f2c_i4, 1> sec(raw2, off, step, cnt, ext);
+    f2c::poly_array<1> pa2;
+    f2c::poly_bind_ptr(pa2, sec, i4_tag);
+    CHECK(!pa2.owns);
+    CHECK(!pa2.contiguous());
+    CHECK_EQ(pa2.elem_stride(), static_cast<ptrdiff_t>(2));
+    CHECK_EQ(pa2.extent(0), static_cast<size_t>(3));
+    pa2.view<f2c_i4>()(3) = 55;
+    CHECK_EQ(raw2[4], 55);
+    CHECK_EQ(raw2[3], 4);
+}
+
+void check_ptr_array_bind_section_from_poly_array() {
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+    f2c::arr<f2c_i4, 1> src({10, 20, 30, 40, 50, 60});
+    f2c::poly_array<1> pa;
+    pa.assign_from(src, i4_tag);
+
+    // Positive stride 2: pa(1:6:2) -> 10, 30, 50
+    f2c::ptr_array<f2c_i4, 1> ppos;
+    f2c::poly_bind_ptr_section(ppos, pa, 1, 6, 2);
+    CHECK(!ppos.contiguous());
+    CHECK_EQ(ppos.elem_stride(), static_cast<ptrdiff_t>(2));
+    CHECK_EQ(ppos.extent(0), 3);
+    CHECK_EQ(ppos(1), 10);
+    CHECK_EQ(ppos(2), 30);
+    CHECK_EQ(ppos(3), 50);
+    ppos(2) = 333;
+    CHECK_EQ(*static_cast<const f2c_i4*>(pa.element(3).data), 333);
+    CHECK_EQ(*static_cast<const f2c_i4*>(pa.element(2).data), 20);
+
+    // Negative stride -2: pa(5:1:-2) -> 50, 333, 10
+    f2c::ptr_array<f2c_i4, 1> pneg;
+    f2c::poly_bind_ptr_section(pneg, pa, 5, 1, -2);
+    CHECK(!pneg.contiguous());
+    CHECK_EQ(pneg.elem_stride(), static_cast<ptrdiff_t>(-2));
+    CHECK_EQ(pneg.extent(0), 3);
+    CHECK_EQ(pneg(1), 50);
+    CHECK_EQ(pneg(2), 333);
+    CHECK_EQ(pneg(3), 10);
+    pneg(1) = 555;
+    CHECK_EQ(*static_cast<const f2c_i4*>(pa.element(5).data), 555);
+
+    // Direct ptr_array_bind_section from a sliced poly_array
+    auto sl = pa.slice({5, 1, -2});
+    CHECK_EQ(*static_cast<const f2c_i4*>(sl.element(1).data), 555);
+    CHECK_EQ(*static_cast<const f2c_i4*>(sl.element(2).data), 333);
+    CHECK_EQ(*static_cast<const f2c_i4*>(sl.element(3).data), 10);
+    f2c::ptr_array<f2c_i4, 1> psl;
+    f2c::ptr_array_bind_section(psl, sl);
+    CHECK(!psl.contiguous());
+    CHECK_EQ(psl.elem_stride(), static_cast<ptrdiff_t>(-2));
+    CHECK_EQ(psl(2), 333);
+    psl(3) = 111;
+    CHECK_EQ(*static_cast<const f2c_i4*>(pa.element(1).data), 111);
+
+    pa.deallocate();
+}
+
+void check_assign_poly_deep_copy_and_strided_clone() {
+    // 1) Derived type with allocatable component: assign_from -> assign_poly
+    auto ext_tag = f2c::poly_tag_derived<ExtWithAlloc>();
+    f2c::arr<ExtWithAlloc, 1> src_ext(2);
+    for (int i = 1; i <= 2; ++i) {
+        src_ext(i).k = 100 * i;
+        src_ext(i).vals.resize(3);
+        src_ext(i).vals(1) = i * 10 + 1;
+        src_ext(i).vals(2) = i * 10 + 2;
+        src_ext(i).vals(3) = i * 10 + 3;
+    }
+
+    f2c::poly_array<1, ExtWithAlloc> orig;
+    orig.assign_from(src_ext, ext_tag);
+    // Clean source allocatables after assign_from (deep copy check)
+    src_ext(1).vals.deallocate();
+    src_ext(2).vals.deallocate();
+
+    f2c::poly_array<1, ExtWithAlloc> copy;
+    copy.assign_poly(orig);
+    CHECK(copy.owns);
+    CHECK(copy.contiguous());
+    CHECK_EQ(copy.extent(0), static_cast<size_t>(2));
+    CHECK(copy.flat_elem(0).vals.base() != orig.flat_elem(0).vals.base());
+    CHECK(copy.flat_elem(1).vals.base() != orig.flat_elem(1).vals.base());
+
+    // Mutate and release original; copy must remain intact
+    orig.flat_elem(0).vals(1) = -999;
+    orig.reset_elements();
+    orig.deallocate();
+
+    CHECK_EQ(copy.flat_elem(0).k, 100);
+    CHECK_EQ(copy.flat_elem(0).vals(1), 11);
+    CHECK_EQ(copy.flat_elem(0).vals(3), 13);
+    CHECK_EQ(copy.flat_elem(1).k, 200);
+    CHECK_EQ(copy.flat_elem(1).vals(2), 22);
+    copy.reset_elements();
+    copy.deallocate();
+
+    // 2) Strided clone (positive stride 3 and negative stride -2)
+    auto i4_tag = f2c::poly_tag_scalar<f2c_i4, f2c::poly_integer, 4>();
+    f2c::arr<f2c_i4, 1> nums({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    f2c::poly_array<1> base;
+    base.assign_from(nums, i4_tag);
+
+    auto sl_pos = base.slice({1, 10, 3}); // 1, 4, 7, 10
+    f2c::poly_array<1> dense_pos = sl_pos.clone();
+    CHECK(dense_pos.owns);
+    CHECK(dense_pos.contiguous());
+    CHECK_EQ(dense_pos.elem_stride(), static_cast<ptrdiff_t>(1));
+    CHECK_EQ(dense_pos.extent(0), static_cast<size_t>(4));
+    auto dpv = dense_pos.view<f2c_i4>();
+    CHECK_EQ(dpv(1), 1);
+    CHECK_EQ(dpv(2), 4);
+    CHECK_EQ(dpv(3), 7);
+    CHECK_EQ(dpv(4), 10);
+
+    auto sl_neg = base.slice({7, 1, -2}); // 7, 5, 3, 1
+    f2c::poly_array<1> dense_neg = sl_neg.clone();
+    CHECK(dense_neg.owns);
+    CHECK(dense_neg.contiguous());
+    CHECK_EQ(dense_neg.elem_stride(), static_cast<ptrdiff_t>(1));
+    CHECK_EQ(dense_neg.extent(0), static_cast<size_t>(4));
+    auto dnv = dense_neg.view<f2c_i4>();
+    CHECK_EQ(dnv(1), 7);
+    CHECK_EQ(dnv(2), 5);
+    CHECK_EQ(dnv(3), 3);
+    CHECK_EQ(dnv(4), 1);
+
+    // Negative-stride element_as & flat_elem_desc
+    CHECK_EQ(*sl_neg.element_as<f2c_i4>(2).data, 5);
+    CHECK_EQ(*static_cast<const f2c_i4*>(sl_neg.flat_elem_desc(2).data), 3);
+
+    base.deallocate();
+    dense_pos.deallocate();
+    dense_neg.deallocate();
+
+    // 3) CHARACTER poly_array assign_poly (dense + strided)
+    auto ch_tag = f2c::poly_tag_scalar<char, f2c::poly_character, 1>();
+    char raw_ch[] = "aaabbbcccdddeee";
+    f2c::fstrs_view cv(raw_ch, 3, {5});
+    f2c::poly_array<1> cbase;
+    cbase.assign_from(cv, ch_tag, 3);
+    CHECK_EQ(cbase.len, static_cast<size_t>(3));
+    CHECK_EQ(cbase.extent(0), static_cast<size_t>(5));
+
+    f2c::poly_array<1> ccopy;
+    ccopy.assign_poly(cbase);
+    CHECK(ccopy.contiguous());
+    CHECK(std::memcmp(ccopy.element(1).data, "aaa", 3) == 0);
+    CHECK(std::memcmp(ccopy.element(5).data, "eee", 3) == 0);
+
+    auto csl = cbase.slice({5, 1, -2}); // eee, ccc, aaa
+    f2c::poly_array<1> cstrided = csl.clone();
+    CHECK(cstrided.contiguous());
+    CHECK_EQ(cstrided.extent(0), static_cast<size_t>(3));
+    CHECK(std::memcmp(cstrided.element(1).data, "eee", 3) == 0);
+    CHECK(std::memcmp(cstrided.element(2).data, "ccc", 3) == 0);
+    CHECK(std::memcmp(cstrided.element(3).data, "aaa", 3) == 0);
+
+    cbase.deallocate();
+    ccopy.deallocate();
+    cstrided.deallocate();
+}
+
+}  // namespace
+
+int main() {
+    check_traits_truth_table();
+    check_farrs_in_place_writeback();
+    check_strided_fortran_array_writeback();
+    check_ptr_array_and_part_ref_association();
+    check_poly_bind_ptr_on_sections();
+    check_ptr_array_bind_section_from_poly_array();
+    check_assign_poly_deep_copy_and_strided_clone();
+    return rt_check::done();
+}

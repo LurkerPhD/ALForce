@@ -40,6 +40,7 @@ from alforce.lowering._call_slot import (
     _lower_subscript_tokens,
     _next_retbuf_idx,
     _slot_parts,
+    _slot_tag,
     reset_retbuf_counter,
     retbuf_scope,
 )
@@ -739,9 +740,10 @@ def _call_parts(
             continue
         from alforce.lowering.bound_guards import guarded_argument, guarded_statements
 
-        slot_name = f"_f2c_slot_{number}"
-        flag_name = f"_f2c_presence_{number}"
-        len_name = f"_f2c_length_{number}"
+        slot_tag = _slot_tag(number)
+        slot_name = f"_f2c_slot_{slot_tag}"
+        flag_name = f"_f2c_presence_{slot_tag}"
+        len_name = f"_f2c_length_{slot_tag}"
         pre_cases: list[tuple[GuardID, list[CppStatement]]] = []
         post_cases: list[tuple[GuardID, list[CppStatement]]] = []
         dealloc_cases: list[tuple[GuardID, list[CppStatement]]] = []

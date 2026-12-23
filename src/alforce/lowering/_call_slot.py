@@ -27,16 +27,35 @@ from alforce.lowering.bound_context import OptionalBindings
 from alforce.lowering._component_access import is_char_component_access_expr
 
 _RETBUF_COUNTER: ContextVar[list[int] | None] = ContextVar("_RETBUF_COUNTER", default=None)
+_CALL_SLOT_DEPTH: ContextVar[int] = ContextVar("_CALL_SLOT_DEPTH", default=0)
 
 
 @contextmanager
 def retbuf_scope() -> Iterator[None]:
-    """Isolate character return-buffer numbering for one lowered procedure."""
+    """Isolate character return-buffer numbering and call-slot depth for one lowered procedure."""
     tok = _RETBUF_COUNTER.set([0])
+    depth_tok = _CALL_SLOT_DEPTH.set(0)
     try:
         yield
     finally:
+        _CALL_SLOT_DEPTH.reset(depth_tok)
         _RETBUF_COUNTER.reset(tok)
+
+
+@contextmanager
+def call_slot_scope() -> Iterator[None]:
+    """Give nested calls lowered inside a specification expression distinct slot names."""
+    tok = _CALL_SLOT_DEPTH.set(_CALL_SLOT_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _CALL_SLOT_DEPTH.reset(tok)
+
+
+def _slot_tag(number: int) -> str:
+    """Return the depth-qualified slot index suffix for call-local temporaries."""
+    depth = _CALL_SLOT_DEPTH.get()
+    return str(number) if depth == 0 else f"d{depth}_{number}"
 
 
 def reset_retbuf_counter() -> None:
@@ -428,7 +447,7 @@ def _slot_parts(
     binding = arg.actual_binding
     before: list[CppStatement] = []
     after: list[CppStatement] = []
-    slot = f"_f2c_arg_{number}"
+    slot = f"_f2c_arg_{_slot_tag(number)}"
     eff_dummy_t = arg.dummy_type if not isinstance(arg.dummy_type, NoTypeExpr) else arg.actual_type
     dummy_type = _cpp_type(eff_dummy_t, int_width, real_width, program=program)
     if isinstance(binding.actual, AbsentActual):

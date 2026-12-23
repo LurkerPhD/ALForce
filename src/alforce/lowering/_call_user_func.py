@@ -15,7 +15,7 @@ from alforce.hir.guards import GuardArena, GuardID, Proof
 from alforce.hir.semantic_values import EntityID, EntityKind, IntrinsicTypeExpr, NodeID, TypeExpr
 from alforce.lowering.bound_context import OptionalBindings
 from alforce.lowering._call_elemental import _lower_elemental_loop_call
-from alforce.lowering._call_slot import _cpp_type, _first_live_arg_plan, _next_retbuf_idx
+from alforce.lowering._call_slot import _cpp_type, _first_live_arg_plan, _next_retbuf_idx, _slot_tag, call_slot_scope
 
 def lower_bound_user_func_call(
     program: BoundProgram,
@@ -113,17 +113,18 @@ def lower_bound_user_func_call(
 
     def _materialize_ptr_slot_var(idx_slot: int) -> str:
         """Return a live void* variable holding argument ``idx_slot`` without dangling temporaries."""
-        slot_name_s = f"_f2c_slot_{idx_slot}"
+        slot_tag_s = _slot_tag(idx_slot)
+        slot_name_s = f"_f2c_slot_{slot_tag_s}"
         if not isinstance(invocation, _abi_call_nodes) or idx_slot >= len(invocation.args):
             return slot_name_s
         cur_arg = invocation.args[idx_slot]
         if isinstance(cur_arg, CppVariableRef) and cur_arg.name in pre_decl_names:
             return cur_arg.name
-        ptr_name = f"_f2c_spec_ptr_{idx_slot}"
+        ptr_name = f"_f2c_spec_ptr_{slot_tag_s}"
         if isinstance(cur_arg, CppF2CArg):
             inner_e = cur_arg.widened_inner()
             if inner_e is not None and not isinstance(inner_e, CppVariableRef):
-                val_name = f"_f2c_spec_val_{idx_slot}"
+                val_name = f"_f2c_spec_val_{slot_tag_s}"
                 before.append(
                     CppVarDecl(
                         name=val_name,
@@ -195,7 +196,7 @@ def lower_bound_user_func_call(
                 else:
                     idx_lit += 1
                 n_chars += 1
-            spec_n = f"_f2c_spec_{idx_slot}"
+            spec_n = f"_f2c_spec_{_slot_tag(idx_slot)}"
             before.append(
                 CppVarDecl(
                     name=spec_n,
@@ -217,7 +218,7 @@ def lower_bound_user_func_call(
             for ix in inner.indices
         ):
             return inner.render()
-        spec_n = f"_f2c_spec_{idx_slot}"
+        spec_n = f"_f2c_spec_{_slot_tag(idx_slot)}"
         decl_t: CppType = (
             CppNamedType(name=fstring_dyn_type_name())
             if is_char
@@ -504,9 +505,10 @@ def lower_bound_user_func_call(
                                                         else loc_bnd.source
                                                     )
                                                     _collect_spec_refs(loc_src_id)
-                                        extents_loc, lbs_loc = _array_dimensions(
-                                            program, loc_shape, int_width, real_width, local_vars=spec_aliases
-                                        )
+                                        with call_slot_scope():
+                                            extents_loc, lbs_loc = _array_dimensions(
+                                                program, loc_shape, int_width, real_width, local_vars=spec_aliases
+                                            )
                                         loc_elem_cpp = _cpp_type(loc_types[0], int_width, real_width, program=program)
                                         loc_elem_s = (
                                             fstring_type_name(0)
@@ -555,10 +557,11 @@ def lower_bound_user_func_call(
                                                 p_init_v = guarded_case_value_or_none(loc_decls[0].initializer, domain, arena)
                                                 if isinstance(p_init_v, _Init_loc) and p_init_v.source_nodes:
                                                     _collect_spec_refs(p_init_v.source_nodes[0])
-                                                    p_init_e = lower_bound_expr(
-                                                        program, p_init_v.source_nodes[0], int_width, real_width,
-                                                        local_vars=spec_aliases,
-                                                    )
+                                                    with call_slot_scope():
+                                                        p_init_e = lower_bound_expr(
+                                                            program, p_init_v.source_nodes[0], int_width, real_width,
+                                                            local_vars=spec_aliases,
+                                                        )
                                             if p_init_e is not None:
                                                 before.append(
                                                     CppVarDecl(name=p_alias, type=p_cpp_t, init_expr=p_init_e)
@@ -573,7 +576,7 @@ def lower_bound_user_func_call(
                             continue
                         for _, _, fm_s in entry_s:
                             spec_formals_seen.add(fm_s.dummy_entity)
-                        al_s = f"_f2c_result_bound_{idx_s}"
+                        al_s = f"_f2c_result_bound_{_slot_tag(idx_s)}"
                         is_proc_s = any(fm_s.dummy_entity.kind is EntityKind.PROCEDURE for _, _, fm_s in entry_s)
                         if (
                             not is_proc_s
@@ -755,13 +758,14 @@ def lower_bound_user_func_call(
                                             )
                                             ac_cases.append((gd_s, stmts_d))
                                         elif fm_s.representation is PassingKind.DESCRIPTOR:
-                                            extents_f, lbs_f = _array_dimensions(
-                                                program,
-                                                formal_shape,
-                                                int_width,
-                                                real_width,
-                                                local_vars=spec_aliases,
-                                            )
+                                            with call_slot_scope():
+                                                extents_f, lbs_f = _array_dimensions(
+                                                    program,
+                                                    formal_shape,
+                                                    int_width,
+                                                    real_width,
+                                                    local_vars=spec_aliases,
+                                                )
                                             if isinstance(dummy_cpp, CppStringType):
                                                 clen_f = getattr(ft_s.value, "character_length", None)
                                                 if (
@@ -873,13 +877,14 @@ def lower_bound_user_func_call(
                                                         stmts_f.extend(rebase_f)
                                                 ac_cases.append((gd_s, stmts_f))
                                         else:
-                                            extents_f, lbs_f = _array_dimensions(
-                                                program,
-                                                formal_shape,
-                                                int_width,
-                                                real_width,
-                                                local_vars=spec_aliases,
-                                            )
+                                            with call_slot_scope():
+                                                extents_f, lbs_f = _array_dimensions(
+                                                    program,
+                                                    formal_shape,
+                                                    int_width,
+                                                    real_width,
+                                                    local_vars=spec_aliases,
+                                                )
                                             if isinstance(dummy_cpp, CppStringType):
                                                 clen_f = getattr(ft_s.value, "character_length", None)
                                                 if (
@@ -934,15 +939,16 @@ def lower_bound_user_func_call(
                                             and isinstance(ft_s.value.character_length, SpecificationCharacterLength)
                                         ):
                                             _collect_spec_refs(ft_s.value.character_length.expression_node)
-                                            spec_len_p = lower_bound_expr(
-                                                program,
-                                                ft_s.value.character_length.expression_node,
-                                                int_width,
-                                                real_width,
-                                                local_vars=spec_aliases,
-                                                optional_bindings=optional,
-                                                non_ptr_shadows=non_ptr_shadows,
-                                            )
+                                            with call_slot_scope():
+                                                spec_len_p = lower_bound_expr(
+                                                    program,
+                                                    ft_s.value.character_length.expression_node,
+                                                    int_width,
+                                                    real_width,
+                                                    local_vars=spec_aliases,
+                                                    optional_bindings=optional,
+                                                    non_ptr_shadows=non_ptr_shadows,
+                                                )
                                             vtype_sp = CppNamedType(name=fstring_view_type_name())
                                             in_sp = CppFunctionCall(
                                                 name=fstring_view_type_name(),
@@ -1003,15 +1009,16 @@ def lower_bound_user_func_call(
                                         and isinstance(ft_s.value.character_length, SpecificationCharacterLength)
                                     ):
                                         _collect_spec_refs(ft_s.value.character_length.expression_node)
-                                        spec_len_s = lower_bound_expr(
-                                            program,
-                                            ft_s.value.character_length.expression_node,
-                                            int_width,
-                                            real_width,
-                                            local_vars=spec_aliases,
-                                            optional_bindings=optional,
-                                            non_ptr_shadows=non_ptr_shadows,
-                                        )
+                                        with call_slot_scope():
+                                            spec_len_s = lower_bound_expr(
+                                                program,
+                                                ft_s.value.character_length.expression_node,
+                                                int_width,
+                                                real_width,
+                                                local_vars=spec_aliases,
+                                                optional_bindings=optional,
+                                                non_ptr_shadows=non_ptr_shadows,
+                                            )
                                         vtype_s = CppNamedType(name=fstring_view_type_name())
                                         in_s = CppFunctionCall(
                                             name=fstring_view_type_name(),
@@ -1217,9 +1224,10 @@ def lower_bound_user_func_call(
             from alforce.abi.names import retbuf_name
 
             _collect_spec_refs(char_length.expression_node)
-            len_expr = lower_bound_expr(
-                program, char_length.expression_node, int_width, real_width, spec_aliases, optional_bindings=optional
-            )
+            with call_slot_scope():
+                len_expr = lower_bound_expr(
+                    program, char_length.expression_node, int_width, real_width, spec_aliases, optional_bindings=optional
+                )
             buffer_type = fstring_dyn_type_name()
             buffer_init = CppFunctionCall(name=retbuf_name(), args=[len_expr])
         else:
@@ -1346,14 +1354,15 @@ def lower_bound_user_func_call(
                     selected_result_type.character_length, SpecificationCharacterLength
                 )
                 _collect_spec_refs(selected_result_type.character_length.expression_node)
-                res_char_len_raw = lower_bound_expr(
-                    program,
-                    selected_result_type.character_length.expression_node,
-                    int_width,
-                    real_width,
-                    spec_aliases,
-                    optional_bindings=optional,
-                )
+                with call_slot_scope():
+                    res_char_len_raw = lower_bound_expr(
+                        program,
+                        selected_result_type.character_length.expression_node,
+                        int_width,
+                        real_width,
+                        spec_aliases,
+                        optional_bindings=optional,
+                    )
                 res_char_len_expr = CppFunctionCall(
                     name="std::max<long long>",
                     args=[CppLiteral(value="0LL"), CppStaticCast(target_type="long long", inner=res_char_len_raw)],
@@ -1384,8 +1393,9 @@ def lower_bound_user_func_call(
                     return CppLiteral(value=str(cases[0].value))
                 if isinstance(bound, BoundExpression):
                     source_id = bound.source.node_id if isinstance(bound.source, ReferenceID) else bound.source
-                    return lower_bound_expr(program, source_id, int_width, real_width, spec_aliases,
-                                            optional_bindings=optional)
+                    with call_slot_scope():
+                        return lower_bound_expr(program, source_id, int_width, real_width, spec_aliases,
+                                                optional_bindings=optional)
                 return CppLiteral(value=str(default))
 
             extents = []

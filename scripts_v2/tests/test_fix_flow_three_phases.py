@@ -433,3 +433,25 @@ def test_failure_signature_distinguishes_linker_symbols():
     bare1 = "target A failed\ncollect2: error: ld returned 1 exit status\n"
     bare2 = "target B failed\ncollect2: error: ld returned 1 exit status\n"
     assert sweep._failure_signature(bare1, 'BUILD_FAIL') != sweep._failure_signature(bare2, 'BUILD_FAIL')
+
+
+def test_failure_signature_is_bounded_on_huge_linker_logs():
+    """Multi-MB linker output must produce a compact, deterministic fingerprint."""
+    from orch import edd_activities
+    line = "/tmp/x.o:(.text+0x{:x}): undefined reference to `sym_{}'\n"
+    huge1 = ''.join(line.format(i * 16, i) for i in range(90000))
+    huge2 = huge1 + "/tmp/x.o:(.text+0x1): undefined reference to `extra_sym'\n"
+    assert len(huge1) > 5_000_000
+    status1, detail1 = sweep._failure_signature(huge1, 'BUILD_FAIL')
+    status2, detail2 = sweep._failure_signature(huge2, 'BUILD_FAIL')
+    assert status1 == 'BUILD_FAIL'
+    assert status2 == 'BUILD_FAIL'
+    assert len(detail1) < 256
+    assert detail1 != detail2
+    sig1 = edd_activities._failure_signature(huge1, 'BUILD_FAIL')
+    sig2 = edd_activities._failure_signature(huge2, 'BUILD_FAIL')
+    assert len(sig1) < 256
+    assert sig1 != sig2
+    bounded = edd_activities._bound_failure_sig('BUILD_FAIL|' + huge1)
+    assert len(bounded) < 256
+    assert bounded.startswith('sha256:')

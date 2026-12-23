@@ -48,6 +48,10 @@
         "clang": [
           "-I",
           "-isystem"
+        ],
+        "c": [
+          "-I",
+          "-isystem"
         ]
       }
     },
@@ -81,7 +85,8 @@
           "-module",
           "-fmoddir"
         ],
-        "cxx": []
+        "cxx": [],
+        "c": []
       }
     },
     "drop": {
@@ -181,9 +186,16 @@
       "clang++",
       "mpicxx",
       "mpic++",
+      "icpc",
+      "icpx"
+    ],
+    "c": [
       "cc",
       "gcc",
-      "clang"
+      "clang",
+      "mpicc",
+      "icc",
+      "icx"
     ]
   }
 }

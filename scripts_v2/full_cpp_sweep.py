@@ -193,8 +193,11 @@ def _failure_signature(output: str, fail_status: str) -> tuple[str, str]:
     """
     lines = _extract_diagnostic_lines(output)
     if lines:
-        return fail_status, '\n'.join(lines)
-    return fail_status, hashlib.sha1(
+        digest = hashlib.sha256(
+            '\n'.join(lines).encode('utf-8', errors='replace'),
+        ).hexdigest()
+        return fail_status, f'diag:{digest}'
+    return fail_status, 'raw:' + hashlib.sha1(
         output.encode('utf-8', errors='replace'),
     ).hexdigest()
 

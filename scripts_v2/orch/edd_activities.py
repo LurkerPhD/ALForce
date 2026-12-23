@@ -316,11 +316,20 @@ def _compute_candidate_fp(
     return h.hexdigest()[:16]
 
 
+def _bound_failure_sig(sig: str) -> str:
+    """Keep Temporal activity payload signatures bounded even on huge logs."""
+    if len(sig) > 512:
+        return 'sha256:' + hashlib.sha256(
+            sig.encode('utf-8', errors='replace'),
+        ).hexdigest()
+    return sig
+
+
 def _failure_signature(output: str, fail_status: str) -> str:
     """Fingerprint a sweep build/bench failure via ``full_cpp_sweep._failure_signature``."""
     import full_cpp_sweep
     status, detail = full_cpp_sweep._failure_signature(output, fail_status)
-    return f'{status}|{detail}'
+    return _bound_failure_sig(f'{status}|{detail}')
 
 
 def _extract_error_summary(output: str, fail_status: str) -> str:
@@ -880,7 +889,7 @@ def u_sweep_build_all_cpp(inp: SweepBuildInput) -> SweepBuildResult:
         build_ok=bool(payload.get('build_ok', False)),
         fail_status=str(payload.get('fail_status', '')),
         fail_details=str(payload.get('fail_details', '')),
-        failure_sig=str(payload.get('failure_sig', '')),
+        failure_sig=_bound_failure_sig(str(payload.get('failure_sig', ''))),
         log_path=str(payload.get('log_path', '')),
         n_stems=int(payload.get('n_stems', len(all_pass_overlay))),
         reason=str(payload.get('reason', '')),
@@ -996,7 +1005,7 @@ def u_sweep_bench_all_cpp(inp: SweepBenchInput) -> SweepBenchResult:
         bench_ok=bool(payload.get('bench_ok', False)),
         fail_status=str(payload.get('fail_status', '')),
         fail_details=str(payload.get('fail_details', '')),
-        failure_sig=str(payload.get('failure_sig', '')),
+        failure_sig=_bound_failure_sig(str(payload.get('failure_sig', ''))),
         log_path=str(payload.get('log_path', '')),
         reason=str(payload.get('reason', '')),
         skipped=bool(res.skipped),

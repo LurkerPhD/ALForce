@@ -8,6 +8,7 @@ from alforce.hir.guards import GuardID, Proof
 from alforce.hir.semantic_builder import (
     SemanticBuilder,
     source_array_subscripts,
+    source_scalar_bool,
     source_scalar_str,
     source_single_field,
     source_substring_parts,
@@ -51,7 +52,7 @@ from alforce.hir.semantic_values import (
     UnlimitedPolymorphicTypeExpr,
 )
 from alforce.hir.source_model import SourceChild, SourceNode
-from alforce.passes._op_plan_state import OperationPlanState
+from alforce.passes._op_plan_state import AssocBinding, OperationPlanState
 
 
 def resolve_actual_decls(
@@ -181,7 +182,12 @@ def _actual_is_section(
                 )
             )
     return bool(
-        (actual_tag in ("ArrayRef", "FunctionCall") and bound_ref is not None)
+        # Construct associate names (ASSOCIATE / SELECT TYPE / SELECT RANK) have
+        # no BoundReference, yet a rank->0 ArrayRef on one is still an array
+        # section (lowering to a slice_view rvalue, never a whole-array lvalue).
+        # FunctionCall still requires bound_ref to exclude array-returning calls.
+        actual_tag == "ArrayRef"
+        or (actual_tag == "FunctionCall" and bound_ref is not None)
         or (actual_tag in ("MemberAccess", "MemberArrayRef") and tgt_rank_act > 0)
         or has_section_subscript
         or is_substring
@@ -391,6 +397,139 @@ def intent_from_iface_attrs(iface_attrs: tuple[str, ...]) -> IntentMode:
     return IntentMode.UNSPECIFIED
 
 
+def _designator_root_name(
+    builder: SemanticBuilder,
+    syntax: SourceNode | None,
+    tag: str,
+) -> str:
+    """Return the lowercased root identifier name of a variable designator."""
+    cur_syn = syntax
+    cur_tag = tag
+    while cur_syn is not None:
+        if cur_tag == "SubstringRef":
+            sub_parts = source_substring_parts(cur_syn)
+            if sub_parts is None or sub_parts[1] is None or not builder.has_source_node(sub_parts[1]):
+                return ""
+            cur_syn = builder.source_node(sub_parts[1])
+            sp = cur_syn.node_id.structural_path
+            cur_tag = str(sp[1]) if len(sp) > 1 else ""
+            continue
+        if cur_tag in ("MemberAccess", "MemberArrayRef"):
+            tgt_f = source_single_field(cur_syn, "target")
+            if not isinstance(tgt_f, SourceChild) or not builder.has_source_node(tgt_f.node_id):
+                return ""
+            cur_syn = builder.source_node(tgt_f.node_id)
+            sp = cur_syn.node_id.structural_path
+            cur_tag = str(sp[1]) if len(sp) > 1 else ""
+            continue
+        if cur_tag in ("Identifier", "ArrayRef"):
+            return (
+                source_scalar_str(cur_syn, "name")
+                or source_scalar_str(cur_syn, "base_name")
+            ).strip().lower()
+        return ""
+    return ""
+
+
+def _assoc_selector_is_definable(
+    state: OperationPlanState,
+    *,
+    actual_syntax: SourceNode | None,
+    actual_tag: str,
+    assoc_env: AssocBinding,
+    guard: GuardID,
+    formal_is_ptr: bool,
+    dummy_intent: IntentMode,
+    dummy_is_array: bool,
+) -> bool:
+    """Return whether an ASSOCIATE / SELECT TYPE designator resolves to a definable selector."""
+    builder = state.builder
+    arena = state.arena
+    cur_syntax = actual_syntax
+    cur_tag = actual_tag
+    cur_env: AssocBinding | None = assoc_env
+    seen_nodes: set[NodeID] = set()
+    while cur_env is not None and cur_syntax is not None:
+        if cur_syntax.node_id in seen_nodes:
+            return False
+        seen_nodes.add(cur_syntax.node_id)
+        if source_scalar_bool(cur_syntax, "parenthesized", False):
+            return False
+        root_name = _designator_root_name(builder, cur_syntax, cur_tag)
+        if not root_name:
+            return False
+        matched: AssocBinding | None = None
+        cursor: AssocBinding | None = cur_env
+        while cursor is not None:
+            if cursor.name == root_name:
+                matched = cursor
+                break
+            cursor = cursor.prev
+        if matched is None or matched.parenthesized:
+            return False
+        sel_nid = matched.selector_node
+        if not builder.has_source_node(sel_nid):
+            return False
+        sel_syntax = builder.source_node(sel_nid)
+        sel_sp = sel_syntax.node_id.structural_path
+        sel_tag = str(sel_sp[1]) if len(sel_sp) > 1 else ""
+        if source_scalar_bool(sel_syntax, "parenthesized", False):
+            return False
+        sel_ref_id = builder.ref_id_for_node(sel_nid)
+        sel_bref = state.references.get(sel_ref_id) if sel_ref_id is not None else None
+        sel_substr_base_ref = _resolve_substring_base_ref(
+            builder, state.references, sel_syntax, sel_bref, sel_tag == "SubstringRef"
+        )
+        if sel_bref is not None or sel_substr_base_ref is not None:
+            sel_role: Role | None = None
+            effective_bref = sel_bref or sel_substr_base_ref
+            if effective_bref is not None and effective_bref.targets.cases:
+                sel_eid = next(
+                    (
+                        tc.value
+                        for tc in effective_bref.targets.cases
+                        if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                    ),
+                    None,
+                )
+                if sel_eid is not None:
+                    sel_decls = resolve_actual_decls(
+                        builder,
+                        sel_syntax,
+                        sel_tag,
+                        state.get_b_decls(sel_eid),
+                        guard,
+                    )
+                    sel_role = next(
+                        (
+                            rc.value
+                            for sd in sel_decls
+                            for rc in sd.role.cases
+                            if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO
+                        ),
+                        None,
+                    )
+            sel_is_ptr_func = _actual_is_pointer_function(sel_tag, sel_bref, state.proc_plans_by_eid)
+            return _actual_is_definable(
+                builder,
+                actual_node=sel_nid,
+                actual_tag=sel_tag,
+                bound_ref=sel_bref,
+                substr_base_ref=sel_substr_base_ref,
+                role=sel_role,
+                parenthesized=False,
+                formal_is_ptr=formal_is_ptr,
+                actual_is_ptr_func=sel_is_ptr_func,
+                is_passed_object=False,
+                dummy_intent=dummy_intent,
+                dummy_is_array=dummy_is_array,
+            )
+        cur_syntax = sel_syntax
+        cur_tag = sel_tag
+        cur_env = matched.selector_env
+    return False
+
+
 def build_argument_plan(
     state: OperationPlanState,
     binding: ActualBinding,
@@ -420,6 +559,8 @@ def build_argument_plan(
     proc_actual: ProcedureActualInfo | NoProcedureActual,
     has_iface_dummy_type: bool = False,
     is_passed_object: bool = False,
+    assoc_env: AssocBinding | None = None,
+    guard: GuardID | None = None,
 ) -> ArgumentPlan:
     """Construct an authoritative ``ArgumentPlan`` for both regular and override calls."""
     builder = state.builder
@@ -458,6 +599,23 @@ def build_argument_plan(
         # by the descriptor/pack paths — NOT an address-required element.
         dummy_is_array=dummy_rank >= 1 and actual_rank == 0,
     )
+    if (
+        not definable
+        and not binding.parenthesized
+        and assoc_env is not None
+        and bound_ref is None
+        and substr_base_ref is None
+    ):
+        definable = _assoc_selector_is_definable(
+            state,
+            actual_syntax=actual_syntax,
+            actual_tag=actual_tag,
+            assoc_env=assoc_env,
+            guard=guard if guard is not None else state.true_guard,
+            formal_is_ptr=formal_is_ptr,
+            dummy_intent=dummy_intent,
+            dummy_is_array=dummy_rank >= 1 and actual_rank == 0,
+        )
     assumed_shape_actual = isinstance(actual_shape, ShapeSpec) and any(
         f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases
     )

@@ -142,7 +142,7 @@ dimag(const arr<T, N>& a) {
 // of once per container.  f2c::ptr_array gained the same accessors
 // (round-26 audit O2): a POINTER array had NO overloads at all, so
 // `sum(p)` failed to compile even though the converter emitted it
-// correctly.  `array_v2` classes (arr<T,N>, fixed_arr) have capacity();
+// correctly.  `array_v2` classes (arr<T,N>) have capacity();
 // the ptr_array shim reports its single dimension through it too.
 //
 // The trait itself is declared in common.h, ahead of the runtime includes:

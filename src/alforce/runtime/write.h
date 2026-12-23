@@ -6327,59 +6327,12 @@ inline write_builder write(int unit, const f2c::arr<E, N>& fmt_arr) {
     return write_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from f2c::fixed_arr<f2c_i4> ──
-// SAVE-local format arrays (fixed_arr) can serve as the format spec the
-// same way f2c::arr does; decode the packed Hollerith bytes back into a
-// format string.  Mirrors the f2c::arr<f2c_i4, N> overload above.
-template<int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr(ai + 1));
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
-            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
-            if (c == '\0') break;
-            _fmt_buf.push_back(c);
-        }
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    _mark_write_transfer(unit);
-    f2c_sync_position_from_fortran(unit);
-    return write_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
-}
-
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
 // <f2c_r4>).  Decode the bytes back into a format string.
 template<int N>
 inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        f2c_r4 fval = fmt_arr(ai + 1);
-        char bytes[sizeof(f2c_r4)];
-        std::memcpy(bytes, &fval, sizeof(f2c_r4));
-        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
-            char c = bytes[bi];
-            if (c == '\0') break;
-            _fmt_buf.push_back(c);
-        }
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    _mark_write_transfer(unit);
-    f2c_sync_position_from_fortran(unit);
-    return write_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
-}
-
-// ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
-template<int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -7628,15 +7581,6 @@ struct sprintf_builder {
             // does not (every fixed-width container) the element is emitted
             // as-is, so this arm changes nothing for them.
             (*this), _io_list_elem(arr, _i);
-        }
-        return *this;
-    }
-
-    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
-    template<typename T, int D>
-    sprintf_builder& operator,(const f2c::fixed_arr<T, D>& arr) {
-        for (int _i = 0; _i < arr.capacity(); ++_i) {
-            (*this), arr.flat_elem(_i);
         }
         return *this;
     }

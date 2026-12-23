@@ -29,7 +29,6 @@ int main() {
     static_assert(is_f2c_array_v<arr<double, 2>>);
     static_assert(is_f2c_array_v<farrs<double, 3, 3, 1, 1>>);
     static_assert(is_f2c_array_v<farrs_view<double, 3, 3, 1, 1>>);
-    static_assert(is_f2c_array_v<fixed_arr<int, 4>>);
     static_assert(is_f2c_array_v<arrs_section<int, 2>>);
     static_assert(is_f2c_array_v<arr<int, 2>::row_proxy>);
     static_assert(is_f2c_array_v<arr<int, 2>::col_proxy>);

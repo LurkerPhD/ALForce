@@ -6321,66 +6321,6 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                       [&](T& v) { v = src(++out); });
 }
 
-// ── fixed_arr: inline-storage fixed-size array for SAVE locals ──
-// A file-static f2c::arr stores its data in heap storage, so for a
-// static object g++ cannot keep the data pointer in registers (a store could
-// modify the object) — every element access reloads the object's members.
-// Measured 13.2G vs 3.45G instr on the NASTRAN scattered-access pattern
-// (3.8x).  fixed_arr stores elements INLINE (std::array member) so the base
-// is compile-time known → plain-C speed.  Mirrors the f2c::arr surface
-// generated code uses on SAVE arrays.  NOT for views/COMMON-overlay arrays
-// (those need f2c::arr's _view_ptr/owning) — only for fixed-size owning
-// file-scope SAVE locals.
-template<typename T, int N>
-struct fixed_arr {
-    std::array<T, N> _d{};
-    std::array<int, 1> _lb = {1};
-    fixed_arr() = default;
-    explicit fixed_arr(int) {}
-    fixed_arr(std::initializer_list<T> il) { int i = 0; for (auto v : il) if (i < N) _d[i++] = v; }
-    T& operator()(int i) { return _d[i - _lb[0]]; }
-    const T& operator()(int i) const { return _d[i - _lb[0]]; }
-    T& flat_elem(int i) { return _d[i]; }
-    const T& flat_elem(int i) const { return _d[i]; }
-    T* data() { return _d.data(); }
-    const T* data() const { return _d.data(); }
-    size_t size() const { return N; }
-    int capacity() const { return N; }
-    void setConstant(const T& v) { _d.fill(v); }
-    void fill(const T& v) { _d.fill(v); }
-    fixed_arr& operator=(const T& v) { _d.fill(v); return *this; }
-    fixed_arr& operator=(const fixed_arr& o) { _d = o._d; return *this; }
-};
-
-template<typename T, int N>
-struct array_traits<fixed_arr<T, N>> {
-    static constexpr bool is_array = true;
-    using value_type = T;
-    static constexpr int static_parent_rank = 1;
-    static constexpr int static_result_rank = 1;
-    static constexpr bool is_contiguous_static = true;
-    static constexpr bool has_data = true;
-    static constexpr bool is_writable = true;
-    static constexpr bool is_section = false;
-    static constexpr bool is_lazy_expr = false;
-    static int runtime_rank(const fixed_arr<T, N>&) { return 1; }
-    static std::size_t size(const fixed_arr<T, N>&) { return N > 0 ? static_cast<std::size_t>(N) : 0; }
-    static std::ptrdiff_t extent(const fixed_arr<T, N>&, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(N) : 0; }
-    static std::ptrdiff_t lbound(const fixed_arr<T, N>& a, int d) { return d == 0 ? static_cast<std::ptrdiff_t>(a._lb[0]) : 1; }
-    static bool runtime_contiguous(const fixed_arr<T, N>&) { return true; }
-    static const T* data(const fixed_arr<T, N>& a) { return a.data(); }
-    static T* data(fixed_arr<T, N>& a) { return a.data(); }
-    static const T& flat_elem(const fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-    static T& flat_elem_mut(fixed_arr<T, N>& a, std::size_t i) { return a.flat_elem(static_cast<int>(i)); }
-    static arr<T, 1> copy_owned_flat(const fixed_arr<T, N>& a) {
-        constexpr int n = N > 0 ? N : 0;
-        arr<T, 1> r(std::array<int, 1>{n});
-        for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i);
-        return r;
-    }
-};
-
-
 // ── A writable SECTION of a column-major array ─────────────────────────
 // ``A(2:4, 3:5) = X`` must reach the caller's storage, so a brace subscript
 // has to yield something writable rather than a copy (``slice()`` returns

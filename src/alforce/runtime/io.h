@@ -5074,58 +5074,12 @@ inline read_builder read(int unit, const f2c::arr<E, N>& fmt_arr) {
     return read(unit, buf.c_str());
 }
 
-// ── Hollerith format from fixed_arr<f2c_i4> (SAVE-local format arr) ──
-template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr(ai + 1));
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
-            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
-            if (c == '\0') break;
-            _fmt_buf.push_back(c);
-        }
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    // Mixed build: pull the Fortran runtime's logical position before
-    // reading (see read(int, const char*) above).
-    f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
-}
-
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
 // <f2c_r4>).  Decode the bytes back into a format string.
 template<int N>
 inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        f2c_r4 fval = fmt_arr(ai + 1);
-        char bytes[sizeof(f2c_r4)];
-        std::memcpy(bytes, &fval, sizeof(f2c_r4));
-        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
-            char c = bytes[bi];
-            if (c == '\0') break;
-            _fmt_buf.push_back(c);
-        }
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    // Mixed build: pull the Fortran runtime's logical position before
-    // reading (see read(int, const char*) above).
-    f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
-}
-
-// ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
-template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -5158,7 +5112,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // Constrained on the ELEMENT type, not the container name, for the reason
 // spelled out at the matching WRITE overload (write.h): naming containers
 // makes every new array family silently match nothing.  Whatever array
-// arrives — arr, fixed_arr, farrs, or a farrs_view dummy — its elements are
+// arrives — arr, farrs, or a farrs_view dummy — its elements are
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
              std::declval<const FmtArr&>()[0])>,

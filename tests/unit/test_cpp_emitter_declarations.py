@@ -395,15 +395,12 @@ def test_global_array_initializer_has_the_same_shape_spelling_in_both_outputs(ex
     assert f"{array_type} {expected}" in emit_translation_unit(tu)
 
 
-@pytest.mark.parametrize(("enabled", "expected"), [
-    (False, ["f2c::array<int> zeros(4);", "f2c::array<int> values = {1, 2, 3, 4};"]),
-    (True, ["f2c::fixed_arr<int, 4> zeros;", "f2c::fixed_arr<int, 4> values = {1, 2, 3, 4};"]),
-])
-def test_file_scope_fixed_array_opt_in_preserves_initializers_and_nondefault_bounds(
-    monkeypatch, enabled, expected,
+@pytest.mark.parametrize("env_value", [None, "1"])
+def test_file_scope_static_arrays_always_emit_array_preserving_initializers_and_bounds(
+    monkeypatch, env_value,
 ):
-    if enabled:
-        monkeypatch.setenv("F2C_FIXED_ARR", "1")
+    if env_value is not None:
+        monkeypatch.setenv("F2C_FIXED_ARR", env_value)
     else:
         monkeypatch.delenv("F2C_FIXED_ARR", raising=False)
     array = CppArrayType(element_type=_type(), extents=["4"])
@@ -414,9 +411,10 @@ def test_file_scope_fixed_array_opt_in_preserves_initializers_and_nondefault_bou
         CppGlobalVar(name="offset", type=custom_bound_array, is_extern=False, is_static=True),
     ])
     cpp = emit_translation_unit(tu)
-    for declaration in expected:
-        assert f"static {declaration}" in cpp
+    assert "static f2c::array<int> zeros(4);" in cpp
+    assert "static f2c::array<int> values = {1, 2, 3, 4};" in cpp
     assert "static f2c::array<int> offset(std::array<int, 1>{4}, std::array<int, 1>{0});" in cpp
+    assert "fixed_arr" not in cpp
 
 
 def test_header_does_not_publish_an_alias_to_file_local_shared_storage():

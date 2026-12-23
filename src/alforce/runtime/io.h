@@ -634,7 +634,7 @@ struct close_builder {
         // by NEWUNIT= (open_newunit assigns positive units, though a mixed-
         // build unit could theoretically be connected).  Reject unconnected
         // negative units instead of reporting IOSTAT=0 (gap_dg_pr119502).
-        if (unit < 0 && !units().is_connected(unit)) {
+        if (unit < 0 && !units().is_connected_live(unit)) {
             iostat_ptr_.assign(5002);
             iomsg_ptr_.assign("Bad unit number in CLOSE statement");
             _ok = false;

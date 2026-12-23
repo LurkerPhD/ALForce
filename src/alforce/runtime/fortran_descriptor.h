@@ -482,11 +482,20 @@ struct fortran_array {
     // descriptor is 72 bytes vs f2c::arr's 32), so every element address
     // must be computed in bytes off the recorded span, never with
     // ``sizeof(T)`` pointer arithmetic.
+    //
+    // Under gfortran, assigning a library call result (e.g. ``pack()``) to
+    // an intrinsic-typed ``intent(out)`` allocatable dummy can leave
+    // ``span`` at 0 while ``dtype.elem_len`` holds the element byte size
+    // (verified with gfortran 15 ``-fdump-tree-original``: ``dtype.elem_len``
+    // is written and ``data``/``dim``/``offset`` are copied back without
+    // setting ``span``).  Fall back to ``dtype.elem_len`` when ``span == 0``;
+    // zero-length ``character(0)`` arrays and unallocated descriptors
+    // legitimately have both fields at 0 and still yield 0.
     ptrdiff_t _elem_span() const {
 #ifdef F2C_ABI_IFORT
         return static_cast<ptrdiff_t>(elem_len);
 #else
-        return span;
+        return span != 0 ? span : static_cast<ptrdiff_t>(dtype.elem_len);
 #endif
     }
     // Byte-correct element pointer: data + flat_off * span.  For a

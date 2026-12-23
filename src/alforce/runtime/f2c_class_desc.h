@@ -1119,6 +1119,19 @@ inline const void* poly_gfortran_final_ptr() {
     }
 }
 
+template<typename T>
+inline const void* poly_gfortran_def_init_ptr() {
+    if constexpr (std::is_default_constructible_v<T>) {
+        // Heap-allocate permanently to match the synthesized vtable's own
+        // lifetime and avoid static-destruction ordering issues.
+        static const T* const inst = new T();
+        return static_cast<const void*>(inst);
+    } else {
+        static const unsigned char zero[sizeof(T)]{};
+        return static_cast<const void*>(zero);
+    }
+}
+
 // The native compiler's vtable for a derived type that only exists in this
 // build's converted code: no native object emits ``__vtab_<mod>_<Type>``
 // (the weak extern resolves to null), yet a NATIVE module procedure receiving
@@ -1132,10 +1145,12 @@ inline const void* poly_gfortran_final_ptr() {
 // the header a native ``class`` consumer also reads (``_size``, ``_extends``,
 // ``_hash``).  A converted-only parent already carries its own synthetic
 // vtable in ``native_vtab``, in the same wire layout, so the same ordering
-// applies recursively.  ``_copy`` deep-copies ``T`` into raw malloc'd storage
-// and ``_final`` runs any FINAL hook and releases allocatable components so
-// native ``allocate(copy, source=src)`` / ``deallocate(copy)`` work without
-// null-pointer crashes or leaks; ``_def_init`` and ``_deallocate`` stay null.
+// applies recursively.  ``_def_init`` supplies the default-initialized
+// template bytes for native ``allocate(copy, mold=src)``, ``_copy``
+// deep-copies ``T`` into raw malloc'd storage, and ``_final`` runs any FINAL
+// hook and releases allocatable components so native ``allocate(copy,
+// source=src)`` / ``deallocate(copy)`` work without null-pointer crashes or
+// leaks; ``_deallocate`` stays null until a native trigger is evidenced.
 template<typename T>
 inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
                                             const poly_binding* own_bt,
@@ -1198,7 +1213,7 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
     vt->pad = 0;
     vt->size = static_cast<uint64_t>(sizeof(T));
     vt->extends = parent != nullptr ? parent->native_vtab : nullptr;
-    vt->def_init = nullptr;
+    vt->def_init = poly_gfortran_def_init_ptr<T>();
     vt->copy = poly_gfortran_copy_ptr<T>();
     vt->final = poly_gfortran_final_ptr<T>();
     vt->deallocate = nullptr;

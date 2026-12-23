@@ -1274,10 +1274,10 @@ inline const poly_type* poly_tag_derived() {
     const void* const* tbl = poly_ifort_tbplist<T>(parent, bt, nb);
     const ifort_info_list_t* il = poly_ifort_infolist<T>();
 #else
-    const void* nv = poly_native_vtab<T>::ptr();
-    if (nv == nullptr) {
-        nv = poly_gfortran_synth_vtab<T>(parent, bt, nb);
-    }
+    static const void* const nv = [&]() -> const void* {
+        const void* p = poly_native_vtab<T>::ptr();
+        return p != nullptr ? p : poly_gfortran_synth_vtab<T>(parent, bt, nb);
+    }();
 #endif
     static const poly_type tag = {
         POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),

@@ -26,6 +26,109 @@ struct ifort_alloc_char_desc {
 };
 static_assert(sizeof(ifort_alloc_char_desc) == 48,
               "Intel rank-0 allocatable CHARACTER descriptor must be 48 bytes");
+
+inline bool ifort_char_desc_is_active(const ifort_alloc_char_desc& d) noexcept {
+    return (d.flags & 1) != 0 && d.base_addr != nullptr;
+}
+
+inline void ifort_char_desc_reset(ifort_alloc_char_desc& d, std::ptrdiff_t flags = 0x80) noexcept {
+    d.base_addr = nullptr;
+    d.elem_len = 0;
+    d.reserved0 = 0;
+    d.flags = flags;
+    d.rank = 0;
+    d.reserved1 = 0;
+}
+
+inline void ifort_char_desc_free_and_reset(ifort_alloc_char_desc& d,
+                                           bool require_active = true) noexcept {
+    if (require_active ? ifort_char_desc_is_active(d) : d.base_addr != nullptr) {
+        ifort_free_block(d.base_addr);
+    }
+    ifort_char_desc_reset(d, 0x80);
+}
+
+inline void ifort_char_desc_store_alloc(ifort_alloc_char_desc& d, const char* src,
+                                        std::size_t n, bool blank_empty = false) noexcept {
+    void* mem = ifort_alloc_block(n > 0 ? n : 1);
+    if (mem != nullptr) {
+        if (n > 0 && src != nullptr) {
+            std::memcpy(mem, src, n);
+        } else if (blank_empty) {
+            static_cast<char*>(mem)[0] = ' ';
+        }
+        d.base_addr = mem;
+        d.elem_len = n;
+        d.flags = 0x85;
+    } else {
+        ifort_char_desc_reset(d, 0x80);
+    }
+}
+
+inline void ifort_char_desc_store_ptr(ifort_alloc_char_desc& d, const char* ptr,
+                                      std::size_t n) noexcept {
+    if (ptr != nullptr) {
+        d.base_addr = const_cast<char*>(ptr);
+        d.elem_len = n;
+        d.flags = 0x3;
+    } else {
+        d.base_addr = nullptr;
+        d.elem_len = 0;
+        d.flags = 0;
+    }
+}
+
+inline fstring_view ifort_char_desc_read_view(const ifort_alloc_char_desc& d) noexcept {
+    if (ifort_char_desc_is_active(d)) {
+        return fstring_view(static_cast<const char*>(d.base_addr), d.elem_len);
+    }
+    return fstring_view(static_cast<const char*>(nullptr), 0);
+}
+}  // namespace detail
+#else
+namespace detail {
+struct gfortran_char_slot_snapshot {
+    char* orig_pstr = nullptr;
+    f2c_len_t orig_slen = 0;
+
+    void capture(char* p, f2c_len_t n) noexcept {
+        orig_pstr = p;
+        orig_slen = n;
+    }
+
+    void commit_slot_if_changed(char* cur_p, std::size_t cur_n,
+                                char** out_pstr, f2c_len_t* out_plen) const noexcept {
+        if (out_pstr == nullptr || out_plen == nullptr) return;
+        const f2c_len_t cur_slen = cur_p != nullptr ? static_cast<f2c_len_t>(cur_n) : 0;
+        if (cur_p != orig_pstr || cur_slen != orig_slen) {
+            *out_pstr = cur_p;
+            *out_plen = cur_slen;
+        }
+    }
+
+    void commit_alloc_if_changed(char* cur_p, f2c_len_t cur_n,
+                                 fortran_char* actual) const noexcept {
+        if (actual == nullptr) return;
+        const f2c_len_t cur_slen = cur_p != nullptr ? cur_n : 0;
+        if (cur_p != orig_pstr || cur_slen != orig_slen) {
+            actual->data_ = cur_p;
+            actual->len_ = static_cast<std::size_t>(cur_slen);
+        }
+    }
+
+    void commit_view_if_changed(char* cur_p, f2c_len_t cur_n,
+                                fstring_view* ptr_actual) const noexcept {
+        if (ptr_actual == nullptr) return;
+        const f2c_len_t cur_slen = cur_p != nullptr ? cur_n : 0;
+        if (cur_p != orig_pstr || cur_slen != orig_slen) {
+            if (cur_p != nullptr) {
+                ptr_actual->bind_to(fstring_view(cur_p, cur_slen));
+            } else {
+                *ptr_actual = nullptr;
+            }
+        }
+    }
+};
 }  // namespace detail
 #endif
 
@@ -54,12 +157,12 @@ inline fstring_dyn call_alloc_char_ret(Fn&& fn, Args&&... args) {
     detail::ifort_alloc_char_desc _desc{};
     std::forward<Fn>(fn)(static_cast<void*>(&_desc), std::forward<Args>(args)...);
     fstring_dyn _res;
-    if ((_desc.flags & 1) != 0 && _desc.base_addr != nullptr) {
+    if (detail::ifort_char_desc_is_active(_desc)) {
         if (_desc.elem_len > 0) {
-            _res = fstring_dyn(std::string(
-                static_cast<const char*>(_desc.base_addr), _desc.elem_len));
+            const fstring_view v = detail::ifort_char_desc_read_view(_desc);
+            _res = fstring_dyn(std::string(v.data(), v.len()));
         }
-        detail::ifort_free_block(_desc.base_addr);
+        detail::ifort_char_desc_free_and_reset(_desc, false);
     }
     return _res;
 #else
@@ -85,32 +188,14 @@ public:
     alloc_char_result_scope(fortran_char& res, void* desc_slot) noexcept
         : res_(res), desc_(static_cast<detail::ifort_alloc_char_desc*>(desc_slot)) {
         if (desc_ != nullptr) {
-            if ((desc_->flags & 1) != 0 && desc_->base_addr != nullptr) {
-                detail::ifort_free_block(desc_->base_addr);
-            }
-            desc_->base_addr = nullptr;
-            desc_->elem_len = 0;
-            desc_->reserved0 = 0;
-            desc_->flags = 0x80;
-            desc_->rank = 0;
-            desc_->reserved1 = 0;
+            detail::ifort_char_desc_free_and_reset(*desc_, /*require_active=*/true);
         }
     }
 
     ~alloc_char_result_scope() noexcept {
         if (desc_ != nullptr && res_.data_ != nullptr) {
-            const std::size_t n = res_.len();
-            void* mem = detail::ifort_alloc_block(n > 0 ? n : 1);
-            if (mem != nullptr) {
-                if (n > 0 && res_.data() != nullptr) {
-                    std::memcpy(mem, res_.data(), n);
-                } else {
-                    static_cast<char*>(mem)[0] = ' ';
-                }
-                desc_->base_addr = mem;
-                desc_->elem_len = n;
-                desc_->flags = 0x85;
-            }
+            detail::ifort_char_desc_store_alloc(
+                *desc_, res_.data(), res_.len(), /*blank_empty=*/true);
         }
         res_.deallocate();
     }
@@ -164,22 +249,20 @@ public:
     ~alloc_char_dummy_arg() noexcept {
         if (is_pointer_) {
             if (ptr_actual_ != nullptr) {
-                if ((desc_.flags & 1) != 0 && desc_.base_addr != nullptr) {
-                    ptr_actual_->bind_to(fstring_view(
-                        static_cast<const char*>(desc_.base_addr), desc_.elem_len));
+                if (detail::ifort_char_desc_is_active(desc_)) {
+                    ptr_actual_->bind_to(detail::ifort_char_desc_read_view(desc_));
                 } else {
                     *ptr_actual_ = nullptr;
                 }
             }
             return;
         }
-        if ((desc_.flags & 1) != 0 && desc_.base_addr != nullptr) {
+        if (detail::ifort_char_desc_is_active(desc_)) {
             if (actual_ != nullptr) {
-                const std::size_t n = static_cast<std::size_t>(desc_.elem_len);
-                actual_->assign(n > 0 ? static_cast<const char*>(desc_.base_addr) : "",
-                                n > 0 ? n : 0);
+                const fstring_view v = detail::ifort_char_desc_read_view(desc_);
+                actual_->assign(v.len() > 0 ? v.data() : "", v.len());
             }
-            detail::ifort_free_block(desc_.base_addr);
+            detail::ifort_char_desc_free_and_reset(desc_, false);
         } else if (actual_ != nullptr) {
             actual_->deallocate();
             actual_->len_ = 0;
@@ -193,16 +276,9 @@ private:
         is_pointer_ = false;
         ptr_actual_ = nullptr;
         actual_ = writeback;
-        desc_ = detail::ifort_alloc_char_desc{};
+        detail::ifort_char_desc_reset(desc_, 0x80);
         if (actual.data_ != nullptr) {
-            const std::size_t n = actual.len();
-            void* mem = detail::ifort_alloc_block(n > 0 ? n : 1);
-            if (mem != nullptr) {
-                if (n > 0) std::memcpy(mem, actual.data(), n);
-                desc_.base_addr = mem;
-                desc_.elem_len = n;
-                desc_.flags = 0x85;
-            }
+            detail::ifort_char_desc_store_alloc(desc_, actual.data(), actual.len());
         }
     }
 
@@ -210,14 +286,8 @@ private:
         is_pointer_ = true;
         actual_ = nullptr;
         ptr_actual_ = writeback;
-        desc_ = detail::ifort_alloc_char_desc{};
-        if (actual.data() != nullptr) {
-            desc_.base_addr = const_cast<char*>(actual.data());
-            desc_.elem_len = actual.len();
-            desc_.flags = 0x3;
-        } else {
-            desc_.flags = 0;
-        }
+        detail::ifort_char_desc_reset(desc_, 0);
+        detail::ifort_char_desc_store_ptr(desc_, actual.data(), actual.len());
     }
 
     fortran_char* actual_ = nullptr;
@@ -231,10 +301,9 @@ private:
     void bind(fortran_char& actual) noexcept {
         actual_ = &actual;
         ptr_actual_ = nullptr;
-        orig_pstr_ = static_cast<char*>(actual.data_);
-        orig_slen_ = static_cast<f2c_len_t>(actual.len_);
-        pstr_ = orig_pstr_;
-        slen_ = orig_slen_;
+        pstr_ = static_cast<char*>(actual.data_);
+        slen_ = static_cast<f2c_len_t>(actual.len_);
+        snap_.capture(pstr_, slen_);
     }
 
     // Borrow an INTENT(IN) actual without clearing its state or writing back,
@@ -243,48 +312,33 @@ private:
     void bind_readonly(const fortran_char& actual) noexcept {
         actual_ = nullptr;
         ptr_actual_ = nullptr;
-        orig_pstr_ = static_cast<char*>(actual.data_);
-        orig_slen_ = static_cast<f2c_len_t>(actual.len_);
-        pstr_ = orig_pstr_;
-        slen_ = orig_slen_;
+        pstr_ = static_cast<char*>(actual.data_);
+        slen_ = static_cast<f2c_len_t>(actual.len_);
+        snap_.capture(pstr_, slen_);
     }
 
     void bind(fstring_view& actual) noexcept {
         actual_ = nullptr;
         ptr_actual_ = &actual;
-        orig_pstr_ = const_cast<char*>(actual.data());
-        orig_slen_ = static_cast<f2c_len_t>(actual.len());
-        pstr_ = orig_pstr_;
-        slen_ = orig_slen_;
+        pstr_ = const_cast<char*>(actual.data());
+        slen_ = static_cast<f2c_len_t>(actual.len());
+        snap_.capture(pstr_, slen_);
     }
 
     void bind_readonly(const fstring_view& actual) noexcept {
         actual_ = nullptr;
         ptr_actual_ = nullptr;
-        orig_pstr_ = const_cast<char*>(actual.data());
-        orig_slen_ = static_cast<f2c_len_t>(actual.len());
-        pstr_ = orig_pstr_;
-        slen_ = orig_slen_;
+        pstr_ = const_cast<char*>(actual.data());
+        slen_ = static_cast<f2c_len_t>(actual.len());
+        snap_.capture(pstr_, slen_);
     }
 
     ~alloc_char_dummy_arg() noexcept {
         if (ptr_actual_ != nullptr) {
-            const f2c_len_t cur_slen = pstr_ != nullptr ? slen_ : 0;
-            if (pstr_ != orig_pstr_ || cur_slen != orig_slen_) {
-                if (pstr_ != nullptr) {
-                    ptr_actual_->bind_to(fstring_view(pstr_, cur_slen));
-                } else {
-                    *ptr_actual_ = nullptr;
-                }
-            }
+            snap_.commit_view_if_changed(pstr_, slen_, ptr_actual_);
             return;
         }
-        if (actual_ == nullptr) return;
-        const f2c_len_t cur_slen = pstr_ != nullptr ? slen_ : 0;
-        if (pstr_ != orig_pstr_ || cur_slen != orig_slen_) {
-            actual_->data_ = pstr_;
-            actual_->len_ = static_cast<std::size_t>(cur_slen);
-        }
+        snap_.commit_alloc_if_changed(pstr_, slen_, actual_);
     }
 
     void* abi_pstr() noexcept { return static_cast<void*>(&pstr_); }
@@ -293,8 +347,7 @@ private:
 private:
     fortran_char* actual_ = nullptr;
     fstring_view* ptr_actual_ = nullptr;
-    char* orig_pstr_ = nullptr;
-    f2c_len_t orig_slen_ = 0;
+    detail::gfortran_char_slot_snapshot snap_{};
     char* pstr_ = nullptr;
     f2c_len_t slen_ = 0;
 #endif
@@ -313,17 +366,14 @@ public:
     alloc_char_dummy_scope(void* desc_slot, bool intent_out, bool intent_in = false) noexcept
         : desc_(intent_in ? nullptr : static_cast<detail::ifort_alloc_char_desc*>(desc_slot)) {
         auto* src = static_cast<detail::ifort_alloc_char_desc*>(desc_slot);
-        if (src != nullptr && (src->flags & 1) != 0 && src->base_addr != nullptr) {
+        if (src != nullptr && detail::ifort_char_desc_is_active(*src)) {
             if (intent_out && !intent_in) {
-                detail::ifort_free_block(src->base_addr);
-                src->base_addr = nullptr;
-                src->elem_len = 0;
-                src->flags = 0x80;
+                detail::ifort_char_desc_free_and_reset(*src, /*require_active=*/true);
             } else {
-                const std::size_t n = static_cast<std::size_t>(src->elem_len);
-                res_.resize(n);
-                if (n > 0 && res_.data() != nullptr)
-                    std::memcpy(res_.data(), src->base_addr, n);
+                const fstring_view v = detail::ifort_char_desc_read_view(*src);
+                res_.resize(v.len());
+                if (v.len() > 0 && res_.data() != nullptr)
+                    std::memcpy(res_.data(), v.data(), v.len());
             }
         }
     }
@@ -333,28 +383,10 @@ public:
             res_.deallocate();
             return;
         }
+        detail::ifort_char_desc_free_and_reset(*desc_, /*require_active=*/false);
         if (res_.data_ != nullptr) {
-            if (desc_->base_addr != nullptr) detail::ifort_free_block(desc_->base_addr);
-            const std::size_t n = res_.len();
-            void* mem = detail::ifort_alloc_block(n > 0 ? n : 1);
-            if (mem != nullptr) {
-                if (n > 0) std::memcpy(mem, res_.data(), n);
-                desc_->base_addr = mem;
-                desc_->elem_len = n;
-                desc_->flags = 0x85;
-            } else {
-                desc_->base_addr = nullptr;
-                desc_->elem_len = 0;
-                desc_->flags = 0x80;
-            }
+            detail::ifort_char_desc_store_alloc(*desc_, res_.data(), res_.len());
             res_.deallocate();
-        } else {
-            if (desc_->base_addr != nullptr) {
-                detail::ifort_free_block(desc_->base_addr);
-                desc_->base_addr = nullptr;
-            }
-            desc_->elem_len = 0;
-            desc_->flags = 0x80;
         }
     }
 
@@ -374,10 +406,9 @@ private:
           read_only_(intent_in) {
         auto* pstr = static_cast<char**>(pstr_slot);
         if (pstr != nullptr && plen_slot != nullptr) {
-            orig_pstr_ = *pstr;
-            orig_slen_ = *plen_slot;
-            res_.data_ = orig_pstr_;
-            res_.len_ = static_cast<std::size_t>(orig_slen_);
+            snap_.capture(*pstr, *plen_slot);
+            res_.data_ = snap_.orig_pstr;
+            res_.len_ = static_cast<std::size_t>(snap_.orig_slen);
         }
     }
 
@@ -388,12 +419,8 @@ private:
             return;
         }
         if (pstr_slot_ != nullptr && plen_slot_ != nullptr) {
-            const char* cur_pstr = static_cast<const char*>(res_.data_);
-            const f2c_len_t cur_slen = cur_pstr != nullptr ? static_cast<f2c_len_t>(res_.len_) : 0;
-            if (cur_pstr != orig_pstr_ || cur_slen != orig_slen_) {
-                *pstr_slot_ = static_cast<char*>(res_.data_);
-                *plen_slot_ = cur_slen;
-            }
+            snap_.commit_slot_if_changed(
+                static_cast<char*>(res_.data_), res_.len_, pstr_slot_, plen_slot_);
             res_.data_ = nullptr;
             res_.len_ = 0;
         } else {
@@ -407,8 +434,7 @@ private:
     fortran_char res_;
     char** pstr_slot_;
     f2c_len_t* plen_slot_;
-    char* orig_pstr_ = nullptr;
-    f2c_len_t orig_slen_ = 0;
+    detail::gfortran_char_slot_snapshot snap_{};
     bool read_only_;
 #endif
 
@@ -426,8 +452,8 @@ public:
     ptr_char_dummy_scope(void* desc_slot, bool intent_out, bool intent_in = false) noexcept
         : desc_(intent_in ? nullptr : static_cast<detail::ifort_alloc_char_desc*>(desc_slot)) {
         auto* src = static_cast<detail::ifort_alloc_char_desc*>(desc_slot);
-        if (src != nullptr && !intent_out && (src->flags & 1) != 0 && src->base_addr != nullptr) {
-            res_.bind_to(fstring_view(static_cast<const char*>(src->base_addr), src->elem_len));
+        if (src != nullptr && !intent_out && detail::ifort_char_desc_is_active(*src)) {
+            res_.bind_to(detail::ifort_char_desc_read_view(*src));
         } else {
             res_ = nullptr;
         }
@@ -435,15 +461,7 @@ public:
 
     ~ptr_char_dummy_scope() noexcept {
         if (desc_ == nullptr) return;
-        if (res_.data() != nullptr) {
-            desc_->base_addr = const_cast<char*>(res_.data());
-            desc_->elem_len = res_.len();
-            desc_->flags = 0x3;
-        } else {
-            desc_->base_addr = nullptr;
-            desc_->elem_len = 0;
-            desc_->flags = 0;
-        }
+        detail::ifort_char_desc_store_ptr(*desc_, res_.data(), res_.len());
     }
 
     fstring_view& ref() noexcept { return res_; }
@@ -458,10 +476,9 @@ private:
           read_only_(intent_in) {
         auto* pstr = static_cast<char**>(pstr_slot);
         if (pstr != nullptr && plen_slot != nullptr) {
-            orig_pstr_ = *pstr;
-            orig_slen_ = *plen_slot;
-            if (!intent_out && orig_pstr_ != nullptr) {
-                res_.bind_to(fstring_view(orig_pstr_, orig_slen_));
+            snap_.capture(*pstr, *plen_slot);
+            if (!intent_out && snap_.orig_pstr != nullptr) {
+                res_.bind_to(fstring_view(snap_.orig_pstr, snap_.orig_slen));
             } else {
                 res_ = nullptr;
             }
@@ -470,14 +487,8 @@ private:
 
     ~ptr_char_dummy_scope() noexcept {
         if (read_only_) return;
-        if (pstr_slot_ != nullptr && plen_slot_ != nullptr) {
-            char* cur_pstr = const_cast<char*>(res_.data());
-            const f2c_len_t cur_slen = cur_pstr != nullptr ? static_cast<f2c_len_t>(res_.len()) : 0;
-            if (cur_pstr != orig_pstr_ || cur_slen != orig_slen_) {
-                *pstr_slot_ = cur_pstr;
-                *plen_slot_ = cur_slen;
-            }
-        }
+        snap_.commit_slot_if_changed(
+            const_cast<char*>(res_.data()), res_.len(), pstr_slot_, plen_slot_);
     }
 
     fstring_view& ref() noexcept { return res_; }
@@ -486,8 +497,7 @@ private:
     fstring_view res_;
     char** pstr_slot_;
     f2c_len_t* plen_slot_;
-    char* orig_pstr_ = nullptr;
-    f2c_len_t orig_slen_ = 0;
+    detail::gfortran_char_slot_snapshot snap_{};
     bool read_only_;
 #endif
 

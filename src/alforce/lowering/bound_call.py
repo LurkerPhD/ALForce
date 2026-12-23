@@ -1074,7 +1074,7 @@ def _call_parts(
                 expr = CppFunctionCall(name=abi_symbol, args=args)
         else:
             from alforce.hir.semantic_plans import FallbackSlotBudget, NoKnownProcedure
-            from alforce.hir.semantic_values import GuardedValue, IntrinsicCategory, IntrinsicTypeExpr
+            from alforce.hir.semantic_values import DerivedTypeExpr, GuardedValue, IntrinsicCategory, IntrinsicTypeExpr
 
             call_args = list(args)
             call_lengths = list(lengths)
@@ -1109,11 +1109,32 @@ def _call_parts(
                         call_lengths.append(CppLiteral(value="0", lit_type="INTEGER"))
             from alforce.abi.target import DEFAULT_TARGET as _ABI_T_call
             abi_fn_sym = _ABI_T_call.source_symbol(abi_symbol)
+            def _is_abi_call_pointer_scalar_arg(idx_s: int, a: CppExpression) -> bool:
+                """True when *a* is a ``CppF2CArg`` over a scalar ISO-C pointer (``void*``).
+
+                ``f2c::abi_call`` unwraps ``CppF2CArg`` and passes the inner expression to
+                ``f2c::detail::to_abi_arg``, which forwards any ``std::is_pointer_v`` value
+                as-is instead of taking its address.  For a scalar ``C_PTR`` / ``C_FUNPTR``
+                passed by reference, that drops one level of indirection relative to
+                ``f2c_arg`` (which takes ``&val`` for every non-character pointer).
+                """
+                if not isinstance(a, CppF2CArg) or len(call_args) != len(plan.argument_slots):
+                    return False
+                ap_s = _first_live_arg_plan(plan.argument_slots[idx_s], domain, arena)
+                if ap_s.actual_rank != 0 or ap_s.representation is not PassingKind.BY_REFERENCE:
+                    return False
+                eff_t = ap_s.actual_type if not isinstance(ap_s.actual_type, NoTypeExpr) else ap_s.dummy_type
+                return (
+                    isinstance(eff_t, DerivedTypeExpr)
+                    and eff_t.type_id.defining_entity.kind is EntityKind.SYNTHETIC
+                )
+
             can_abi_call = (
                 not flags
                 and not used_fallback_budget
                 and (not isinstance(variant.result, ResultProtocol) or variant.result.kind is ResultKind.VALUE)
                 and any(isinstance(a, CppF2CArg) for a in call_args)
+                and not any(_is_abi_call_pointer_scalar_arg(idx_a, a) for idx_a, a in enumerate(call_args))
             )
             if can_abi_call and call_lengths:
                 can_abi_call = False

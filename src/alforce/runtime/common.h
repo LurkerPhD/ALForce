@@ -1202,6 +1202,16 @@ inline auto operator!=(const U& a, const common_ref<T>& b)
     -> decltype(a != static_cast<const T&>(b)) {
     return a != static_cast<const T&>(b);
 }
+template<typename T, typename U>
+inline auto operator==(const common_ref<T>& a, const common_ref<U>& b)
+    -> decltype(static_cast<const T&>(a) == static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) == static_cast<const U&>(b);
+}
+template<typename T, typename U>
+inline auto operator!=(const common_ref<T>& a, const common_ref<U>& b)
+    -> decltype(static_cast<const T&>(a) != static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) != static_cast<const U&>(b);
+}
 
 // ── Where the SCALAR-descriptor value comparison lives ──────────
 //
@@ -3065,6 +3075,100 @@ template<size_t N, typename U,
 inline auto operator+(const U& a, const common_ref<fstring<N>>& b)
     -> decltype(a + static_cast<const fstring<N>&>(b)) {
     return a + static_cast<const fstring<N>&>(b);
+}
+template<size_t N, size_t M>
+inline auto operator+(const common_ref<fstring<N>>& a,
+                      const common_ref<fstring<M>>& b)
+    -> decltype(static_cast<const fstring<N>&>(a) + static_cast<const fstring<M>&>(b)) {
+    return static_cast<const fstring<N>&>(a) + static_cast<const fstring<M>&>(b);
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator<(const common_ref<fstring<N>>& a, const U& b)
+    -> decltype(static_cast<const fstring<N>&>(a) < b) {
+    return static_cast<const fstring<N>&>(a) < b;
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator<(const U& a, const common_ref<fstring<N>>& b)
+    -> decltype(a < static_cast<const fstring<N>&>(b)) {
+    return a < static_cast<const fstring<N>&>(b);
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator<=(const common_ref<fstring<N>>& a, const U& b)
+    -> decltype(static_cast<const fstring<N>&>(a) <= b) {
+    return static_cast<const fstring<N>&>(a) <= b;
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator<=(const U& a, const common_ref<fstring<N>>& b)
+    -> decltype(a <= static_cast<const fstring<N>&>(b)) {
+    return a <= static_cast<const fstring<N>&>(b);
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator>(const common_ref<fstring<N>>& a, const U& b)
+    -> decltype(static_cast<const fstring<N>&>(a) > b) {
+    return static_cast<const fstring<N>&>(a) > b;
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator>(const U& a, const common_ref<fstring<N>>& b)
+    -> decltype(a > static_cast<const fstring<N>&>(b)) {
+    return a > static_cast<const fstring<N>&>(b);
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator>=(const common_ref<fstring<N>>& a, const U& b)
+    -> decltype(static_cast<const fstring<N>&>(a) >= b) {
+    return static_cast<const fstring<N>&>(a) >= b;
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator>=(const U& a, const common_ref<fstring<N>>& b)
+    -> decltype(a >= static_cast<const fstring<N>&>(b)) {
+    return a >= static_cast<const fstring<N>&>(b);
+}
+template<size_t N, size_t M>
+inline auto operator<(const common_ref<fstring<N>>& a,
+                      const common_ref<fstring<M>>& b)
+    -> decltype(static_cast<const fstring<N>&>(a) < static_cast<const fstring<M>&>(b)) {
+    return static_cast<const fstring<N>&>(a) < static_cast<const fstring<M>&>(b);
+}
+template<size_t N, size_t M>
+inline auto operator<=(const common_ref<fstring<N>>& a,
+                       const common_ref<fstring<M>>& b)
+    -> decltype(static_cast<const fstring<N>&>(a) <= static_cast<const fstring<M>&>(b)) {
+    return static_cast<const fstring<N>&>(a) <= static_cast<const fstring<M>&>(b);
+}
+template<size_t N, size_t M>
+inline auto operator>(const common_ref<fstring<N>>& a,
+                      const common_ref<fstring<M>>& b)
+    -> decltype(static_cast<const fstring<N>&>(a) > static_cast<const fstring<M>&>(b)) {
+    return static_cast<const fstring<N>&>(a) > static_cast<const fstring<M>&>(b);
+}
+template<size_t N, size_t M>
+inline auto operator>=(const common_ref<fstring<N>>& a,
+                       const common_ref<fstring<M>>& b)
+    -> decltype(static_cast<const fstring<N>&>(a) >= static_cast<const fstring<M>&>(b)) {
+    return static_cast<const fstring<N>&>(a) >= static_cast<const fstring<M>&>(b);
 }
 
 // ── common_ref forwarding for the remaining CHARACTER intrinsics ──────

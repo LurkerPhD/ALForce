@@ -3305,8 +3305,7 @@ F2C_RT_INLINE const std::string* no_data_literal_cached(const char* fmt) {
 // prevents implicit `operator const char*()` / raw `.data()` overruns.
 template<typename T>
 struct _is_scalar_char_fmt : std::bool_constant<
-    is_fstring_like_v<T> || std::is_same_v<T, fortran_char>
-    || std::is_same_v<T, std::string>> {};
+    is_f2c_char_scalar_v<T> || std::is_same_v<T, std::string>> {};
 template<typename T>
 struct _is_scalar_char_fmt<common_ref<T>>
     : _is_scalar_char_fmt<std::decay_t<T>> {};

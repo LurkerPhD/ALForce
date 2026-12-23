@@ -545,19 +545,7 @@ template <typename T>
 struct is_abi_ref_arg<abi_ref_arg<T>> : std::true_type {};
 
 template <typename T>
-struct is_abi_char : std::false_type {};
-
-template <std::size_t N>
-struct is_abi_char<fstring<N>> : std::true_type {};
-
-template <>
-struct is_abi_char<fstring_view> : std::true_type {};
-
-template <>
-struct is_abi_char<fstring_dyn> : std::true_type {};
-
-template <>
-struct is_abi_char<fortran_char> : std::true_type {};
+struct is_abi_char : std::bool_constant<is_char_abi_scalar_v<T>> {};
 
 template <>
 struct is_abi_char<fstrs_view> : std::true_type {};

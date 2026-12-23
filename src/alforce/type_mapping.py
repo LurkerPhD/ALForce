@@ -720,7 +720,9 @@ def fstrs_view_type_name() -> str:
 
 def f2c_len_type_name() -> str:
     """C++ runtime type name for a Fortran CHARACTER length slot."""
-    return "f2c_i4"  # a CHARACTER length parameter is a small integer
+    from alforce.abi.names import abi_len_type_name
+
+    return abi_len_type_name()
 
 
 def int_type_name(width: int) -> str:

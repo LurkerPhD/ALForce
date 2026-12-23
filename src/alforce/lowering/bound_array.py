@@ -1326,8 +1326,9 @@ def lower_array_constructor(
     local_vars: Mapping[str, str] | None = None,
     *,
     elem_type_override: TypeExpr | None = None,
+    for_var_decl: bool = False,
 ) -> CppExpression:
-    """Lower ArrayConstructor into typed f2c::array<T, 1> or f2c::ac_values<T>."""
+    """Lower ArrayConstructor into a braced initializer list, f2c::array<T, 1>, or f2c::ac_values<T>."""
     elem_t = elem_type_override if elem_type_override is not None else expr_type_in_domain(program, node_id)
     val_nodes = [
         it.node_id for it in source_field(syntax, "values") if isinstance(it, SourceChild)
@@ -1416,6 +1417,8 @@ def lower_array_constructor(
                 e_expr = CppStaticCast(target_type=elem_cpp_s, inner=e_expr)
         rendered_elems.append(e_expr)
 
+    if for_var_decl:
+        return CppInitializerList(elements=rendered_elems)
     if not rendered_elems:
         return CppAggregateInit(type_name=arr_type_name(elem_cpp_s, 1), elements=[])
     return CppFunctionCall(

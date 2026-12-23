@@ -23,6 +23,7 @@ from alforce.cpp_ir.nodes import (
 from alforce.cpp_ir.expressions import (
     CppAddrOf,
     CppExpression,
+    CppInitializerList,
     CppReinterpretCast,
     CppVariableRef,
 )
@@ -180,11 +181,15 @@ def _member_init_fits_inline_storage(m: Any) -> bool:
     keeps the runtime-extent container, whose ``to_arr`` constructor takes
     the value (``arr``'s, stated for exactly this assignment).
 
-    The test is on the SPELLED initializer because that is what C++ sees: a
-    braced list either arrives pre-rendered (``= {2, 4, 6}``) or as a literal
-    node holding it.  Anything else — a call, a name — is an array value.
+    The test is on the structured initializer node (or its pre-rendered text
+    when ``m.init`` is used): a braced list arrives as a
+    :class:`CppInitializerList`, a :class:`CppLiteral` holding ``{...}``, or a
+    pre-rendered string ``= {2, 4, 6}``.  Anything else — a call, a name — is
+    an array value.
     """
     if m.init_expr is not None:
+        if isinstance(m.init_expr, CppInitializerList):
+            return True
         v = getattr(m.init_expr, 'value', None)
         return isinstance(v, str) and v.lstrip().startswith("{")
     text = m.init or ""

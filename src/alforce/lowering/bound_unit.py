@@ -1678,6 +1678,7 @@ def _lower_bound_program_impl(
                                         real_width,
                                         lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
                                         elem_type_override=comp_t,
+                                        for_var_decl=isinstance(m_cpp_type, CppArrayType),
                                     )
                                 else:
                                     init_expr = lower_bound_expr(

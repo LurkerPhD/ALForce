@@ -303,7 +303,7 @@ def test_intrinsic_procedure_thunk_dereferences_scalar_slot_at_intrinsic_width()
 
 @pytest.mark.parametrize(("by_value", "slot", "size_expr"), [
     (False, "void* _a1", "static_cast<size_t>(reinterpret_cast<uintptr_t>(_a1))"),
-    (True, "f2c_i4 _len0", "static_cast<size_t>(_len0)"),
+    (True, "f2c::f2c_len_t _len0", "static_cast<size_t>(_len0)"),
 ])
 def test_len_procedure_thunk_returns_the_hidden_length_as_default_integer(by_value, slot, size_expr):
     thunk = intrinsic_procedure_address("len", int_width=8, len_by_value=by_value).inner.operand
@@ -314,7 +314,7 @@ def test_len_procedure_thunk_returns_the_hidden_length_as_default_integer(by_val
 
 def test_index_procedure_thunk_keeps_explicit_arguments_before_hidden_lengths():
     thunk = intrinsic_procedure_address("index", len_by_value=True).inner.operand
-    assert thunk.params == ["void* _a0", "void* _a1", "f2c_i4 _len0", "f2c_i4 _len1"]
+    assert thunk.params == ["void* _a0", "void* _a1", "f2c::f2c_len_t _len0", "f2c::f2c_len_t _len1"]
     assert thunk.body.render() == (
         "f2c::index<f2c_i4>(f2c::fstring_view(static_cast<char*>(_a0), static_cast<size_t>(_len0)), "
         "std::string(static_cast<char*>(_a1), static_cast<size_t>(_len1)))"

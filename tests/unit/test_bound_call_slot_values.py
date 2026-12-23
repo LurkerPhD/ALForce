@@ -66,8 +66,8 @@ def test_by_value_character_copies_character_bytes_and_numeric_cast_keeps_expres
 
 
 @pytest.mark.parametrize(("rank", "expected"), [
-    (0, "static_cast<f2c_i4>(static_cast<ptrdiff_t>(sizeof(f2c_i8)))"),
-    (2, "static_cast<f2c_i4>(static_cast<ptrdiff_t>(sizeof(f2c_i8)) * static_cast<ptrdiff_t>(f2c::size<f2c_i8>(values)))"),
+    (0, "static_cast<f2c::f2c_len_t>(static_cast<ptrdiff_t>(sizeof(f2c_i8)))"),
+    (2, "static_cast<f2c::f2c_len_t>(static_cast<ptrdiff_t>(sizeof(f2c_i8)) * static_cast<ptrdiff_t>(f2c::size<f2c_i8>(values)))"),
 ])
 def test_hollerith_compatible_length_counts_the_whole_numeric_payload_in_bytes(rank, expected):
     actual_type = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, DefaultKind(), NoCharacterLength())
@@ -85,7 +85,7 @@ def test_hollerith_compatible_length_counts_the_whole_numeric_payload_in_bytes(r
     (CppVariableRef(name="records"), {"actual_is_char_array": True}, "f2c::char_array_elem_len(records)"),
 ])
 def test_hidden_character_length_uses_literal_semantics_or_the_storage_accessor(actual, properties, expected):
-    assert _length(actual, _argument(**properties)).render() == f"static_cast<f2c_i4>({expected})"
+    assert _length(actual, _argument(**properties)).render() == f"static_cast<f2c::f2c_len_t>({expected})"
 
 
 @pytest.mark.parametrize(("tokens", "locals_", "expected"), [

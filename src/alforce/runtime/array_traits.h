@@ -48,6 +48,20 @@ namespace f2c {
 // and valid Fortran array ranks 1..15.
 inline constexpr int dynamic_rank = -1;
 
+// Governs how ``f2c::value_of<Rank>(v)`` adapts an array operand at a call
+// site that knows the Fortran rank:
+//   borrow_or_copy       — preserve backing storage/strides for non-owning
+//                          views (or move/copy owning arrays via unranked
+//                          ``value_of``).
+//   materialize_own_rank — materialize via ``to_arr()`` (already preserves rank).
+//   materialize_at_rank  — materialize via ``to_arr_ranked<Rank>()`` so lazy
+//                          trees and sections do not flatten to rank 1.
+enum class array_value_policy {
+    borrow_or_copy,
+    materialize_own_rank,
+    materialize_at_rank,
+};
+
 // Forward declaration for non-aliasing owning snapshots returned by
 // ``copy_owned_flat`` (defined in array_v2.h).
 template<typename T, int N> struct arr;
@@ -64,6 +78,19 @@ struct array_traits {
 template<typename A>
 struct array_traits<A, std::void_t<typename A::_f2c_nested_array_traits>>
     : A::_f2c_nested_array_traits {};
+
+template<typename A, typename = void>
+struct _f2c_value_policy_helper {
+    static constexpr array_value_policy value = array_value_policy::borrow_or_copy;
+};
+template<typename A>
+struct _f2c_value_policy_helper<
+    A, std::void_t<decltype(array_traits<A>::value_policy)>> {
+    static constexpr array_value_policy value = array_traits<A>::value_policy;
+};
+template<typename A>
+inline constexpr array_value_policy f2c_value_policy_v =
+    _f2c_value_policy_helper<std::decay_t<A>>::value;
 
 // Convenience query traits (decay only for type lookup; never strip const
 // from actual element-read/write signatures).

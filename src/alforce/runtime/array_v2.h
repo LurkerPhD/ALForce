@@ -6990,6 +6990,7 @@ struct array_traits<arrs_section<T, R>> {
     static constexpr bool is_writable = true;
     static constexpr bool is_section = true;
     static constexpr bool is_lazy_expr = false;
+    static constexpr array_value_policy value_policy = array_value_policy::materialize_at_rank;
     static int runtime_rank(const arrs_section<T, R>& a) { return a.section_rank(); }
     static std::size_t size(const arrs_section<T, R>& a) {
         const int n = a.size();
@@ -7020,6 +7021,7 @@ struct array_traits<_ew_sec<T, R>> {
     static constexpr bool is_writable = false;
     static constexpr bool is_section = false;
     static constexpr bool is_lazy_expr = true;
+    static constexpr array_value_policy value_policy = array_value_policy::materialize_at_rank;
     static int runtime_rank(const _ew_sec<T, R>& a) {
         return a._lf.section_rank();
     }
@@ -7050,6 +7052,7 @@ struct array_traits<_ew_bin<L, Rt, Op>> {
     static constexpr bool is_writable = false;
     static constexpr bool is_section = false;
     static constexpr bool is_lazy_expr = true;
+    static constexpr array_value_policy value_policy = array_value_policy::materialize_at_rank;
     static int runtime_rank(const _ew_bin<L, Rt, Op>& a) {
         if constexpr (is_f2c_array_v<L>) return array_traits<std::decay_t<L>>::runtime_rank(a._l);
         else if constexpr (is_f2c_array_v<Rt>) return array_traits<std::decay_t<Rt>>::runtime_rank(a._r);
@@ -7087,6 +7090,7 @@ struct array_traits<_ew_neg<E>> {
     static constexpr bool is_writable = false;
     static constexpr bool is_section = false;
     static constexpr bool is_lazy_expr = true;
+    static constexpr array_value_policy value_policy = array_value_policy::materialize_at_rank;
     static int runtime_rank(const _ew_neg<E>& a) {
         if constexpr (is_f2c_array_v<E>) return array_traits<std::decay_t<E>>::runtime_rank(a._e);
         else return 1;
@@ -7121,6 +7125,7 @@ struct array_traits<arr_accum_section<T, N, E, Op>> {
     static constexpr bool is_writable = false;
     static constexpr bool is_section = false;
     static constexpr bool is_lazy_expr = true;
+    static constexpr array_value_policy value_policy = array_value_policy::materialize_own_rank;
     static int runtime_rank(const arr_accum_section<T, N, E, Op>&) { return N; }
     static std::size_t size(const arr_accum_section<T, N, E, Op>& a) {
         const int n = a._cap < a._count() ? a._cap : a._count();
@@ -7303,27 +7308,17 @@ template<typename T, int N, typename E, int Op>
 inline auto value_of(const arr_accum_section<T, N, E, Op>& v) { return v.to_arr(); }
 
 // Rank-preserving materialization for call sites that know the Fortran rank
-// of an array expression or section (``arg.actual_rank``).  Only the lazy
-// types whose unranked ``value_of`` calls a rank-1-flattening ``to_arr()``
-// are specialized here; non-owning views (such as ``fortran_array::slice_view``
-// and ``ptr_array``) also define ``to_arr_ranked``, yet their unranked
-// ``value_of`` falls through to ``common.h`` to preserve backing storage and
-// strides (e.g. ``is_contiguous`` and write-through assumed-rank sections).
-template<typename V>
-struct _value_of_flattens_to_rank1 : std::false_type {};
-template<typename L, typename Rt, int Op>
-struct _value_of_flattens_to_rank1<_ew_bin<L, Rt, Op>> : std::true_type {};
-template<typename E>
-struct _value_of_flattens_to_rank1<_ew_neg<E>> : std::true_type {};
-template<typename T, int R>
-struct _value_of_flattens_to_rank1<_ew_sec<T, R>> : std::true_type {};
-template<typename T, int R>
-struct _value_of_flattens_to_rank1<arrs_section<T, R>> : std::true_type {};
-
+// of an array expression or section (``arg.actual_rank``).  Dispatch is driven
+// solely by ``array_traits<A>::value_policy`` (defaulting to
+// ``borrow_or_copy`` so non-owning views like ``fortran_array::slice_view``
+// and ``ptr_array`` keep their backing storage, strides, and aliasing).
 template<int Rank, typename V>
 inline auto value_of(V&& v) {
-    if constexpr (Rank > 0 && _value_of_flattens_to_rank1<std::decay_t<V>>::value) {
+    constexpr auto policy = f2c_value_policy_v<V>;
+    if constexpr (policy == array_value_policy::materialize_at_rank && Rank > 0) {
         return v.template to_arr_ranked<Rank>();
+    } else if constexpr (policy == array_value_policy::materialize_own_rank) {
+        return v.to_arr();
     } else {
         return value_of(std::forward<V>(v));
     }

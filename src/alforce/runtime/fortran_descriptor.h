@@ -2022,6 +2022,7 @@ public:
                 static constexpr bool is_writable = false;
                 static constexpr bool is_section = false;
                 static constexpr bool is_lazy_expr = true;
+                static constexpr array_value_policy value_policy = array_value_policy::materialize_at_rank;
                 static int runtime_rank(const _ew_leaf_t&) { return R; }
                 static std::size_t size(const _ew_leaf_t& a) {
                     return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
@@ -2180,6 +2181,7 @@ public:
         // storage in column-major order; without this overload the
         // compiler-generated copy assignment would shallow-copy the view
         // fields into the temporary and silently drop every write.
+        slice_view(const slice_view&) = default;
         slice_view& operator=(const slice_view& src) {
             // ``src.to_arr()`` is a NON-OWNING view when the source section
             // is a contiguous run, so the two sections may be two designators

@@ -25,6 +25,10 @@ from alforce.cpp_ir.nodes import (
 )
 
 
+_VAR_DECL_SKIP_FIELDS = frozenset({"name"})
+_CASE_LIST_FIELDS = frozenset({"cases"})
+
+
 def body_has_goto_to(stmts: List[CppStatement], target_label: int) -> bool:
     """Check if any CppGoto (recursive) targets the given label.
 
@@ -335,7 +339,7 @@ def collect_cpp_region_refs(stmts: Sequence[CppStatement]) -> CppRegionRefs:
     def _walk_stmt(stmt: Any, scope_locals: Set[str]) -> None:
         if isinstance(stmt, CppVarDecl):
             for f in fields(stmt):
-                if f.name == "name":
+                if f.name in _VAR_DECL_SKIP_FIELDS:
                     continue
                 _walk_expr(getattr(stmt, f.name), scope_locals)
             if stmt.name:
@@ -382,7 +386,7 @@ def collect_cpp_region_refs(stmts: Sequence[CppStatement]) -> CppRegionRefs:
                 if f.name in body_attrs:
                     continue
                 val = getattr(stmt, f.name)
-                if f.name == "cases" and isinstance(val, (list, tuple)):
+                if f.name in _CASE_LIST_FIELDS and isinstance(val, (list, tuple)):
                     continue
                 _walk_expr(val, scope_locals)
             for attr in body_attrs:

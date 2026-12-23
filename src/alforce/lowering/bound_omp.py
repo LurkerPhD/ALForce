@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from alforce.abi.mangle import safe_ident as _safe_ident
 from alforce.abi.names import (
+    RUNTIME_NAMESPACE_PREFIX,
     omp_array_reduction_pack_fn_name,
     omp_array_reduction_unpack_fn_name,
     omp_array_reduction_view_fn_name,
@@ -1414,7 +1415,9 @@ class OmpScopeContext:
 
 _OMP_UNIT_SYMBOLS_CACHE: dict[tuple[object, object], OmpScopeContext] = {}
 _COLLAPSE_RE = re.compile(r"\bcollapse\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
-_OMP_RUNTIME_PREFIXES = ("f2c::", "std::", "omp_", "F2C_ABI_PROC(", "_f2c_omp_")
+_OMP_RUNTIME_PREFIXES = (
+    RUNTIME_NAMESPACE_PREFIX, "std::", "omp_", "F2C_ABI_PROC(", "_f2c_omp_",
+)
 
 
 def _scope_unit_node(scope_id: "ScopeID | None") -> "NodeID | None":

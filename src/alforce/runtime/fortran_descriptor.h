@@ -365,28 +365,55 @@ struct fortran_array {
     dim_t* _dims() { return &dim[0]; }
 
     // ── Compiler-specific field access (single unified formula below) ──
-    void* _data_ptr() const {
+    void* _data_ptr() const noexcept {
 #ifdef F2C_ABI_IFORT
         return base_addr;
 #else
         return data;
 #endif
     }
-    ptrdiff_t _lbound(int k) const {
+    bool is_allocated() const noexcept { return _data_ptr() != nullptr; }
+    bool is_associated() const noexcept { return _data_ptr() != nullptr; }
+    ptrdiff_t desc_offset() const noexcept {
+#ifdef F2C_ABI_IFORT
+        return 0;
+#else
+        return offset;
+#endif
+    }
+    size_t elem_storage_size() const noexcept {
+#ifdef F2C_ABI_IFORT
+        return elem_len;
+#else
+        return dtype.elem_len;
+#endif
+    }
+    ptrdiff_t _lbound(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
         return _dims()[k].lower_bound;
 #else
         return _dims()[k].lbound;
 #endif
     }
-    ptrdiff_t _extent(int k) const {
+    ptrdiff_t _extent(int k) const noexcept {
+        if (!is_allocated()) return 0;
 #ifdef F2C_ABI_IFORT
-        return _dims()[k].extent;
+        const ptrdiff_t e = _dims()[k].extent;
+        return e > 0 ? e : 0;
 #else
-        return _dims()[k].ubound - _dims()[k].lbound + 1;
+        const ptrdiff_t lb = _dims()[k].lbound;
+        const ptrdiff_t ub = _dims()[k].ubound;
+        return ub >= lb ? (ub - lb + 1) : 0;
 #endif
     }
-    ptrdiff_t _stride_elems(int k) const {
+    ptrdiff_t _stride_bytes(int k) const noexcept {
+#ifdef F2C_ABI_IFORT
+        return _dims()[k].stride_bytes;
+#else
+        return _dims()[k].stride * _elem_span();
+#endif
+    }
+    ptrdiff_t _stride_elems(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
         // The recorded stride is in BYTES and the unit here is ELEMENTS, so
         // the conversion is this one division.  ifx records ``elem_len`` 0
@@ -404,8 +431,9 @@ struct fortran_array {
     }
 
     // ── Typed accessors ─────────────────────────────────────────
-    T* base() const { return static_cast<T*>(_data_ptr()); }
-    ptrdiff_t elem_stride(int dim) const { return _stride_elems(dim); }
+    T* base() const noexcept { return static_cast<T*>(_data_ptr()); }
+    ptrdiff_t elem_stride(int dim) const noexcept { return _stride_elems(dim); }
+    ptrdiff_t stride_bytes(int dim) const noexcept { return _stride_bytes(dim); }
 
     // THE OBJECT A RANK-0 ASSOCIATION DENOTES — the one element this
     // descriptor describes (F2018 11.1.10: in a ``RANK (0)`` case of a
@@ -461,13 +489,26 @@ struct fortran_array {
     // ``fail_ar (b(::2,::1), .false.)`` saw .true. and stopped).  For a
     // fixed-rank form ``rank()`` IS the template parameter, so this is the
     // same statement it always was.
-    bool contiguous() const {
+    bool contiguous() const noexcept {
         const int _r = rank();
-        long long run = 1;
+        if (_r <= 0) return true;
+        const ptrdiff_t es = _elem_span();
+        if (es == 0) {
+#ifdef F2C_ABI_IFORT
+            return true;
+#else
+            long long run = 1;
+            for (int k = 0; k < _r; ++k) {
+                if (static_cast<long long>(_dims()[k].stride) != run) return false;
+                run *= static_cast<long long>(_extent(k));
+            }
+            return true;
+#endif
+        }
+        long long run_bytes = static_cast<long long>(es);
         for (int k = 0; k < _r; ++k) {
-            const long long st = static_cast<long long>(_stride_elems(k));
-            if (st != run) return false;
-            run *= static_cast<long long>(_extent(k));
+            if (static_cast<long long>(_stride_bytes(k)) != run_bytes) return false;
+            run_bytes *= static_cast<long long>(_extent(k));
         }
         return true;
     }
@@ -491,48 +532,48 @@ struct fortran_array {
     // setting ``span``).  Fall back to ``dtype.elem_len`` when ``span == 0``;
     // zero-length ``character(0)`` arrays and unallocated descriptors
     // legitimately have both fields at 0 and still yield 0.
-    ptrdiff_t _elem_span() const {
+    ptrdiff_t _elem_span() const noexcept {
 #ifdef F2C_ABI_IFORT
         return static_cast<ptrdiff_t>(elem_len);
 #else
         return span != 0 ? span : static_cast<ptrdiff_t>(dtype.elem_len);
 #endif
     }
-    // Byte-correct element pointer: data + flat_off * span.  For a
-    // descriptor whose span happens to equal sizeof(T) this degenerates to
-    // ``base() + flat_off`` — the arithmetic is identical either way, so a
-    // single byte-based implementation covers both.
-    T* _elem_ptr(ptrdiff_t flat_off) const {
-        return reinterpret_cast<T*>(
-            static_cast<char*>(_data_ptr()) + flat_off * _elem_span());
+    // Byte-correct element pointer: data + byte_off (or flat_off * span).
+    T* _elem_ptr_bytes(ptrdiff_t byte_off) const noexcept {
+        void* p = _data_ptr();
+        if (!p || byte_off == 0) return static_cast<T*>(p);
+        return reinterpret_cast<T*>(static_cast<char*>(p) + byte_off);
+    }
+    T* _elem_ptr(ptrdiff_t flat_off) const noexcept {
+        return _elem_ptr_bytes(flat_off * _elem_span());
     }
 
-    // The descriptor's MEMORY offset for a 0-based column-major FLAT index.
-    //
-    // ``_elem_ptr`` takes a memory offset in element units, so a caller that
-    // holds a FLAT index must fold it through the descriptor's own recorded
-    // strides first.  Doing the fold is not optional: ``from_view`` builds a
-    // descriptor whose strides are the association's step (a POINTER to a
-    // COMPONENT of a derived-type array is one element every
-    // ``sizeof(t)/sizeof(component)`` of them), and a walk that treated the
-    // flat index as memory offset read the neighbouring COMPONENT instead —
-    // measured, a stride-3 ``INTEGER`` descriptor over ``type t; real r;
-    // integer i;`` answered 6513249 (the ``r``'s bits) for element 1 where
-    // the element is 4.
-    //
-    // A DENSE descriptor — the overwhelming majority: every converted module
-    // / COMMON array, every contiguous actual — has stride_k equal to the
-    // running product of the extents, and the fold is the identity.  That is
-    // asked of ``contiguous()``, the descriptor's own statement of the fact,
-    // so the two cannot drift apart.
-    ptrdiff_t _flat_off(ptrdiff_t i) const {
+    // The descriptor's MEMORY offset (in bytes or elements) for a 0-based
+    // column-major FLAT index.
+    ptrdiff_t _flat_byte_off(ptrdiff_t i) const noexcept {
+        if (!is_allocated()) return 0;
+        if (contiguous()) return i * _elem_span();
+        ptrdiff_t off = 0;
+        ptrdiff_t rem = i;
+        const int _r = rank();
+        for (int k = 0; k < _r; ++k) {
+            const ptrdiff_t e = _extent(k);
+            if (e <= 0) return 0;
+            off += (rem % e) * _stride_bytes(k);
+            rem /= e;
+        }
+        return off;
+    }
+    ptrdiff_t _flat_off(ptrdiff_t i) const noexcept {
+        if (!is_allocated()) return 0;
         if (contiguous()) return i;
         ptrdiff_t off = 0;
         ptrdiff_t rem = i;
         const int _r = rank();
         for (int k = 0; k < _r; ++k) {
             const ptrdiff_t e = _extent(k);
-            if (e <= 0) break;
+            if (e <= 0) return 0;
             off += (rem % e) * _stride_elems(k);
             rem /= e;
         }
@@ -542,8 +583,39 @@ struct fortran_array {
     // The ELEMENT a flat index names — the one address every array-shaped
     // walk here uses (``fill``, ``flat_elem``), so no walk can re-derive the
     // fold and disagree with the descriptor's own strides.
-    T* _flat_elem_ptr(ptrdiff_t i) const {
-        return _elem_ptr(_flat_off(i));
+    T* _flat_elem_ptr(ptrdiff_t i) const noexcept {
+        return _elem_ptr_bytes(_flat_byte_off(i));
+    }
+
+    void _write_dims(int r, const ptrdiff_t* extents, const ptrdiff_t* lbs,
+                     const ptrdiff_t* elem_steps, size_t esz) noexcept {
+#ifdef F2C_ABI_IFORT
+        ptrdiff_t st = 1;
+        for (int k = 0; k < r; ++k) {
+            const ptrdiff_t e = extents[k] > 0 ? extents[k] : 0;
+            const ptrdiff_t lb = lbs ? lbs[k] : 1;
+            const ptrdiff_t step = elem_steps ? elem_steps[k] : st;
+            _dims()[k].extent = e;
+            _dims()[k].stride_bytes = step * static_cast<ptrdiff_t>(esz);
+            _dims()[k].lower_bound = lb;
+            st *= e;
+        }
+#else
+        (void)esz;
+        ptrdiff_t st = 1;
+        ptrdiff_t offset_base = 0;
+        for (int k = 0; k < r; ++k) {
+            const ptrdiff_t e = extents[k] > 0 ? extents[k] : 0;
+            const ptrdiff_t lb = lbs ? lbs[k] : 1;
+            const ptrdiff_t step = elem_steps ? elem_steps[k] : st;
+            _dims()[k].stride = step;
+            _dims()[k].lbound = lb;
+            _dims()[k].ubound = lb + e - 1;
+            offset_base += step * lb;
+            st *= e;
+        }
+        offset = -offset_base;
+#endif
     }
 
 public:
@@ -593,33 +665,7 @@ public:
         if (span_bytes <= 0
             || span_bytes == static_cast<ptrdiff_t>(sizeof(T))) return d;
         d.set_elem_len(static_cast<size_t>(span_bytes));
-#ifdef F2C_ABI_IFORT
-        ptrdiff_t st = span_bytes;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride_bytes = st;
-            st *= extents[k];
-        }
-#else
-        // gfortran's ``dim[k].stride`` is in ELEMENTS of the descriptor's own
-        // span — ``from_contiguous`` / ``from_view`` / ``set_lbound`` all
-        // state it that way, and ``_elem_ptr`` supplies the multiplication by
-        // ``span``.  Writing the BYTE step here made every walk step
-        // ``span_bytes`` elements (measured: 576 bytes for element 2 of a
-        // 2-element array whose elements are 24 bytes apart, so
-        // gap_dg_class_to_type_2's ``subpr_array`` wrote outside the array).
-        // ``offset`` is element-unit for the same reason: a native callee
-        // addresses ``data + (offset + sum(index*stride)) * span``.
-        ptrdiff_t st = 1;
-        ptrdiff_t offset_base = 0;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride = st;
-            d.dim[k].lbound = lbs[k];
-            d.dim[k].ubound = lbs[k] + extents[k] - 1;
-            offset_base += st * lbs[k];
-            st *= extents[k];
-        }
-        d.offset = -offset_base;
-#endif
+        d._write_dims(Rank, extents, lbs, nullptr, static_cast<size_t>(span_bytes));
         return d;
     }
 
@@ -640,7 +686,8 @@ public:
         else return 0;                                                   // fstring/derived
     }
 
-    ptrdiff_t size() const {
+    ptrdiff_t size() const noexcept {
+        if (!is_allocated()) return 0;
         ptrdiff_t n = 1;
         // Rank-erased: walk the descriptor's own rank.  For ``Rank > 0`` the
         // loop bound is the template parameter, so this is the same code it
@@ -649,6 +696,7 @@ public:
         for (int k = 0; k < r; ++k) n *= _extent(k);
         return n;
     }
+    bool is_empty() const noexcept { return size() <= 0; }
 
     // ── Caller-side descriptor factory ──────────────────────────────
     // Build a fully-populated descriptor for a CONTIGUOUS column-major
@@ -678,7 +726,7 @@ public:
         if (elems == nullptr) {
             if constexpr (Rank > 0) {
                 for (int k = 0; k < Rank; ++k) {
-                    if (extents[k] == 0) {
+                    if (extents[k] <= 0) {
                         elems = _zero_size_sentinel();
                         break;
                     }
@@ -693,13 +741,6 @@ public:
         d._flags = 0x40000085;
         d._rank = Rank;
         d._type = 0;
-        ptrdiff_t stride_elems = 1;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].extent = extents[k];
-            d.dim[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(sizeof(T));
-            d.dim[k].lower_bound = lbs[k];
-            stride_elems *= extents[k];
-        }
 #else
         d.data = elems;
         d.dtype.elem_len = sizeof(T);
@@ -708,15 +749,8 @@ public:
         d.dtype.type = static_cast<signed char>(_dtype_type_code());
         d.dtype.attribute = 0;
         d.span = static_cast<ptrdiff_t>(sizeof(T));
-        ptrdiff_t offset_base = 0;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride = (k == 0) ? 1 : d.dim[k - 1].stride * extents[k - 1];
-            d.dim[k].lbound = lbs[k];
-            d.dim[k].ubound = d.dim[k].lbound + extents[k] - 1;
-            offset_base += d.dim[k].stride * d.dim[k].lbound;
-        }
-        d.offset = -offset_base;
 #endif
+        d._write_dims(Rank, extents, lbs, nullptr, sizeof(T));
         return d;
     }
 
@@ -761,29 +795,13 @@ public:
                                    ptrdiff_t elem_stride) {
         fortran_array d = from_contiguous(elems, extents, lbs);
         if (elem_stride == 1) return d;
-#ifdef F2C_ABI_IFORT
-        // ifx records the stride in BYTES, and it states its element size
-        // separately, so the two are written consistently: ``_stride_elems``
-        // recovers the element step by dividing them.
+        ptrdiff_t steps[Rank > 0 ? Rank : 1];
         ptrdiff_t st = elem_stride;
         for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride_bytes = st * static_cast<ptrdiff_t>(d.elem_len);
-            st *= extents[k];
+            steps[k] = st;
+            st *= extents[k] > 0 ? extents[k] : 0;
         }
-#else
-        // gfortran's element addressing is ``data[offset + k*stride]``, so
-        // the strides AND the offset that folds the lower bounds into it are
-        // one derivation (see ``set_lbound``) — overwriting the strides
-        // alone would leave every element shifted by the bound.
-        ptrdiff_t st = elem_stride;
-        ptrdiff_t offset_base = 0;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride = st;
-            offset_base += st * lbs[k];
-            st *= extents[k];
-        }
-        d.offset = -offset_base;
-#endif
+        d._write_dims(Rank, extents, lbs, steps, static_cast<size_t>(d._elem_span()));
         return d;
     }
 
@@ -808,27 +826,8 @@ public:
     static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
-        bool dense = true;
-        for (int k = 0; k < Rank; ++k) {
-            if (steps[k] != (k == 0 ? 1 : steps[k - 1] * extents[k - 1])) {
-                dense = false;
-                break;
-            }
-        }
-        if (dense) return from_contiguous(elems, extents, lbs);
         fortran_array d = from_contiguous(elems, extents, lbs);
-#ifdef F2C_ABI_IFORT
-        for (int k = 0; k < Rank; ++k)
-            d.dim[k].stride_bytes =
-                steps[k] * static_cast<ptrdiff_t>(d.elem_len);
-#else
-        ptrdiff_t offset_base = 0;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride = steps[k];
-            offset_base += steps[k] * lbs[k];
-        }
-        d.offset = -offset_base;
-#endif
+        d._write_dims(Rank, extents, lbs, steps, static_cast<size_t>(d._elem_span()));
         return d;
     }
     static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
@@ -843,12 +842,9 @@ public:
                                       const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1], size_t elem_len) {
         if (elems == nullptr && elem_len == 0) elems = _zero_size_sentinel();
-        fortran_array d = from_strides(elems, extents, lbs, steps);
+        fortran_array d = from_contiguous(elems, extents, lbs);
         d.set_elem_len(elem_len);
-#ifdef F2C_ABI_IFORT
-        for (int k = 0; k < Rank; ++k)
-            d.dim[k].stride_bytes = steps[k] * static_cast<ptrdiff_t>(elem_len);
-#endif
+        d._write_dims(Rank, extents, lbs, steps, elem_len);
         return d;
     }
     static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
@@ -879,20 +875,7 @@ public:
         if (elems == nullptr && elem_len == 0) elems = _zero_size_sentinel();
         fortran_array d = from_contiguous(elems, extents, lbs);
         d.set_elem_len(elem_len);
-#ifdef F2C_ABI_IFORT
-        // The ifx descriptor states its element size TWICE — ``elem_len`` and
-        // a per-dimension stride in BYTES — and ``_stride_elems`` recovers the
-        // element stride by dividing the two.  Both were written from the
-        // marker's ``sizeof(T)`` (one byte) by the three-argument form, so
-        // correcting ``elem_len`` alone would leave the division answering 0
-        // and collapse every index onto element 1 (measured: a rank-1
-        // CHARACTER array read as the first element three times).
-        ptrdiff_t st = 1;
-        for (int k = 0; k < Rank; ++k) {
-            d.dim[k].stride_bytes = st * static_cast<ptrdiff_t>(elem_len);
-            st *= extents[k];
-        }
-#endif
+        d._write_dims(Rank, extents, lbs, nullptr, elem_len);
         return d;
     }
 
@@ -928,31 +911,14 @@ public:
     }
 
     void set_shape_runtime(int rank_in, const ptrdiff_t* extents,
-                           const ptrdiff_t* lbs = nullptr) {        const int r = (rank_in > 0 && rank_in <= 7) ? rank_in : 0;
+                           const ptrdiff_t* lbs = nullptr) {
+        const int r = (rank_in > 0 && rank_in <= 7) ? rank_in : 0;
 #ifdef F2C_ABI_IFORT
         _rank = static_cast<int8_t>(r);
-        ptrdiff_t stride_elems = 1;
-        for (int k = 0; k < r; ++k) {
-            const ptrdiff_t e = extents[k];
-            dim[k].extent = e;
-            dim[k].stride_bytes = stride_elems
-                                  * static_cast<ptrdiff_t>(sizeof(T));
-            dim[k].lower_bound = lbs ? lbs[k] : 1;
-            stride_elems *= e;
-        }
 #else
         dtype.rank = static_cast<signed char>(r);
-        ptrdiff_t offset_base = 0;
-        for (int k = 0; k < r; ++k) {
-            const ptrdiff_t e = extents[k];
-            const ptrdiff_t lbv = lbs ? lbs[k] : 1;
-            dim[k].stride = (k == 0) ? 1 : dim[k - 1].stride * extents[k - 1];
-            dim[k].lbound = lbv;
-            dim[k].ubound = lbv + e - 1;
-            offset_base += dim[k].stride * lbv;
-        }
-        offset = -offset_base;
 #endif
+        _write_dims(r, extents, lbs, nullptr, sizeof(T));
     }
 
     // Whole-array assignment: me(:,:) = v  →  me.fill(v).
@@ -1026,7 +992,7 @@ public:
         ptrdiff_t k = 0;
         for (const T& v : il) {
             if (k >= n) break;
-            *_elem_ptr(k++) = v;
+            *_flat_elem_ptr(k++) = v;
         }
     }
 
@@ -1047,7 +1013,7 @@ public:
         ptrdiff_t k = 0;
         ido.for_each([&](auto val) {
             if (k >= n) return;
-            *_elem_ptr(k++) = static_cast<T>(val);
+            *_flat_elem_ptr(k++) = static_cast<T>(val);
         });
     }
 
@@ -1057,7 +1023,7 @@ public:
         ptrdiff_t k = 0;
         ido.for_each([&](auto val) {
             if (k >= n) return;
-            *_elem_ptr(k++) = static_cast<T>(val);
+            *_flat_elem_ptr(k++) = static_cast<T>(val);
         });
         return *this;
     }
@@ -1137,7 +1103,7 @@ public:
         const ptrdiff_t n = size();
         ido.for_each([&](auto val) {
             if (k >= n) return;
-            *_elem_ptr(k++) = static_cast<T>(val);
+            *_flat_elem_ptr(k++) = static_cast<T>(val);
         });
     }
 
@@ -1190,7 +1156,7 @@ public:
                 // object's own width, and the assignment pads/truncates —
                 // the ``,assign`` rule the ``fstring_dyn`` arm below states,
                 // without a per-element width.
-                _marker_elem(_flat_off(i)) = val;
+                _marker_elem_bytes(_flat_byte_off(i)) = val;
             } else if constexpr (std::is_same_v<T, fstring_dyn>) {
                 _flat_elem_ptr(i)->assign(_sptr(val), _slen(val));
             } else {
@@ -1221,12 +1187,12 @@ public:
     // prints FIVE values, not eleven.
     fortran_array& operator=(std::initializer_list<T> il) {
         ptrdiff_t isz = static_cast<ptrdiff_t>(il.size());
-        if (Rank == 1 && size() != isz) resize(isz);
+        if (Rank == 1 && (!is_allocated() || size() != isz)) resize(isz);
         ptrdiff_t n = size();
         ptrdiff_t k = 0;
         for (const T& v : il) {
             if (k >= n) break;
-            *_elem_ptr(k++) = v;
+            *_flat_elem_ptr(k++) = v;
         }
         return *this;
     }
@@ -1307,7 +1273,7 @@ public:
                                         int> = 0>
     void assign_elements(const A& other) {
         auto av = other.to_arr();
-        if (_data_ptr() != nullptr
+        if (is_allocated()
             && size() == static_cast<ptrdiff_t>(av.capacity())) {
             _store_arr_values(av, /*conform=*/true);
         } else if constexpr (_has_extent_lbound<std::decay_t<A>>::value) {
@@ -1332,7 +1298,7 @@ public:
     fortran_array(const fortran_array&) = default;
     fortran_array& operator=(const fortran_array& other) {
         if (this == &other) return *this;
-        if (!other._data_ptr()) {
+        if (!other.is_allocated()) {
             // A valid zero-sized descriptor (e.g. from_strides(nullptr, {0}, {1}, {1}))
             // has data == nullptr yet valid zero-extent bounds: keep the target
             // allocated with the same zero-sized shape instead of deallocating it
@@ -1369,10 +1335,9 @@ public:
                                 static_cast<const void*>(other._data_ptr()),
                                 static_cast<size_t>(total) * w);
                 } else {
-                    const ptrdiff_t ws = static_cast<ptrdiff_t>(w);
                     for (ptrdiff_t i = 0; i < total; ++i)
-                        std::memcpy(static_cast<char*>(_data_ptr()) + _flat_off(i) * ws,
-                                    static_cast<const char*>(other._data_ptr()) + other._flat_off(i) * ws,
+                        std::memcpy(static_cast<char*>(_data_ptr()) + _flat_byte_off(i),
+                                    static_cast<const char*>(other._data_ptr()) + other._flat_byte_off(i),
                                     w);
                 }
             }
@@ -1505,7 +1470,7 @@ public:
               typename Self = fortran_array,
               std::enable_if_t<Self::_is_char_marker && (M > 0), int> = 0>
     void bind_to(const fortran_array<fstring<M>, Rank>& target) {
-        if (target._data_ptr() == nullptr) {
+        if (!target.is_allocated()) {
             _rebind_from(fortran_array{});
             return;
         }
@@ -1531,7 +1496,7 @@ public:
         // states for an assumed-length view.  Every other element type
         // materializes as itself.
         using _Out = _value_elem_t;
-        if (_data_ptr() == nullptr) return arr<_Out, Rank>{};
+        if (!is_allocated()) return arr<_Out, Rank>{};
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
         arr<_Out, Rank> r(dims);
@@ -1547,19 +1512,19 @@ public:
         ptrdiff_t idx[Rank];
         for (int k = 0; k < Rank; ++k) idx[k] = _lbound(k);
         while (true) {
-            ptrdiff_t off = 0;
+            ptrdiff_t byte_off = 0;
             for (int k = 0; k < Rank; ++k)
-                off += (idx[k] - _lbound(k)) * _stride_elems(k);
+                byte_off += (idx[k] - _lbound(k)) * _stride_bytes(k);
             if constexpr (_is_char_marker) {
                 // The element is a VIEW at the object's width, and a fresh
                 // dynamic string is zero wide — the definition (in
                 // fortran_string.h, where the view is complete) gives it the
                 // width before the conforming assignment copies the
                 // characters.
-                _copy_marker_elem(dst + n, off);
+                _copy_marker_elem_bytes(dst + n, byte_off);
                 ++n;
             } else {
-                dst[n++] = *_elem_ptr(off);
+                dst[n++] = *_elem_ptr_bytes(byte_off);
             }
             int k = 0;
             while (k < Rank) {
@@ -1601,7 +1566,7 @@ public:
         static constexpr bool _f2c_is_array_section = true;
         fortran_array* _arr;
         int _dim[R];              // descriptor dim index of each range dim
-        ptrdiff_t _base_off;      // flat offset from fixed (scalar) subscripts
+        ptrdiff_t _base_byte_off; // byte offset from fixed (scalar) subscripts
         int _start[R], _end[R], _step[R];
 
         // All-range constructor (every subscript is a range): the range
@@ -1610,7 +1575,7 @@ public:
         // end==0 → ubound) are resolved against the runtime descriptor
         // bounds — the same contract f2c::arr's slice uses.
         slice_view(fortran_array* arr, const range (&rs)[R])
-            : _arr(arr), _base_off(0) {
+            : _arr(arr), _base_byte_off(0) {
             for (int k = 0; k < R; ++k) {
                 _dim[k] = k;
                 ptrdiff_t lb = arr->_lbound(k);
@@ -1624,14 +1589,14 @@ public:
         // Mixed constructor: a section mixing fixed (scalar) subscripts
         // with ranges (``a(i, :)`` / ``a(:, j)`` / ``a(i, :, k)``).  Each
         // range dim carries its descriptor dim index (not necessarily the
-        // leading dims) and the fixed subscripts' flat contribution is
-        // folded into ``_base_off``.  All values are pre-resolved (no 0
+        // leading dims) and the fixed subscripts' byte contribution is
+        // folded into ``_base_byte_off``.  All values are pre-resolved (no 0
         // markers — 0 is a legal fixed subscript only with a 0 lower
         // bound, which the caller resolves first).
-        slice_view(fortran_array* arr, ptrdiff_t base_off,
+        slice_view(fortran_array* arr, ptrdiff_t base_byte_off,
                    const int (&dims)[R], const int (&starts)[R],
                    const int (&ends)[R], const int (&steps)[R])
-            : _arr(arr), _base_off(base_off) {
+            : _arr(arr), _base_byte_off(base_byte_off) {
             for (int k = 0; k < R; ++k) {
                 _dim[k] = dims[k];
                 _start[k] = starts[k];
@@ -1640,14 +1605,14 @@ public:
             }
         }
 
-        // The per-dimension element count of this SECTION.  A dimension with
-        // extent zero resolves to ``ub = lb - 1``, so its count is 0 — and a
-        // section with a zero extent HAS no elements, whatever the other
-        // dimensions say (F2018 9.5.3.2: the shape is the triplet counts).
-        // This is the one statement of that count; ``size``, ``_each`` and
-        // ``flat_elem`` all read it rather than re-deriving the formula.
-        ptrdiff_t _count(int k) const {
-            return (_end[k] - _start[k]) / _step[k] + 1;
+        // The per-dimension element count of this SECTION (F2018 9.5.3.2).
+        static ptrdiff_t _triplet_count(int start, int end, int step) noexcept {
+            if (step > 0) return end >= start ? (end - start) / step + 1 : 0;
+            if (step < 0) return start >= end ? (start - end) / (-step) + 1 : 0;
+            return 0;
+        }
+        ptrdiff_t _count(int k) const noexcept {
+            return _triplet_count(_start[k], _end[k], _step[k]);
         }
         bool _empty() const {
             for (int k = 0; k < R; ++k)
@@ -1684,69 +1649,69 @@ public:
         // Stated here because it is the only place the fact survives: a
         // materialized section (``to_arr``) is a dense temporary whose own
         // contiguity says nothing about the section's.
-        bool contiguous() const {
-            long long run = 1;
+        bool contiguous() const noexcept {
+            const ptrdiff_t es = _arr->_elem_span();
+            if (es == 0) {
+#ifdef F2C_ABI_IFORT
+                return true;
+#else
+                long long run = 1;
+                for (int k = 0; k < R; ++k) {
+                    if (_step[k] == 0) continue;
+                    if (static_cast<long long>(_step[k])
+                            * _arr->_dims()[_dim[k]].stride != run)
+                        return false;
+                    run *= _count(k);
+                }
+                return true;
+#endif
+            }
+            long long run_bytes = static_cast<long long>(es);
             for (int k = 0; k < R; ++k) {
                 if (_step[k] == 0) continue;   // a scalar subscript
                 if (static_cast<long long>(_step[k])
-                        * _arr->_stride_elems(_dim[k]) != run)
+                        * _arr->_stride_bytes(_dim[k]) != run_bytes)
                     return false;
-                run *= _count(k);
+                run_bytes *= _count(k);
             }
             return true;
         }
 
         // ── This SECTION, stated as an ASSOCIATION ──
-        //
-        // A section as a pointer's target (F2018 9.7.1 R927) and a section as
-        // an actual argument bound to an assumed-rank / assumed-shape dummy
-        // (F2018 15.5.2.4) are ONE association: the callee and the pointer
-        // both denote the section's own elements, at the section's own steps.
-        // The three accessors below are that association's statement, so the
-        // descriptor bridge and the pointer binder read the same three facts
-        // instead of each deriving them from the view's internals.
-        //
-        // The ELEMENT SPAN is the parent's: a section's elements ARE the
-        // parent's (a derived type whose native size differs from
-        // ``sizeof(T)``, a CHARACTER array whose width is a runtime value), so
-        // the base address is a BYTE-corrected parent address, not
-        // ``parent_base + flat_index``.
-        T* assoc_base() const {
-            ptrdiff_t off = _base_off;
+        T* assoc_base() const noexcept {
+            if (_empty()) {
+                return _arr->is_allocated()
+                    ? _arr->base()
+                    : fortran_array::_zero_size_sentinel();
+            }
+            ptrdiff_t byte_off = _base_byte_off;
             for (int k = 0; k < R; ++k) {
                 const int d = _dim[k];
-                off += (_start[k] - _arr->_lbound(d))
-                       * _arr->_stride_elems(d);
+                byte_off += (_start[k] - _arr->_lbound(d))
+                            * _arr->_stride_bytes(d);
             }
-            return _arr->_elem_ptr(off);
+            return _arr->_elem_ptr_bytes(byte_off);
         }
         static constexpr int assoc_rank() { return R; }
         // The section's own index space is (1 : count) per dimension
         // (F2018 9.5.3.2) — the parent's subscripts are NOT its bounds.
-        ptrdiff_t assoc_extent(int k) const { return _count(k); }
-        ptrdiff_t assoc_lbound(int) const { return 1; }
-        // The step, in ELEMENTS, between consecutive elements of dimension
-        // *k* of the SECTION: its subscript step composed with the parent's
-        // stride for the descriptor dimension it walks.
-        ptrdiff_t assoc_step(int k) const {
+        ptrdiff_t assoc_extent(int k) const noexcept { return _count(k); }
+        ptrdiff_t assoc_lbound(int) const noexcept { return 1; }
+        // The step, in ELEMENTS (or BYTES), between consecutive elements of
+        // dimension *k* of the SECTION.
+        ptrdiff_t assoc_step(int k) const noexcept {
             if (_step[k] == 0) return 0;      // a scalar subscript
             return static_cast<ptrdiff_t>(_step[k])
                    * _arr->_stride_elems(_dim[k]);
         }
-        ptrdiff_t assoc_elem_span() const { return _arr->_elem_span(); }
+        ptrdiff_t assoc_stride_bytes(int k) const noexcept {
+            if (_step[k] == 0) return 0;
+            return static_cast<ptrdiff_t>(_step[k])
+                   * _arr->_stride_bytes(_dim[k]);
+        }
+        ptrdiff_t assoc_elem_span() const noexcept { return _arr->_elem_span(); }
 
         // ── This SECTION, as the descriptor a callee binds ──
-        //
-        // F2018 15.5.2.4 associates an assumed-rank / assumed-shape dummy
-        // with the ACTUAL's own elements — no copy — so the descriptor the
-        // call site hands over must state the SECTION's shape AND its own
-        // per-dimension steps.  ``to_arr()`` is the opposite operation (a
-        // dense copy), and building a descriptor over it told the callee the
-        // elements were adjacent: every ``IS_CONTIGUOUS`` then answered for
-        // the temporary rather than for the section the source wrote, and an
-        // element walk skipped the elements between (measured:
-        // gap_dg_is_contiguous_2's ``fail_ar (b(::2,::1), .false.)``, STOP 3,
-        // where the call site had densified the section first).
         fortran_array<T, R> to_descriptor() const {
             ptrdiff_t ext[R], lbs[R], steps[R];
             for (int k = 0; k < R; ++k) {
@@ -1754,48 +1719,28 @@ public:
                 lbs[k] = assoc_lbound(k);
                 steps[k] = assoc_step(k);
             }
-            fortran_array<T, R> d = fortran_array<T, R>::from_strides(
-                assoc_base(), ext, lbs, steps);
-            // ``from_strides`` writes ``sizeof(T)``; ifx states the stride in
-            // BYTES beside the element size, so the two are rewritten
-            // together — ``_stride_elems`` divides one by the other, and
-            // correcting only one collapses every index onto element 1.
-            const ptrdiff_t sp = assoc_elem_span();
-            if (sp != static_cast<ptrdiff_t>(sizeof(T))) {
-                d.set_elem_len(static_cast<size_t>(sp));
-#ifdef F2C_ABI_IFORT
-                for (int k = 0; k < R; ++k)
-                    d.dim[k].stride_bytes = steps[k] * sp;
-#endif
-            }
-            return d;
+            return fortran_array<T, R>::from_strides(
+                assoc_base(), ext, lbs, steps,
+                static_cast<size_t>(assoc_elem_span()));
         }
 
         // Flat (0-based, column-major) element access — the same member
-        // ``f2c::arr``'s section proxies expose, and for the same reason: the
-        // I/O path classifies an operand as array-shaped by ``size()`` +
-        // ``flat_elem()`` (write.h ``has_size_and_bracket``), so without it a
-        // ``print *, a(i, :)`` on a descriptor section wrote NOTHING where the
-        // ``f2c::arr`` section wrote every element (the same
-        // mirror-the-interface rule the element and section accessors follow).
-        // The flat index decomposes over the section's own extents, dim 0
-        // fastest, exactly the order ``_each`` walks, so the two cannot
-        // disagree about which element index ``i`` names.
+        // ``f2c::arr``'s section proxies expose.
         decltype(auto) flat_elem(int i) const {
             ptrdiff_t rem = i;
-            ptrdiff_t off = _base_off;
+            ptrdiff_t byte_off = _base_byte_off;
             for (int k = 0; k < R; ++k) {
                 int d = _dim[k];
-                ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                ptrdiff_t cnt = _count(k);
                 ptrdiff_t rel = rem % cnt;
                 rem /= cnt;
-                off += (_start[k] + rel * _step[k]
-                        - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                byte_off += (_start[k] + rel * _step[k]
+                             - _arr->_lbound(d)) * _arr->_stride_bytes(d);
             }
             if constexpr (_is_char_marker) {
-                return _arr->_marker_elem(off);
+                return _arr->_marker_elem_bytes(byte_off);
             } else {
-                return *_arr->_elem_ptr(off);
+                return *_arr->_elem_ptr_bytes(byte_off);
             }
         }
 
@@ -1832,16 +1777,16 @@ public:
             // Multi-subscript: one subscript per SECTION dimension, in
             // Fortran order (column-major within the section's own shape —
             // the same order ``flat_elem`` walks).
-            ptrdiff_t off = _base_off;
+            ptrdiff_t byte_off = _base_byte_off;
             for (int k = 0; k < R; ++k) {
                 int d = _dim[k];
-                off += (_start[k] + (is[k] - 1) * _step[k]
-                        - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                byte_off += (_start[k] + (is[k] - 1) * _step[k]
+                             - _arr->_lbound(d)) * _arr->_stride_bytes(d);
             }
             if constexpr (_is_char_marker) {
-                return _arr->_marker_elem(off);
+                return _arr->_marker_elem_bytes(byte_off);
             } else {
-                return *_arr->_elem_ptr(off);
+                return *_arr->_elem_ptr_bytes(byte_off);
             }
         }
 
@@ -1859,7 +1804,8 @@ public:
         // The condition is that every dim iterates a whole descriptor
         // dimension in order at unit stride, so the elements are adjacent.
         // That is exactly the ``b(1:6,1:6*elgp)`` shape.
-        ptrdiff_t _contiguous_count() const {
+        ptrdiff_t _contiguous_count() const noexcept {
+            if (!_arr->is_allocated() || !_arr->contiguous()) return 0;
             if (_arr->_elem_span() != (ptrdiff_t)sizeof(T)) return 0;
             for (int k = 0; k < R; ++k) {
                 if (_dim[k] != k || _step[k] != 1) return 0;
@@ -1878,27 +1824,35 @@ public:
         __attribute__((always_inline)) bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
             cnt = 0; p0 = nullptr; stride = 1;
             if (_empty()) return true;
+            if (!_arr->is_allocated()) return false;
             if (_arr->_elem_span() != static_cast<ptrdiff_t>(sizeof(T))) return false;
-            ptrdiff_t off = _base_off, run = 1, active_step = 1;
+            ptrdiff_t byte_off = _base_byte_off;
+            const ptrdiff_t es = static_cast<ptrdiff_t>(sizeof(T));
+            ptrdiff_t run_bytes = es, active_step_bytes = es;
             long long n = 1;
             int active = 0;
             bool dense = true;
             for (int k = 0; k < R; ++k) {
                 const int d = _dim[k];
-                const ptrdiff_t se = _arr->_stride_elems(d);
+                const ptrdiff_t sb = _arr->_stride_bytes(d);
                 const ptrdiff_t c = _count(k);
-                const ptrdiff_t st = static_cast<ptrdiff_t>(_step[k]) * se;
-                off += (_start[k] - _arr->_lbound(d)) * se;
+                const ptrdiff_t st_bytes = static_cast<ptrdiff_t>(_step[k]) * sb;
+                byte_off += (_start[k] - _arr->_lbound(d)) * sb;
                 n *= c;
                 if (c > 1) {
-                    ++active; active_step = st;
-                    if (st != run) dense = false;
-                    run *= c;
+                    ++active; active_step_bytes = st_bytes;
+                    if (st_bytes != run_bytes) dense = false;
+                    run_bytes *= c;
                 }
             }
-            p0 = _arr->_elem_ptr(off);
+            p0 = _arr->_elem_ptr_bytes(byte_off);
             cnt = static_cast<int>(n);
-            if (active <= 1) { stride = active == 0 ? 1 : active_step; return true; }
+            if (active <= 1) {
+                if (active == 0) { stride = 1; return true; }
+                if (active_step_bytes % es != 0) return false;
+                stride = active_step_bytes / es;
+                return true;
+            }
             if (dense) return true;
             return false;
         }
@@ -1915,7 +1869,7 @@ public:
             using value_type = T;
             static constexpr int _f2c_rank = R;
             const fortran_array* _arr = nullptr;
-            ptrdiff_t _base_off = 0;
+            ptrdiff_t _base_byte_off = 0;
             int _dim[R] = {};
             int _start[R] = {};
             int _end[R] = {};
@@ -1925,7 +1879,7 @@ public:
             int _cnt = 0;
             bool _ln = false;
             __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv)
-                : _arr(sv._arr), _base_off(sv._base_off) {
+                : _arr(sv._arr), _base_byte_off(sv._base_byte_off) {
                 for (int k = 0; k < R; ++k) {
                     _dim[k] = sv._dim[k];
                     _start[k] = sv._start[k];
@@ -1939,39 +1893,40 @@ public:
             __attribute__((always_inline)) int _n() const { return _cnt; }
             __attribute__((always_inline)) int size() const { return _cnt; }
             __attribute__((always_inline)) int _parent_extent(int k) const {
-                if (k < 0 || k >= R || _step[k] == 0) return 0;
-                return (_end[k] - _start[k]) / _step[k] + 1;
+                if (k < 0 || k >= R) return 0;
+                return static_cast<int>(_triplet_count(_start[k], _end[k], _step[k]));
             }
             __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
             T _atg(int i) const {
                 ptrdiff_t rem = i;
-                ptrdiff_t off = _base_off;
+                ptrdiff_t byte_off = _base_byte_off;
                 for (int k = 0; k < R; ++k) {
                     int d = _dim[k];
-                    ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                    ptrdiff_t cnt = _triplet_count(_start[k], _end[k], _step[k]);
                     ptrdiff_t rel = rem % cnt;
                     rem /= cnt;
-                    off += (_start[k] + rel * _step[k]
-                            - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                    byte_off += (_start[k] + rel * _step[k]
+                                 - _arr->_lbound(d)) * _arr->_stride_bytes(d);
                 }
-                return *_arr->_elem_ptr(off);
+                return *_arr->_elem_ptr_bytes(byte_off);
             }
             __attribute__((always_inline)) T flat_elem(int i) const {
                 return _ln ? _at(i) : _atg(i);
             }
             void _byte_span_local(std::uintptr_t& lo, std::uintptr_t& hi) const {
-                ptrdiff_t omin = _base_off, omax = _base_off;
+                if (_cnt <= 0 || !_arr->is_allocated()) { lo = 0; hi = 0; return; }
+                ptrdiff_t omin = _base_byte_off, omax = _base_byte_off;
                 for (int k = 0; k < R; ++k) {
                     int d = _dim[k];
-                    ptrdiff_t s = _arr->_stride_elems(d);
-                    ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
-                    ptrdiff_t e = cnt > 0 ? s * _step[k] * (cnt - 1) : 0;
-                    ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * s;
+                    ptrdiff_t sb = _arr->_stride_bytes(d);
+                    ptrdiff_t cnt = _triplet_count(_start[k], _end[k], _step[k]);
+                    ptrdiff_t e = cnt > 0 ? sb * _step[k] * (cnt - 1) : 0;
+                    ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * sb;
                     omin += a + (e < 0 ? e : 0);
                     omax += a + (e > 0 ? e : 0);
                 }
-                lo = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr(omin));
-                hi = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr(omax));
+                lo = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr_bytes(omin));
+                hi = reinterpret_cast<std::uintptr_t>(_arr->_elem_ptr_bytes(omax));
             }
             __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                         std::ptrdiff_t stride) const {
@@ -2003,7 +1958,7 @@ public:
                 static_assert(SR == R, "a slice_view _ew_leaf_t materializes at its own rank");
                 std::array<int, SR> dims{};
                 for (int k = 0; k < R; ++k)
-                    dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
+                    dims[k] = static_cast<int>(_triplet_count(_start[k], _end[k], _step[k]));
                 arr<T, SR> r(dims);
                 T* o = r.data();
                 if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
@@ -2052,19 +2007,20 @@ public:
         // between a direct store and a store through a temporary — see
         // ``_assign_run_at``.  Computed from the per-dimension extents, not
         // by walking the elements.
-        void _byte_span(uintptr_t& lo, uintptr_t& hi) const {
-            ptrdiff_t omin = _base_off, omax = _base_off;
+        void _byte_span(uintptr_t& lo, uintptr_t& hi) const noexcept {
+            if (_empty() || !_arr->is_allocated()) { lo = 0; hi = 0; return; }
+            ptrdiff_t omin = _base_byte_off, omax = _base_byte_off;
             for (int k = 0; k < R; ++k) {
                 int d = _dim[k];
-                ptrdiff_t s = _arr->_stride_elems(d);
+                ptrdiff_t sb = _arr->_stride_bytes(d);
                 ptrdiff_t cnt = _count(k);
-                ptrdiff_t e = cnt > 0 ? s * _step[k] * (cnt - 1) : 0;
-                ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * s;
+                ptrdiff_t e = cnt > 0 ? sb * _step[k] * (cnt - 1) : 0;
+                ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * sb;
                 omin += a + (e < 0 ? e : 0);
                 omax += a + (e > 0 ? e : 0);
             }
-            lo = reinterpret_cast<uintptr_t>(_arr->_elem_ptr(omin));
-            hi = reinterpret_cast<uintptr_t>(_arr->_elem_ptr(omax));
+            lo = reinterpret_cast<uintptr_t>(_arr->_elem_ptr_bytes(omin));
+            hi = reinterpret_cast<uintptr_t>(_arr->_elem_ptr_bytes(omax));
         }
 
         // Store a flat, column-major source run into THIS section, with the
@@ -2151,12 +2107,12 @@ public:
                 cnt[k] = static_cast<int>(_count(k));
             }
             while (true) {
-                ptrdiff_t off = _base_off;
+                ptrdiff_t byte_off = _base_byte_off;
                 for (int k = 0; k < R; ++k) {
                     int d = _dim[k];
-                    off += (idx[d] - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                    byte_off += (idx[d] - _arr->_lbound(d)) * _arr->_stride_bytes(d);
                 }
-                fn(_arr->_elem_ptr(off));
+                fn(_arr->_elem_ptr_bytes(byte_off));
                 int k = 0;
                 while (k < R) {
                     idx[_dim[k]] += _step[k];
@@ -2203,15 +2159,11 @@ public:
             // MITC_TRANSFORM_B ran 1362 instructions against the Fortran
             // reference's 161, and the copy is 6*ELGP*6 doubles.
             if (ptrdiff_t n = _contiguous_count(); n > 0) {
-                ptrdiff_t first = _base_off;
+                ptrdiff_t first_bytes = _base_byte_off;
                 for (int k = 0; k < R; ++k)
-                    first += (_start[k] - _arr->_lbound(k))
-                           * _arr->_stride_elems(k);
-                // ``_assign_run``, not ``memcpy``: ``src`` may be a view of
-                // this very storage (``a(:, 2:) = a(:, 1:n-1)``), and the
-                // forward byte copy would then read what it overwrote
-                // (F2018 10.2.1.3 — see ``_assign_run``).
-                _assign_run(_arr->_elem_ptr(first), src.data(),
+                    first_bytes += (_start[k] - _arr->_lbound(k))
+                                 * _arr->_stride_bytes(k);
+                _assign_run(_arr->_elem_ptr_bytes(first_bytes), src.data(),
                             static_cast<int>(n));
                 return *this;
             }
@@ -2331,42 +2283,33 @@ public:
         arr<_value_elem_t, R> to_arr() const {
             std::array<int, R> dims;
             for (int k = 0; k < R; ++k)
-                dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
-            bool contig = true;
-            for (int k = 0; k < R; ++k)
-                if (_dim[k] != k || _step[k] != 1) { contig = false; break; }
+                dims[k] = static_cast<int>(_count(k));
+            if (_empty() || !_arr->is_allocated())
+                return arr<_value_elem_t, R>(dims);
+            const ptrdiff_t es = _arr->_elem_span();
             if constexpr (!_is_char_marker) {
-            if (contig) {
-                ptrdiff_t first = _base_off, last = _base_off;
-                for (int k = 0; k < R; ++k) {
-                    ptrdiff_t lb = _arr->_lbound(k);
-                    first += (_start[k] - lb) * _arr->_stride_elems(k);
-                    last  += (_end[k]   - lb) * _arr->_stride_elems(k);
+                if (es == static_cast<ptrdiff_t>(sizeof(T))) {
+                    bool contig = true;
+                    long long run_bytes = static_cast<long long>(es);
+                    for (int k = 0; k < R; ++k) {
+                        if (_dim[k] != k || _step[k] != 1) { contig = false; break; }
+                        if (dims[k] > 1 && _arr->_stride_bytes(k) != run_bytes) {
+                            contig = false;
+                            break;
+                        }
+                        run_bytes *= dims[k];
+                    }
+                    if (contig) {
+                        ptrdiff_t first_bytes = _base_byte_off;
+                        for (int k = 0; k < R; ++k)
+                            first_bytes += (_start[k] - _arr->_lbound(k))
+                                         * _arr->_stride_bytes(k);
+                        std::array<int, R> lbs;
+                        for (int k = 0; k < R; ++k) lbs[k] = 1;
+                        return arr<_value_elem_t, R>(
+                            _arr->_elem_ptr_bytes(first_bytes), dims, lbs);
+                    }
                 }
-                long long total = 1;
-                for (int k = 0; k < R; ++k) total *= dims[k];
-                if (last - first + 1 != total) contig = false;
-                // A non-owning view addresses elements with sizeof(T), so
-                // it aliases the storage byte-exactly only when the
-                // descriptor's own span matches the C++ view size; a
-                // derived-type element whose native span differs (e.g. 440
-                // vs 296) must copy, addressed byte-wise by _each below.
-                if (contig && !_is_char_marker
-                        && _arr->_elem_span() == (ptrdiff_t)sizeof(T)) {
-                    // 1-based, like the ``_each`` fallback below: ``to_arr()``
-                    // has ONE contract — a 1-based owning arr in column-major
-                    // order — and every consumer reads it that way (the
-                    // slice-to-slice assignment walks ``av(n)`` from 1, the
-                    // arithmetic kernels read ``data()``/``capacity()``).  This
-                    // fast path used to hand back ``lbs = _start``, so the two
-                    // paths DISAGREED on the lower bound of the very same
-                    // value: ``c(2:3) = a(2:3)`` then copied ``a(1:2)``.
-                    std::array<int, R> lbs;
-                    for (int k = 0; k < R; ++k) lbs[k] = 1;
-                    return arr<_value_elem_t, R>(_arr->_elem_ptr(first),
-                                                 dims, lbs);
-                }
-            }
             }
             arr<_value_elem_t, R> result(dims);
             ptrdiff_t n = 1;
@@ -3062,7 +3005,7 @@ public:
         constexpr int R = _slice_range_count<Args...>;
         int starts[R] = {}, ends[R] = {}, steps[R] = {};
         int dims[R] = {};
-        ptrdiff_t base_off = 0;
+        ptrdiff_t base_byte_off = 0;
         int r_idx = 0;
         auto norm = [&](auto arg, int dim) {
             using AT = std::decay_t<decltype(arg)>;
@@ -3079,16 +3022,13 @@ public:
                 dims[r_idx]   = dim;
                 ++r_idx;
             } else {
-                // Fixed subscript: fold into the flat offset only.  The
-                // range dims' own (start-lb)*stride is accounted for by
-                // slice_view::_each (it walks from _start through the
-                // descriptor strides), so it must NOT be added here.
-                base_off += (arg - _lbound(dim)) * _stride_elems(dim);
+                // Fixed subscript: fold into the byte offset only.
+                base_byte_off += (arg - _lbound(dim)) * _stride_bytes(dim);
             }
         };
         int _unused[] = {0, (norm(args, Is), 0)...};
         (void)_unused;
-        return slice_view<R>(this, base_off, dims, starts, ends, steps);
+        return slice_view<R>(this, base_byte_off, dims, starts, ends, steps);
     }
 
     // ── ALLOCATE / DEALLOCATE on a native-Fortran descriptor ──
@@ -3223,14 +3163,14 @@ public:
             // the marker's C++ footprint); this is the call that knows the
             // real width, so it RE-STRIDES the block to it.  An object with
             // no elements keeps the length in the descriptor alone.
-            if (_data_ptr() == nullptr || size() <= 0) {
+            if (!is_allocated() || size() <= 0) {
                 set_elem_len(n);
                 return;
             }
             _restripe(n);
             return;
         } else {
-            if (_data_ptr() == nullptr || size() <= 0) {
+            if (!is_allocated() || size() <= 0) {
                 set_elem_len(n);
                 return;
             }
@@ -3361,7 +3301,7 @@ public:
     // ``scalar_ptr::deallocate``).  A void entry point does not compile once
     // the statement assigns its result.
     int deallocate() {
-        const bool was = (_data_ptr() != nullptr);
+        const bool was = is_allocated();
 #ifdef F2C_ABI_IFORT
         if (base_addr) {
             _destroy_elems();
@@ -3407,51 +3347,51 @@ public:
     // loop-invariant, so g++ hoists the guard out of hot loops and keeps the
     // fast addressing; strided/sliced views (span != sizeof(T) or stride != 1)
     // fall through to the byte-exact general path.
-    bool _contig_fast_ok() const {
+    bool _contig_fast_ok() const noexcept {
         return _elem_span() == static_cast<ptrdiff_t>(sizeof(T))
-            && _stride_elems(0) == 1;
+            && _stride_bytes(0) == static_cast<ptrdiff_t>(sizeof(T));
     }
     decltype(auto) operator()(int i1) {
         if constexpr (_is_char_marker) {
-            return _marker_elem((i1 - _lbound(0)) * _stride_elems(0));
+            return _marker_elem_bytes((i1 - _lbound(0)) * _stride_bytes(0));
         } else {
             if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
-            return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
+            return *_elem_ptr_bytes((i1 - _lbound(0)) * _stride_bytes(0));
         }
     }
     decltype(auto) operator()(int i1) const {
         if constexpr (_is_char_marker) {
-            return _marker_elem((i1 - _lbound(0)) * _stride_elems(0));
+            return _marker_elem_bytes((i1 - _lbound(0)) * _stride_bytes(0));
         } else {
             if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
-            return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
+            return *_elem_ptr_bytes((i1 - _lbound(0)) * _stride_bytes(0));
         }
     }
 
     // Fortran-style 1-based element access: one variadic template replaces
-    // the per-rank overloads (Fortran allows up to 7 dimensions); the flat
-    // offset sums (index - lbound) * stride over the argument dimensions.
+    // the per-rank overloads (Fortran allows up to 7 dimensions); the byte
+    // offset sums (index - lbound) * stride_bytes over the argument dimensions.
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     decltype(auto) operator()(I... idx) {
         int is[] = {static_cast<int>(idx)...};
-        ptrdiff_t off = 0;
+        ptrdiff_t byte_off = 0;
         for (int d = 0; d < (int)sizeof...(I); ++d)
-            off += (is[d] - _lbound(d)) * _stride_elems(d);
-        if constexpr (_is_char_marker) return _marker_elem(off);
-        else return *_elem_ptr(off);
+            byte_off += (is[d] - _lbound(d)) * _stride_bytes(d);
+        if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
+        else return *_elem_ptr_bytes(byte_off);
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     decltype(auto) operator()(I... idx) const {
         int is[] = {static_cast<int>(idx)...};
-        ptrdiff_t off = 0;
+        ptrdiff_t byte_off = 0;
         for (int d = 0; d < (int)sizeof...(I); ++d)
-            off += (is[d] - _lbound(d)) * _stride_elems(d);
-        if constexpr (_is_char_marker) return _marker_elem(off);
-        else return *_elem_ptr(off);
+            byte_off += (is[d] - _lbound(d)) * _stride_bytes(d);
+        if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
+        else return *_elem_ptr_bytes(byte_off);
     }
 
     // ── Public accessors mirroring f2c::arr's spelling ──────────────
@@ -3480,11 +3420,11 @@ public:
     // the SAME flat walk ``fill`` uses, so this accessor and the whole-array
     // assignment cannot disagree about which element index i names.
     decltype(auto) flat_elem(ptrdiff_t i) {
-        if constexpr (_is_char_marker) return _marker_elem(_flat_off(i));
+        if constexpr (_is_char_marker) return _marker_elem_bytes(_flat_byte_off(i));
         else return *_flat_elem_ptr(i);
     }
     decltype(auto) flat_elem(ptrdiff_t i) const {
-        if constexpr (_is_char_marker) return _marker_elem(_flat_off(i));
+        if constexpr (_is_char_marker) return _marker_elem_bytes(_flat_byte_off(i));
         else return *_flat_elem_ptr(i);
     }
 
@@ -3493,13 +3433,16 @@ public:
     // ``fstrs_view::operator()`` hands out for a runtime-length element.
     // Declared here and DEFINED in fortran_string.h, where ``fstring_view``
     // is complete (the same arrangement ``bind_to(const fstrs_view&)``
-    // uses).  ``flat_off`` is the column-major flat element index.
+    // uses).  ``flat_off`` is the column-major flat element index;
+    // ``_marker_elem_bytes`` accepts a direct byte offset.
     fstring_view _marker_elem(ptrdiff_t flat_off) const;
+    fstring_view _marker_elem_bytes(ptrdiff_t byte_off) const;
 
     // The same element copied into a materialized dynamic string, whose
     // width a fresh value does not have (see ``to_arr``'s marker arm).
     // Declared here, defined in fortran_string.h for the same reason.
     void _copy_marker_elem(fstring_dyn* dst, ptrdiff_t flat_off) const;
+    void _copy_marker_elem_bytes(fstring_dyn* dst, ptrdiff_t byte_off) const;
 
     // ── Row / column sections, mirroring f2c::arr's spelling ────────
     // ``a(i, :)`` on a 2-D array lowers to ``a.row(i)`` (and a partial
@@ -3518,26 +3461,38 @@ public:
     // and writable interface the statement needs.
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
     typename arr<T, Rank>::row_proxy row(int i) {
-        return typename arr<T, Rank>::row_proxy(base() + (i - _lbound(0)),
-                         (int)_extent(1), (int)_extent(0));
+        return typename arr<T, Rank>::row_proxy(
+            _elem_ptr_bytes((i - _lbound(0)) * _stride_bytes(0)),
+            static_cast<int>(_extent(1)), static_cast<int>(_stride_elems(1)));
     }
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
     typename arr<T, Rank>::col_proxy col(int j) {
-        return typename arr<T, Rank>::col_proxy(base() + (j - _lbound(1)) * _extent(0),
-                         (int)_extent(0));
+        return typename arr<T, Rank>::col_proxy(
+            _elem_ptr_bytes((j - _lbound(1)) * _stride_bytes(1)),
+            static_cast<int>(_extent(0)));
     }
     // Partial row/column section: ``a(i, lo:hi)`` / ``a(lo:hi, j)``.  Shared
     // by the range and open-bound-tag entry points so the two cannot disagree
     // about where the section starts or how many elements it spans.
     typename arr<T, Rank>::range_proxy _row_section(int i, int lo, int hi, int st) {
-        return typename arr<T, Rank>::range_proxy(base() + (i - _lbound(0))
-                               + (lo - _lbound(1)) * _extent(0),
-                           (hi - lo) / st + 1, (int)_extent(0) * st);
+        const ptrdiff_t cnt = st > 0 ? (hi >= lo ? (hi - lo) / st + 1 : 0)
+                            : (st < 0 && lo >= hi ? (lo - hi) / (-st) + 1 : 0);
+        T* start = cnt > 0
+            ? _elem_ptr_bytes((i - _lbound(0)) * _stride_bytes(0)
+                              + (lo - _lbound(1)) * _stride_bytes(1))
+            : base();
+        return typename arr<T, Rank>::range_proxy(
+            start, static_cast<int>(cnt), static_cast<int>(_stride_elems(1)) * st);
     }
     typename arr<T, Rank>::range_proxy _col_section(int j, int lo, int hi, int st) {
-        return typename arr<T, Rank>::range_proxy(base() + (j - _lbound(1)) * _extent(0)
-                               + (lo - _lbound(0)),
-                           (hi - lo) / st + 1, st);
+        const ptrdiff_t cnt = st > 0 ? (hi >= lo ? (hi - lo) / st + 1 : 0)
+                            : (st < 0 && lo >= hi ? (lo - hi) / (-st) + 1 : 0);
+        T* start = cnt > 0
+            ? _elem_ptr_bytes((j - _lbound(1)) * _stride_bytes(1)
+                              + (lo - _lbound(0)) * _stride_bytes(0))
+            : base();
+        return typename arr<T, Rank>::range_proxy(
+            start, static_cast<int>(cnt), static_cast<int>(_stride_elems(0)) * st);
     }
     void _bound_of(const range& r, int, int& lo, int& hi) const {
         lo = r.start; hi = r.end;
@@ -3695,8 +3650,8 @@ private:
         // reference compilers: ``associate (y => x); y = ['abcd']`` on a
         // len-3 ``x`` leaves LEN 3 and the value 'abc'
         // (gap_dg_deferred_character_16/21), where this restriped to 4.
-        if (conform && _data_ptr() != nullptr) w = cur_span;
-        if (_data_ptr() == nullptr) {
+        if (conform && is_allocated()) w = cur_span;
+        if (!is_allocated()) {
             ptrdiff_t dims[Rank > 0 ? Rank : 1];
             for (int k = 0; k < Rank; ++k) dims[k] = _extent(k);
             _resize_impl(dims, Rank, w);
@@ -3713,10 +3668,8 @@ private:
             const char* s = _sptr(src[i]);
             const size_t sl = _slen(src[i]);
             const size_t cp = sl < w ? sl : w;
-            // The element's own memory offset, through the descriptor's
-            // strides — ``i * w`` is right only for a dense descriptor (see
-            // ``_flat_off``).
-            char* dstb_i = dstb + _flat_off(i) * static_cast<ptrdiff_t>(w);
+            // The element's own byte offset, through the descriptor's strides.
+            char* dstb_i = dstb + _flat_byte_off(i);
             if (cp) std::memcpy(dstb_i, s, cp);
             for (size_t j = cp; j < w; ++j) dstb_i[j] = ' ';
         }
@@ -3761,7 +3714,7 @@ public:
         if constexpr (std::is_same_v<std::decay_t<A>, fortran_array>) {
             if (static_cast<const void*>(&other)
                     == static_cast<const void*>(this)) return *this;
-            if (!other._data_ptr()) { deallocate(); return *this; }
+            if (!other.is_allocated()) { deallocate(); return *this; }
         }
         _realloc_from(other);
         _assign_arr(other.to_arr());
@@ -3856,7 +3809,7 @@ public:
     template <typename Src>
     void _realloc_like(const Src& other) {
         const int _r = Rank > 0 ? Rank : _src_rank_impl(other, 0);
-        bool same = _data_ptr() != nullptr && (Rank > 0 || rank() == _r);
+        bool same = is_allocated() && (Rank > 0 || rank() == _r);
         for (int k = 0; same && k < _r; ++k)
             same = _extent(k) == other.extent(k);
         if (same) return;
@@ -3920,7 +3873,7 @@ public:
         // ifx) — the same one ``allocated(fortran_array)`` below makes.  See
         // ``alloc_stat_scope`` (array_v2.h) for how the ALLOCATE statement's
         // STAT= reaches here.
-        if (alloc_stat_has_stat && _data_ptr() != nullptr)
+        if (alloc_stat_has_stat && is_allocated())
             return alloc_stat_already_allocated;
         // A NEGATIVE extent is a constraint violation (F2018 9.7.1.2), which
         // the reference compiler accepts as a ZERO-SIZE allocation: measured
@@ -4085,7 +4038,7 @@ public:
     contiguous_descriptor_arg(const void* source, bool copy_in)
         : contiguous_descriptor_arg() {
         source_ = static_cast<const Descriptor*>(source);
-        if (!source_ || source_->contiguous()) return;
+        if (!source_ || !source_->is_allocated() || source_->contiguous()) return;
 
         ptrdiff_t extents[rank];
         const auto elem_size = Descriptor::_is_char_marker
@@ -4273,11 +4226,7 @@ inline typename SV::value_type dot_product(const SV& a, const SV& b) {
 // state native ALLOCATE writes and DEALLOCATE resets (see deallocate()).
 template<typename T, int Rank>
 inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
-#ifdef F2C_ABI_IFORT
-    return f2c_l4(a.base_addr != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
-#else
-    return f2c_l4(a.data != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
-#endif
+    return f2c_l4(a.is_allocated() ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // F2018 15.5.2.12: an optional dummy argument that is neither ALLOCATABLE
@@ -4286,7 +4235,7 @@ inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 // a non-null descriptor with a null data pointer; ifort passes nullptr.
 template<typename Desc>
 inline bool desc_present(const void* p) {
-    return p != nullptr && static_cast<const Desc*>(p)->_data_ptr() != nullptr;
+    return p != nullptr && static_cast<const Desc*>(p)->is_allocated();
 }
 
 // ── ASSOCIATED intrinsic for a native-Fortran pointer array descriptor ──
@@ -4294,7 +4243,7 @@ inline bool desc_present(const void* p) {
 // POINTER array components stored in native descriptor layout.
 template<typename T, int Rank>
 inline f2c_l4 associated(const fortran_array<T, Rank>& p) {
-    return f2c_l4(p._data_ptr() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+    return f2c_l4(p.is_associated() ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Extract the element base pointer from an array-shaped target without
@@ -4415,8 +4364,8 @@ template<typename T, int Rank, typename A,
 inline f2c_l4 associated(const fortran_array<T, Rank>& p, const A& target) {
     // F2018 16.9.160 case (ii): with TARGET present, a zero-sized or
     // disassociated pointer answers FALSE.
+    if (!p.is_associated() || p.is_empty()) return f2c_l4(0);
     const void* pt = p._data_ptr();
-    if (pt == nullptr || p.size() == 0) return f2c_l4(0);
     if constexpr (fortran_array<T, Rank>::_is_char_marker) {
         if (p.elem_len_bytes() == 0) return f2c_l4(0);
     }
@@ -4813,7 +4762,7 @@ struct array_traits<fortran_array<T, Rank>> {
     static std::ptrdiff_t lbound(const _desc& a, int d) { return a.lbound(d); }
     static bool runtime_contiguous(const _desc& a) {
         if constexpr (_desc::_is_char_marker) return false;
-        else return a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
+        else return a.is_allocated() && a.contiguous() && a.elem_len_bytes() == static_cast<ptrdiff_t>(sizeof(T));
     }
     template<typename U = T, std::enable_if_t<!fortran_array<U, Rank>::_is_char_marker, int> = 0>
     static const U* data(const _desc& a) { return a.base(); }

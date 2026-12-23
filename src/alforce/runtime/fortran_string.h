@@ -1749,12 +1749,20 @@ private:
 // than in fortran_descriptor.h because ``fstring_view`` is completed only
 // after it (the header is included first).
 template <typename T, int Rank>
+inline fstring_view fortran_array<T, Rank>::_marker_elem_bytes(
+        ptrdiff_t byte_off) const {
+    const ptrdiff_t w = this->_elem_span();
+    void* base = this->_data_ptr();
+    char* p = (base && byte_off != 0)
+        ? (static_cast<char*>(base) + byte_off)
+        : static_cast<char*>(base);
+    return fstring_view(p, w > 0 ? static_cast<size_t>(w) : size_t(0));
+}
+
+template <typename T, int Rank>
 inline fstring_view fortran_array<T, Rank>::_marker_elem(
         ptrdiff_t flat_off) const {
-    const ptrdiff_t w = this->_elem_span();
-    char* p = static_cast<char*>(this->_data_ptr())
-        + flat_off * w;
-    return fstring_view(p, w > 0 ? static_cast<size_t>(w) : size_t(0));
+    return _marker_elem_bytes(flat_off * this->_elem_span());
 }
 
 // ── binding an fstrs_view over a native-Fortran CHARACTER descriptor ──
@@ -1792,7 +1800,7 @@ inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
     for (int k = 0; k < Rank; ++k) extents[k] = static_cast<ptrdiff_t>(d.extent(k));
     ptrdiff_t byte_strides[Rank > 0 ? Rank : 1];
     for (int k = 0; k < Rank; ++k)
-        byte_strides[k] = d._stride_elems(k) * d.elem_len_bytes();
+        byte_strides[k] = d.stride_bytes(k);
     // The buffer is the descriptor's own base pointer — not ``d.base()[0]``,
     // whose element type carries no width and whose expression is not even
     // well-formed for a wider element.
@@ -2675,11 +2683,17 @@ inline void ptr_array<T, Rank>::bind_to(const elem_substr_view<S>& target) {
 // value is zero wide — defined here because ``fstring_dyn`` is completed
 // only after ``_marker_elem``'s own definition above.
 template <typename T, int Rank>
-inline void fortran_array<T, Rank>::_copy_marker_elem(
-        fstring_dyn* dst, ptrdiff_t flat_off) const {
-    fstring_view e = _marker_elem(flat_off);
+inline void fortran_array<T, Rank>::_copy_marker_elem_bytes(
+        fstring_dyn* dst, ptrdiff_t byte_off) const {
+    fstring_view e = _marker_elem_bytes(byte_off);
     dst->resize(e.capacity());
     *dst = e;
+}
+
+template <typename T, int Rank>
+inline void fortran_array<T, Rank>::_copy_marker_elem(
+        fstring_dyn* dst, ptrdiff_t flat_off) const {
+    _copy_marker_elem_bytes(dst, flat_off * this->_elem_span());
 }
 
 // ── Flat character buffer of an array of OWNING dynamic strings ──

@@ -33,6 +33,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <linux/kcmp.h>
+#endif
 #endif
 
 namespace f2c {
@@ -599,6 +603,9 @@ struct UnitInfo {
     // while filename holds the /proc/self/fd path).  Distinguishes a
     // named→SCRATCH reopen from an unchanged nameless SCRATCH unit.
     bool is_adopted_named = false;
+    // Original Fortran-runtime fd duplicated into fp (for O(1) kcmp OFD
+    // liveness checks when revalidating adopted connections on Linux).
+    int adopted_src_fd = -1;
     int64_t read_offset = 0;   // pread offset for adopted streams
     // The last reposition was a REWIND and no data transfer has happened
     // since.  A sequential connection at BOF sits at character 1 (F2018
@@ -1499,7 +1506,8 @@ public:
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
                               int64_t read_off, bool settle,
                               const std::string& form = "FORMATTED",
-                              bool adopted_named = false);
+                              bool adopted_named = false,
+                              int adopted_src_fd = -1);
 
     // Check whether a cached adopted entry still matches the Fortran
     // runtime's current connection for `unit`.  The runtime owns an
@@ -1711,15 +1719,17 @@ public:
     // _adopt_fortran_fd_fd).  gfortran/ifort open external units on the
     // lowest free fd (not the unit number), so the match is by inode.
     // Returns nullptr when no fd points at the file.
-    FILE* _adopt_fortran_fd(const std::string& nm) {
+    FILE* _adopt_fortran_fd(const std::string& nm, int* out_fd = nullptr) {
         struct stat st;
         if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
         for (int fd = 3; fd < 1024; ++fd) {
             struct stat fst;
             if (fstat(fd, &fst) != 0) continue;
             if (!S_ISREG(fst.st_mode)) continue;
-            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino)
+            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) {
+                if (out_fd) *out_fd = fd;
                 return _adopt_fortran_fd_fd(fd);
+            }
         }
         return nullptr;
     }
@@ -2970,7 +2980,8 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
     }
 #ifndef _WIN32
     if (!nm.empty()) {
-        FILE* fp = _adopt_fortran_fd(nm);
+        int src_fd = -1;
+        FILE* fp = _adopt_fortran_fd(nm, &src_fd);
         if (!fp) {
             // Path → inode match failed: the INQUIRE name is only the
             // CURRENT pathname, and after OPEN the file may have been
@@ -2982,8 +2993,10 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             // file owned by the runtime right now is this unit's
             // connection (ambiguous → keep the unit unknown).
             int cand_fd = _scan_fortran_runtime_fd(unit);
-            if (cand_fd >= 0)
+            if (cand_fd >= 0) {
+                src_fd = cand_fd;
                 fp = _adopt_fortran_fd_fd(cand_fd);
+            }
         }
         if (fp) {
             // Write direction: INQUIRE(POSITION=) answers the current
@@ -3015,7 +3028,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             _record_adopted_unit(unit, fp, nm,
                                  _logical_pos >= 0 ? _logical_pos
                                                    : (_kpos >= 0 ? _kpos : 0),
-                                 false, form, true);
+                                 false, form, true, src_fd);
         }
         // INQUIRE named a real Fortran-owned file: a failed inode
         // adoption is a process-level anomaly, not a retryable state
@@ -3047,7 +3060,8 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
         // OPEN(6, FILE=...) is still seen.
         if (const char* pc = preconnected_name(unit))
             if (inq_name == pc) return;
-        FILE* fp = _adopt_fortran_fd(inq_name);
+        int src_fd = -1;
+        FILE* fp = _adopt_fortran_fd(inq_name, &src_fd);
         if (fp) {
             f2c_flush_fortran_unit(unit);
             long _pos = ftell(fp);
@@ -3056,7 +3070,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             // "FORMATTED" UnitInfo (pre-fix behavior).
             _ifort_inquire_form(unit, form);
             _record_adopted_unit(unit, fp, inq_name,
-                                 _pos >= 0 ? _pos : 0, true, form, true);
+                                 _pos >= 0 ? _pos : 0, true, form, true, src_fd);
             return;
         }
     }
@@ -3084,7 +3098,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             // variant: converted INQUIRE(FORM=) must answer
             // "UNFORMATTED" on an adopted SCRATCH unit).
             _record_adopted_unit(unit, fp, _fd_path(cand_fd),
-                                 _pos >= 0 ? _pos : 0, false, form, false);
+                                 _pos >= 0 ? _pos : 0, false, form, false, cand_fd);
         }
     }
     // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
@@ -3155,24 +3169,71 @@ F2C_RT_INLINE bool UnitManager::_revalidate_adopted_unit(int unit,
             _drop_adopted_unit(unit);
             return false;
         }
-        return true;
+    } else {
+        std::string inq_name;
+        std::string inq_form;
+        if (!_ifort_inquire_name_form(unit, inq_name, inq_form))
+            return true;  // no ifort runtime or query failed: keep cached entry
+        if (inq_name.empty()) {
+            if (inf.is_adopted_named) {
+                _drop_adopted_unit(unit);
+                return false;
+            }
+        } else {
+            bool name_changed = (inq_name != inf.filename);
+            bool form_changed = ((inq_form == "FORMATTED" && inf.is_unformatted) ||
+                                 (inq_form == "UNFORMATTED" && !inf.is_unformatted));
+            if (name_changed || form_changed) {
+                _drop_adopted_unit(unit);
+                return false;
+            }
+        }
     }
-    std::string inq_name;
-    std::string inq_form;
-    if (!_ifort_inquire_name_form(unit, inq_name, inq_form))
-        return true;  // no ifort runtime or query failed: keep cached entry
-    if (inq_name.empty()) {
-        if (!inf.is_adopted_named) return true;
-        _drop_adopted_unit(unit);
-        return false;
+    // Same-path reopen / delete+recreate detection: the runtime may CLOSE
+    // and immediately reopen the exact same path and unit number (e.g.
+    // gfortran reusing NEWUNIT=-10).  Inode identity catches delete+recreate;
+    // kernel OFD identity (Linux kcmp KCMP_FILE) catches same-inode close+reopen.
+    if (inf.is_adopted_named && inf.fp) {
+        int afd = fileno(inf.fp);
+        struct stat cur_st, path_st;
+        if (afd >= 0 && fstat(afd, &cur_st) == 0
+                && stat(inf.filename.c_str(), &path_st) == 0
+                && (path_st.st_dev != cur_st.st_dev
+                    || path_st.st_ino != cur_st.st_ino)) {
+            _drop_adopted_unit(unit);
+            return false;
+        }
     }
-    bool name_changed = (inq_name != inf.filename);
-    bool form_changed = ((inq_form == "FORMATTED" && inf.is_unformatted) ||
-                         (inq_form == "UNFORMATTED" && !inf.is_unformatted));
-    if (name_changed || form_changed) {
-        _drop_adopted_unit(unit);
-        return false;
+#if defined(__linux__) && defined(SYS_kcmp)
+    if (inf.fp) {
+        int afd = fileno(inf.fp);
+        if (afd >= 0) {
+            pid_t pid = getpid();
+            if (inf.adopted_src_fd >= 0 && inf.adopted_src_fd != afd
+                    && !_fd_is_our_stream(inf.adopted_src_fd)
+                    && syscall(SYS_kcmp, pid, pid, KCMP_FILE, afd,
+                               inf.adopted_src_fd) == 0) {
+                return true;
+            }
+            if (syscall(SYS_kcmp, pid, pid, KCMP_FILE, afd, afd) == 0) {
+                bool shared = false;
+                for (int fd = 3; fd < 1024; ++fd) {
+                    if (fd == afd || _fd_is_our_stream(fd)) continue;
+                    struct stat st;
+                    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                    if (syscall(SYS_kcmp, pid, pid, KCMP_FILE, afd, fd) == 0) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if (!shared) {
+                    _drop_adopted_unit(unit);
+                    return false;
+                }
+            }
+        }
     }
+#endif
     return true;
 #else
     (void)unit;
@@ -3184,7 +3245,8 @@ F2C_RT_INLINE bool UnitManager::_revalidate_adopted_unit(int unit,
 F2C_RT_INLINE void UnitManager::_record_adopted_unit(int unit, FILE* fp, const std::string& name,
                                                      int64_t read_off, bool settle,
                                                      const std::string& form,
-                                                     bool adopted_named) {
+                                                     bool adopted_named,
+                                                     int adopted_src_fd) {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
     _mru_clear();
     UnitInfo u;
@@ -3193,6 +3255,7 @@ F2C_RT_INLINE void UnitManager::_record_adopted_unit(int unit, FILE* fp, const s
     u.is_open = true;
     u.is_adopted = true;
     u.is_adopted_named = adopted_named;
+    u.adopted_src_fd = adopted_src_fd;
     u.read_offset = read_off;
     units_[unit] = std::move(u);
     if (settle) _sync_attempted_units.insert(unit);

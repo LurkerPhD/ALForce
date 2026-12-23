@@ -4918,8 +4918,13 @@ struct read_builder {
             // returns early and syncs inline).  The tracked offset lives
             // on the unit (the formatted/list-directed paths update it
             // without touching the member _pread_base).
-            if (unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num))
+            if (unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num)) {
+                if (!fmt && !is_unformatted && fp) {
+                    long _ld_pos = ftell(fp);
+                    if (_ld_pos >= 0) units().set_adopted_read_offset(unit_num, _ld_pos);
+                }
                 f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
+            }
             // Mixed build, C++-opened unit (non-adopted): the unit carries
             // a SECOND connection registered with the Fortran runtime
             // (open_unit → register_with_fortran_runtime).  Publish the

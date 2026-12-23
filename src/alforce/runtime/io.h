@@ -2177,7 +2177,7 @@ struct read_builder {
     // `f2c::read(u,fmt), vars...`, and a READ on an unopened unit still
     // counts as the failed attempt gfortran sees.
     void _mark_transfer() {
-        if (unit_num > 0) units().clear_rewind_pos(unit_num);
+        if (unit_num != 0) units().clear_rewind_pos(unit_num);
     }
 
     // ── Internal-source formatted constructor ──
@@ -2247,7 +2247,7 @@ struct read_builder {
     // unit_manager._sync_fortran_unit on adoption; formatted reads reuse the
     // same republished offset.
     void _init_pread_base() {
-        if (unit_num > 0) {
+        if (unit_num != 0) {
             try {
                 if (units().is_adopted_unit(unit_num))
                     _pread_base = units().resync_adopted_read_offset(unit_num);
@@ -2752,7 +2752,7 @@ struct read_builder {
             if (n == 0 && !saw_nl && _src_pos >= _src_len) end_of_file = true;
             return n;
         }
-        if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
+        if (unit_num != 0 && units().is_adopted_unit(unit_num)) {
             // Adopted Fortran-runtime stream (dup+fdopen of the runtime's
             // fd): read via pread at a tracked offset WITHOUT moving the
             // shared kernel file offset.  The gfortran runtime tracks its
@@ -2811,7 +2811,7 @@ struct read_builder {
         // it, whether libc retained read-ahead (rdptr < rdend) tells the two
         // stream regimes apart and the faster reader is cached for the rest.
         int* mode_ptr = nullptr;
-        if (unit_num > 0) {
+        if (unit_num != 0 && units().is_connected(unit_num)) {
             try { mode_ptr = &units().get_info(unit_num).rd_fgets_mode; }
             catch (...) { mode_ptr = nullptr; }
         }
@@ -3202,7 +3202,7 @@ struct read_builder {
     read_builder&& advance(const char* v) {
         if (v && strcasecmp(v, "NO") == 0) {
             _adv_no = true;
-            if (unit_num > 0) {
+            if (unit_num != 0) {
                 try {
                     auto& _i = units().get_info(unit_num);
                     if (_i.nonadv_pending) {
@@ -4021,7 +4021,7 @@ struct read_builder {
                     if (w <= 0) w = cap;
                     int avail = std::max(0, _record_len - _record_offset);
                     // PAD='NO': fail if field width exceeds available data
-                    if (unit_num > 0 && avail < w) {
+                    if (unit_num != 0 && avail < w) {
                         auto& _info = units().get_info(unit_num);
                         std::string _pad = _info.pad;
                         for (auto& _c : _pad) _c = (char)toupper((unsigned char)_c);
@@ -4092,7 +4092,7 @@ struct read_builder {
                     // which counts NUL bytes — no strlen fallback needed.
                     int avail = std::max(0, _record_len - _record_offset);
                     // PAD='NO': fail if field width exceeds available data
-                    if (unit_num > 0 && avail < w) {
+                    if (unit_num != 0 && avail < w) {
                         auto& _info = units().get_info(unit_num);
                         std::string _pad = _info.pad;
                         for (auto& _c : _pad) _c = (char)toupper((unsigned char)_c);
@@ -4396,7 +4396,7 @@ struct read_builder {
             // DECIMAL= does not allow (see list_foreign_separator).  It stays
             // set past this item because the rule holds for the whole
             // statement, and is restored by ~read_builder.
-            if (unit_num > 0) {
+            if (unit_num != 0) {
                 try {
                     const std::string& _ds = units().get_info(unit_num).decimal;
                     if (!_ds.empty()) _set_decimal(_ds.c_str(), false);
@@ -4658,7 +4658,7 @@ struct read_builder {
                 // on the unbuffered adopted stream uses a stale SEEK_CUR
                 // base and mis-rewinds (observed lseek to the record start
                 // instead of -1 — gap_mixed_io_rewind).
-                if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
+                if (unit_num != 0 && units().is_adopted_unit(unit_num)) {
                     clearerr(fp);
                     // Publish the post-record offset to the Fortran runtime
                     // (see the destructor tail): the pread path advanced past
@@ -4852,7 +4852,7 @@ struct read_builder {
                 // connections only (a DIRECT/STREAM read past the end is an
                 // error, and an adopted stream's record bookkeeping belongs
                 // to the Fortran runtime, whose own BACKSPACE is delegated).
-                if (unit_num > 0 && rec_num == 0) {
+                if (unit_num != 0 && rec_num == 0 && units().is_connected(unit_num)) {
                     auto& _eof_info = units().get_info(unit_num);
                     if (!_eof_info.is_stream && !_eof_info.is_adopted)
                         _eof_info.eof_read_pending = true;
@@ -4873,7 +4873,7 @@ struct read_builder {
                     // Leave the unit in the "an EOF read was the last
                     // transfer" state: the BACKSPACE that follows does not
                     // move (see UnitInfo::eof_read_pending).
-                    if (unit_num > 0) {
+                    if (unit_num != 0 && units().is_connected(unit_num)) {
                         try { units().get_info(unit_num).eof_read_pending = true; }
                         catch (...) {}
                     }
@@ -4918,7 +4918,7 @@ struct read_builder {
             // returns early and syncs inline).  The tracked offset lives
             // on the unit (the formatted/list-directed paths update it
             // without touching the member _pread_base).
-            if (unit_num > 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num))
+            if (unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num))
                 f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
             // Mixed build, C++-opened unit (non-adopted): the unit carries
             // a SECOND connection registered with the Fortran runtime
@@ -4932,7 +4932,7 @@ struct read_builder {
             // pread offset — their kernel offset is a prefetch position
             // and never authoritative.  The record-boundary fixup above
             // ran first, so ftell() is exactly the next record start.
-            if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)
+            if (unit_num != 0 && fp && !units().is_adopted_unit(unit_num)
                     && units().registered_with_fortran(unit_num)) {
                 long _read_end = ftell(fp);
                 // Read-path position push (sync_read_position_to_fortran):
@@ -5383,7 +5383,7 @@ struct inquire_unit_builder {
         // Both reference processors were measured on the shape a defined-I/O
         // procedure uses (``INQUIRE(UNIT=lun, SIZE=n, IOSTAT=ios)`` with
         // ``lun`` the unit handed to it): gfortran answers 5018, ifort 90.
-        if (unit == internal_unit_number) {
+        if (is_active_internal_unit(unit)) {
             _ok = false;
 #ifdef F2C_COMPILER_IFORT
             if (iostat_ptr_.is_bound()) iostat_ptr_.assign(90);

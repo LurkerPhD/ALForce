@@ -516,11 +516,19 @@ struct internal_io_frame {
 
 inline thread_local internal_io_frame* internal_io_top = nullptr;
 
+// True when the active thread-local defined-I/O internal-file frame owns
+// *unit*.  Under gfortran `internal_unit_number` (-10) equals the first
+// NEWUNIT= value (libgfortran NEWUNIT_START), so callers must distinguish an
+// active internal frame from an external Fortran NEWUNIT connection.
+inline bool is_active_internal_unit(int unit) {
+    return unit == internal_unit_number && internal_io_top != nullptr;
+}
+
 // The transfer stream for a defined-I/O procedure's internal unit, or
 // nullptr when no frame is active (a program that writes to a unit the
 // processor never handed out).
 inline FILE* internal_io_transfer_fp(int unit) {
-    if (unit != internal_unit_number || internal_io_top == nullptr)
+    if (!is_active_internal_unit(unit))
         return nullptr;
     return internal_io_top->fp;
 }
@@ -1338,10 +1346,12 @@ public:
         (void)for_read;
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         // The DEFINED-I/O internal unit has no connection in this registry:
-        // its stream belongs to the active thread-local frame (see the
-        // internal_io_frame block above), and a transfer to it must reach
-        // that stream — never implicitly OPEN unit -10 as a file.
-        if (unit == internal_unit_number) return internal_io_transfer_fp(unit);
+        // when a thread-local frame is active, its stream belongs to that
+        // frame (see the internal_io_frame block above) — never implicitly
+        // OPEN unit -10 as a file.  When NO frame is active, unit -10 may
+        // be a native Fortran NEWUNIT= connection (libgfortran assigns -10
+        // first), so fall through to get_fp(unit) to adopt it.
+        if (is_active_internal_unit(unit)) return internal_io_top->fp;
         FILE* fp = get_fp(unit);
         if (fp) return fp;
 #ifdef F2C_COMPILER_IFORT
@@ -3045,7 +3055,7 @@ F2C_RT_INLINE int UnitManager::_scan_fortran_runtime_fd(int target_unit) {
         if (fstat(fd, &fst) != 0) continue;
         if (!S_ISREG(fst.st_mode)) continue;
         if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
-        if (target_unit >= 0 && _fd_is_other_named_unit(fd, target_unit))
+        if (target_unit != 0 && _fd_is_other_named_unit(fd, target_unit))
             continue;  // gfortran: another connected unit owns this file
         if (candidate != -1) return -1;  // ambiguous → keep unit unknown
         candidate = fd;
@@ -3081,10 +3091,12 @@ inline UnitManager& units() { return UnitManager::instance(); }
 // pure-C++ programs are no-ops (registered_with_fortran is false /
 // weak symbols stay NULL).
 inline void f2c_sync_position_from_fortran(int unit) {
-    // The defined-I/O internal unit is this runtime's own frame, not a
-    // connection either compiler's runtime knows: flushing it there would
-    // flush an unrelated native unit -10.
-    if (unit == internal_unit_number) return;
+    // When a defined-I/O internal-file frame is active for this unit, it is
+    // this runtime's own frame, not a connection either compiler's runtime
+    // knows: flushing it there would flush an unrelated native unit -10.
+    // Without an active frame, unit -10 may be a native Fortran NEWUNIT=
+    // connection that must be flushed and synchronized.
+    if (is_active_internal_unit(unit)) return;
     f2c_flush_fortran_unit(unit);
     UnitManager::instance().sync_position_from_fortran(unit);
 }

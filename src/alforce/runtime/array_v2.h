@@ -7458,9 +7458,8 @@ inline arr<T, 1> ptr_array_section(T* base, std::size_t size,
         // be gathered, which is the walk below.
         if (es == 1) return arr<T, 1>(base + (lo - lb), hi - lo + 1);
         int n1 = hi - lo + 1;
-        arr<T, 1> r1(n1);
-        for (int i = 0; i < n1; ++i) r1.data()[i] = base[(lo - lb + i) * es];
-        return r1;
+        return arr<T, 1>(base + static_cast<std::ptrdiff_t>(lo - lb) * es,
+                         std::array<int, 1>{n1}, std::array<int, 1>{1}, es);
     }
     int n = section_count(lo, hi, st);
     arr<T, 1> r(n);

@@ -60,18 +60,33 @@ void test_unallocated_state() {
     CHECK(!d1.is_allocated());
     CHECK(!d1.is_associated());
     CHECK(d1.is_empty());
+    // Native ABI parity on zero-initialized unallocated descriptors:
+    // gfortran computes ub - lb + 1 == 1 (matching gap_dg_size_kind),
+    // while ifort reads extent == 0.  array_traits::size guards !is_allocated().
+#ifdef F2C_ABI_IFORT
     CHECK(d1.size() == 0);
     CHECK(d1.extent(0) == 0);
+#else
+    CHECK(d1.size() == 1);
+    CHECK(d1.extent(0) == 1);
+#endif
+    using IntDesc1 = f2c::fortran_array<int, 1>;
+    CHECK(f2c::array_traits<IntDesc1>::size(d1) == 0);
     CHECK(d1.rank() == 1);
     CHECK(!static_cast<bool>(f2c::allocated(d1)));
     CHECK(!static_cast<bool>(f2c::associated(d1)));
-    using IntDesc1 = f2c::fortran_array<int, 1>;
     CHECK(!f2c::desc_present<IntDesc1>(&d1));
 
     d1.set_lbound(0, -5);
     CHECK(!d1.is_allocated());
+    CHECK(d1.is_empty());
+#ifdef F2C_ABI_IFORT
     CHECK(d1.size() == 0);
     CHECK(d1.extent(0) == 0);
+#else
+    CHECK(d1.size() == 1);
+    CHECK(d1.extent(0) == 1);
+#endif
 
     // Assigning initializer_list to unallocated rank-1 descriptor allocates safely.
     d1 = {42};
@@ -88,10 +103,40 @@ void test_unallocated_state() {
     f2c::fortran_array<double, 2> d2{};
     CHECK(!d2.is_allocated());
     CHECK(d2.is_empty());
+#ifdef F2C_ABI_IFORT
     CHECK(d2.size() == 0);
     CHECK(d2.extent(0) == 0);
     CHECK(d2.extent(1) == 0);
+#else
+    CHECK(d2.size() == 1);
+    CHECK(d2.extent(0) == 1);
+    CHECK(d2.extent(1) == 1);
+#endif
+    using DblDesc2 = f2c::fortran_array<double, 2>;
+    CHECK(f2c::array_traits<DblDesc2>::size(d2) == 0);
     CHECK(d2.rank() == 2);
+}
+
+void test_assumed_size_extent_minus_one() {
+    int buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    ptrdiff_t ext2[2] = {4, -1};
+    ptrdiff_t lb2[2] = {1, 1};
+    ptrdiff_t st2[2] = {1, 4};
+    auto d2 = f2c::fortran_array<int, 2>::from_strides(buf, ext2, lb2, st2);
+    CHECK(d2.is_allocated());
+    CHECK(d2.extent(0) == 4);
+    CHECK(d2.extent(1) == -1);
+    CHECK(f2c::ubound<f2c_i4>(d2, 2) == -1);
+
+    ptrdiff_t ext3[3] = {0, 4, -1};
+    ptrdiff_t lb3[3] = {1, 1, 1};
+    ptrdiff_t st3[3] = {1, 0, 0};
+    auto d3 = f2c::fortran_array<int, 3>::from_strides(buf, ext3, lb3, st3);
+    CHECK(d3.extent(0) == 0);
+    CHECK(d3.extent(1) == 4);
+    CHECK(d3.extent(2) == -1);
+    CHECK(d3.size() == 0);
+    CHECK(d3.is_empty());
 }
 
 void test_allocated_empty_arrays() {
@@ -436,6 +481,7 @@ int main() {
     check_abi_layout<f2c::fstring<0>>();
 
     test_unallocated_state();
+    test_assumed_size_extent_minus_one();
     test_allocated_empty_arrays();
     test_zero_span_fallback_gfortran();
     test_zero_width_char();

@@ -396,14 +396,10 @@ struct fortran_array {
 #endif
     }
     ptrdiff_t _extent(int k) const noexcept {
-        if (!is_allocated()) return 0;
 #ifdef F2C_ABI_IFORT
-        const ptrdiff_t e = _dims()[k].extent;
-        return e > 0 ? e : 0;
+        return _dims()[k].extent;
 #else
-        const ptrdiff_t lb = _dims()[k].lbound;
-        const ptrdiff_t ub = _dims()[k].ubound;
-        return ub >= lb ? (ub - lb + 1) : 0;
+        return _dims()[k].ubound - _dims()[k].lbound + 1;
 #endif
     }
     ptrdiff_t _stride_bytes(int k) const noexcept {
@@ -588,31 +584,34 @@ struct fortran_array {
     }
 
     void _write_dims(int r, const ptrdiff_t* extents, const ptrdiff_t* lbs,
-                     const ptrdiff_t* elem_steps, size_t esz) noexcept {
+                     const ptrdiff_t* elem_steps, size_t esz,
+                     bool clamp_negative = false) noexcept {
 #ifdef F2C_ABI_IFORT
         ptrdiff_t st = 1;
         for (int k = 0; k < r; ++k) {
-            const ptrdiff_t e = extents[k] > 0 ? extents[k] : 0;
+            const ptrdiff_t e = (clamp_negative && extents[k] < 0) ? 0 : extents[k];
+            const ptrdiff_t st_e = e > 0 ? e : 0;
             const ptrdiff_t lb = lbs ? lbs[k] : 1;
             const ptrdiff_t step = elem_steps ? elem_steps[k] : st;
             _dims()[k].extent = e;
             _dims()[k].stride_bytes = step * static_cast<ptrdiff_t>(esz);
             _dims()[k].lower_bound = lb;
-            st *= e;
+            st *= st_e;
         }
 #else
         (void)esz;
         ptrdiff_t st = 1;
         ptrdiff_t offset_base = 0;
         for (int k = 0; k < r; ++k) {
-            const ptrdiff_t e = extents[k] > 0 ? extents[k] : 0;
+            const ptrdiff_t e = (clamp_negative && extents[k] < 0) ? 0 : extents[k];
+            const ptrdiff_t st_e = e > 0 ? e : 0;
             const ptrdiff_t lb = lbs ? lbs[k] : 1;
             const ptrdiff_t step = elem_steps ? elem_steps[k] : st;
             _dims()[k].stride = step;
             _dims()[k].lbound = lb;
             _dims()[k].ubound = lb + e - 1;
             offset_base += step * lb;
-            st *= e;
+            st *= st_e;
         }
         offset = -offset_base;
 #endif
@@ -687,7 +686,6 @@ public:
     }
 
     ptrdiff_t size() const noexcept {
-        if (!is_allocated()) return 0;
         ptrdiff_t n = 1;
         // Rank-erased: walk the descriptor's own rank.  For ``Rank > 0`` the
         // loop bound is the template parameter, so this is the same code it
@@ -696,7 +694,7 @@ public:
         for (int k = 0; k < r; ++k) n *= _extent(k);
         return n;
     }
-    bool is_empty() const noexcept { return size() <= 0; }
+    bool is_empty() const noexcept { return !is_allocated() || size() <= 0; }
 
     // ── Caller-side descriptor factory ──────────────────────────────
     // Build a fully-populated descriptor for a CONTIGUOUS column-major
@@ -4755,6 +4753,7 @@ struct array_traits<fortran_array<T, Rank>> {
     static constexpr bool is_lazy_expr = false;
     static int runtime_rank(const _desc& a) { return a.rank(); }
     static std::size_t size(const _desc& a) {
+        if (!a.is_allocated()) return 0;
         const ptrdiff_t n = a.size();
         return n > 0 ? static_cast<std::size_t>(n) : 0;
     }

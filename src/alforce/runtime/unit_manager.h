@@ -296,6 +296,33 @@ inline bool _ifort_inquire_form(int unit, std::string& out) {
     return true;
 }
 
+// Query both NAME= (0x2B0438) and FORM= (0x0F0438) in a single for_inquire
+// call.  Used to revalidate an adopted unit against the ifort runtime at
+// half the bridge cost of calling the two helpers separately.
+inline bool _ifort_inquire_name_form(int unit, std::string& name_out,
+                                     std::string& form_out) {
+    if (!for_inquire) return false;
+    alignas(8) int64_t params[8] = {0};
+    uint32_t litpack[3] = {0x2B0438, 0x0F0438, 1};
+    char name_buf[512];
+    char form_buf[64];
+    memset(name_buf, ' ', sizeof(name_buf));
+    memset(form_buf, ' ', sizeof(form_buf));
+    alignas(8) int64_t zone[4] = {
+        (int64_t)sizeof(name_buf), (int64_t)(intptr_t)name_buf,
+        (int64_t)sizeof(form_buf), (int64_t)(intptr_t)form_buf
+    };
+    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
+        return false;
+    size_t nlen = sizeof(name_buf);
+    while (nlen > 0 && (name_buf[nlen - 1] == ' ' || name_buf[nlen - 1] == '\0')) --nlen;
+    name_out.assign(name_buf, nlen);
+    size_t flen = sizeof(form_buf);
+    while (flen > 0 && (form_buf[flen - 1] == ' ' || form_buf[flen - 1] == '\0')) --flen;
+    form_out.assign(form_buf, flen);
+    return true;
+}
+
 // ── Fortran runtime FLUSH bridge ──
 // Both runtimes prefetch whole blocks on unformatted reads (observed
 // read(2) of 128KB/8KB for a 60-byte file), so the shared descriptor's
@@ -567,6 +594,11 @@ struct UnitInfo {
     // (REWIND becomes a no-op, subsequent Fortran reads start mid-file).
     // Reads on adopted streams use pread at a tracked offset instead.
     bool is_adopted = false;
+    // True when INQUIRE(NAME=) returned a non-empty path at adoption time
+    // (false for gfortran SCRATCH connections whose INQUIRE name is blank
+    // while filename holds the /proc/self/fd path).  Distinguishes a
+    // named→SCRATCH reopen from an unchanged nameless SCRATCH unit.
+    bool is_adopted_named = false;
     int64_t read_offset = 0;   // pread offset for adopted streams
     // The last reposition was a REWIND and no data transfer has happened
     // since.  A sequential connection at BOF sits at character 1 (F2018
@@ -1466,7 +1498,24 @@ public:
     // repeated on every get_fp() call.
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
                               int64_t read_off, bool settle,
-                              const std::string& form = "FORMATTED");
+                              const std::string& form = "FORMATTED",
+                              bool adopted_named = false);
+
+    // Check whether a cached adopted entry still matches the Fortran
+    // runtime's current connection for `unit`.  The runtime owns an
+    // adopted unit's lifetime and may CLOSE(unit) and/or reuse the unit
+    // number (e.g. gfortran immediately reuses NEWUNIT=-10 after CLOSE)
+    // without notifying C++.  Drops the stale entry and returns false
+    // when the runtime reports the unit closed, connected to a different
+    // file (or named<->SCRATCH transition), or reopened with a different
+    // FORM=.  Must be called while holding mu_.
+    bool _revalidate_adopted_unit(int unit, const UnitInfo& inf);
+
+    // Tear down a stale adopted entry (flush pending unformatted writes
+    // to the old dup'd stream, close the dup'd FILE*, clear MRU, and
+    // erase the unit from units_ and _sync_attempted_units) without
+    // calling the Fortran CLOSE bridge.  Must be called while holding mu_.
+    void _drop_adopted_unit(int unit);
 
     // Realign a shared (dup'd) stream's kernel file offset with the Fortran
     // runtime's LOGICAL position state.  INQUIRE(POSITION=) answers the
@@ -2692,6 +2741,18 @@ F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
     UnitInfo* _inf = _find_info_ptr(unit);
     if (_inf && _inf->is_open) {
+        if (_inf->is_adopted) {
+            // An adopted unit is owned by the Fortran runtime, which may
+            // CLOSE or reopen the same unit number (e.g. NEWUNIT reuse)
+            // without going through C++ close_unit/open_unit.  Revalidate
+            // against the runtime before reusing the cached dup'd FILE*.
+            if (!_revalidate_adopted_unit(unit, *_inf)) {
+                _sync_fortran_unit(unit);
+                _inf = _find_info_ptr(unit);
+                return (_inf && _inf->is_open) ? _inf->fp : nullptr;
+            }
+            return _inf->fp;
+        }
         // Special handling: Fortran may have redirected standard units
         // via OPEN(UNIT=N, FILE=...). Check periodically.  A preconnected
         // unit whose current connection is still the preconnected stream
@@ -2954,7 +3015,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             _record_adopted_unit(unit, fp, nm,
                                  _logical_pos >= 0 ? _logical_pos
                                                    : (_kpos >= 0 ? _kpos : 0),
-                                 false, form);
+                                 false, form, true);
         }
         // INQUIRE named a real Fortran-owned file: a failed inode
         // adoption is a process-level anomaly, not a retryable state
@@ -2995,7 +3056,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             // "FORMATTED" UnitInfo (pre-fix behavior).
             _ifort_inquire_form(unit, form);
             _record_adopted_unit(unit, fp, inq_name,
-                                 _pos >= 0 ? _pos : 0, true, form);
+                                 _pos >= 0 ? _pos : 0, true, form, true);
             return;
         }
     }
@@ -3023,7 +3084,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             // variant: converted INQUIRE(FORM=) must answer
             // "UNFORMATTED" on an adopted SCRATCH unit).
             _record_adopted_unit(unit, fp, _fd_path(cand_fd),
-                                 _pos >= 0 ? _pos : 0, false, form);
+                                 _pos >= 0 ? _pos : 0, false, form, false);
         }
     }
     // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
@@ -3032,9 +3093,98 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
 #endif
 }
 
+F2C_RT_INLINE void UnitManager::_drop_adopted_unit(int unit) {
+    auto it = units_.find(unit);
+    if (it != units_.end()) {
+        if (it->second.is_adopted && it->second.is_open && it->second.fp) {
+            flush_unf_buf(unit);
+            it = units_.find(unit);
+            if (it != units_.end() && it->second.fp)
+                fclose(it->second.fp);
+        }
+        _mru_clear();
+        if (it != units_.end())
+            units_.erase(it);
+    }
+    _sync_attempted_units.erase(unit);
+}
+
+F2C_RT_INLINE bool UnitManager::_revalidate_adopted_unit(int unit,
+                                                         const UnitInfo& inf) {
+#ifndef _WIN32
+    if (_gfortran_st_inquire) {
+        char name_buf[512];
+        char form_buf[32];
+        memset(name_buf, ' ', sizeof(name_buf));
+        memset(form_buf, ' ', sizeof(form_buf));
+        int32_t opened = 0;
+        F2cGfcStParameterInquire iq;
+        memset(&iq, 0, sizeof(iq));
+        iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
+                        | F2C_IOPARM_INQUIRE_HAS_NAME
+                        | F2C_IOPARM_INQUIRE_HAS_FORM;
+        iq.common.unit = unit;
+        iq.opened = &opened;
+        iq.name = name_buf;
+        iq.name_len = sizeof(name_buf);
+        iq.form = form_buf;
+        iq.form_len = sizeof(form_buf);
+        _gfortran_st_inquire(&iq);
+        if (!opened) {
+            _drop_adopted_unit(unit);
+            return false;
+        }
+        size_t nlen = iq.name_len;
+        while (nlen > 0 && name_buf[nlen - 1] == ' ') --nlen;
+        size_t flen = iq.form_len;
+        while (flen > 0 && form_buf[flen - 1] == ' ') --flen;
+        bool form_changed = false;
+        if (flen == 9 && memcmp(form_buf, "FORMATTED", 9) == 0)
+            form_changed = inf.is_unformatted;
+        else if (flen == 11 && memcmp(form_buf, "UNFORMATTED", 11) == 0)
+            form_changed = !inf.is_unformatted;
+        bool name_changed = false;
+        if (nlen > 0) {
+            name_changed = (!inf.is_adopted_named ||
+                            inf.filename.size() != nlen ||
+                            memcmp(inf.filename.data(), name_buf, nlen) != 0);
+        } else if (inf.is_adopted_named) {
+            name_changed = true;
+        }
+        if (form_changed || name_changed) {
+            _drop_adopted_unit(unit);
+            return false;
+        }
+        return true;
+    }
+    std::string inq_name;
+    std::string inq_form;
+    if (!_ifort_inquire_name_form(unit, inq_name, inq_form))
+        return true;  // no ifort runtime or query failed: keep cached entry
+    if (inq_name.empty()) {
+        if (!inf.is_adopted_named) return true;
+        _drop_adopted_unit(unit);
+        return false;
+    }
+    bool name_changed = (inq_name != inf.filename);
+    bool form_changed = ((inq_form == "FORMATTED" && inf.is_unformatted) ||
+                         (inq_form == "UNFORMATTED" && !inf.is_unformatted));
+    if (name_changed || form_changed) {
+        _drop_adopted_unit(unit);
+        return false;
+    }
+    return true;
+#else
+    (void)unit;
+    (void)inf;
+#endif
+    return true;
+}
+
 F2C_RT_INLINE void UnitManager::_record_adopted_unit(int unit, FILE* fp, const std::string& name,
                                                      int64_t read_off, bool settle,
-                                                     const std::string& form) {
+                                                     const std::string& form,
+                                                     bool adopted_named) {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
     _mru_clear();
     UnitInfo u;
@@ -3042,6 +3192,7 @@ F2C_RT_INLINE void UnitManager::_record_adopted_unit(int unit, FILE* fp, const s
     u.set_access("SEQUENTIAL"); u.set_form(form); u.status = "OLD";
     u.is_open = true;
     u.is_adopted = true;
+    u.is_adopted_named = adopted_named;
     u.read_offset = read_off;
     units_[unit] = std::move(u);
     if (settle) _sync_attempted_units.insert(unit);

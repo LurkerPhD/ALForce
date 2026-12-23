@@ -7302,6 +7302,33 @@ inline auto value_of(const arrs_section<T, R>& v) { return v.to_arr(); }
 template<typename T, int N, typename E, int Op>
 inline auto value_of(const arr_accum_section<T, N, E, Op>& v) { return v.to_arr(); }
 
+// Rank-preserving materialization for call sites that know the Fortran rank
+// of an array expression or section (``arg.actual_rank``).  Only the lazy
+// types whose unranked ``value_of`` calls a rank-1-flattening ``to_arr()``
+// are specialized here; non-owning views (such as ``fortran_array::slice_view``
+// and ``ptr_array``) also define ``to_arr_ranked``, yet their unranked
+// ``value_of`` falls through to ``common.h`` to preserve backing storage and
+// strides (e.g. ``is_contiguous`` and write-through assumed-rank sections).
+template<typename V>
+struct _value_of_flattens_to_rank1 : std::false_type {};
+template<typename L, typename Rt, int Op>
+struct _value_of_flattens_to_rank1<_ew_bin<L, Rt, Op>> : std::true_type {};
+template<typename E>
+struct _value_of_flattens_to_rank1<_ew_neg<E>> : std::true_type {};
+template<typename T, int R>
+struct _value_of_flattens_to_rank1<_ew_sec<T, R>> : std::true_type {};
+template<typename T, int R>
+struct _value_of_flattens_to_rank1<arrs_section<T, R>> : std::true_type {};
+
+template<int Rank, typename V>
+inline auto value_of(V&& v) {
+    if constexpr (Rank > 0 && _value_of_flattens_to_rank1<std::decay_t<V>>::value) {
+        return v.template to_arr_ranked<Rank>();
+    } else {
+        return value_of(std::forward<V>(v));
+    }
+}
+
 template<typename T, int N, typename E, int Op>
 inline arr<typename arr_accum_section<T, N, E, Op>::value_type, N>
 arr_accum_section<T, N, E, Op>::to_arr() const {

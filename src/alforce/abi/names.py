@@ -479,8 +479,10 @@ def copy_array_value_fn_name(rank: int) -> str:
     return f"f2c::copy_array_value<{rank}>"
 
 
-def value_of_fn_name() -> str:
+def value_of_fn_name(rank: int | None = None) -> str:
     """Runtime adapter that materializes a non-definable value."""
+    if rank is not None and rank > 0:
+        return f"f2c::value_of<{rank}>"
     return "f2c::value_of"
 
 

@@ -1326,7 +1326,9 @@ def _slot_parts(
                 # An array EXPRESSION actual: the runtime may hold it lazily
                 # (a section expression is a small tree with no storage), but
                 # the callee needs an address, so it is materialized here.
-                init_scalar_val = CppFunctionCall(name=value_of_fn_name(), args=[expr])
+                # Pass the Fortran rank so sections and lazy trees preserve
+                # their shape instead of flattening to rank-1.
+                init_scalar_val = CppFunctionCall(name=value_of_fn_name(arg.actual_rank), args=[expr])
             if (
                 arg.actual_rank == 0
                 and not is_hollerith_nonchar

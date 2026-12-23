@@ -977,6 +977,148 @@ inline void poly_gfortran_order_parent(const poly_type* parent,
     addrs.swap(oaddrs);
 }
 
+// Wire layout of a gfortran array descriptor header passed to ``_final``.
+struct poly_gfortran_array_dim {
+    ptrdiff_t stride;
+    ptrdiff_t lbound;
+    ptrdiff_t ubound;
+};
+static_assert(sizeof(poly_gfortran_array_dim) == 24,
+              "gfortran array descriptor dimension is three ptrdiff_t words");
+
+struct poly_gfortran_array_hdr {
+    void* data;
+    ptrdiff_t offset;
+    struct {
+        size_t elem_len;
+        int32_t version;
+        signed char rank;
+        signed char type;
+        signed short attribute;
+    } dtype;
+    ptrdiff_t span;
+};
+static_assert(sizeof(poly_gfortran_array_hdr) == 40,
+              "gfortran array descriptor header is 40 bytes on LP64");
+
+// gfortran ``_copy(src, dst)`` callback for a synthesized vtable.
+// Native gfortran allocates raw uninitialized storage via malloc and passes
+// ``src`` and ``dst`` here for ``allocate(copy, source=src)``,
+// ``allocate(T :: x)``, and polymorphic assignment.  Placement
+// default-constructing ``T`` and invoking ``operator=`` matches
+// ``scalar_value_new``: allocatable descriptor components (whose copy
+// constructor is a shallow bitwise copy) are deep-copied via
+// ``assign_component`` instead of sharing heap storage with ``src``.
+template<typename T>
+inline void poly_gfortran_copy(const void* src, void* dst) {
+    if (src == nullptr || dst == nullptr || src == dst) return;
+    const T* s = static_cast<const T*>(src);
+    if constexpr (std::is_default_constructible_v<T>
+                  && std::is_copy_assignable_v<T>) {
+        T* d = ::new (dst) T();
+        *d = *s;
+    } else if constexpr (std::is_copy_constructible_v<T>) {
+        ::new (dst) T(*s);
+    }
+}
+
+template<typename T>
+inline const void* poly_gfortran_copy_ptr() {
+    if constexpr ((std::is_default_constructible_v<T>
+                   && std::is_copy_assignable_v<T>)
+                  || std::is_copy_constructible_v<T>) {
+        return reinterpret_cast<const void*>(&poly_gfortran_copy<T>);
+    } else {
+        return nullptr;
+    }
+}
+
+// gfortran ``_final(array, byte_stride, fini_coarray)`` callback for a
+// synthesized vtable.  Runs any declared FINAL hook(s) and resets non-trivial
+// objects (via ``poly_reset_scalar``, which invokes ``assign_component({})``
+// to release allocatable descriptor components before native gfortran frees
+// the outer block).
+template<typename T>
+inline int32_t poly_gfortran_final(void* raw_desc, int64_t byte_stride,
+                                   int8_t /*fini_coarray*/) {
+    if (raw_desc == nullptr) return 0;
+    const auto* desc = static_cast<const poly_gfortran_array_hdr*>(raw_desc);
+    if (desc->data == nullptr) return 0;
+    constexpr bool do_reset = !std::is_trivially_copy_assignable_v<T>
+                              && std::is_default_constructible_v<T>
+                              && std::is_copy_assignable_v<T>;
+    const int rank = static_cast<int>(desc->dtype.rank);
+    const size_t step = byte_stride > 0
+        ? static_cast<size_t>(byte_stride)
+        : sizeof(T);
+    if (rank <= 0) {
+        if constexpr (poly_final<T>::has) {
+            poly_final<T>::scalar(desc->data);
+        }
+        if constexpr (do_reset) {
+            poly_reset_scalar<T>(desc->data);
+        }
+        return 0;
+    }
+    if (rank > 15) return 0;
+    const auto* dims = reinterpret_cast<const poly_gfortran_array_dim*>(
+        static_cast<const unsigned char*>(raw_desc)
+        + sizeof(poly_gfortran_array_hdr));
+    ptrdiff_t extents[15]{};
+    ptrdiff_t lbs[15]{};
+    ptrdiff_t strides[15]{};
+    size_t total = 1;
+    for (int k = 0; k < rank; ++k) {
+        const ptrdiff_t lb = dims[k].lbound;
+        const ptrdiff_t ub = dims[k].ubound;
+        const ptrdiff_t ext = ub >= lb ? (ub - lb + 1) : 0;
+        if (ext == 0) return 0;
+        extents[k] = ext;
+        lbs[k] = lb;
+        strides[k] = dims[k].stride;
+        total *= static_cast<size_t>(ext);
+    }
+    bool ran_array_final = false;
+    if constexpr (poly_final<T>::has_array) {
+        ran_array_final = poly_final<T>::array(
+            desc->data, extents, lbs, rank, step);
+    }
+    if (!ran_array_final || do_reset) {
+        auto* base = static_cast<unsigned char*>(desc->data);
+        for (size_t idx = 0; idx < total; ++idx) {
+            size_t rem = idx;
+            ptrdiff_t elem_off = 0;
+            for (int k = 0; k < rank; ++k) {
+                const size_t coord = rem % static_cast<size_t>(extents[k]);
+                rem /= static_cast<size_t>(extents[k]);
+                elem_off += static_cast<ptrdiff_t>(coord) * strides[k];
+            }
+            void* elem = base + elem_off * static_cast<ptrdiff_t>(step);
+            if (!ran_array_final) {
+                if constexpr (poly_final<T>::has) {
+                    poly_final<T>::scalar(elem);
+                }
+            }
+            if constexpr (do_reset) {
+                poly_reset_scalar<T>(elem);
+            }
+        }
+    }
+    return 0;
+}
+
+template<typename T>
+inline const void* poly_gfortran_final_ptr() {
+    if constexpr (poly_final<T>::has || poly_final<T>::has_array
+                  || (!std::is_trivially_copy_assignable_v<T>
+                      && std::is_default_constructible_v<T>
+                      && std::is_copy_assignable_v<T>)) {
+        return reinterpret_cast<const void*>(&poly_gfortran_final<T>);
+    } else {
+        return nullptr;
+    }
+}
+
 // The native compiler's vtable for a derived type that only exists in this
 // build's converted code: no native object emits ``__vtab_<mod>_<Type>``
 // (the weak extern resolves to null), yet a NATIVE module procedure receiving
@@ -990,8 +1132,10 @@ inline void poly_gfortran_order_parent(const poly_type* parent,
 // the header a native ``class`` consumer also reads (``_size``, ``_extends``,
 // ``_hash``).  A converted-only parent already carries its own synthetic
 // vtable in ``native_vtab``, in the same wire layout, so the same ordering
-// applies recursively.  ``_def_init``/``_copy``/``_final``/``_deallocate``
-// stay null, as they are on an abstract native type's own vtable.
+// applies recursively.  ``_copy`` deep-copies ``T`` into raw malloc'd storage
+// and ``_final`` runs any FINAL hook and releases allocatable components so
+// native ``allocate(copy, source=src)`` / ``deallocate(copy)`` work without
+// null-pointer crashes or leaks; ``_def_init`` and ``_deallocate`` stay null.
 template<typename T>
 inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
                                             const poly_binding* own_bt,
@@ -1055,8 +1199,8 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
     vt->size = static_cast<uint64_t>(sizeof(T));
     vt->extends = parent != nullptr ? parent->native_vtab : nullptr;
     vt->def_init = nullptr;
-    vt->copy = nullptr;
-    vt->final = nullptr;
+    vt->copy = poly_gfortran_copy_ptr<T>();
+    vt->final = poly_gfortran_final_ptr<T>();
     vt->deallocate = nullptr;
     const void** slots = reinterpret_cast<const void**>(mem + sizeof(poly_gfortran_vtab));
     for (size_t k = 0; k < n; ++k) slots[k] = addrs[k];

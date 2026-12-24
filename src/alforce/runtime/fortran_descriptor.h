@@ -98,20 +98,6 @@ inline arr<R, 1> _index_vector(R pos) {
     return r;
 }
 
-// Array-shaped operand for slice_view arithmetic: any type exposing data()
-// (element pointer) and capacity() (element count) — f2c::arr<T,N> (incl.
-// the FLAT arr<T,1> an f2c::arr multi-range slice returns) and
-// f2c::arr<T,N>::slice_proxy (the 1-D slice view).  All pack elements in
-// the same column-major order as slice_view::to_arr(), so slice_view's
-// array-operand operators can consume them with a single flat loop.
-template <typename A, typename = void>
-struct _is_arr_operand : std::false_type {};
-template <typename A>
-struct _is_arr_operand<A,
-                       std::void_t<decltype(std::declval<const A&>().data()),
-                                   decltype(std::declval<const A&>().capacity())>>
-    : std::true_type {};
-
 // Forward declaration of the fixed-length Fortran string element type — the
 // CHARACTER-array LEN overload below parameterizes fortran_array by
 // fstring<N> but needs only its (compile-time) length N, not its definition;
@@ -188,6 +174,47 @@ template <typename S> struct is_ac_char_scalar<substr_proxy<S>> : std::true_type
 // Only the ARRAY descriptors specialize it.
 template <typename T>
 struct is_array_descriptor : std::false_type {};
+
+template <typename X, typename = void>
+struct _is_desc_slice_view : std::false_type {};
+template <typename X>
+struct _is_desc_slice_view<
+    X, std::void_t<decltype(std::decay_t<X>::_f2c_is_desc_slice_view)>>
+    : std::true_type {};
+
+// Runtime array operand for slice_view arithmetic and fortran_array::fill:
+// keyed on the closed array_traits<A> registry rather than duck-typing
+// data()/capacity() (which falsely matches CHARACTER scalars and hides
+// non-contiguous sections whose data() is not a flat logical buffer).
+// Descriptor objects (fortran_array) and descriptor slice_views stay
+// excluded so fill() keeps its shape-taking _assign_arr(v.to_arr()) path
+// and slice_view keeps its own same-type / common-rank operators.
+template <typename A, typename = void>
+struct _is_arr_operand : std::false_type {};
+template <typename A>
+struct _is_arr_operand<
+    A,
+    std::enable_if_t<
+        is_f2c_array_v<A>
+        && !is_array_descriptor<std::decay_t<A>>::value
+        && !_is_desc_slice_view<std::decay_t<A>>::value
+        && !_is_ew_expr<std::decay_t<A>>::value
+        && (is_f2c_has_data_v<A>
+            || (is_f2c_section_v<A>
+                && !is_f2c_char_scalar_v<f2c_elem_t<A>>))>>
+    : std::true_type {};
+
+// Operand filter for slice_view's mixed array binary operators: excludes
+// character arrays, void polymorphic arrays, and pairs already claimed by
+// the lazy _ew_* operator templates (e.g. rank-1 slice_view + arithmetic
+// arrs_section) so overload resolution stays unambiguous.
+template <typename A, typename Slice, bool IsArr = _is_arr_operand<A>::value>
+struct _is_slice_arr_rhs : std::false_type {};
+template <typename A, typename Slice>
+struct _is_slice_arr_rhs<A, Slice, true>
+    : std::bool_constant<!std::is_void_v<f2c_elem_t<A>>
+                         && !is_f2c_char_scalar_v<f2c_elem_t<A>>
+                         && !_ew_pair_ok<A, Slice>::value> {};
 
 // An ARRAY whose ``data()``/``capacity()`` pair is NOT its element
 // pointer/count, so the generic accessors below cannot walk it: it must
@@ -960,15 +987,14 @@ public:
 
     // Whole-array assignment from an ARRAY RHS: me(:,:) = arr → me.fill(arr).
     // Fortran whole-array assignment copies element-wise in column-major
-    // order; the RHS is any runtime array operand (_is_arr_operand —
-    // f2c::arr<T,N> owning or non-owning view, its 1-D slice_proxy, flat
-    // arr<T,1>), which packs element i at flat index i, the same flat
-    // addressing the scalar fill above uses.  The generated code guarantees
-    // shape conformance (both sides carry the same shape), so the copy runs
-    // over the target's own element count.
+    // order; the RHS is any registered non-descriptor runtime array operand
+    // (_is_arr_operand).  Only operands that are contiguous at runtime use
+    // data()[i]; strided views and sections walk array_traits::flat_elem(v, i)
+    // in column-major order.
     template <typename A,
               typename std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
     void fill(const A& v) {
+        using _AT = array_traits<std::decay_t<A>>;
         ptrdiff_t n = size();
         // The operand's OWN element type, not the target's: a whole-array
         // assignment CONVERTS element by element (Fortran intrinsic
@@ -976,8 +1002,21 @@ public:
         // an INTEGER constructor), so the source type is the operand's and
         // the conversion happens in the store below.  Naming ``const T*``
         // here instead refuses every operand whose element type differs.
-        const auto* src = v.data();
-        for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
+        if constexpr (_AT::is_contiguous_static && _AT::has_data) {
+            const auto* src = _AT::data(v);
+            for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
+        } else if constexpr (_AT::has_data) {
+            if (_AT::runtime_contiguous(v)) {
+                const auto* src = _AT::data(v);
+                for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
+            } else {
+                for (ptrdiff_t i = 0; i < n; ++i)
+                    *_flat_elem_ptr(i) = _AT::flat_elem(v, static_cast<std::size_t>(i));
+            }
+        } else {
+            for (ptrdiff_t i = 0; i < n; ++i)
+                *_flat_elem_ptr(i) = _AT::flat_elem(v, static_cast<std::size_t>(i));
+        }
     }
 
     // The same whole-array fill from an operand that is ITSELF a descriptor (a
@@ -1599,6 +1638,7 @@ public:
         // elementized call over it wrote one element per array
         // (gap_dg_maxloc_with_mask_1's ``CALL set(a(1,1,:), maxloc(...))``).
         static constexpr bool _f2c_is_array_section = true;
+        static constexpr bool _f2c_is_desc_slice_view = true;
         fortran_array* _arr;
         int _dim[R];              // descriptor dim index of each range dim
         ptrdiff_t _base_byte_off; // byte offset from fixed (scalar) subscripts
@@ -2497,65 +2537,88 @@ public:
 
         // ── Array-operand arithmetic (mixed slice expressions) ──
         // A whole-section expression mixing a native-Fortran descriptor
-        // array with a converted f2c::arr lowers to ``slice_view op arr``
-        // (either direction): f2c::arr's multi-range slice is a FLAT
-        // column-major arr<T,1> (and its 1-D slice a slice_proxy) while
-        // this view keeps its shape, so no single arr<T,N> overload
-        // matches.  Every array representation packs elements in the same
-        // column-major order as this view's to_arr(), so the flat
-        // element-wise loop below is shape-exact and the result keeps this
-        // view's shape (arr<T,R>) — the mirror of the
-        // slice_view op slice_view overloads.
+        // array with a converted f2c::arr (or section) lowers to
+        // ``slice_view op b`` (either direction).  The result keeps this
+        // view's shape (arr<T,R>), mirroring slice_view op slice_view.
+        // Only operands that are contiguous at runtime use array_traits::data;
+        // strided views and sections walk array_traits::flat_elem in
+        // column-major order (never raw b.data(), which ignores strides).
         template <typename A, typename Op,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         arr<T, R> _arr_binop(const A& b, Op op) const {
+            using _AT = array_traits<std::decay_t<A>>;
             arr<T, R> av = to_arr();
             arr<T, R> r(av.dims());
+            const int n = av.capacity();
             const T* ap = av.data();
-            const auto* bp = b.data();
-            for (int i = 0; i < av.capacity(); ++i)
-                r.data()[i] = op(ap[i], static_cast<T>(bp[i]));
+            T* rp = r.data();
+            if constexpr (_AT::is_contiguous_static && _AT::has_data) {
+                const auto* bp = _AT::data(b);
+                for (int i = 0; i < n; ++i)
+                    rp[i] = op(ap[i], static_cast<T>(bp[i]));
+            } else if constexpr (_AT::has_data) {
+                if (_AT::runtime_contiguous(b)) {
+                    const auto* bp = _AT::data(b);
+                    for (int i = 0; i < n; ++i)
+                        rp[i] = op(ap[i], static_cast<T>(bp[i]));
+                } else {
+                    for (int i = 0; i < n; ++i)
+                        rp[i] = op(ap[i], static_cast<T>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
+                }
+            } else {
+                for (int i = 0; i < n; ++i)
+                    rp[i] = op(ap[i], static_cast<T>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
+            }
             return r;
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator+(const slice_view& a, const A& b) {
             return a._arr_binop(b, [](T x, T y) { return x + y; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator-(const slice_view& a, const A& b) {
             return a._arr_binop(b, [](T x, T y) { return x - y; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator*(const slice_view& a, const A& b) {
             return a._arr_binop(b, [](T x, T y) { return x * y; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator/(const slice_view& a, const A& b) {
             return a._arr_binop(b, [](T x, T y) { return x / y; });
         }
         // Reversed direction: the array operand is on the left of the
         // operator (``krot(:,:) - ke(:,:)`` → arr<T,1> - slice_view).
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator+(const A& b, const slice_view& a) {
             return a._arr_binop(b, [](T x, T y) { return y + x; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator-(const A& b, const slice_view& a) {
             return a._arr_binop(b, [](T x, T y) { return y - x; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator*(const A& b, const slice_view& a) {
             return a._arr_binop(b, [](T x, T y) { return y * x; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
         friend arr<T, R> operator/(const A& b, const slice_view& a) {
             return a._arr_binop(b, [](T x, T y) { return y / x; });
         }

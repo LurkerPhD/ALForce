@@ -374,15 +374,16 @@ extern "C" void flushqq_(int* unit) __attribute__((weak));
 extern "C" void _gfortran_ftell_i8_sub(int* unit, int64_t* pos) __attribute__((weak));
 
 inline void f2c_flush_fortran_unit(int unit) {
-#if defined(F2C_MIXED_BUILD)
+    // Do not gate on F2C_MIXED_BUILD here: a session that converts PROGRAM
+    // without external Fortran modules omits F2C_MIXED_BUILD yet can still
+    // adopt a unit opened by a native Fortran subroutine (is_adopted).
+    // Callers that run unconditionally on C++-owned units (e.g.
+    // f2c_sync_position_from_fortran) gate on F2C_MIXED_BUILD / unit flags.
     if (_gfortran_flush_i4) {
         _gfortran_flush_i4(&unit);
     } else if (flushqq_) {
         flushqq_(&unit);
     }
-#else
-    (void)unit;
-#endif
 }
 
 // ── Fortran runtime FSEEK bridge ──
@@ -418,10 +419,12 @@ extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t when
 // is harmless — the runtime keeps its stale position and the next native
 // read re-reads the consumed record, exactly the pre-fix behavior.
 inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset) {
-#if !defined(F2C_MIXED_BUILD)
-    (void)unit; (void)fp; (void)offset;
-    return;  // pure-C++ converted PROGRAM: no native-Fortran I/O to sync
-#endif
+    // Do not gate on F2C_MIXED_BUILD here: adopted units (opened by a native
+    // Fortran subroutine linked with a converted PROGRAM) exist even when
+    // F2C_MIXED_BUILD is undefined, and resync_adopted_read_offset() queries
+    // the Fortran runtime unconditionally.  The caller-side gate in
+    // sync_position_to_fortran() keeps non-adopted, non-registered pure-C++
+    // units off this bridge.
     if (offset < 0 || !fp) return;
     if (!_gfortran_fseek_sub && !__msportlib_d_fseek_i8) return;  // pure-C++ program
     // No S_ISREG fstat gate: this ran once per position push (millions of
@@ -1188,7 +1191,12 @@ public:
                 it->second.last_published_pos = pos;
             }
         } else {
-            f2c_sync_fortran_logical_position(unit, fp, pos);
+            // Only units backed by a live Fortran runtime connection
+            // (adopted from Fortran or dual-registered with it) need the
+            // FSEEK push; plain pure-C++ units stay off the bridge even when
+            // libgfortran is linked for intrinsics.
+            if (it->second.is_adopted || it->second.registered_with_fortran)
+                f2c_sync_fortran_logical_position(unit, fp, pos);
             // Track the published position here too (adopted / pure-C++
             // units have no second connection, but the pull path compares
             // against last_published_pos to skip its redundant fseeko —
@@ -3287,6 +3295,15 @@ inline UnitManager& units() { return UnitManager::instance(); }
 // pure-C++ programs are no-ops (registered_with_fortran is false /
 // weak symbols stay NULL).
 inline void f2c_sync_position_from_fortran(int unit) {
+#if !defined(F2C_MIXED_BUILD)
+    // Pure-C++ / converted-PROGRAM session: open_unit never sets
+    // registered_with_fortran without F2C_MIXED_BUILD, and
+    // sync_position_from_fortran() is a no-op for adopted and pure-C++ units.
+    // Keep the per-statement FLUSH off this hot path when F2C_MIXED_BUILD is
+    // undefined (preserving perf gate 02ea79219).
+    (void)unit;
+    return;
+#else
     // When a defined-I/O internal-file frame is active for this unit, it is
     // this runtime's own frame, not a connection either compiler's runtime
     // knows: flushing it there would flush an unrelated native unit -10.
@@ -3295,6 +3312,7 @@ inline void f2c_sync_position_from_fortran(int unit) {
     if (is_active_internal_unit(unit)) return;
     f2c_flush_fortran_unit(unit);
     UnitManager::instance().sync_position_from_fortran(unit);
+#endif
 }
 
 // ── Process-exit flush ──

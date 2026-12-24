@@ -1151,3 +1151,13 @@ def alloc_char_dummy_scope_type_name() -> str:
 def ptr_char_dummy_scope_type_name() -> str:
     """Return the C++ RAII scope binding a deferred-length POINTER CHARACTER dummy."""
     return "f2c::ptr_char_dummy_scope"
+
+
+def ptr_array_dummy_arg_type_name() -> str:
+    """Return the C++ RAII adapter type passing a POINTER array actual via native descriptor ABI."""
+    return "f2c::ptr_array_dummy_arg"
+
+
+def ptr_array_dummy_scope_type_name() -> str:
+    """Return the C++ RAII scope binding a POINTER array dummy from a native descriptor ABI slot."""
+    return "f2c::ptr_array_dummy_scope"

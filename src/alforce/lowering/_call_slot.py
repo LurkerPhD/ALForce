@@ -961,6 +961,48 @@ def _lower_optional_forward_slot(
                 )
             )
             opt_alloc_char_handled = True
+        elif ptr_name and not ctx.target_is_bind_c and _detect_formal_pointer_kind(ctx)[0]:
+            from alforce.abi.names import ptr_array_dummy_arg_type_name
+            from alforce.cpp_ir.cpp_types import (
+                CppStringType,
+                CppTemplateType,
+                KIND_PTR_ARRAY_DUMMY_ARG,
+            )
+
+            pa_elem_type = (
+                CppStringType(length=0)
+                if arg.actual_is_char_array
+                else _cpp_type(ctx.eff_dummy_t, ctx.int_width, ctx.real_width, program=ctx.program)
+            )
+            pa_rank = 0 if arg.dummy_is_assumed_rank else arg.dummy_rank
+            pa_elem = emit_type(pa_elem_type)
+            pa_obj_name = ctx.slot + "_ptr_arg"
+            pa_obj_ref = CppVariableRef(name=pa_obj_name)
+            before.append(CppVarDecl(
+                name=pa_obj_name,
+                type=CppTemplateType(
+                    kind=KIND_PTR_ARRAY_DUMMY_ARG,
+                    name=f"{ptr_array_dummy_arg_type_name()}<{pa_elem}, {pa_rank}>",
+                    element_type=pa_elem_type,
+                    rank=pa_rank,
+                ),
+            ))
+            if arg.dummy_intent is IntentMode.IN or not arg.actual_is_definable:
+                bind_stmt = CppExprStmt(expr_obj=CppMethodCall(
+                    target=pa_obj_ref, method="bind_readonly", args=[expr]
+                ))
+            else:
+                bind_stmt = CppExprStmt(expr_obj=CppMethodCall(
+                    target=pa_obj_ref,
+                    method="bind",
+                    args=[expr, CppLiteral(value="true" if arg.dummy_intent is IntentMode.OUT else "false")],
+                ))
+            before.append(CppIf(cond_obj=condition, then_body=[bind_stmt]))
+            actual_value = CppConditional(
+                condition=condition,
+                when_true=CppMethodCall(target=pa_obj_ref, method="abi_desc", args=[]),
+                when_false=CppLiteral(value="nullptr"),
+            )
         else:
             if ptr_name:
                 value = CppVariableRef(name=ptr_name)
@@ -1499,7 +1541,7 @@ def _detect_formal_pointer_kind(ctx: _SlotContext) -> tuple[bool, bool]:
             f_decls and any(rc.value.pointer for fd in f_decls for rc in fd.role.cases)
         )
         if has_ptr_role:
-            if arg.dummy_rank > 0:
+            if arg.dummy_rank > 0 or arg.dummy_is_assumed_rank:
                 formal_is_ptr_arr = True
             elif not isinstance(ctx.dummy_type, CppStringType):
                 formal_is_scalar_ptr = True
@@ -1770,7 +1812,14 @@ def _lower_formal_pointer_slot(
     formal_is_scalar_ptr: bool,
 ) -> _SlotResult:
     """Lower a descriptor POINTER array or scalar POINTER dummy slot."""
-    from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
+    from alforce.abi.names import ptr_array_dummy_arg_type_name
+    from alforce.cpp_ir.cpp_types import (
+        CppFundamentalType,
+        CppNamedType,
+        CppStringType,
+        CppTemplateType,
+        KIND_PTR_ARRAY_DUMMY_ARG,
+    )
     from alforce.cpp_ir.emitter import emit_type
     from alforce.cpp_ir.expressions import (
         CppFunctionCall,
@@ -1785,7 +1834,7 @@ def _lower_formal_pointer_slot(
     from alforce.hir.semantic_plans import PresenceRule
     from alforce.hir.semantic_values import IntrinsicCategory, NodeID
     from alforce.intrinsics import runtime_name
-    from alforce.type_mapping import fstring_type_name, ptr_array_type_name, scalar_ptr_type_name
+    from alforce.type_mapping import fortran_descriptor_type_name, fstring_type_name, scalar_ptr_type_name
 
     arg = ctx.arg
     binding = arg.actual_binding
@@ -1799,34 +1848,35 @@ def _lower_formal_pointer_slot(
     if is_null_ptr_act:
         if arg.presence is not PresenceRule.REQUIRED:
             np_name = ctx.slot + "_null_ptr"
+            np_is_array = arg.dummy_rank > 0 or arg.dummy_is_assumed_rank
+            np_rank = 0 if arg.dummy_is_assumed_rank else arg.dummy_rank
             np_elem = (
                 fstring_type_name(0)
-                if arg.dummy_rank > 0 and isinstance(ctx.eff_dummy_t, IntrinsicTypeExpr) and ctx.eff_dummy_t.category is IntrinsicCategory.CHARACTER
+                if np_is_array and isinstance(ctx.eff_dummy_t, IntrinsicTypeExpr) and ctx.eff_dummy_t.category is IntrinsicCategory.CHARACTER
                 else emit_type(_cpp_type(ctx.eff_dummy_t, ctx.int_width, ctx.real_width, program=ctx.program))
             )
-            np_t = ptr_array_type_name(np_elem, rank=arg.dummy_rank) if arg.dummy_rank > 0 else scalar_ptr_type_name(np_elem)
+            np_t = (
+                fortran_descriptor_type_name(np_elem, np_rank)
+                if np_is_array
+                else scalar_ptr_type_name(np_elem)
+            )
             before.append(CppVarDecl(name=np_name, type=CppNamedType(name=np_t), init_expr=CppInitializerList(elements=[])))
             return before, CppUnaryOp(op="&", operand=CppVariableRef(name=np_name)), flag, length, after, None
         return before, CppLiteral(value="nullptr"), flag, length, after, None
 
     if act_is_ptr_var:
         if formal_is_ptr_arr and act_is_comp_ptr_var:
-            cpa_name = ctx.slot + "_comp_ptr"
-            cpa_elem = (
-                fstring_type_name(0)
-                if arg.actual_is_char_array
-                else emit_type(_cpp_type(ctx.eff_dummy_t, ctx.int_width, ctx.real_width, program=ctx.program))
-            )
-            cpa_type = ptr_array_type_name(cpa_elem, rank=arg.dummy_rank)
-            before.append(CppVarDecl(name=cpa_name, type=CppNamedType(name=cpa_type), init_expr=CppInitializerList(elements=[])))
-            before.append(CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=cpa_name), method="bind_to", args=[expr])))
-            if arg.dummy_intent is not IntentMode.IN and arg.actual_is_definable:
-                after.append(CppExprStmt(expr_obj=CppMethodCall(target=expr, method="bind_to", args=[CppVariableRef(name=cpa_name)])))
+            if not arg.actual_is_definable and not isinstance(expr, CppVariableRef):
+                comp_rval_name = ctx.slot + "_comp_ptr_rval"
+                before.append(CppVarDecl(name=comp_rval_name, type=CppFundamentalType("auto", 0), init_expr=expr))
+                expr = CppVariableRef(name=comp_rval_name)
+                if arg.hidden_char_len_needed:
+                    length = _length(expr, arg)
             return (
                 before,
                 CppConstCast(
                     target_type="void*",
-                    inner=CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=CppVariableRef(name=cpa_name))),
+                    inner=CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr)),
                 ),
                 flag,
                 length,
@@ -1846,6 +1896,43 @@ def _lower_formal_pointer_slot(
             expr = CppVariableRef(name=ptr_rval_name)
             if arg.hidden_char_len_needed:
                 length = _length(expr, arg)
+        if formal_is_ptr_arr:
+            pa_elem_type = (
+                CppStringType(length=0)
+                if arg.actual_is_char_array
+                else _cpp_type(ctx.eff_dummy_t, ctx.int_width, ctx.real_width, program=ctx.program)
+            )
+            pa_rank = 0 if arg.dummy_is_assumed_rank else arg.dummy_rank
+            pa_elem = emit_type(pa_elem_type)
+            pa_obj_name = ctx.slot + "_ptr_arg"
+            pa_obj_ref = CppVariableRef(name=pa_obj_name)
+            before.append(CppVarDecl(
+                name=pa_obj_name,
+                type=CppTemplateType(
+                    kind=KIND_PTR_ARRAY_DUMMY_ARG,
+                    name=f"{ptr_array_dummy_arg_type_name()}<{pa_elem}, {pa_rank}>",
+                    element_type=pa_elem_type,
+                    rank=pa_rank,
+                ),
+            ))
+            if arg.dummy_intent is IntentMode.IN or not arg.actual_is_definable:
+                before.append(CppExprStmt(expr_obj=CppMethodCall(
+                    target=pa_obj_ref, method="bind_readonly", args=[expr]
+                )))
+            else:
+                before.append(CppExprStmt(expr_obj=CppMethodCall(
+                    target=pa_obj_ref,
+                    method="bind",
+                    args=[expr, CppLiteral(value="true" if arg.dummy_intent is IntentMode.OUT else "false")],
+                )))
+            return (
+                before,
+                CppMethodCall(target=pa_obj_ref, method="abi_desc", args=[]),
+                flag,
+                length,
+                after,
+                None,
+            )
         return (
             before,
             CppConstCast(target_type="void*", inner=CppStaticCast(target_type="const void*", inner=CppUnaryOp(op="&", operand=expr))),
@@ -1866,21 +1953,38 @@ def _lower_formal_pointer_slot(
         return before, CppUnaryOp(op="&", operand=CppVariableRef(name=sp_name)), flag, length, after, None
 
     pv_name = ctx.slot + "_parr"
-    pv_elem = (
-        fstring_type_name(0)
+    pv_elem_type = (
+        CppStringType(length=0)
         if arg.actual_is_char_array
-        else emit_type(_cpp_type(ctx.eff_dummy_t, ctx.int_width, ctx.real_width, program=ctx.program))
+        else _cpp_type(ctx.eff_dummy_t, ctx.int_width, ctx.real_width, program=ctx.program)
     )
+    pv_rank = arg.actual_rank if arg.dummy_is_assumed_rank else arg.dummy_rank
+    pa_rank = 0 if arg.dummy_is_assumed_rank else arg.dummy_rank
+    pv_elem = emit_type(pv_elem_type)
     before.append(CppVarDecl(
         name=pv_name,
         type=CppFundamentalType("auto", 0),
         init_expr=CppTemplateInstantiation(
             template_name=runtime_name("PTR_ARRAY_VIEW"),
-            template_args=[pv_elem],
+            template_args=[pv_elem, str(pv_rank)],
             ctor_args=[expr],
         ),
     ))
-    return before, CppUnaryOp(op="&", operand=CppVariableRef(name=pv_name)), flag, length, after, None
+    pa_obj_name = ctx.slot + "_ptr_arg"
+    pa_obj_ref = CppVariableRef(name=pa_obj_name)
+    before.append(CppVarDecl(
+        name=pa_obj_name,
+        type=CppTemplateType(
+            kind=KIND_PTR_ARRAY_DUMMY_ARG,
+            name=f"{ptr_array_dummy_arg_type_name()}<{pv_elem}, {pa_rank}>",
+            element_type=pv_elem_type,
+            rank=pa_rank,
+        ),
+    ))
+    before.append(CppExprStmt(expr_obj=CppMethodCall(
+        target=pa_obj_ref, method="bind_readonly", args=[CppVariableRef(name=pv_name)]
+    )))
+    return before, CppMethodCall(target=pa_obj_ref, method="abi_desc", args=[]), flag, length, after, None
 
 
 def _build_descriptor_actual(
@@ -2615,7 +2719,9 @@ def _wrap_optional_alloc_ptr_presence(
         ]
         hoisted_before: list[CppStatement] = []
         for bst in before:
-            if isinstance(bst, CppVarDecl) and bst.init_expr is not None and isinstance(bst.type, CppNamedType):
+            if isinstance(bst, CppVarDecl) and bst.init_expr is None and isinstance(bst.type, CppNamedType):
+                opt_decls.append(bst)
+            elif isinstance(bst, CppVarDecl) and bst.init_expr is not None and isinstance(bst.type, CppNamedType):
                 opt_decls.append(CppVarDecl(name=bst.name, type=bst.type, init_expr=CppInitializerList(elements=[])))
                 hoisted_before.append(CppExprStmt(expr_obj=CppBinaryOp(
                     left=CppVariableRef(name=bst.name), op=" = ", right=bst.init_expr

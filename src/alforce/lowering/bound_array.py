@@ -364,11 +364,13 @@ def decl_cpp_type(
                 )
             len_def = ptr_array_element_char_len_deferred(elem_cpp)
             p_elem = ptr_array_element_type(elem_cpp)
+            is_ar = any(c.value is ShapeForm.ASSUMED_RANK for c in shape.form.cases)
+            ptr_rank = 0 if is_ar else rank
             return CppTemplateType(
                 kind=KIND_PTR_ARRAY,
-                name=ptr_array_type_name(type_to_string(p_elem), rank=rank),
+                name=ptr_array_type_name(type_to_string(p_elem), rank=ptr_rank),
                 element_type=p_elem,
-                rank=rank,
+                rank=ptr_rank,
                 char_len_deferred=len_def,
             )
         if is_alloc:

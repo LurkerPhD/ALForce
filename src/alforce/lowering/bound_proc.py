@@ -11,13 +11,16 @@ from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
 from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dummy_scope_type_name,
+                               ptr_array_dummy_scope_type_name,
                                ptr_char_dummy_scope_type_name,
                            alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
                            array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
                            desc_present_fn_name, farrs_view_type_name, poly_array_shaped_fn_name,
                            poly_array_type_name, proc_scope_type_name)
-from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
+from alforce.cpp_ir.cpp_types import (CppFundamentalType, CppNamedType, CppPointerType,
+                                      CppReferenceType, CppStringType, CppTemplateType, CppType,
+                                      KIND_PTR_ARRAY_DUMMY_SCOPE, is_ptr_array_descriptor_type)
 from alforce.cpp_ir.emitter import emit_type
 from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
@@ -978,6 +981,54 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                             desc_type = emit_type(dyn_cpp)
                         deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
                         if (
+                            not is_poly_case
+                            and is_ptr_array_descriptor_type(dyn_cpp)
+                            and isinstance(dyn_cpp, CppTemplateType)
+                            and dyn_cpp.rank >= 0
+                            and dyn_cpp.element_type is not None
+                        ):
+                            bind_name = f"_f2c_bind_{name}"
+                            pa_elem_s = emit_type(dyn_cpp.element_type)
+                            scope_type_name = f"{ptr_array_dummy_scope_type_name()}<{pa_elem_s}, {dyn_cpp.rank}>"
+                            intent_out = slot.intent is IntentMode.OUT
+                            intent_in = slot.intent is IntentMode.IN
+                            alloc_char_bind_cases.append(
+                                (
+                                    guard,
+                                    [
+                                        CppVarDecl(
+                                            name=bind_name,
+                                            type=CppTemplateType(
+                                                kind=KIND_PTR_ARRAY_DUMMY_SCOPE,
+                                                name=scope_type_name,
+                                                element_type=dyn_cpp.element_type,
+                                                rank=dyn_cpp.rank,
+                                            ),
+                                            init_expr=CppFunctionCall(
+                                                name=scope_type_name,
+                                                args=[
+                                                    CppVariableRef(name=ptr),
+                                                    CppLiteral(value="true" if intent_out else "false"),
+                                                    CppLiteral(value="true" if intent_in else "false"),
+                                                ],
+                                            ),
+                                            init_direct=True,
+                                        ),
+                                        CppVarDecl(
+                                            name=name,
+                                            type=CppReferenceType(
+                                                pointee_type=CppNamedType(name=desc_type)
+                                            ),
+                                            init_expr=CppMethodCall(
+                                                target=CppVariableRef(name=bind_name),
+                                                method="ref",
+                                                args=[],
+                                            ),
+                                        ),
+                                    ],
+                                )
+                            )
+                        elif (
                             is_poly_case
                             and isinstance(shape, ShapeSpec)
                             and shape.dimensions

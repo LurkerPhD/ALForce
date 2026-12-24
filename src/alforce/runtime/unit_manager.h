@@ -2745,6 +2745,10 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
 
     // Determine fopen mode based on action first, then fallback to status
     const char* mode = "w";
+#ifndef _WIN32
+    int write_open_flags = -1;
+#endif
+    bool write_status_new = false;
     std::string action_lower;
     if (action) {
         action_lower = action;
@@ -2757,7 +2761,50 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
         if (test_fp) { fclose(test_fp); mode = "r"; }
         else { mode = "r"; }  // Will fail, which is correct for error reporting
     } else if (action_lower == "WRITE") {
-        mode = "w";
+        // Honor STATUS= so existing files are not truncated before POSITION=
+        // (e.g. APPEND/ASIS) takes effect; matches gfortran's
+        // O_WRONLY [| O_CREAT] without O_TRUNC or O_APPEND so REWIND still
+        // overwrites from BOF.
+        if (status && (strcasecmp(status, "REPLACE") == 0
+                       || strcasecmp(status, "SCRATCH") == 0)) {
+            mode = "w";
+        } else if (status && strcasecmp(status, "NEW") == 0) {
+            write_status_new = true;
+#ifndef _WIN32
+            write_open_flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+#else
+            if (filename) {
+                FILE* _test = fopen(filename, "r");
+                bool _exists = (_test != nullptr);
+                if (_test) fclose(_test);
+                if (_exists) {
+                    info.is_open = false;
+                    _mru_clear();
+                    units_[unit] = info;
+                    return false;
+                }
+            }
+            mode = "w";
+#endif
+        } else if (status && strcasecmp(status, "OLD") == 0) {
+#ifndef _WIN32
+            write_open_flags = O_WRONLY | O_CLOEXEC;
+#else
+            mode = "r+";
+#endif
+        } else {
+#ifndef _WIN32
+            write_open_flags = O_WRONLY | O_CREAT | O_CLOEXEC;
+#else
+            if (filename) {
+                FILE* test_fp = fopen(filename, "r");
+                if (test_fp) { fclose(test_fp); mode = "r+"; }
+                else { mode = "w"; }
+            } else {
+                mode = "w";
+            }
+#endif
+        }
     } else if (action_lower == "READWRITE") {
         // r+ requires file to exist; try w+ if file does not exist
         if (filename) {
@@ -2813,15 +2860,30 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
         }
     }
 
-    if (strcmp(form, "UNFORMATTED") == 0) {
+    std::string fmode = mode;
+    if (strcmp(form, "UNFORMATTED") == 0 && fmode.find('b') == std::string::npos) {
         // Append 'b' for binary if not already present
-        std::string fmode = mode;
-        if (fmode.find('b') == std::string::npos)
-            fmode += "b";
-        info.fp = fopen(filename, fmode.c_str());
-    } else {
-        info.fp = fopen(filename, mode);
+        fmode += "b";
     }
+#ifndef _WIN32
+    if (write_open_flags >= 0) {
+        int fd = ::open(filename, write_open_flags, 0666);
+        if (fd >= 0) {
+            info.fp = fdopen(fd, fmode.c_str());
+            if (!info.fp) ::close(fd);
+        } else if (write_status_new && errno == EEXIST) {
+            info.is_open = false;
+            _mru_clear();
+            units_[unit] = info;
+            return false;
+        }
+    } else {
+        info.fp = fopen(filename, fmode.c_str());
+    }
+#else
+    (void)write_status_new;
+    info.fp = fopen(filename, fmode.c_str());
+#endif
 
     if (!info.fp) {
         return false;  // OPEN failed

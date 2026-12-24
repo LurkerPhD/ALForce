@@ -2128,6 +2128,13 @@ class IoStmtFrame(_EvolvableFrame):
     status_expr: SyntaxBuildValue | None = None
     form_expr: SyntaxBuildValue | None = None
     access_expr: SyntaxBuildValue | None = None
+    blank_expr: SyntaxBuildValue | None = None
+    position_expr: SyntaxBuildValue | None = None
+    action_expr: SyntaxBuildValue | None = None
+    delim_expr: SyntaxBuildValue | None = None
+    sign_expr: SyntaxBuildValue | None = None
+    decimal_expr: SyntaxBuildValue | None = None
+    pad_expr: SyntaxBuildValue | None = None
     recl_expr: SyntaxBuildValue | None = None
     advance_expr: SyntaxBuildValue | None = None
     pending_spec_key: str = ""
@@ -2166,6 +2173,13 @@ class IoStmtFrame(_EvolvableFrame):
         status_expr: Any = _MISSING,
         form_expr: Any = _MISSING,
         access_expr: Any = _MISSING,
+        blank_expr: Any = _MISSING,
+        position_expr: Any = _MISSING,
+        action_expr: Any = _MISSING,
+        delim_expr: Any = _MISSING,
+        sign_expr: Any = _MISSING,
+        decimal_expr: Any = _MISSING,
+        pad_expr: Any = _MISSING,
         recl_expr: Any = _MISSING,
         advance_expr: Any = _MISSING,
         pending_spec_key: Any = _MISSING,
@@ -2174,7 +2188,6 @@ class IoStmtFrame(_EvolvableFrame):
         owned_spec_exprs: Any = _MISSING,
         paren_depth: Any = _MISSING,
         pos_ordinal: Any = _MISSING,
-        **_extra: Any,
     ) -> "IoStmtFrame":
         nf = object.__new__(IoStmtFrame)
         _IF_identity(nf, self.identity if identity is _MISSING else identity)
@@ -2195,6 +2208,13 @@ class IoStmtFrame(_EvolvableFrame):
         _IF_status_expr(nf, self.status_expr if status_expr is _MISSING else status_expr)
         _IF_form_expr(nf, self.form_expr if form_expr is _MISSING else form_expr)
         _IF_access_expr(nf, self.access_expr if access_expr is _MISSING else access_expr)
+        _IF_blank_expr(nf, self.blank_expr if blank_expr is _MISSING else blank_expr)
+        _IF_position_expr(nf, self.position_expr if position_expr is _MISSING else position_expr)
+        _IF_action_expr(nf, self.action_expr if action_expr is _MISSING else action_expr)
+        _IF_delim_expr(nf, self.delim_expr if delim_expr is _MISSING else delim_expr)
+        _IF_sign_expr(nf, self.sign_expr if sign_expr is _MISSING else sign_expr)
+        _IF_decimal_expr(nf, self.decimal_expr if decimal_expr is _MISSING else decimal_expr)
+        _IF_pad_expr(nf, self.pad_expr if pad_expr is _MISSING else pad_expr)
         _IF_recl_expr(nf, self.recl_expr if recl_expr is _MISSING else recl_expr)
         _IF_advance_expr(nf, self.advance_expr if advance_expr is _MISSING else advance_expr)
         _IF_pending_spec_key(nf, self.pending_spec_key if pending_spec_key is _MISSING else pending_spec_key)
@@ -2224,6 +2244,13 @@ _IF_file_expr = getattr(IoStmtFrame, "file_expr").__set__
 _IF_status_expr = getattr(IoStmtFrame, "status_expr").__set__
 _IF_form_expr = getattr(IoStmtFrame, "form_expr").__set__
 _IF_access_expr = getattr(IoStmtFrame, "access_expr").__set__
+_IF_blank_expr = getattr(IoStmtFrame, "blank_expr").__set__
+_IF_position_expr = getattr(IoStmtFrame, "position_expr").__set__
+_IF_action_expr = getattr(IoStmtFrame, "action_expr").__set__
+_IF_delim_expr = getattr(IoStmtFrame, "delim_expr").__set__
+_IF_sign_expr = getattr(IoStmtFrame, "sign_expr").__set__
+_IF_decimal_expr = getattr(IoStmtFrame, "decimal_expr").__set__
+_IF_pad_expr = getattr(IoStmtFrame, "pad_expr").__set__
 _IF_recl_expr = getattr(IoStmtFrame, "recl_expr").__set__
 _IF_advance_expr = getattr(IoStmtFrame, "advance_expr").__set__
 _IF_pending_spec_key = getattr(IoStmtFrame, "pending_spec_key").__set__

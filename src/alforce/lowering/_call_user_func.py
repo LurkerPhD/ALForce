@@ -824,11 +824,11 @@ def lower_bound_user_func_call(
                                                 ac_cases.append((gd_s, stmts_cf))
                                             else:
                                                 desc_name = fortran_descriptor_type_name(elem_s, desc_rank_f)
-                                                has_lower_f = (not is_ar_f) and any(
-                                                    not dim.lower_value.cases
-                                                    or guarded_case_value(dim.lower_value, gd_s, arena) != 1
-                                                    for dim in formal_shape.dimensions
-                                                )
+                                                # F2018 8.5.8.3: assumed-shape dummy lower bounds come
+                                                # from the dummy declaration (default 1 when omitted),
+                                                # never from the caller's descriptor, and rebasing must
+                                                # not mutate the caller's descriptor.
+                                                rebase_bounds_f = (not is_ar_f) and bool(formal_shape.dimensions)
                                                 deref_f: CppExpression = CppPtrDeref(
                                                     ptr_name=sl_s, target_type=desc_name
                                                 )
@@ -851,11 +851,11 @@ def lower_bound_user_func_call(
                                                     init_arr = deref_f
                                                 var_t_f: CppType = (
                                                     CppNamedType(name=desc_name)
-                                                    if has_lower_f
+                                                    if rebase_bounds_f
                                                     else CppReferenceType(pointee_type=CppNamedType(name=desc_name))
                                                 )
                                                 stmts_f.append(CppVarDecl(name=al_s, type=var_t_f, init_expr=init_arr))
-                                                if has_lower_f:
+                                                if rebase_bounds_f:
                                                     rebase_f: list[CppStatement] = [
                                                         CppExprStmt(
                                                             expr_obj=CppMethodCall(

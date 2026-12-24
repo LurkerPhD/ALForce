@@ -1263,14 +1263,15 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                         elif desc:
                             desc_type = fortran_descriptor_type_name(elem, desc_rank)
                             deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
-                            has_lower = (not is_assumed_rank) and any(
-                                not dim.lower_value.cases or guarded_case_value(dim.lower_value, guard, arena) != 1
-                                for dim in shape.dimensions
-                            )
+                            # F2018 8.5.8.3: assumed-shape dummy lower bounds come
+                            # from the dummy declaration (default 1 when omitted),
+                            # never from the caller's descriptor, and rebasing must
+                            # not mutate the caller's descriptor.
+                            rebase_bounds = (not is_assumed_rank) and bool(shape.dimensions)
                             init = deref
                             pres_cond_name = ptr
-                            if slot.optional:
-                                if not is_dyn_dummy and not is_proc_dummy:
+                            if slot.optional or is_entry_null:
+                                if slot.optional and not is_dyn_dummy and not is_proc_dummy:
                                     flag_name = hidden_present_param_name(name)
                                     optional.optional_value_flags[slot.dummy_entity] = flag_name
                                     present_entries.append((guard, [CppVarDecl(
@@ -1288,14 +1289,14 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                                        CppInitializerList(elements=[]), False))
                                 init = CppConditional(condition=CppVariableRef(name=pres_cond_name), when_true=deref,
                                                       when_false=CppVariableRef(name=absent))
-                            typ = CppNamedType(name=desc_type) if has_lower else CppReferenceType(
+                            typ = CppNamedType(name=desc_type) if rebase_bounds else CppReferenceType(
                                 pointee_type=CppNamedType(name=desc_type))
                             entries.append((guard, typ, init, False))
-                            if has_lower:
+                            if rebase_bounds:
                                 rebase: list[CppStatement] = [CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=name),
                                            method='set_lbound', args=[CppLiteral(value=str(i)), lb]))
                                           for i, lb in enumerate(lbs)]
-                                if slot.optional:
+                                if slot.optional or is_entry_null:
                                     post_case.append(CppIf(cond_obj=CppVariableRef(name=pres_cond_name), then_body=rebase))
                                 else:
                                     post_case.extend(rebase)

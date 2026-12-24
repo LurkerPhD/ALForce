@@ -487,6 +487,11 @@ def value_of_fn_name(rank: int | None = None) -> str:
     return "f2c::value_of"
 
 
+def matmul_operand_fn_name(rank: int) -> str:
+    """Runtime adapter preserving compile-time rank for MATMUL operands."""
+    return f"f2c::matmul_operand<{rank}>"
+
+
 def null_descriptor_slot_fn_name() -> str:
     """C++ name of the runtime helper that spells the slot a ``NULL()``
     actual hands to a POINTER/ALLOCATABLE dummy.

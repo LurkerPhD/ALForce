@@ -2836,12 +2836,47 @@ inline auto matmul(const arr<T, NA>& a, const arr<U, NB>& b) {
 // do not match (gap_matmul_slice_view / MYSTRAN JAC3D).  Materialize every
 // operand through to_arr() — arr returns itself, slice views materialize
 // shape-preserving in column-major element order, the same layout the arr
-// overloads read — then dispatch to the arr overloads.  SFINAE-bound to
-// operands exposing to_arr(), so the arr overloads stay unambiguous.
-template <typename A, typename B>
+// overloads read — then dispatch to the arr overloads.
+//
+// Operands with array_value_policy::materialize_at_rank (arrs_section,
+// _ew_sec, _ew_bin, _ew_neg, slice_view::_ew_leaf_t) flatten to rank 1 in
+// to_arr(), which would silently turn a matrix operand into a vector and
+// dispatch to _matmul_mv / _matmul_vm (gap_matmul_section_scalar_expr).
+// Refuse them on the unranked fallback; callers pass compile-time Fortran
+// ranks through f2c::matmul_operand<Rank>(arg) while keeping the un-templated
+// f2c::matmul(a, b) / f2c::matmul_logical(a, b) call spelling.
+template<int Rank, typename V>
+inline decltype(auto) matmul_operand(V&& v) {
+    constexpr auto policy = f2c_value_policy_v<V>;
+    if constexpr (policy == array_value_policy::materialize_at_rank && Rank > 0) {
+        return v.template to_arr_ranked<Rank>();
+    } else if constexpr (policy == array_value_policy::materialize_own_rank) {
+        return v.to_arr();
+    } else if constexpr (std::is_lvalue_reference_v<V>) {
+        return (v);
+    } else {
+        return std::decay_t<V>(std::forward<V>(v));
+    }
+}
+
+template <typename A, typename B,
+          std::enable_if_t<
+              f2c_value_policy_v<A> != array_value_policy::materialize_at_rank
+              && f2c_value_policy_v<B> != array_value_policy::materialize_at_rank,
+              int> = 0>
 inline auto matmul(const A& a, const B& b)
     -> decltype(f2c::matmul(a.to_arr(), b.to_arr())) {
     return f2c::matmul(a.to_arr(), b.to_arr());
+}
+
+template <typename A, typename B,
+          std::enable_if_t<
+              f2c_value_policy_v<A> != array_value_policy::materialize_at_rank
+              && f2c_value_policy_v<B> != array_value_policy::materialize_at_rank,
+              int> = 0>
+inline auto matmul_logical(const A& a, const B& b)
+    -> decltype(f2c::matmul_logical(a.to_arr(), b.to_arr())) {
+    return f2c::matmul_logical(a.to_arr(), b.to_arr());
 }
 
 // ── TRANSPOSE (unified over array_traits<A>) ────────────────────

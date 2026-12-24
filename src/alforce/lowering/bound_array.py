@@ -11,6 +11,7 @@ from alforce.abi.names import (
     default_logical_type_name,
     default_real_type_name,
     int_cast_type_name,
+    matmul_operand_fn_name,
     open_section_arg,
     range_type_name,
     read_tuple_fn_name,
@@ -1987,21 +1988,32 @@ def lower_array_or_elemental_call(
 
     if fn_name == "MATMUL":
         bound_mm = _bind_dummy_order(actuals, ("matrix_a", "matrix_b"))
-        mm_args = [
-            _materialize_rank_sensitive_arg(
-                program,
-                bound_mm[k],
-                lower_expr(program, bound_mm[k], int_width, real_width, local_vars),
-                argument_rank(bound_mm[k]),
-            )
-            for k in ("matrix_a", "matrix_b")
-            if k in bound_mm
-        ]
+        mm_keys = [k for k in ("matrix_a", "matrix_b") if k in bound_mm]
+        mm_ranks = [argument_rank(bound_mm[k]) for k in mm_keys]
         t0 = argument_type(bound_mm["matrix_a"]) if "matrix_a" in bound_mm else None
         if isinstance(t0, IntrinsicTypeExpr) and t0.category is IntrinsicCategory.LOGICAL:
             mm_name = type_directed_runtime_name("MATMUL", "logical") or runtime_name("MATMUL", int_width, real_width)
         else:
             mm_name = runtime_name("MATMUL", int_width, real_width)
+        if len(mm_keys) == 2 and all(r in (1, 2) for r in mm_ranks) and mm_ranks != [1, 1]:
+            mm_args: list[CppExpression] = []
+            for k, rk in zip(mm_keys, mm_ranks):
+                nid_mm = bound_mm[k]
+                arg_e = lower_expr(program, nid_mm, int_width, real_width, local_vars)
+                mat_e = _materialize_rank_sensitive_arg(program, nid_mm, arg_e, rk)
+                if mat_e is arg_e:
+                    mat_e = CppFunctionCall(name=matmul_operand_fn_name(rk), args=[arg_e])
+                mm_args.append(mat_e)
+            return CppFunctionCall(name=mm_name, args=mm_args, is_intrinsic=True)
+        mm_args = [
+            _materialize_rank_sensitive_arg(
+                program,
+                bound_mm[k],
+                lower_expr(program, bound_mm[k], int_width, real_width, local_vars),
+                rk,
+            )
+            for k, rk in zip(mm_keys, mm_ranks)
+        ]
         return CppFunctionCall(name=mm_name, args=mm_args, is_intrinsic=True)
 
     if fn_name in ("DOT_PRODUCT", "TRANSPOSE", "PACK", "UNPACK", "SPREAD", "MERGE", "PARITY", "NORM2"):

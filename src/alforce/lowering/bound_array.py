@@ -2000,7 +2000,7 @@ def lower_array_or_elemental_call(
             for k, rk in zip(mm_keys, mm_ranks):
                 nid_mm = bound_mm[k]
                 arg_e = lower_expr(program, nid_mm, int_width, real_width, local_vars)
-                mat_e = _materialize_rank_sensitive_arg(program, nid_mm, arg_e, rk)
+                mat_e = _materialize_section_if_needed(program, nid_mm, arg_e, rk)
                 if mat_e is arg_e:
                     mat_e = CppFunctionCall(name=matmul_operand_fn_name(rk), args=[arg_e])
                 mm_args.append(mat_e)

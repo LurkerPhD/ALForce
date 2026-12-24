@@ -855,8 +855,34 @@ public:
     static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
-        fortran_array d = from_contiguous(elems, extents, lbs);
-        d._write_dims(Rank, extents, lbs, steps, static_cast<size_t>(d._elem_span()));
+        if (elems == nullptr) {
+            if constexpr (Rank > 0) {
+                for (int k = 0; k < Rank; ++k) {
+                    if (extents[k] <= 0) {
+                        elems = _zero_size_sentinel();
+                        break;
+                    }
+                }
+            }
+        }
+        fortran_array d{};
+#ifdef F2C_ABI_IFORT
+        d.base_addr = elems;
+        d.elem_len = sizeof(T);
+        d._reserved0 = 0;
+        d._flags = 0x40000085;
+        d._rank = Rank;
+        d._type = 0;
+#else
+        d.data = elems;
+        d.dtype.elem_len = sizeof(T);
+        d.dtype.version = 0;
+        d.dtype.rank = static_cast<signed char>(Rank);
+        d.dtype.type = static_cast<signed char>(_dtype_type_code());
+        d.dtype.attribute = 0;
+        d.span = static_cast<ptrdiff_t>(sizeof(T));
+#endif
+        d._write_dims(Rank, extents, lbs, steps, sizeof(T));
         return d;
     }
     static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
@@ -2207,6 +2233,23 @@ public:
             uintptr_t lo, hi;
             _byte_span(lo, hi);
             if (!_run_hits(lo, hi, src, cnt)) {
+                if constexpr (R == 1) {
+                    const ptrdiff_t sb = _arr->_stride_bytes(_dim[0]);
+                    if (_step[0] == 1 && sb == static_cast<ptrdiff_t>(sizeof(T))) {
+                        const ptrdiff_t off = _base_byte_off
+                            + (_start[0] - _arr->_lbound(_dim[0])) * sb;
+                        T* __restrict dst = _arr->_elem_ptr_bytes_unchecked(off);
+                        if constexpr (std::is_same_v<std::decay_t<S>, T>
+                                      && std::is_trivially_copyable_v<T>) {
+                            std::memcpy(static_cast<void*>(dst),
+                                        static_cast<const void*>(src),
+                                        static_cast<std::size_t>(cnt) * sizeof(T));
+                        } else {
+                            for (int i = 0; i < cnt; ++i) dst[i] = src[i];
+                        }
+                        return;
+                    }
+                }
                 int i = 0;
                 _each([&](T* p) { if (i < cnt) *p = src[i]; ++i; });
                 return;
@@ -4316,8 +4359,28 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& 
     constexpr int R = SV::_f2c_rank;
     static_assert(R > 0, "a section view states its rank");
     (void)sizeof(T);
+    std::size_t total = 1;
+    ptrdiff_t steps[R];
+    bool is_contig = true;
+    ptrdiff_t run = 1;
+    p.ndim_ = (R <= 7 ? R : 0);
+    for (int k = 0; k < R && k < 7; ++k) {
+        const ptrdiff_t e = s.assoc_extent(k);
+        const ptrdiff_t st = s.assoc_step(k);
+        p.ext_[k] = static_cast<int>(e);
+        p.lbs_[k] = 1;
+        steps[k] = st;
+        if (e <= 0) {
+            total = 0;
+            is_contig = false;
+        } else {
+            total *= static_cast<std::size_t>(e);
+            if (st != run) is_contig = false;
+            run *= e;
+        }
+    }
     p.data_ = const_cast<T*>(s.assoc_base());
-    p.size_ = static_cast<std::size_t>(s.size());
+    p.size_ = total;
     p.owns_ = false;
     // A SECTION is an ASSOCIATION — see the arr overload in array_v2.h.
     p.assoc_ = true;
@@ -4326,18 +4389,13 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& 
     // scale only a dense or rank-1-stepped association uses.
     p.stride_ = 1;
     p.lb_ = 1;
-    p.lbs_[0] = 1;
-    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
-    for (int k = 0; k < R && k < 7; ++k) {
-        _e[k] = static_cast<int>(s.assoc_extent(k));
-        p.lbs_[k] = 1;
+    if (is_contig) {
+        for (int k = 0; k < 7; ++k) p.steps_[k] = 0;
+    } else {
+        for (int k = 0; k < R && k < 7; ++k)
+            p.steps_[k] = static_cast<int>(steps[k]);
+        for (int k = R; k < 7; ++k) p.steps_[k] = 0;
     }
-    // ``set_shape`` first: it CLEARS the recorded steps (they belong to the
-    // association being replaced), so the steps of THIS one are written after
-    // it.  Every binder in this header follows that order.
-    p.set_shape(R, _e);
-    for (int k = 0; k < R && k < 7; ++k)
-        p.steps_[k] = static_cast<int>(s.assoc_step(k));
 }
 
 // Mirror of ptr_array_bind_section (array_v2.h) for a native-Fortran pointer

@@ -516,13 +516,15 @@ inline int _clamp_ptr_rank(int r) noexcept {
 template <int Rank>
 struct ptr_desc_snapshot {
     static constexpr int _slots = (Rank > 0 ? Rank : 7);
-    int rank = (Rank > 0 ? Rank : 0);
-    bool assoc = false;
-    const void* data = nullptr;
-    std::size_t elem_len = 0;
-    ptrdiff_t ext[_slots] = {};
-    ptrdiff_t lbs[_slots] = {};
-    ptrdiff_t steps[_slots] = {};
+    int rank;
+    bool assoc;
+    const void* data;
+    std::size_t elem_len;
+    ptrdiff_t ext[_slots];
+    ptrdiff_t lbs[_slots];
+    ptrdiff_t steps[_slots];
+
+    ptr_desc_snapshot() noexcept : rank(Rank > 0 ? Rank : 0), assoc(false), data(nullptr), elem_len(0) {}
 
     template <typename T>
     void capture(const fortran_array<T, Rank>& desc) noexcept {
@@ -612,10 +614,25 @@ inline void store_desc_from_ptr_array(fortran_array<DescT, Rank>& desc,
         ptrdiff_t extents[Rank] = {};
         ptrdiff_t lbs[Rank] = {};
         ptrdiff_t steps[Rank] = {};
-        for (int k = 0; k < Rank; ++k) {
-            extents[k] = src.extent(k);
-            lbs[k] = src.lbound(k);
-            steps[k] = src.elem_stride(k);
+        bool has_steps = false;
+        for (int k = 0; k < 7; ++k) {
+            if (src.steps_[k] != 0) { has_steps = true; break; }
+        }
+        if (!has_steps) {
+            ptrdiff_t run = static_cast<ptrdiff_t>(src.stride_);
+            for (int k = 0; k < Rank; ++k) {
+                const ptrdiff_t e = src.extent(k);
+                extents[k] = e;
+                lbs[k] = src.lbound(k);
+                steps[k] = run;
+                run *= (e > 0 ? e : 0);
+            }
+        } else {
+            for (int k = 0; k < Rank; ++k) {
+                extents[k] = src.extent(k);
+                lbs[k] = src.lbound(k);
+                steps[k] = src.elem_stride(k);
+            }
         }
         DescT* base = _ptr_bind_base<DescT>(const_cast<PtrT*>(src.data()));
         if constexpr (fortran_array<DescT, Rank>::_is_char_marker) {
@@ -631,7 +648,8 @@ inline void store_desc_from_ptr_array(fortran_array<DescT, Rank>& desc,
 template <typename PtrT, int R2, typename DescT, int Rank,
           typename = std::enable_if_t<_ptr_elem_like_v<PtrT, DescT>>>
 inline void load_ptr_array_from_desc(ptr_array<PtrT, R2>& dst,
-                                     const fortran_array<DescT, Rank>& desc) noexcept {
+                                     const fortran_array<DescT, Rank>& desc,
+                                     bool steps_cleared = false) noexcept {
     const int r = (Rank > 0 ? Rank : _clamp_ptr_rank(desc.rank()));
     if (!desc.is_associated()) {
         dst.nullify();
@@ -640,15 +658,21 @@ inline void load_ptr_array_from_desc(ptr_array<PtrT, R2>& dst,
         }
         return;
     }
-    int exts[7] = {0, 0, 0, 0, 0, 0, 0};
-    int steps[7] = {0, 0, 0, 0, 0, 0, 0};
+    int steps[7];
     std::size_t total = (r > 0 ? 1 : 0);
+    bool is_contig = (r > 0);
+    std::size_t run = 1;
     for (int k = 0; k < r && k < 7; ++k) {
         const ptrdiff_t e = desc.extent(k);
-        exts[k] = static_cast<int>(e);
+        dst.ext_[k] = static_cast<int>(e);
         dst.lbs_[k] = static_cast<int>(desc.lbound(k));
         steps[k] = static_cast<int>(desc.elem_stride(k));
-        total *= static_cast<std::size_t>(e > 0 ? e : 0);
+        const std::size_t ue = static_cast<std::size_t>(e > 0 ? e : 0);
+        if (e <= 0 || static_cast<ptrdiff_t>(steps[k]) != static_cast<ptrdiff_t>(run)) {
+            is_contig = false;
+        }
+        run *= ue;
+        total *= ue;
     }
     dst.data_ = _ptr_bind_base<PtrT>(const_cast<DescT*>(desc.base()));
     dst.size_ = total;
@@ -667,9 +691,14 @@ inline void load_ptr_array_from_desc(ptr_array<PtrT, R2>& dst,
         dst.lb_ = 1;
         dst.stride_ = 1;
     }
-    dst.set_shape(r, exts);
-    for (int k = 0; k < r && k < 7; ++k) {
-        dst.steps_[k] = steps[k];
+    dst.ndim_ = (r > 0 && r <= 7) ? r : 0;
+    if (!is_contig) {
+        for (int k = 0; k < r && k < 7; ++k) dst.steps_[k] = steps[k];
+        if (!steps_cleared) {
+            for (int k = r; k < 7; ++k) dst.steps_[k] = 0;
+        }
+    } else if (!steps_cleared) {
+        for (int k = 0; k < 7; ++k) dst.steps_[k] = 0;
     }
 }
 
@@ -733,7 +762,7 @@ private:
         return *static_cast<const desc_type*>(static_cast<const void*>(&desc_));
     }
 
-    desc_storage_type desc_{};
+    desc_storage_type desc_;
     void* actual_ = nullptr;
     void (*writeback_)(void*, const desc_type&) noexcept = nullptr;
     detail::ptr_desc_snapshot<Rank> snap_{};
@@ -758,8 +787,8 @@ public:
           intent_out_(intent_out) {
         auto* src = static_cast<desc_type*>(desc_slot);
         if (src != nullptr && !intent_out) {
-            detail::load_ptr_array_from_desc(res_, *src);
-            snap_.capture(*src);
+            detail::load_ptr_array_from_desc(res_, *src, /*steps_cleared=*/true);
+            if (!intent_in) snap_.capture(*src);
         } else {
             res_.nullify();
             if constexpr (Rank == 0) {

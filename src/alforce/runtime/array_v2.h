@@ -599,29 +599,17 @@ public:
 
     void resize_uninit(std::size_t n) {
         if (n == 0) { _sz = 0; return; }
-        if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
-            throw std::bad_alloc();
-        if (_ptr == nullptr) {
-            if (n <= K) {
-                _ptr = _inline_ptr();
-                _sz = n;
-                _cap = K;
-                return;
-            }
-            T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
-            if (!p) throw std::bad_alloc();
-            _ptr = p; _sz = n; _cap = n;
+        if (_ptr == nullptr && n <= K) {
+            _ptr = _inline_ptr();
+            _sz = n;
+            _cap = K;
             return;
         }
         if (n <= _cap) {
             _sz = n;
             return;
         }
-        T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
-        if (!p) throw std::bad_alloc();
-        if (_sz > 0) std::memcpy(static_cast<void*>(p), static_cast<const void*>(_ptr), _sz * sizeof(T));
-        if (_ptr != _inline_ptr()) std::free(_ptr);
-        _ptr = p; _sz = n; _cap = n;
+        _resize_uninit_slow(n);
     }
     void resize(std::size_t n) {
         if (n == 0) { _sz = 0; return; }
@@ -669,6 +657,16 @@ public:
     const T* end() const noexcept { return _ptr ? _ptr + _sz : nullptr; }
 
 private:
+    __attribute__((noinline)) void _resize_uninit_slow(std::size_t n) {
+        if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
+            throw std::bad_alloc();
+        T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
+        if (!p) throw std::bad_alloc();
+        if (_ptr != nullptr && _sz > 0)
+            std::memcpy(static_cast<void*>(p), static_cast<const void*>(_ptr), _sz * sizeof(T));
+        if (_ptr != nullptr && _ptr != _inline_ptr()) std::free(_ptr);
+        _ptr = p; _sz = n; _cap = n;
+    }
     T* _inline_ptr() noexcept { return reinterpret_cast<T*>(_inline_raw); }
     const T* _inline_ptr() const noexcept { return reinterpret_cast<const T*>(_inline_raw); }
     void _release() noexcept {
@@ -2795,8 +2793,18 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
     }
 
     arr<T, 1> to_arr() const {
-        arr<T, 1> result(this->_count);
-        for (int i = 0; i < this->_count; ++i) result(i + 1) = _at(i);
+        arr<T, 1> result(typename arr<T, 1>::_uninit_tag{},
+                         std::array<int, 1>{this->_count});
+        T* __restrict dst = result.data();
+        if constexpr (Contiguous) {
+            const T* src = this->_start;
+            for (int i = 0; i < this->_count; ++i) dst[i] = src[i];
+        } else {
+            const int st = this->_step();
+            const T* src = this->_start;
+            for (int i = 0; i < this->_count; ++i)
+                dst[i] = src[static_cast<std::ptrdiff_t>(i) * st];
+        }
         return result;
     }
 
@@ -4210,6 +4218,49 @@ inline auto operator-(const A& a, const B& b) {
     constexpr int R = _cmp_common_rank<A, B>();
     return _arr_ew_sub(_cmp_operand<R>(a), _cmp_operand<R>(b));
 }
+template<typename T,
+         std::enable_if_t<_is_array_elem_v<T> && !std::is_same_v<T, bool>
+                          && !_ptr_runtime_char_v<T>, int> = 0>
+inline arr<T, 2> operator-(const ptr_array<T, 2>& a, arr<T, 2>&& b) {
+    const int n = b.capacity();
+    if (!b._is_view() && b.elem_step() == 1 && a.data_ != nullptr
+        && static_cast<std::size_t>(n) == a.size_) {
+        T* __restrict bp = b.data();
+        bool has_steps = false;
+        for (int k = 0; k < 7; ++k) {
+            if (a.steps_[k] != 0) { has_steps = true; break; }
+        }
+        if (!has_steps && a.stride_ == 1) {
+            const T* __restrict ap = a.data_;
+            for (int i = 0; i < n; ++i) bp[i] = ap[i] - bp[i];
+            return std::move(b);
+        }
+        if (a.ndim_ == 2) {
+            const ptrdiff_t s0 = a.elem_stride(0);
+            const ptrdiff_t s1 = a.elem_stride(1);
+            const int e0 = a.extent(0);
+            const int e1 = a.extent(1);
+            if (e0 == b.extent(0) && e1 == b.extent(1)) {
+                if (s0 == 1) {
+                    for (int j = 0; j < e1; ++j) {
+                        const T* ap = a.data_ + static_cast<ptrdiff_t>(j) * s1;
+                        for (int i = 0; i < e0; ++i) bp[i] = ap[i] - bp[i];
+                        bp += e0;
+                    }
+                } else {
+                    for (int j = 0; j < e1; ++j) {
+                        const T* ap = a.data_ + static_cast<ptrdiff_t>(j) * s1;
+                        for (int i = 0; i < e0; ++i)
+                            bp[i] = ap[static_cast<ptrdiff_t>(i) * s0] - bp[i];
+                        bp += e0;
+                    }
+                }
+                return std::move(b);
+            }
+        }
+    }
+    return _arr_ew_sub(a.template to_arr_ranked<2>(), b);
+}
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
                           && !_ew_pair_ok<A, B>::value, int> = 0>
@@ -4669,6 +4720,22 @@ template<typename T, int N, typename S,
                           || (std::is_arithmetic_v<S>
                               && !std::is_arithmetic_v<T>), int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
+template<typename T, int N,
+         std::enable_if_t<_is_array_elem_v<T> && !std::is_same_v<T, bool>, int> = 0>
+inline arr<T, N> operator*(arr<T, N>&& a, T s) {
+    if (!a._is_view() && a.elem_step() == 1) {
+        const int n = a.capacity();
+        T* __restrict ap = a.data();
+        for (int i = 0; i < n; ++i) ap[i] = ap[i] * s;
+        return std::move(a);
+    }
+    return static_cast<const arr<T, N>&>(a) * s;
+}
+template<typename T, int N,
+         std::enable_if_t<_is_array_elem_v<T> && !std::is_same_v<T, bool>, int> = 0>
+inline arr<T, N> operator*(T s, arr<T, N>&& a) {
+    return std::move(a) * s;
+}
 
 // The promoted spelling of the same two: an ARITHMETIC scalar against an
 // ARITHMETIC array of a different type (F2018 10.1.5).  Delegating to the
@@ -6470,6 +6537,40 @@ public:
                     return *this;
                 }
             }
+            if constexpr (R == 2) {
+                if (m > 0 && m == n) {
+                    const auto* sp = av.data();
+                    const std::ptrdiff_t s0 = _step[0], s1 = _step[1];
+                    const int c0 = _cnt[0], c1 = _cnt[1];
+                    const std::ptrdiff_t base = static_cast<std::ptrdiff_t>(_off[0]) + static_cast<std::ptrdiff_t>(_off[1]);
+                    const std::ptrdiff_t e0_span = static_cast<std::ptrdiff_t>(c0 - 1) * s0;
+                    const std::ptrdiff_t e1_span = static_cast<std::ptrdiff_t>(c1 - 1) * s1;
+                    const std::ptrdiff_t omin = base + (e0_span < 0 ? e0_span : 0) + (e1_span < 0 ? e1_span : 0);
+                    const std::ptrdiff_t omax = base + (e0_span > 0 ? e0_span : 0) + (e1_span > 0 ? e1_span : 0);
+                    const std::uintptr_t dlo = reinterpret_cast<std::uintptr_t>(_p + omin);
+                    const std::uintptr_t dhi = reinterpret_cast<std::uintptr_t>(_p + omax);
+                    const std::uintptr_t slo = reinterpret_cast<std::uintptr_t>(sp);
+                    const std::uintptr_t shi = reinterpret_cast<std::uintptr_t>(sp + (m - 1));
+                    if (dhi < slo || shi < dlo) {
+                        T* dcol = _p + base;
+                        const auto* scol = sp;
+                        if (s0 == 1) {
+                            for (int j = 0; j < c1; ++j) {
+                                for (int i = 0; i < c0; ++i) dcol[i] = scol[i];
+                                dcol += s1;
+                                scol += c0;
+                            }
+                        } else {
+                            for (int j = 0; j < c1; ++j) {
+                                for (int i = 0; i < c0; ++i) dcol[static_cast<std::ptrdiff_t>(i) * s0] = scol[i];
+                                dcol += s1;
+                                scol += c0;
+                            }
+                        }
+                        return *this;
+                    }
+                }
+            }
             for (int i = 0; i < n && i < av.size(); ++i) _p[_flat(i)] = av(i + 1);
         } else {
             int n = _count();
@@ -6528,6 +6629,30 @@ public:
                     d[static_cast<std::ptrdiff_t>(i) * dstep] = sp[static_cast<std::ptrdiff_t>(i) * sstep];
             }
             return *this;
+        }
+        if constexpr (R == 2) {
+            if (_cnt[0] == s._cnt[0] && _cnt[1] == s._cnt[1]) {
+                const int c0 = _cnt[0], c1 = _cnt[1];
+                const std::ptrdiff_t ds0 = _step[0], ds1 = _step[1];
+                const std::ptrdiff_t ss0 = s._step[0], ss1 = s._step[1];
+                T* dcol = _p + static_cast<std::ptrdiff_t>(_off[0]) + static_cast<std::ptrdiff_t>(_off[1]);
+                const T* scol = s._p + static_cast<std::ptrdiff_t>(s._off[0]) + static_cast<std::ptrdiff_t>(s._off[1]);
+                if (ds0 == 1 && ss0 == 1) {
+                    for (int j = 0; j < c1; ++j) {
+                        for (int i = 0; i < c0; ++i) dcol[i] = scol[i];
+                        dcol += ds1;
+                        scol += ss1;
+                    }
+                } else {
+                    for (int j = 0; j < c1; ++j) {
+                        for (int i = 0; i < c0; ++i)
+                            dcol[static_cast<std::ptrdiff_t>(i) * ds0] = scol[static_cast<std::ptrdiff_t>(i) * ss0];
+                        dcol += ds1;
+                        scol += ss1;
+                    }
+                }
+                return *this;
+            }
         }
         for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
         return *this;
@@ -8135,7 +8260,23 @@ inline void ptr_array<T, Rank>::assign_elements(const arr<U, M>& a) {
         _run_span(a.data(), m, static_cast<int>(a_step), slo, shi);
         const bool hits = (m > 0) && (lo < shi + sizeof(U) && slo < hi + sizeof(T));
         if (!hits) {
-            if (a_step == 1) {
+            bool has_steps = false;
+            for (int k = 0; k < 7; ++k) {
+                if (steps_[k] != 0) { has_steps = true; break; }
+            }
+            if (!has_steps && stride_ == 1 && a_step == 1) {
+                if constexpr (std::is_same_v<T, U> && _is_array_elem_v<T>
+                              && !std::is_same_v<T, bool>
+                              && std::is_trivially_copyable_v<T>) {
+                    if (m > 0)
+                        std::memcpy(static_cast<void*>(data_),
+                                    static_cast<const void*>(a.data()),
+                                    static_cast<std::size_t>(m) * sizeof(T));
+                } else {
+                    for (int i = 0; i < m; ++i)
+                        _assign_elem(data_[i], a.data()[i]);
+                }
+            } else if (a_step == 1) {
                 for (int i = 0; i < m; ++i)
                     _assign_elem(flat_elem(static_cast<std::size_t>(i)),
                                  a.data()[i]);

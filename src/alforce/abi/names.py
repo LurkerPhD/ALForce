@@ -1176,3 +1176,8 @@ def ptr_array_dummy_arg_type_name() -> str:
 def ptr_array_dummy_scope_type_name() -> str:
     """Return the C++ RAII scope binding a POINTER array dummy from a native descriptor ABI slot."""
     return "f2c::ptr_array_dummy_scope"
+
+
+def direct_1based_view_fn_name() -> str:
+    """Return the C++ runtime helper producing a 1-based read-only array view."""
+    return "f2c::direct_1based_view"

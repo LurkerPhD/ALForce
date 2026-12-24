@@ -1319,11 +1319,14 @@ struct list_repeat {
 };
 
 // Split ``tok`` into (count, value-text) when it carries an ``r*c``/``r*``
-// repeat.  A token with no repeat answers count 1 and itself.  Only a
-// DECIMAL count is a repeat; a ``*`` anywhere else (the assumed-size marker
-// inside a dimension, a stray asterisk) is left in the value for the
-// ordinary parse to reject, which is what makes malformed input visible.
-inline void split_list_repeat(const char* tok, long& count,
+// repeat (F2008 10.10.2 / F2018 13.10.3.2).  Returns true iff a valid
+// positive repeat prefix ``r*`` (including ``1*``) was stripped; otherwise
+// returns false and leaves ``count = 1``, ``is_null = false``, ``value = tok``.
+// Only a positive DECIMAL count is a repeat; a ``*`` anywhere else (the
+// assumed-size marker inside a dimension, a stray asterisk) or a zero/negative
+// count is left in the value for the ordinary parse to reject, which is what
+// makes malformed input visible.
+inline bool split_list_repeat(const char* tok, long& count,
                               std::string& value, bool& is_null) {
     count = 1;
     is_null = false;
@@ -1332,12 +1335,12 @@ inline void split_list_repeat(const char* tok, long& count,
     for (const char* p = tok; *p; ++p) {
         if (*p == '*') { star = p; break; }
     }
-    if (star == nullptr || star == tok) return;
+    if (star == nullptr || star == tok) return false;
     for (const char* p = tok; p < star; ++p) {
-        if (*p < '0' || *p > '9') return;   // not a count: leave it alone
+        if (*p < '0' || *p > '9') return false;   // not a count: leave it alone
     }
     long n = std::strtol(std::string(tok, star - tok).c_str(), nullptr, 10);
-    if (n < 0) return;
+    if (n <= 0) return false;
     count = n;
     value.assign(star + 1);
     is_null = value.empty();
@@ -1345,6 +1348,7 @@ inline void split_list_repeat(const char* tok, long& count,
     // (the blank ends the token) but `2*4.0 ` tokenizes without the blank.
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
         value.pop_back();
+    return true;
 }
 
 // Skip blanks, then read one list-directed token into *tok*.  Returns
@@ -1638,11 +1642,12 @@ inline bool next_list_value(list_stream& ls, list_repeat& rep, char* tok,
     if (tok[0] == '\0') { is_null = true; return true; }
     long count = 1;
     std::string value;
-    split_list_repeat(tok, count, value, is_null);
-    if (count > 1) {
-        rep.remaining = count - 1;
-        rep.is_null = is_null;
-        rep.value = value;
+    if (split_list_repeat(tok, count, value, is_null)) {
+        if (count > 1) {
+            rep.remaining = count - 1;
+            rep.is_null = is_null;
+            rep.value = value;
+        }
         std::snprintf(tok, cap, "%s", value.c_str());
     }
     return true;
@@ -1749,8 +1754,7 @@ inline bool _cx_take(list_stream& ls, _cx_tok& t, list_repeat& rep) {
             long count = 1;
             std::string value;
             bool is_null = false;
-            split_list_repeat(tok, count, value, is_null);
-            if (count != 1) {
+            if (split_list_repeat(tok, count, value, is_null)) {
                 // A complex value may span a COMMA, and the tokenizer ends a
                 // token there, so ``4*(1.0,2.0)`` arrives as ``4*(1.0``.
                 // The repeat's value is therefore COMPLETED here: when the
@@ -1782,9 +1786,11 @@ inline bool _cx_take(list_stream& ls, _cx_tok& t, list_repeat& rep) {
                     if (m > 0) value += ',';
                     value += more;
                 }
-                rep.remaining = count - 1;
-                rep.is_null = is_null;
-                rep.value = value;
+                if (count > 1) {
+                    rep.remaining = count - 1;
+                    rep.is_null = is_null;
+                    rep.value = value;
+                }
                 if (is_null) { t.empty = true; return true; }
                 std::snprintf(tok, sizeof(tok), "%s", value.c_str());
             }

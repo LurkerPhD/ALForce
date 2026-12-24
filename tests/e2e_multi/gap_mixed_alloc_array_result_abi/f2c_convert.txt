@@ -1,0 +1,8 @@
+# gap_mixed_alloc_array_result_abi — convert list
+# Mirrors the dftbplus mixed bisect build (bisect_logs/093.log):
+# the caller (main.f90) is converted to C++, while numderivs2.f90
+# (getDerivMatrixPtr), fieldscaling.f90 (scaledSoluteDipole_2 returning
+# real(dp), allocatable :: mu(:,:)), and mainio.f90 stay native Fortran.
+# native_mod.f90 is listed so the pipeline resolves the module interface.
+consumer.f90
+native_mod.f90

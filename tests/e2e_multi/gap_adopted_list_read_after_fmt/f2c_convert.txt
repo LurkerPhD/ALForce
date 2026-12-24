@@ -1,0 +1,3 @@
+# main.f90 (PROGRAM + formatted scan + list-directed reads) is converted to C++;
+# opener.f90 stays native Fortran.
+main.f90

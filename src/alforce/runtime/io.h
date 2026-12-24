@@ -2157,7 +2157,11 @@ struct read_builder {
     // ERR=/EOR= class.  Called from the destructor so it runs once, after
     // every item of the statement has been transferred.
     void _finish_nonadv() {
-        if (!_adv_no || unit_num <= 0) return;
+        // unit_num == 0 marks an internal-file reader (ADVANCE='NO' is only
+        // for external units; F2018 C1221). Negative values are valid Fortran
+        // NEWUNIT= handles (F2018 12.5.6.12), except while a defined-I/O
+        // internal-file frame owns the same number (gfortran -10).
+        if (!_adv_no || unit_num == 0 || is_active_internal_unit(unit_num)) return;
         if (_nonadv_done) return;
         _nonadv_done = true;
         // A DT item's error condition is already the statement's answer; the
@@ -2188,14 +2192,16 @@ struct read_builder {
             read_error = false;
         }
         try {
-            auto& _na = units().get_info(unit_num);
-            if (_eor_cond || _record_len <= 0) {
-                _na.nonadv_pending = false;
-            } else {
-                _na.nonadv_pending = true;
-                _na.nonadv_len = _record_len;
-                std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
-                _na.nonadv_off = _record_offset;
+            if (units().is_connected(unit_num)) {
+                auto& _na = units().get_info(unit_num);
+                if (_eor_cond || _record_len <= 0) {
+                    _na.nonadv_pending = false;
+                } else {
+                    _na.nonadv_pending = true;
+                    _na.nonadv_len = _record_len;
+                    std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
+                    _na.nonadv_off = _record_offset;
+                }
             }
         } catch (...) {}
     }

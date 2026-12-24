@@ -520,17 +520,25 @@ def _lower_io_statement(
             return ru
         return _resolve_io_var_name("unit", ru)
 
+    def _resolve_io_entity_expr(eid: EntityID) -> CppExpression:
+        io_arena = program.guard_arena()
+        np = program.single_name_for(eid)
+        folded = lower_scalar_param_expr(
+            program, eid, np.module_name, bnode.source_guard, io_arena, int_width, real_width,
+        )
+        if folded is not None:
+            return folded
+        return module_var_ref_expr(program, eid, np)
+
     extra_spec_map: dict[str, tuple[str, CppExpression | None]] = {}
     if isinstance(io_plan, IOPlan) and io_plan.extra_char_specs:
         for sp_k, sp_val, sp_eid in io_plan.extra_char_specs:
             if not isinstance(sp_eid, EntityID):
                 extra_spec_map[sp_k] = (sp_val, None)
+            elif sp_val in active_state.local_vars:
+                extra_spec_map[sp_k] = ("", CppVariableRef(name=active_state.local_vars[sp_val]))
             else:
-                if sp_val in active_state.local_vars:
-                    extra_spec_map[sp_k] = ("", CppVariableRef(name=active_state.local_vars[sp_val]))
-                else:
-                    sp_np = program.single_name_for(sp_eid)
-                    extra_spec_map[sp_k] = ("", CppVariableRef(name=sp_np.emitted_name, module_name=sp_np.module_name))
+                extra_spec_map[sp_k] = ("", _resolve_io_entity_expr(sp_eid))
 
     def _io_char_spec(fld_name: str) -> tuple[str, CppExpression | None]:
         if fld_name in extra_spec_map:
@@ -568,8 +576,7 @@ def _lower_io_statement(
             return "", CppVariableRef(name=active_state.local_vars[low_s])
         if ref_id is not None and program.reference(ref_id).targets.cases:
             eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
-            np = program.single_name_for(eid)
-            return "", CppVariableRef(name=np.emitted_name, module_name=np.module_name)
+            return "", _resolve_io_entity_expr(eid)
         return "", CppVariableRef(name=low_s)
 
     iostat_e = _io_spec_expr("iostat_var")

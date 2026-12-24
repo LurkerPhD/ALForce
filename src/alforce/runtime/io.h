@@ -6093,12 +6093,15 @@ inline inquire_file_builder inquire_file(const fstring_view& filename) {
     return inquire_file_builder(filename);
 }
 
-// fstring<N> (space-padded, non-NUL-terminated) must take the length-aware
-// path — the const char* overload would lose the length via operator
-// const char* and read past the buffer.
-template<size_t N>
-inline inquire_file_builder inquire_file(const fstring<N>& s) {
-    return inquire_file_builder(fstring_view(s.data(), s.capacity()));
+// All runtime CHARACTER scalar types (fstring<N>, fstring_view, fstring_dyn,
+// substr_proxy<S>, fortran_char, char_component_ref) carry an explicit length
+// and may not be NUL-terminated.  Route them through the length-aware path so
+// implicit operator const char*() cannot fall through to inquire_file(const
+// char*) and read past the declared length.
+template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+inline inquire_file_builder inquire_file(const S& s) {
+    return inquire_file_builder(
+        fstring_view(s.data(), detail::char_scalar_len(s)));
 }
 
 } // namespace f2c

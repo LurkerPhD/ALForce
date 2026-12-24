@@ -561,3 +561,68 @@ def test_monitor_does_not_reopen_resolved_workflow_abnormal_exit(
     with store.Store(db_path) as s:
         assert s.alerts.list(status='active') == []
         assert s.alerts.get(aid)['status'] == 'resolved'
+
+
+def test_monitor_dedupes_tree_monotonic_by_prev_unit_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / '.alforce' / 'state.db'
+    now_ts = datetime(2026, 12, 24, 15, 0, 0).timestamp()
+    with store.Store(db_path) as s:
+        s.corpus.ensure('demo', target_dir=str(tmp_path))
+
+    current = [{
+        'prev_unit_key': 'control:abort:hist',
+        'curr_unit_key': 'bisect:batch_build:hist:9',
+        'prev_ts': '2026-12-21 14:40:16',
+        'curr_ts': '2026-12-21 04:44:38',
+    }]
+
+    from util import check_tree_monotonic
+
+    monkeypatch.setattr(check_tree_monotonic, 'check_db', lambda _p: list(current))
+    monkeypatch.setattr(monitor, '_list_running_workflows', lambda _r, _a: ([], None))
+    monkeypatch.setattr(
+        monitor.daemon,
+        'inspect_daemons',
+        lambda **_kw: {'temporal': [{}], 'worker': [{}], 'monitor': [{}], 'mcp': [{}], 'run_wait': [], 'warnings': []},
+    )
+
+    sweep1 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts)
+    mono1 = [a for a in sweep1['upserted'] if a['kind'] == 'tree_monotonic_violation']
+    assert len(mono1) == 1
+    aid = mono1[0]['id']
+
+    with store.Store(db_path) as s:
+        s.alerts.ack(aid, note='historical inversion', ts='2026-12-24 15:00:10')
+
+    # Sliding neighbor shifts curr_unit_key while prev_unit_key stays identical.
+    current[0] = {
+        'prev_unit_key': 'control:abort:hist',
+        'curr_unit_key': 'bisect:batch_build:hist:10',
+        'prev_ts': '2026-12-21 14:40:16',
+        'curr_ts': '2026-12-21 04:44:54',
+    }
+    sweep2 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts + 300)
+    mono2 = [a for a in sweep2['upserted'] if a['kind'] == 'tree_monotonic_violation']
+    assert len(mono2) == 1
+    assert mono2[0]['id'] == aid
+    assert mono2[0]['status'] == 'acked'
+    assert mono2[0]['is_new'] is False
+    with store.Store(db_path) as s:
+        assert s.alerts.list(status='open') == []
+
+    # A new inversion source (different prev_unit_key) still opens a new alert.
+    current[0] = {
+        'prev_unit_key': 'control:abort:other',
+        'curr_unit_key': 'bisect:batch_build:other:1',
+        'prev_ts': '2026-12-24 15:00:00',
+        'curr_ts': '2026-12-24 14:00:00',
+    }
+    sweep3 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts + 600)
+    mono3 = [a for a in sweep3['upserted'] if a['kind'] == 'tree_monotonic_violation']
+    assert len(mono3) == 1
+    assert mono3[0]['id'] != aid
+    assert mono3[0]['status'] == 'open'
+    assert mono3[0]['is_new'] is True

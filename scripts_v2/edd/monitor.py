@@ -489,10 +489,7 @@ def inspect_once(
                 if mono_viols:
                     v0 = mono_viols[0]
                     candidates.append({
-                        'dedupe_key': (
-                            f"tree_monotonic:{_slug(v0.get('prev_unit_key', ''))}:"
-                            f"{_slug(v0.get('curr_unit_key', ''))}"
-                        ),
+                        'dedupe_key': f"tree_monotonic:{_slug(v0.get('prev_unit_key', ''))}",
                         'severity': 'critical',
                         'kind': 'tree_monotonic_violation',
                         'corpus': '',

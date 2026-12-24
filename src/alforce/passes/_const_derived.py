@@ -35,13 +35,13 @@ from alforce.kind_defaults import (
 )
 from alforce.passes.solve_array_const import (
     MAX_CONST_ARRAY_ELEMENTS,
-    _col_major_strides,
     _elem_byte_size,
     _prod,
     _unpack_scalar_bytes,
     coerce_const_for_decl,
     eval_const_array_subscript,
     eval_transfer_bytes_for_const,
+    resolve_array_subscript_indices,
 )
 
 
@@ -853,25 +853,26 @@ class _ConstDerivedMixin(_ConstEvaluatorBase):
             out_dsub: list[tuple[GuardID, _ConstStruct | _ConstStructArray, tuple[OriginID, ...]]] = []
             for ig, sa, ap_prov in base_arrs:
                 rank = len(sa.shape)
-                if len(raw_specs) != rank or not all(not sp[0] and sp[1] is not None for sp in raw_specs):
+                if len(raw_specs) != rank:
                     continue
-                idx_nodes = tuple(sp[1] for sp in raw_specs if sp[1] is not None)
                 lbs_s = sa.lower_bounds if len(sa.lower_bounds) == rank else (1,) * rank
-                ubs_s = tuple(lb + ex - 1 for lb, ex in zip(lbs_s, sa.shape))
-                strides_s = _col_major_strides(sa.shape)
-                for cg, idx_vals, cp in self._cross_eval(idx_nodes, scope_id, ig, local_env=local_env):
-                    if any(not isinstance(v, int) or isinstance(v, bool) for v in idx_vals):
-                        continue
-                    flat = 0
-                    ok_b = True
-                    for d_i, iv in enumerate(idx_vals):
-                        assert isinstance(iv, int)
-                        if sa.shape[d_i] <= 0 or not (lbs_s[d_i] <= iv <= ubs_s[d_i]):
-                            ok_b = False
-                            break
-                        flat += (iv - lbs_s[d_i]) * strides_s[d_i]
-                    if ok_b:
-                        out_dsub.append((cg, sa.elements[flat], (*ap_prov, *cp, node.origin)))
+                for cg, resolved_specs, cp in self._resolve_subscript_specs_under_guard(
+                    raw_specs, scope_id, ig, node.origin, local_env=local_env
+                ):
+                    sub_pos = resolve_array_subscript_indices(sa.shape, lbs_s, resolved_specs)
+                    if isinstance(sub_pos, int):
+                        out_dsub.append((cg, sa.elements[sub_pos], (*ap_prov, node.origin, *cp)))
+                    elif sub_pos is not None:
+                        out_shp, flat_idxs = sub_pos
+                        out_dsub.append((
+                            cg,
+                            _ConstStructArray(
+                                shape=out_shp,
+                                lower_bounds=(1,) * len(out_shp),
+                                elements=tuple(sa.elements[idx] for idx in flat_idxs),
+                            ),
+                            (*ap_prov, node.origin, *cp),
+                        ))
             return out_dsub
         return []
 

@@ -3305,8 +3305,7 @@ F2C_RT_INLINE const std::string* no_data_literal_cached(const char* fmt) {
 // prevents implicit `operator const char*()` / raw `.data()` overruns.
 template<typename T>
 struct _is_scalar_char_fmt : std::bool_constant<
-    is_fstring_like_v<T> || std::is_same_v<T, fortran_char>
-    || std::is_same_v<T, std::string>> {};
+    is_f2c_char_scalar_v<T> || std::is_same_v<T, std::string>> {};
 template<typename T>
 struct _is_scalar_char_fmt<common_ref<T>>
     : _is_scalar_char_fmt<std::decay_t<T>> {};
@@ -3527,7 +3526,7 @@ struct write_builder {
         // whose write_t recursion and data line both vanished — the frame's
         // ``text`` was 0 bytes at ``internal_io_end``).
         if (fp && !_batched && !write_error && !_suppressed && rec_num == 0 &&
-            !active_batched_write && unit_num != internal_unit_number) {
+            !active_batched_write && !is_active_internal_unit(unit_num)) {
             FILE* ms = _f2c_batch_ms.acquire();
             if (ms) {
                 _real_fp = fp; fp = ms; _batched = true;
@@ -5288,8 +5287,7 @@ F2C_RT_INLINE void write_builder::_init_write_builder() {
     // A DEFINED-I/O procedure's transfer to the internal unit: each
     // STATEMENT formats into the frame's private memstream from the
     // start (see runtime/unit_manager.h's internal_io_frame block).
-    if (unit_num == internal_unit_number && internal_io_top
-            && internal_io_top->fp) {
+    if (is_active_internal_unit(unit_num) && internal_io_top->fp) {
         rewind(internal_io_top->fp);
     }
     // One fetch of the process-lifetime singleton for the whole
@@ -5306,7 +5304,7 @@ F2C_RT_INLINE void write_builder::_init_write_builder() {
     // ``unit_num > 0`` guard skipped the access check for exactly the
     // units that never got one, leaving gap_dg_negative_unit's
     // ``write(unit=-1)`` refused later with 47.
-    if (fp && unit_num != internal_unit_number
+    if (fp && !is_active_internal_unit(unit_num)
             && !U.can_write(unit_num)
             && !(unit_num < 0 && U.can_write(6)))
         write_error = true;
@@ -5345,7 +5343,7 @@ F2C_RT_INLINE write_builder::~write_builder() {
         // where the frame's ``text`` was 0 bytes at ``internal_io_end``
         // and the internal file came back blank.  The frame arm below is
         // the ONLY place that stream is filled, so it has to run here.
-        if (unit_num == internal_unit_number && internal_io_top) {
+        if (is_active_internal_unit(unit_num)) {
             internal_io_frame* _fr = internal_io_top;
             if (_fr->fp) {
                 fflush(_fr->fp);
@@ -5415,7 +5413,7 @@ F2C_RT_INLINE write_builder::~write_builder() {
     // unit accumulate in ONE record (measured on gfortran; see
     // runtime/unit_manager.h), while the record breaks the FORMAT
     // carries ('/' → '\n') stay in the text.
-    if (unit_num == internal_unit_number) {
+    if (is_active_internal_unit(unit_num)) {
         _flush_batched();
         internal_io_frame* _fr = internal_io_top;
         if (_fr && fp) {
@@ -5443,7 +5441,7 @@ F2C_RT_INLINE write_builder::~write_builder() {
     // which printed nothing and reported 47 where ifort prints " Hello"
     // and reports 0.  A unit that IS a connection keeps its own answer;
     // only the unresolved case falls back to the stream's.
-    if (unit_num != internal_unit_number
+    if (!is_active_internal_unit(unit_num)
             && !U.can_write(unit_num)
             && !(unit_num < 0 && U.can_write(6))) {
         write_error = true;

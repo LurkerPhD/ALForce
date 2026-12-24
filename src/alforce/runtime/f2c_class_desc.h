@@ -260,9 +260,14 @@ struct poly_type {
     // element.
     void (*destroy)(void*, size_t);
     void* (*clone)(const void*, size_t);
-    // The array forms take a BYTE count.
+    // The array forms take element/unit counts (``units`` is
+    // ``count * char_len`` for CHARACTER, ``count`` otherwise); ``clone_array``
+    // additionally accepts character length, extents, per-dimension signed
+    // strides, and rank so cloning any strided descriptor produces a dense
+    // deep copy.
     void (*destroy_array)(void*);
-    void* (*clone_array)(const void*, size_t);
+    void* (*clone_array)(const void*, size_t, size_t, const ptrdiff_t*,
+                         const ptrdiff_t*, int);
     void* (*alloc_array)(size_t);
     // A DEFAULT-CONSTRUCTED storage element — what ``ALLOCATE(t :: x)``
     // needs, where the type is the type-spec's and the caller only has its
@@ -355,17 +360,85 @@ inline void poly_destroy_array(void* p) {
 }
 
 template<typename T>
-inline void* poly_clone_array(const void* p, size_t bytes) {
+inline void* poly_clone_array(const void* p, size_t count,
+                              size_t char_len,
+                              const ptrdiff_t* extents,
+                              const ptrdiff_t* strides,
+                              int rank) {
     using E = typename poly_elem<T>::type;
-    E* d = new E[bytes > 0 ? bytes : 1]();
-    std::memcpy(d, p, bytes * sizeof(E));
-    return d;
+    auto elem_off = [&](size_t i) -> ptrdiff_t {
+        if (strides == nullptr || rank <= 0) {
+            return static_cast<ptrdiff_t>(i);
+        }
+        if (rank == 1) {
+            return static_cast<ptrdiff_t>(i) * strides[0];
+        }
+        ptrdiff_t off = 0;
+        size_t rem = i;
+        for (int d = 0; d < rank; ++d) {
+            const ptrdiff_t e = (extents != nullptr) ? extents[d] : 0;
+            if (e <= 0) return 0;
+            const size_t ue = static_cast<size_t>(e);
+            off += static_cast<ptrdiff_t>(rem % ue) * strides[d];
+            rem /= ue;
+        }
+        return off;
+    };
+    auto is_unit_dense = [&]() -> bool {
+        if (strides == nullptr || rank <= 0) return true;
+        ptrdiff_t run = 1;
+        for (int d = 0; d < rank; ++d) {
+            if (strides[d] != run) return false;
+            const ptrdiff_t e = (extents != nullptr) ? extents[d] : 0;
+            if (e <= 0) return true;
+            run *= e;
+        }
+        return true;
+    };
+    const bool dense = is_unit_dense();
+    if constexpr (std::is_same_v<E, char>) {
+        const size_t total = count * char_len;
+        char* d = new char[total > 0 ? total : 1]();
+        if (dense) {
+            if (total > 0) std::memcpy(d, p, total);
+        } else if (char_len > 0) {
+            const char* s = static_cast<const char*>(p);
+            for (size_t i = 0; i < count; ++i) {
+                const ptrdiff_t src_off = elem_off(i)
+                    * static_cast<ptrdiff_t>(char_len);
+                std::memcpy(d + i * char_len, s + src_off, char_len);
+            }
+        }
+        return d;
+    } else {
+        E* d = new E[count > 0 ? count : 1]();
+        const E* s = static_cast<const E*>(p);
+        if constexpr (std::is_trivially_copyable_v<E>) {
+            if (dense) {
+                if (count > 0) std::memcpy(d, s, count * sizeof(E));
+            } else {
+                for (size_t i = 0; i < count; ++i) {
+                    std::memcpy(&d[i], &s[elem_off(i)], sizeof(E));
+                }
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                const E& src_elem = s[elem_off(i)];
+                if constexpr (std::is_copy_assignable_v<E>) {
+                    d[i] = src_elem;
+                } else {
+                    std::memcpy(&d[i], &src_elem, sizeof(E));
+                }
+            }
+        }
+        return d;
+    }
 }
 
 template<typename T>
-inline void* poly_alloc_array(size_t bytes) {
+inline void* poly_alloc_array(size_t units) {
     using E = typename poly_elem<T>::type;
-    return new E[bytes > 0 ? bytes : 1]();
+    return new E[units > 0 ? units : 1]();
 }
 
 // A DEFAULT-CONSTRUCTED element of the tag's type: the storage ALLOCATE's
@@ -977,6 +1050,161 @@ inline void poly_gfortran_order_parent(const poly_type* parent,
     addrs.swap(oaddrs);
 }
 
+// Wire layout of a gfortran array descriptor header passed to ``_final``.
+struct poly_gfortran_array_dim {
+    ptrdiff_t stride;
+    ptrdiff_t lbound;
+    ptrdiff_t ubound;
+};
+static_assert(sizeof(poly_gfortran_array_dim) == 24,
+              "gfortran array descriptor dimension is three ptrdiff_t words");
+
+struct poly_gfortran_array_hdr {
+    void* data;
+    ptrdiff_t offset;
+    struct {
+        size_t elem_len;
+        int32_t version;
+        signed char rank;
+        signed char type;
+        signed short attribute;
+    } dtype;
+    ptrdiff_t span;
+};
+static_assert(sizeof(poly_gfortran_array_hdr) == 40,
+              "gfortran array descriptor header is 40 bytes on LP64");
+
+// gfortran ``_copy(src, dst)`` callback for a synthesized vtable.
+// Native gfortran allocates raw uninitialized storage via malloc and passes
+// ``src`` and ``dst`` here for ``allocate(copy, source=src)``,
+// ``allocate(T :: x)``, and polymorphic assignment.  Placement
+// default-constructing ``T`` and invoking ``operator=`` matches
+// ``scalar_value_new``: allocatable descriptor components (whose copy
+// constructor is a shallow bitwise copy) are deep-copied via
+// ``assign_component`` instead of sharing heap storage with ``src``.
+template<typename T>
+inline void poly_gfortran_copy(const void* src, void* dst) {
+    if (src == nullptr || dst == nullptr || src == dst) return;
+    const T* s = static_cast<const T*>(src);
+    if constexpr (std::is_default_constructible_v<T>
+                  && std::is_copy_assignable_v<T>) {
+        T* d = ::new (dst) T();
+        *d = *s;
+    } else if constexpr (std::is_copy_constructible_v<T>) {
+        ::new (dst) T(*s);
+    }
+}
+
+template<typename T>
+inline const void* poly_gfortran_copy_ptr() {
+    if constexpr ((std::is_default_constructible_v<T>
+                   && std::is_copy_assignable_v<T>)
+                  || std::is_copy_constructible_v<T>) {
+        return reinterpret_cast<const void*>(&poly_gfortran_copy<T>);
+    } else {
+        return nullptr;
+    }
+}
+
+// gfortran ``_final(array, byte_stride, fini_coarray)`` callback for a
+// synthesized vtable.  Runs any declared FINAL hook(s) and resets non-trivial
+// objects (via ``poly_reset_scalar``, which invokes ``assign_component({})``
+// to release allocatable descriptor components before native gfortran frees
+// the outer block).
+template<typename T>
+inline int32_t poly_gfortran_final(void* raw_desc, int64_t byte_stride,
+                                   int8_t /*fini_coarray*/) {
+    if (raw_desc == nullptr) return 0;
+    const auto* desc = static_cast<const poly_gfortran_array_hdr*>(raw_desc);
+    if (desc->data == nullptr) return 0;
+    constexpr bool do_reset = !std::is_trivially_copy_assignable_v<T>
+                              && std::is_default_constructible_v<T>
+                              && std::is_copy_assignable_v<T>;
+    const int rank = static_cast<int>(desc->dtype.rank);
+    const size_t step = byte_stride > 0
+        ? static_cast<size_t>(byte_stride)
+        : sizeof(T);
+    if (rank <= 0) {
+        if constexpr (poly_final<T>::has) {
+            poly_final<T>::scalar(desc->data);
+        }
+        if constexpr (do_reset) {
+            poly_reset_scalar<T>(desc->data);
+        }
+        return 0;
+    }
+    if (rank > 15) return 0;
+    const auto* dims = reinterpret_cast<const poly_gfortran_array_dim*>(
+        static_cast<const unsigned char*>(raw_desc)
+        + sizeof(poly_gfortran_array_hdr));
+    ptrdiff_t extents[15]{};
+    ptrdiff_t lbs[15]{};
+    ptrdiff_t strides[15]{};
+    size_t total = 1;
+    for (int k = 0; k < rank; ++k) {
+        const ptrdiff_t lb = dims[k].lbound;
+        const ptrdiff_t ub = dims[k].ubound;
+        const ptrdiff_t ext = ub >= lb ? (ub - lb + 1) : 0;
+        if (ext == 0) return 0;
+        extents[k] = ext;
+        lbs[k] = lb;
+        strides[k] = dims[k].stride;
+        total *= static_cast<size_t>(ext);
+    }
+    bool ran_array_final = false;
+    if constexpr (poly_final<T>::has_array) {
+        ran_array_final = poly_final<T>::array(
+            desc->data, extents, lbs, rank, step);
+    }
+    if (!ran_array_final || do_reset) {
+        auto* base = static_cast<unsigned char*>(desc->data);
+        for (size_t idx = 0; idx < total; ++idx) {
+            size_t rem = idx;
+            ptrdiff_t elem_off = 0;
+            for (int k = 0; k < rank; ++k) {
+                const size_t coord = rem % static_cast<size_t>(extents[k]);
+                rem /= static_cast<size_t>(extents[k]);
+                elem_off += static_cast<ptrdiff_t>(coord) * strides[k];
+            }
+            void* elem = base + elem_off * static_cast<ptrdiff_t>(step);
+            if (!ran_array_final) {
+                if constexpr (poly_final<T>::has) {
+                    poly_final<T>::scalar(elem);
+                }
+            }
+            if constexpr (do_reset) {
+                poly_reset_scalar<T>(elem);
+            }
+        }
+    }
+    return 0;
+}
+
+template<typename T>
+inline const void* poly_gfortran_final_ptr() {
+    if constexpr (poly_final<T>::has || poly_final<T>::has_array
+                  || (!std::is_trivially_copy_assignable_v<T>
+                      && std::is_default_constructible_v<T>
+                      && std::is_copy_assignable_v<T>)) {
+        return reinterpret_cast<const void*>(&poly_gfortran_final<T>);
+    } else {
+        return nullptr;
+    }
+}
+
+template<typename T>
+inline const void* poly_gfortran_def_init_ptr() {
+    if constexpr (std::is_default_constructible_v<T>) {
+        // Heap-allocate permanently to match the synthesized vtable's own
+        // lifetime and avoid static-destruction ordering issues.
+        static const T* const inst = new T();
+        return static_cast<const void*>(inst);
+    } else {
+        static const unsigned char zero[sizeof(T)]{};
+        return static_cast<const void*>(zero);
+    }
+}
+
 // The native compiler's vtable for a derived type that only exists in this
 // build's converted code: no native object emits ``__vtab_<mod>_<Type>``
 // (the weak extern resolves to null), yet a NATIVE module procedure receiving
@@ -990,8 +1218,12 @@ inline void poly_gfortran_order_parent(const poly_type* parent,
 // the header a native ``class`` consumer also reads (``_size``, ``_extends``,
 // ``_hash``).  A converted-only parent already carries its own synthetic
 // vtable in ``native_vtab``, in the same wire layout, so the same ordering
-// applies recursively.  ``_def_init``/``_copy``/``_final``/``_deallocate``
-// stay null, as they are on an abstract native type's own vtable.
+// applies recursively.  ``_def_init`` supplies the default-initialized
+// template bytes for native ``allocate(copy, mold=src)``, ``_copy``
+// deep-copies ``T`` into raw malloc'd storage, and ``_final`` runs any FINAL
+// hook and releases allocatable components so native ``allocate(copy,
+// source=src)`` / ``deallocate(copy)`` work without null-pointer crashes or
+// leaks; ``_deallocate`` stays null until a native trigger is evidenced.
 template<typename T>
 inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
                                             const poly_binding* own_bt,
@@ -1054,9 +1286,9 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
     vt->pad = 0;
     vt->size = static_cast<uint64_t>(sizeof(T));
     vt->extends = parent != nullptr ? parent->native_vtab : nullptr;
-    vt->def_init = nullptr;
-    vt->copy = nullptr;
-    vt->final = nullptr;
+    vt->def_init = poly_gfortran_def_init_ptr<T>();
+    vt->copy = poly_gfortran_copy_ptr<T>();
+    vt->final = poly_gfortran_final_ptr<T>();
     vt->deallocate = nullptr;
     const void** slots = reinterpret_cast<const void**>(mem + sizeof(poly_gfortran_vtab));
     for (size_t k = 0; k < n; ++k) slots[k] = addrs[k];
@@ -1076,10 +1308,10 @@ inline const poly_type* poly_tag_derived() {
     const void* const* tbl = poly_ifort_tbplist<T>(parent, bt, nb);
     const ifort_info_list_t* il = poly_ifort_infolist<T>();
 #else
-    const void* nv = poly_native_vtab<T>::ptr();
-    if (nv == nullptr) {
-        nv = poly_gfortran_synth_vtab<T>(parent, bt, nb);
-    }
+    static const void* const nv = [&]() -> const void* {
+        const void* p = poly_native_vtab<T>::ptr();
+        return p != nullptr ? p : poly_gfortran_synth_vtab<T>(parent, bt, nb);
+    }();
 #endif
     static const poly_type tag = {
         POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),
@@ -2152,15 +2384,37 @@ inline void poly_move_alloc(poly& from, poly& to) {
 // lookup").  Their own dependencies (``poly_elem``, ``poly_value_len``)
 // are above this point already.
 //
-// The array-shaped surface the view builder reads, whichever container the
-// actual is: an owning ``arr`` answers ``to_arr()`` with itself, while a
-// ``ptr_array``/descriptor answers the same members directly.
+// Organized into five orthogonal concerns:
+//   (1) Read-only traversal (extent / count / element / char length)
+//   (2) In-place storage vs materialization
+//   (3) Association base pointer
+//   (4) Per-dimension and leading element strides
+//   (5) Dynamic type tag
+
+// ── (1) Read-only traversal ──
+// Whether an array object offers ``to_arr()`` for fallback materialization.
 template<typename A, typename = void>
 struct poly_has_to_arr : std::false_type {};
 template<typename A>
 struct poly_has_to_arr<A, std::void_t<decltype(
     std::declval<const A&>().to_arr())>> : std::true_type {};
 
+// Whether an array object exposes 0-based ``flat_elem(int)``.
+template<typename A, typename = void>
+struct poly_has_flat_elem : std::false_type {};
+template<typename A>
+struct poly_has_flat_elem<A, std::void_t<decltype(
+    std::declval<const A&>().flat_elem(0))>> : std::true_type {};
+
+// A view of a flat CHARACTER buffer (``fstrs_view``) states its element
+// length directly; every other array states it through its element type.
+template<typename A, typename = void>
+struct poly_has_len_fn : std::false_type {};
+template<typename A>
+struct poly_has_len_fn<A, std::void_t<decltype(
+    std::declval<const A&>().len())>> : std::true_type {};
+
+// ── (3) Association base pointer traits ──
 // A native-descriptor mirror (``fortran_array``) spells its element pointer
 // ``base()`` and its own ``to_arr()`` is a COPY.  Taking the copy would leave
 // the view pointing at a temporary that dies with this expression, so the
@@ -2171,62 +2425,27 @@ template<typename A>
 struct poly_has_base<A, std::void_t<decltype(
     std::declval<const A&>().base())>> : std::true_type {};
 
-// The element pointer of the object ``poly_arr_of`` returned.
-// Whether the object's ``to_arr()`` hands back the storage ITSELF (a
-// reference — ``arr`` returns ``*this``) rather than a materialized copy (a
-// section view returns a value).  A pointer into a copy dies with the full
-// expression, so only a reference may back a non-owning view.
-template<typename A, typename = void>
-struct poly_to_arr_is_ref : std::false_type {};
-template<typename A>
-struct poly_to_arr_is_ref<A, std::void_t<decltype(
-    std::declval<const A&>().to_arr())>>
-    : std::is_reference<decltype(std::declval<const A&>().to_arr())> {};
+template<typename A, typename = void> struct poly_has_assoc_base : std::false_type {};
+template<typename A> struct poly_has_assoc_base<A, std::void_t<decltype(
+    std::declval<const A&>().assoc_base())>> : std::true_type {};
+template<typename A, typename = void> struct poly_has_first_elem : std::false_type {};
+template<typename A> struct poly_has_first_elem<A, std::void_t<decltype(
+    std::declval<const A&>().first_elem())>> : std::true_type {};
 
-// The element STRIDE of an array object, in elements — the sibling of
-// ``elem_ptr_of`` for the other fact a CALLER-built descriptor cannot read
-// from the type.
-//
+// ── (4) Per-dimension and leading element strides ──
 // Fortran associates an assumed-shape dummy with the actual's elements
 // DIRECTLY (F2018 15.5.2.4 — no copy), and a POINTER may designate a stepped
 // SECTION (``p => a(1:10:3)``), so the descriptor the caller builds must
-// carry the actual's stride.  ``fortran_array::from_contiguous`` states 1 by
-// construction, which told the callee the elements were adjacent: its
-// IS_CONTIGUOUS read back TRUE and every element walk stepped ONE element
-// instead of three (measured: gap_dg_is_contiguous_4's ``p => m(1::3)``,
-// where gfortran answers FALSE and reads m(1), m(4), m(7)).
-//
-// Which objects state a stride is a property of the OBJECT, exactly like
-// ``elem_ptr_of``'s accessor: ``ptr_array`` answers ``elem_stride()`` (1 for
-// every contiguous association, the step for a strided one), and every other
-// representation here is dense by construction and answers 1.
+// carry the actual's stride.  ``ptr_array`` and ``part_ref_view`` state
+// 0-arg ``elem_stride()``; descriptor slices state ``assoc_step(d)``;
+// ``arrs_section`` states 1-based ``section_step(d+1)``; ``fortran_array``
+// and ``arr`` state per-dimension ``elem_stride(d)``.
 template<typename A, typename = void>
 struct poly_has_elem_stride : std::false_type {};
 template<typename A>
 struct poly_has_elem_stride<A, std::void_t<decltype(
     std::declval<const A&>().elem_stride())>> : std::true_type {};
 
-template<typename A>
-inline ptrdiff_t elem_stride_of(const A& a) {
-    if constexpr (poly_has_elem_stride<A>::value) {
-        return static_cast<ptrdiff_t>(a.elem_stride());
-    } else {
-        return 1;
-    }
-}
-
-// The element step of DIMENSION *d*, in elements — the PER-DIMENSION sibling
-// of ``elem_stride_of``, for the descriptor a call site builds from an array
-// actual (``fortran_array::from_strides``).
-//
-// An association may stride along a LATER axis (``c => b(::1,::2)`` selects
-// every element of a column and then every second COLUMN), which no single
-// flat stride can express.  An object that records its per-dimension steps
-// (``ptr_array::elem_stride(d)`` after a section bind) states them; every
-// other representation here is dense by construction, whose dimension-*d*
-// step is the running product of the extents before it — the same formula
-// the descriptor factories state, so a dense object answers the same thing
-// either way and ``from_strides`` recognises it.
 template<typename A, typename = void>
 struct poly_has_dim_stride : std::false_type {};
 template<typename A>
@@ -2239,27 +2458,67 @@ template<typename A> struct poly_has_assoc_step<A, std::void_t<decltype(
 template<typename A, typename = void> struct poly_has_section_step : std::false_type {};
 template<typename A> struct poly_has_section_step<A, std::void_t<decltype(
     std::declval<const A&>().section_step(1))>> : std::true_type {};
-template<typename A, typename = void> struct poly_has_assoc_extent : std::false_type {};
-template<typename A> struct poly_has_assoc_extent<A, std::void_t<decltype(
-    std::declval<const A&>().assoc_extent(0))>> : std::true_type {};
-template<typename A, typename = void> struct poly_has_section_extent : std::false_type {};
-template<typename A> struct poly_has_section_extent<A, std::void_t<decltype(
-    std::declval<const A&>().section_extent(1))>> : std::true_type {};
 
+// ── (1) Read-only extent, lbound, and result-rank lookup (via unified array_traits) ──
 template<typename A>
 inline ptrdiff_t elem_extent_of(const A& a, int d) {
-    if constexpr (poly_has_assoc_extent<A>::value) return a.assoc_extent(d);
-    else if constexpr (poly_has_section_extent<A>::value) return a.section_extent(d + 1);
-    else return a.extent(d);
+    using D = std::decay_t<A>;
+    if constexpr (is_f2c_array_v<D>) {
+        return array_traits<D>::extent(a, d);
+    } else {
+        return static_cast<ptrdiff_t>(a.extent(d));
+    }
+}
+
+template<typename A>
+inline ptrdiff_t elem_lbound_of(const A& a, int d) {
+    using D = std::decay_t<A>;
+    if constexpr (is_f2c_array_v<D>) {
+        return array_traits<D>::lbound(a, d);
+    } else {
+        return static_cast<ptrdiff_t>(a.lbound(d));
+    }
+}
+
+template<typename A>
+inline int _poly_result_rank(const A& a) {
+    using D = std::decay_t<A>;
+    if constexpr (is_f2c_array_v<D>) {
+        return array_traits<D>::runtime_rank(a);
+    } else {
+        return static_cast<int>(_f2c_array_rank(a));
+    }
+}
+
+// ── (4) Stride lookup helpers ──
+template<typename A>
+inline ptrdiff_t elem_stride_of(const A& a) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_has_elem_stride<D>::value) {
+        return static_cast<ptrdiff_t>(a.elem_stride());
+    } else if constexpr (poly_has_assoc_step<D>::value) {
+        return a.assoc_step(0);
+    } else if constexpr (poly_has_section_step<D>::value) {
+        return a.section_step(1);
+    } else if constexpr (poly_has_dim_stride<D>::value) {
+        if constexpr (poly_has_base<D>::value) {
+            if (!a.is_allocated() || a.rank() == 0) return 1;
+        }
+        const ptrdiff_t st = a.elem_stride(0);
+        return st != 0 ? st : 1;
+    } else {
+        return 1;
+    }
 }
 
 template<typename A>
 inline ptrdiff_t elem_stride_of(const A& a, int d) {
-    if constexpr (poly_has_assoc_step<A>::value) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_has_assoc_step<D>::value) {
         return a.assoc_step(d);
-    } else if constexpr (poly_has_section_step<A>::value) {
+    } else if constexpr (poly_has_section_step<D>::value) {
         return a.section_step(d + 1);
-    } else if constexpr (poly_has_dim_stride<A>::value) {
+    } else if constexpr (poly_has_dim_stride<D>::value) {
         return a.elem_stride(d);
     } else {
         ptrdiff_t run = 1;
@@ -2272,68 +2531,38 @@ inline ptrdiff_t elem_stride_of(const A& a, int d) {
     }
 }
 
-// The object whose storage a view may point at: one that states its own
-// element pointer (``base()``, the native descriptor mirror), whose
-// ``to_arr()`` is the object itself, or — the third case — a container that
-// STATES ITS ASSOCIATION: ``elem_stride()`` beside ``data()`` is exactly the
-// shape of an object whose storage belongs to someone else and which knows
-// how far apart its elements are (``ptr_array``).  Such an object's
-// ``to_arr()`` is a dense COPY, and taking it made a polymorphic view of a
-// POINTER a copy of the association instead of the association itself: the
-// callee's ``is_contiguous`` then answered TRUE for a stride-3 association
-// and a write through the dummy never reached the caller's elements, while
-// F2018 15.5.2.4 makes the dummy denote the actual's own elements
-// (measured: gap_dg_is_contiguous_4's ``sub_star``).
+// ── (2) In-place storage vs materialization ──
+// An object whose storage a view may point at directly: a native descriptor
+// mirror (``base()``), a container that states its own association
+// (``elem_stride()`` beside ``data()``, e.g. ``ptr_array``/``part_ref_view``),
+// or a registered non-section, non-lazy array exposing direct ``data()``
+// (``arr``, ``farrs``, ``farrs_view``).  Sections, lazy expressions, and
+// ``fstrs_view`` (``has_data == false``) stay out-of-place so a view never
+// aliases a temporary or drops strides.
 template<typename A>
 struct poly_storage_in_place
     : std::integral_constant<bool,
-          poly_has_base<A>::value || poly_to_arr_is_ref<A>::value
-          || poly_has_elem_stride<A>::value> {};
+          poly_has_base<std::decay_t<A>>::value
+          || poly_has_elem_stride<std::decay_t<A>>::value
+          || (is_f2c_has_data_v<std::decay_t<A>>
+              && !is_f2c_section_v<std::decay_t<A>>
+              && !is_f2c_lazy_expr_v<std::decay_t<A>>)> {};
 
-template<typename A>
-inline const void* poly_data_of(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
-        return static_cast<const void*>(a.base());
-    } else {
-        return static_cast<const void*>(a.data());
-    }
-}
-
+// ── (3) Association base pointer lookup ──
 // The element pointer of *a*, with its ELEMENT TYPE — the typed sibling of
 // ``poly_data_of``, for a caller that must hand a ``T*`` to something
 // (``fortran_array::from_contiguous`` and its siblings).
 //
-// WHY THIS EXISTS, and why a lowering site must not answer it itself: whether
-// an array object spells its element pointer ``base()`` or ``data()`` is a
-// property of the OBJECT, and the two cases are indistinguishable from the
-// Fortran declaration — an assumed-shape dummy and an owning ALLOCATABLE local
-// are both ``f2c::array<T,N,f2c::abi>`` (so ``base()``), while a parenthesized
-// expression, an ``arr`` and a section view answer ``data()``.  A lowering
-// site that picked from a TYPE therefore guessed, and guessed wrong on any
-// actual whose HIR type and lowered object disagree — measured both ways:
-// a descriptor that received ``.data()`` ("expression cannot be used as a
-// function", twenty-two sites) and an ``f2c::arr`` that received ``.base()``
-// ("'struct f2c::arr<float, 1>' has no member named 'base'",
-// gap_dg_zero_sized_14).
-//
-// Asking the OBJECT removes the choice: ``if constexpr`` on the same
-// ``poly_has_base`` trait every other poly_ helper uses, so the answer is
-// decided by C++ overload resolution at compile time and no Python site can
-// disagree with it.
-template<typename A, typename = void> struct poly_has_assoc_base : std::false_type {};
-template<typename A> struct poly_has_assoc_base<A, std::void_t<decltype(
-    std::declval<const A&>().assoc_base())>> : std::true_type {};
-template<typename A, typename = void> struct poly_has_first_elem : std::false_type {};
-template<typename A> struct poly_has_first_elem<A, std::void_t<decltype(
-    std::declval<const A&>().first_elem())>> : std::true_type {};
-
+// Asking the OBJECT removes the choice between ``assoc_base()``,
+// ``first_elem()``, ``base()``, and ``data()`` at compile time.
 template<typename A>
 inline auto elem_ptr_of(A& a) {
-    if constexpr (poly_has_assoc_base<A>::value) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_has_assoc_base<D>::value) {
         return a.assoc_base();
-    } else if constexpr (poly_has_first_elem<A>::value) {
+    } else if constexpr (poly_has_first_elem<D>::value) {
         return a.first_elem();
-    } else if constexpr (poly_has_base<A>::value) {
+    } else if constexpr (poly_has_base<D>::value) {
         return a.base();
     } else {
         return a.data();
@@ -2341,11 +2570,12 @@ inline auto elem_ptr_of(A& a) {
 }
 template<typename A>
 inline auto elem_ptr_of(const A& a) {
-    if constexpr (poly_has_assoc_base<A>::value) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_has_assoc_base<D>::value) {
         return a.assoc_base();
-    } else if constexpr (poly_has_first_elem<A>::value) {
+    } else if constexpr (poly_has_first_elem<D>::value) {
         return a.first_elem();
-    } else if constexpr (poly_has_base<A>::value) {
+    } else if constexpr (poly_has_base<D>::value) {
         return a.base();
     } else {
         return a.data();
@@ -2353,18 +2583,16 @@ inline auto elem_ptr_of(const A& a) {
 }
 
 template<typename A>
+inline const void* poly_data_of(const A& a) {
+    return static_cast<const void*>(elem_ptr_of(a));
+}
+
+template<typename A>
 inline decltype(auto) poly_arr_of(const A& src) {
-    if constexpr (poly_has_base<A>::value) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_storage_in_place<D>::value) {
         return (src);
-    } else if constexpr (poly_has_elem_stride<A>::value) {
-        // An object that STATES ITS ASSOCIATION (``ptr_array``: ``data()``
-        // plus ``elem_stride()``) is already the array the descriptor
-        // describes — its ``to_arr()`` is a dense COPY, and taking it both
-        // lost the stride and pointed the descriptor at a temporary that
-        // dies at the end of this expression (F2018 15.5.2.4 makes the
-        // dummy denote the actual's own elements).
-        return (src);
-    } else if constexpr (poly_has_to_arr<A>::value) {
+    } else if constexpr (poly_has_to_arr<D>::value) {
         return src.to_arr();
     } else {
         return (src);
@@ -2376,7 +2604,7 @@ inline decltype(auto) poly_arr_of(const A& src) {
 // native-descriptor mirror, ``data()`` for an ``arr``/view).
 template<typename A>
 inline decltype(auto) poly_first_ref(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
+    if constexpr (poly_has_base<std::decay_t<A>>::value) {
         return a.base()[0];
     } else {
         return a.data()[0];
@@ -2387,45 +2615,24 @@ inline decltype(auto) poly_first_ref(const A& a) {
 // element accessor every array family here states (``arr``, the sections,
 // the native-descriptor mirror, ``ptr_array``, ``poly_array``, the
 // whole-array part reference, an implied-DO generator).
-//
-// A COPY of an array must take the elements the object DESIGNATES, not the
-// bytes that happen to follow its first one.  Both are the same thing only
-// for a dense object; a pointer associated with a stepped section or with a
-// whole-array part reference (``p => t%der%r``, elements one BASE element
-// apart — F2018 9.7.1 R927) sits its elements ``elem_stride()`` apart, and a
-// straight ``data()[i]`` walk copies the gaps instead.  Measured:
-// gap_dg_allocate_with_source_28's ``allocate(uu, source = cc%ii%im)``, whose
-// descriptor then held the integers between the reals.
-template<typename A, typename = void>
-struct poly_has_flat_elem : std::false_type {};
-template<typename A>
-struct poly_has_flat_elem<A, std::void_t<decltype(
-    std::declval<const A&>().flat_elem(0))>> : std::true_type {};
-
 template<typename A>
 inline decltype(auto) poly_elem_ref(const A& a, size_t i) {
-    if constexpr (poly_has_flat_elem<A>::value) {
+    if constexpr (poly_has_flat_elem<std::decay_t<A>>::value) {
         return a.flat_elem(static_cast<int>(i));
     } else {
-        // A flat buffer that states only ``data()``/``capacity()`` (a
-        // CHARACTER view): its elements ARE the bytes from ``data()``.
         return a.data()[i];
     }
 }
 
-// A view of a flat CHARACTER buffer (``fstrs_view``) states its element
-// length directly; every other array states it through its element type.
-template<typename A, typename = void>
-struct poly_has_len_fn : std::false_type {};
-template<typename A>
-struct poly_has_len_fn<A, std::void_t<decltype(
-    std::declval<const A&>().len())>> : std::true_type {};
-
-// The element COUNT of the object ``poly_arr_of`` returned — ``arr`` and the
-// views spell it ``capacity()``, the native descriptor mirror ``size()``.
+// The element COUNT of the object ``poly_arr_of`` returned — read through
+// ``array_traits<D>::size`` when registered so ``fstrs_view`` reports element
+// count rather than character length.
 template<typename A>
 inline size_t poly_count_of(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
+    using D = std::decay_t<A>;
+    if constexpr (is_f2c_array_v<D>) {
+        return array_traits<D>::size(a);
+    } else if constexpr (poly_has_base<D>::value) {
         return static_cast<size_t>(a.size());
     } else {
         return static_cast<size_t>(a.capacity());
@@ -2434,15 +2641,25 @@ inline size_t poly_count_of(const A& a) {
 
 template<typename A>
 inline size_t poly_first_elem_len(const A& a) {
-    if (poly_count_of(a) == 0) return 0;
-    if constexpr (poly_has_len_fn<A>::value) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_has_len_fn<D>::value) {
         return a.len();
-    } else if constexpr (poly_has_base<A>::value) {
-        return poly_value_len(a.base()[0]);
+    } else if constexpr (poly_has_assoc_base<D>::value && poly_has_assoc_step<D>::value) {
+        if constexpr (std::is_same_v<typename D::value_type, fstring<0>>) {
+            return static_cast<size_t>(a.assoc_elem_span());
+        }
+    }
+    if (poly_count_of(a) == 0) return 0;
+    if constexpr (poly_has_assoc_base<D>::value
+                  || poly_has_first_elem<D>::value
+                  || poly_has_base<D>::value) {
+        return poly_value_len(elem_ptr_of(a)[0]);
     } else {
         return poly_value_len(a.data()[0]);
     }
 }
+
+// ── (5) Dynamic type ──
 
 // ── The POLYMORPHIC ARRAY descriptor ─────────────────
 //
@@ -2535,6 +2752,12 @@ struct poly_array {
     // so its offset is the same for every N — the same requirement ``_rank``
     // states above, since a rank-erased dummy binds the caller's object.
     ptrdiff_t _stride = 1;
+    // Per-dimension signed element strides for non-contiguous multi-rank
+    // associations (e.g. a(1:2,:) -> strides {1, 4}).  Fixed-size so every
+    // rank specialization including rank-erased poly_array<0> shares the
+    // exact same member offsets.
+    ptrdiff_t _strides[f2c_max_rank] = {};
+    bool _has_strides = false;
 
     // The container's rank as a value, mirroring ``arr::_f2c_rank`` /
     // ``fortran_array::rank()``: the two spellings the shared rank inquiry
@@ -2570,14 +2793,89 @@ struct poly_array {
 
     bool allocated() const { return _data != nullptr; }
 
-    // IS_CONTIGUOUS's answer for this descriptor (F2018 16.9.96): its
-    // elements are adjacent exactly when the recorded step is 1.  The one
-    // fact the caller's association states, kept here rather than assumed.
-    bool contiguous() const { return _stride == 1; }
+    void _set_strides(const ptrdiff_t* st, int nd) {
+        _stride = (nd > 0 && st != nullptr) ? st[0] : 1;
+        bool uniform = true;
+        ptrdiff_t run = _stride;
+        for (int d = 0; d < f2c_max_rank; ++d) {
+            if (d < nd && st != nullptr) {
+                _strides[d] = st[d];
+                if (st[d] != run) uniform = false;
+                run *= (_ext[d] > 0 ? _ext[d] : 0);
+            } else {
+                _strides[d] = 0;
+            }
+        }
+        _has_strides = !uniform;
+    }
+
+    void _reset_dense_strides() {
+        _stride = 1;
+        _has_strides = false;
+        for (int d = 0; d < f2c_max_rank; ++d) _strides[d] = 0;
+    }
+
+    // IS_CONTIGUOUS's answer for this descriptor, matching native gfortran and
+    // ifort stride-product checks (including zero-sized slices).
+    bool contiguous() const {
+        const int nd = _nd();
+        if (nd <= 0) return _stride == 1;
+        ptrdiff_t run = 1;
+        for (int d = 0; d < nd; ++d) {
+            if (elem_stride(d) != run) return false;
+            run *= _ext[d];
+        }
+        return true;
+    }
     // The step every element walk below (and the shared element-pointer
     // helper) steps by — one spelling, so a reader and an accessor cannot
     // disagree about the layout.
     ptrdiff_t elem_stride() const { return _stride; }
+    ptrdiff_t elem_stride(int d) const {
+        if (d < 0 || d >= f2c_max_rank) return 0;
+        if (_has_strides) return _strides[d];
+        ptrdiff_t run = _stride;
+        for (int k = 0; k < d; ++k) {
+            if (_ext[k] <= 0) return 0;
+            run *= _ext[k];
+        }
+        return run;
+    }
+
+    ptrdiff_t _flat_elem_off(size_t i) const {
+        if (!_has_strides) return static_cast<ptrdiff_t>(i) * _stride;
+        ptrdiff_t off = 0;
+        size_t rem = i;
+        const int nd = _nd();
+        for (int d = 0; d < nd; ++d) {
+            const ptrdiff_t e = _ext[d];
+            if (e <= 0) return 0;
+            const size_t ue = static_cast<size_t>(e);
+            off += static_cast<ptrdiff_t>(rem % ue) * _strides[d];
+            rem /= ue;
+        }
+        return off;
+    }
+
+    ptrdiff_t _coord_elem_off(const ptrdiff_t* idx, int want) const {
+        ptrdiff_t off = 0;
+        const int nd = _nd();
+        for (int d = 0; d < nd; ++d) {
+            const ptrdiff_t i_d = (d < want && idx != nullptr) ? idx[d] : _lb[d];
+            off += (i_d - _lb[d]) * elem_stride(d);
+        }
+        return off;
+    }
+
+    char* _flat_byte_ptr(size_t i) const {
+        return static_cast<char*>(_data)
+            + _flat_elem_off(i) * static_cast<ptrdiff_t>(stride());
+    }
+
+    char* _coord_byte_ptr(const ptrdiff_t* idx, int want) const {
+        return static_cast<char*>(_data)
+            + _coord_elem_off(idx, want) * static_cast<ptrdiff_t>(stride());
+    }
 
     // The BYTE step from one element to the next — the tag's storage size
     // scaled by the association's own element step.  This is what a
@@ -2658,6 +2956,10 @@ struct poly_array {
         return (type != nullptr && type->category == poly_character)
                    ? len : static_cast<size_t>(1);
     }
+    size_t _array_units() const {
+        return (type != nullptr && type->category == poly_character)
+                   ? (count_of_shape() * len) : count_of_shape();
+    }
     void _destroy_storage() {
         if (_data == nullptr || type == nullptr) return;
         if (_scalar_storage()) {
@@ -2672,7 +2974,12 @@ struct poly_array {
             return type->clone ? type->clone(_data, _scalar_units())
                                : nullptr;
         }
-        return type->clone_array(_data, bytes());
+        const int nd = _nd();
+        ptrdiff_t st[f2c_max_rank] = {};
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            st[d] = elem_stride(d);
+        }
+        return type->clone_array(_data, count_of_shape(), len, _ext, st, nd);
     }
     void* _alloc_storage() const {
         if (type == nullptr) return nullptr;
@@ -2683,7 +2990,7 @@ struct poly_array {
             }
             return type->create();
         }
-        return type->alloc_array(bytes());
+        return type->alloc_array(_array_units());
     }
 
     // FINALIZE every element by its DYNAMIC type (F2018 7.5.6.2(1)).
@@ -2729,8 +3036,8 @@ struct poly_array {
         // by the association's step.  The hook hands it to the PARENT chain
         // unchanged, so a parent component's descriptor walk steps through
         // the extension's objects rather than through its own size.
-        const size_t st = stride() * static_cast<size_t>(_stride);
-        if (tag->finalize_array != nullptr && _stride == 1) {
+        const size_t st = stride();
+        if (tag->finalize_array != nullptr && contiguous()) {
             const int nd = _nd();
             ptrdiff_t ext[f2c_max_rank] = {};
             ptrdiff_t lbs[f2c_max_rank] = {};
@@ -2741,9 +3048,9 @@ struct poly_array {
             if (tag->finalize_array(_data, ext, lbs, nd, st)) return true;
         }
         if (tag->finalize_scalar == nullptr) return false;
-        char* base = static_cast<char*>(_data);
         const size_t n = count_of_shape();
-        for (size_t i = 0; i < n; ++i) tag->finalize_scalar(base + i * st);
+        for (size_t i = 0; i < n; ++i)
+            tag->finalize_scalar(_flat_byte_ptr(i));
         return true;
     }
 
@@ -2755,10 +3062,9 @@ struct poly_array {
             }
         }
         if (_data == nullptr || tag == nullptr || tag->reset == nullptr) return;
-        const size_t st = stride() * static_cast<size_t>(_stride);
-        char* base = static_cast<char*>(_data);
         const size_t n = count_of_shape();
-        for (size_t i = 0; i < n; ++i) tag->reset(base + i * st);
+        for (size_t i = 0; i < n; ++i)
+            tag->reset(_flat_byte_ptr(i));
     }
 
     void deallocate() {
@@ -2768,6 +3074,7 @@ struct poly_array {
         _data = nullptr;
         type = nullptr;
         len = 0;
+        _reset_dense_strides();
         for (int d = 0; d < _nd(); ++d) { _ext[d] = 0; _lb[d] = 1; }
         has_lower = false;
     }
@@ -2809,6 +3116,7 @@ struct poly_array {
         int d = 0;
         for (ptrdiff_t e : dims) { if (d < nd) { _ext[d] = e; _lb[d] = 1; } ++d; }
         for (; d < nd; ++d) { _ext[d] = 1; _lb[d] = 1; }
+        _reset_dense_strides();
         has_lower = false;
         if (type != nullptr) _data = _alloc_storage();
         return 0;
@@ -2859,6 +3167,8 @@ struct poly_array {
         _data = fresh;
         type = rhs.type;
         len = rhs.len;
+        // ``_clone_storage`` always materializes a dense buffer.
+        _reset_dense_strides();
         if constexpr (N == 0) _rank = rhs._rank;
         for (int d = 0; d < _nd(); ++d) {
             _ext[d] = rhs._ext[d];
@@ -2903,6 +3213,10 @@ struct poly_array {
         // stepped association answer TRUE (measured:
         // gap_dg_is_contiguous_4's ``cp => ct(4::3)``, STOP 99).
         _stride = src._stride;
+        _has_strides = src._has_strides;
+        for (int d = 0; d < f2c_max_rank; ++d) {
+            _strides[d] = src._strides[d];
+        }
         for (int d = 0; d < _nd(); ++d) {
             _ext[d] = src._ext[d];
             _lb[d] = src._lb[d];
@@ -2916,20 +3230,22 @@ struct poly_array {
     // every intrinsic assignment whose element type the DESCRIPTOR already
     // states (``assign_from`` and ``mould_from``), so the two cannot derive
     // the shape or the storage twice.
-    template<typename E, typename A>
-    void _assign_dense(const A& a, const poly_type* tag) {
+    template<typename E, typename Src, typename A>
+    void _assign_dense(const Src& src, const A& a, const poly_type* tag) {
         const size_t n = poly_count_of(a);
         if (_data != nullptr && type != nullptr && owns) {
             _destroy_storage();
         }
         type = tag;
         len = 0;
-        _stride = 1;
-        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
+        _reset_dense_strides();
+        const int src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : src_rank;
         if (N == 0) _rank = nd;
-        for (int d = 0; d < nd; ++d) {
-            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool from_src = d < src_rank;
+            _ext[d] = from_src ? elem_extent_of(src, d) : static_cast<ptrdiff_t>(1);
+            _lb[d] = from_src ? elem_lbound_of(src, d) : static_cast<ptrdiff_t>(1);
         }
         if constexpr (N == 0) {
             for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
@@ -2981,9 +3297,9 @@ struct poly_array {
             // storage is a flat character buffer whose width is the
             // descriptor's ``len``, not a per-element object.
             if constexpr (std::is_same_v<SE, char>) {
-                _assign_dense<T>(a, tag);
+                _assign_dense<T>(src, a, tag);
             } else {
-                _assign_dense<SE>(a, tag);
+                _assign_dense<SE>(src, a, tag);
             }
             (void)elen;
             return;
@@ -2997,19 +3313,18 @@ struct poly_array {
         // element-by-element), so the descriptor states that whatever the
         // SOURCE's association was — a materialized copy is contiguous by
         // construction (F2018 15.5.5.2's temporary).
-        _stride = 1;
-        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
+        _reset_dense_strides();
+        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(src)
                                             : elen;
-        // The SHAPE's rank: this object's when it has a compile-time one,
-        // else the SOURCE's — a rank-erased dummy takes the array's rank
-        // from the array it is assigned (F2018 10.2.1.3 makes the
-        // allocatable take the expression's shape, rank included).
-        const int nd = N > 0 ? N
-                             : static_cast<int>(_f2c_array_rank(a));
+        // Shape comes from *src* (the rank-preserving operand), never from *a*
+        // (which poly_arr_of may flatten to a rank-1 temporary).
+        const int src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : src_rank;
         if (N == 0) _rank = nd;
-        for (int d = 0; d < nd; ++d) {
-            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool from_src = d < src_rank;
+            _ext[d] = from_src ? elem_extent_of(src, d) : static_cast<ptrdiff_t>(1);
+            _lb[d] = from_src ? elem_lbound_of(src, d) : static_cast<ptrdiff_t>(1);
         }
         // A rank-erased object may be assigned a LOWER-rank array than the
         // last one it held, so the entries past the new rank are cleared.  A
@@ -3055,7 +3370,6 @@ struct poly_array {
     template<typename A>
     void mould_from(const A& src, const poly_type* tag,
                     size_t elen = POLY_LEN_FROM_VALUE) {
-        const auto& a = poly_arr_of(src);
         if (_data != nullptr && type != nullptr && owns) {
             _destroy_storage();
         }
@@ -3063,16 +3377,16 @@ struct poly_array {
         // The storage this allocates is DENSE — MOLD= copies no value, it
         // just takes the operand's TYPE PARAMETERS and shape — so the
         // descriptor states that whatever the source's association was.
-        _stride = 1;
-        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a) : elen;
-        // The rank: this object's when it has a compile-time one, else the
-        // SOURCE's — a rank-erased target takes the rank of the array it was
-        // moulded from, exactly as ``assign_from`` states.
-        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
+        _reset_dense_strides();
+        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(src) : elen;
+        // Shape comes from *src* directly (never from a flattened temporary).
+        const int src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : src_rank;
         if (N == 0) _rank = nd;
-        for (int d = 0; d < nd; ++d) {
-            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
-            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool from_src = d < src_rank;
+            _ext[d] = from_src ? elem_extent_of(src, d) : static_cast<ptrdiff_t>(1);
+            _lb[d] = from_src ? elem_lbound_of(src, d) : static_cast<ptrdiff_t>(1);
         }
         if constexpr (N == 0) {
             for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
@@ -3095,19 +3409,8 @@ struct poly_array {
     template<typename... I>
     poly element(ptrdiff_t i1, I... rest) const {
         const ptrdiff_t idx[] = {i1, static_cast<ptrdiff_t>(rest)...};
-        ptrdiff_t off = 0, step = 1;
-        for (int d = 0; d < N; ++d) {
-            off += (idx[d] - _lb[d]) * step;
-            step *= _ext[d];
-        }
         poly r;
-        // ``off`` counts ELEMENTS along the association's own walk; a stepped
-        // association's elements are ``_stride`` of them apart, so the byte
-        // offset scales with the step (the dense case is the same product
-        // with 1).
-        r.data = static_cast<char*>(_data)
-                 + static_cast<size_t>(off) * stride()
-                   * static_cast<size_t>(_stride);
+        r.data = _coord_byte_ptr(idx, static_cast<int>(sizeof...(rest) + 1));
         r.set_tag(type, len);
         return r;
     }
@@ -3170,15 +3473,8 @@ struct poly_array {
     template<typename E, typename... I>
     class_desc<E> element_as(ptrdiff_t i1, I... rest) const {
         const ptrdiff_t idx[] = {i1, static_cast<ptrdiff_t>(rest)...};
-        ptrdiff_t off = 0, step = 1;
-        for (int d = 0; d < N; ++d) {
-            off += (idx[d] - _lb[d]) * step;
-            step *= _ext[d];
-        }
         E* p = static_cast<E*>(static_cast<void*>(
-            static_cast<char*>(_data)
-            + static_cast<size_t>(off) * stride()
-              * static_cast<size_t>(_stride)));
+            _coord_byte_ptr(idx, static_cast<int>(sizeof...(rest) + 1))));
         return class_desc<E>(p, type);
     }
 
@@ -3225,6 +3521,10 @@ struct poly_array {
         r._data = _data;
         r._rank = _rank;
         r._stride = _stride;
+        r._has_strides = _has_strides;
+        for (int d = 0; d < f2c_max_rank; ++d) {
+            r._strides[d] = _strides[d];
+        }
         r.has_lower = has_lower;
         r.owns = false;
         for (int d = 0; d < N; ++d) {
@@ -3245,7 +3545,6 @@ struct poly_array {
         int lo = il.size() >= 1 ? it[0] : 1;
         int hi = il.size() >= 2 ? it[1] : lo;
         int st = il.size() >= 3 && it[2] ? it[2] : 1;
-        const int lb = static_cast<int>(_lb[0]);
         poly_array<1, T> r;
         r.type = type;
         r.len = len;
@@ -3255,19 +3554,13 @@ struct poly_array {
         // one, in elements of the descriptor's array: the base association
         // may itself be stepped (``p => v(1:10:3)``), and a section of it
         // scales that step rather than replacing it.
-        const int out_st = st * static_cast<int>(_stride);
+        const ptrdiff_t out_st = static_cast<ptrdiff_t>(st) * _stride;
         // The section keeps the ASSOCIATION's own step and shares the base's
-        // storage — a section is not a value.  Copying it (which the strided
-        // case used to do) made a POINTER associated with a strided section
-        // report itself CONTIGUOUS, because the copy is dense by
-        // construction (measured: gap_dg_is_contiguous_4's ``cp => ct(4::3)``,
-        // STOP 99).  Materializing a section where Fortran needs a value is
-        // ``to_arr()``'s job, and every such site says so.
-        r._data = static_cast<char*>(_data) +
-                  static_cast<size_t>(lo - lb) * stride()
-                    * static_cast<size_t>(_stride);
+        // storage — a section is not a value.
+        const ptrdiff_t start_idx[1] = {static_cast<ptrdiff_t>(lo)};
+        r._data = _coord_byte_ptr(start_idx, 1);
         r._ext[0] = section_count(lo, hi, st);
-        r._stride = out_st;
+        r._set_strides(&out_st, 1);
         r.owns = false;
         return r;
     }
@@ -3299,10 +3592,19 @@ struct poly_array {
         return slice({t.lo, static_cast<int>(_lb[0] + _ext[0] - 1)});
     }
 
-    // The CHARACTER view: an element length that is a run-time value is
-    // exactly what ``fstrs_view`` carries.
+    // The CHARACTER view: preserves runtime rank, lower bounds, and
+    // per-dimension signed byte strides.
     fstrs_view char_view() const {
-        return fstrs_view(static_cast<char*>(_data), len, _ext, N);
+        const int nd = _nd();
+        fstrs_view v(static_cast<char*>(_data), len, _ext, nd, _lb, nd);
+        if (_has_strides || _stride != 1) {
+            ptrdiff_t bs[f2c_max_rank] = {};
+            for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+                bs[d] = elem_stride(d) * static_cast<ptrdiff_t>(len);
+            }
+            v.set_byte_strides(bs, nd);
+        }
+        return v;
     }
 
     // A TYPED view over the storage — what a SELECT TYPE branch binds the
@@ -3317,19 +3619,24 @@ struct poly_array {
     // empty and whose element count is one.  Measured: gap_dg_select_rank_1's
     // ``rank (3)`` case, whose ``sum(c)`` answered 1 instead of 36.
     template<typename U, int R = N>
-    arr<U, R> view() const {
-        std::array<int, R> dims, lbs;
-        for (int d = 0; d < R; ++d) {
-            dims[d] = static_cast<int>(_ext[d]);
-            lbs[d] = static_cast<int>(_lb[d]);
+    ptr_array<U, R> view() const {
+        ptr_array<U, R> r;
+        r.data_ = static_cast<U*>(_data);
+        r.size_ = capacity();
+        r.assoc_ = (_data != nullptr);
+        r.owns_ = false;
+        r.stride_ = static_cast<int>(elem_stride(0));
+        r.lb_ = (R > 0) ? static_cast<int>(_lb[0]) : 1;
+        int e[7] = {0, 0, 0, 0, 0, 0, 0};
+        for (int d = 0; d < R && d < 7; ++d) {
+            e[d] = static_cast<int>(_ext[d]);
+            r.lbs_[d] = static_cast<int>(_lb[d]);
         }
-        // The association's own ELEMENT STEP travels into the view: a
-        // SELECT TYPE branch's associate name designates the SAME elements
-        // the selector does (F2018 11.1.3), so a view over a stepped
-        // association must walk them, not the adjacent ones (measured:
-        // gap_dg_is_contiguous_4's ``sub_star(2)``).
-        return arr<U, R>(static_cast<U*>(_data), dims, lbs,
-                         static_cast<int>(_stride));
+        r.set_shape(R, e);
+        for (int d = 0; d < R && d < 7; ++d) {
+            r.steps_[d] = static_cast<int>(elem_stride(d));
+        }
+        return r;
     }
 
     // ── The DECLARED-type surface (``class(t)`` arrays only) ──
@@ -3383,9 +3690,7 @@ struct poly_array {
     template<typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
     U& flat_elem(int i) const {
         return *reinterpret_cast<U*>(
-            static_cast<char*>(_data)
-            + static_cast<size_t>(i) * stride()
-              * static_cast<size_t>(_stride));
+            _flat_byte_ptr(static_cast<size_t>(i)));
     }
 
     // The i-th element as a POLYMORPHIC DESCRIPTOR, tagged with THIS ARRAY's
@@ -3409,9 +3714,8 @@ struct poly_array {
     template<typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
     class_desc<U> flat_elem_desc(int i) const {
         return class_desc<U>(static_cast<U*>(
-            static_cast<void*>(static_cast<char*>(_data)
-                + static_cast<size_t>(i) * stride()
-                  * static_cast<size_t>(_stride))), type);
+            static_cast<void*>(_flat_byte_ptr(static_cast<size_t>(i)))),
+            type);
     }
 
     // The unlimited form (``class(*)``) has no declared type to name, so its
@@ -3420,9 +3724,7 @@ struct poly_array {
     template<typename U = T, std::enable_if_t<std::is_void_v<U>, int> = 0>
     poly flat_elem_desc(int i) const {
         poly r;
-        r.data = static_cast<char*>(_data)
-                 + static_cast<size_t>(i) * stride()
-                   * static_cast<size_t>(_stride);
+        r.data = _flat_byte_ptr(static_cast<size_t>(i));
         r.type = type;
         r.len = len;
         return r;
@@ -3500,11 +3802,9 @@ struct poly_array {
             _data = _alloc_storage();
             owns = true;
         }
-        char* base = static_cast<char*>(_data);
-        const size_t st = tag->size * static_cast<size_t>(_stride);
         const size_t n = count_of_shape();
         for (size_t i = 0; i < n; ++i)
-            *reinterpret_cast<V*>(base + i * st) = v;
+            *reinterpret_cast<V*>(_flat_byte_ptr(i)) = v;
     }
 
     // ``v(i, j, ...)`` — ONE element, as the scalar descriptor of the
@@ -3516,21 +3816,11 @@ struct poly_array {
              std::enable_if_t<(std::is_integral_v<std::decay_t<I>> && ...)
                               && !std::is_void_v<T>, int> = 0>
     class_desc<T> operator()(I... idx) const {
-        const int nd = _nd();
-        const ptrdiff_t want = static_cast<ptrdiff_t>(sizeof...(idx));
-        ptrdiff_t at[sizeof...(idx) ? sizeof...(idx) : 1]
+        const ptrdiff_t at[sizeof...(idx) ? sizeof...(idx) : 1]
             = {static_cast<ptrdiff_t>(idx)...};
-        ptrdiff_t off = 0, step = 1;
-        for (int d = 0; d < nd; ++d) {
-            const ptrdiff_t i_d = d < want ? at[d] : _lb[d];
-            off += (i_d - _lb[d]) * step;
-            step *= _ext[d];
-        }
         return class_desc<T>(
             static_cast<T*>(static_cast<void*>(
-                static_cast<char*>(_data)
-                + static_cast<size_t>(off) * stride()
-                  * static_cast<size_t>(_stride))),
+                _coord_byte_ptr(at, static_cast<int>(sizeof...(idx))))),
             type);
     }
 
@@ -3541,22 +3831,11 @@ struct poly_array {
              std::enable_if_t<(std::is_integral_v<std::decay_t<I>> && ...)
                               && std::is_void_v<T>, int> = 0>
     poly operator()(I... idx) const {
-        const int nd = _nd();
-        const ptrdiff_t want = static_cast<ptrdiff_t>(sizeof...(idx));
-        ptrdiff_t at[sizeof...(idx) ? sizeof...(idx) : 1]
+        const ptrdiff_t at[sizeof...(idx) ? sizeof...(idx) : 1]
             = {static_cast<ptrdiff_t>(idx)...};
-        ptrdiff_t off = 0, step = 1;
-        for (int d = 0; d < nd; ++d) {
-            const ptrdiff_t i_d = d < want ? at[d] : _lb[d];
-            off += (i_d - _lb[d]) * step;
-            step *= _ext[d];
-        }
         poly p;
-        p.bind_elem(
-            static_cast<char*>(_data)
-            + static_cast<size_t>(off) * stride()
-              * static_cast<size_t>(_stride),
-            type, len);
+        p.bind_elem(_coord_byte_ptr(at, static_cast<int>(sizeof...(idx))),
+                    type, len);
         return p;
     }
 
@@ -3591,19 +3870,18 @@ struct poly_array {
             owns = true;
         }
         const size_t n = count_of_shape();
-        char* base = static_cast<char*>(_data);
-        const size_t st = t_src->size * static_cast<size_t>(_stride);
         for (size_t i = 0; i < n; ++i) {
             void* cloned = t_src->clone ? t_src->clone(src.data, 1) : nullptr;
+            char* dst_slot = _flat_byte_ptr(i);
             if (cloned != nullptr) {
                 // Ownership of the clone's members transfers BITWISE to the
                 // element slot; the clone's destructor must not run (the
                 // slot's element destructor owns that value now), so only
                 // the allocation is handed back.
-                std::memcpy(base + i * st, cloned, t_src->size);
+                std::memcpy(dst_slot, cloned, t_src->size);
                 scalar_free_raw(cloned);
             } else {
-                std::memcpy(base + i * st, src.data, t_src->size);
+                std::memcpy(dst_slot, src.data, t_src->size);
             }
         }
     }
@@ -3615,7 +3893,7 @@ struct poly_array {
             _destroy_storage();
         }
         _data = nullptr;
-        _stride = 1;
+        _reset_dense_strides();
         const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(av));
         if (N == 0) _rank = nd;
         for (int d = 0; d < nd; ++d) {
@@ -3680,7 +3958,8 @@ inline void ptr_array_bind_section(ptr_array<T, Rank>& p, const poly_array<N, P>
     // p1 — a zero-SIZED target is associated with no element address), not
     // ``data_ != nullptr``.  See the arr overload in array_v2.h.
     p.assoc_ = true;
-    p.stride_ = 1;
+    const ptrdiff_t elem_st = s.elem_stride();
+    p.stride_ = static_cast<int>(elem_st);
     p.lb_ = 1;
     p.lbs_[0] = 1;
     int _e[7] = {0, 0, 0, 0, 0, 0, 0};
@@ -3689,6 +3968,9 @@ inline void ptr_array_bind_section(ptr_array<T, Rank>& p, const poly_array<N, P>
         p.lbs_[k] = 1;
     }
     p.set_shape(N, _e);
+    for (int k = 0; k < N && k < 7; ++k) {
+        p.steps_[k] = static_cast<int>(s.elem_stride(k));
+    }
 }
 
 // Polymorphic array pointer bound to a section of a polymorphic array.
@@ -3701,6 +3983,10 @@ inline void ptr_array_bind_section(poly_array<N, T>& p, const poly_array<M, U>& 
     p.type = s.type;
     p.len = s.len;
     p._stride = s._stride;
+    p._has_strides = s._has_strides;
+    for (int d = 0; d < f2c_max_rank; ++d) {
+        p._strides[d] = s._strides[d];
+    }
     if constexpr (N == 0) p._rank = s._nd();
     const int nd = p._nd();
     const int src_nd = s._nd();
@@ -3780,6 +4066,10 @@ inline poly_array<N, T> poly_array_shaped(const poly_array<N, T>& src,
     p.len = src.len;
     p._rank = src._rank;
     p._stride = src._stride;
+    p._has_strides = src._has_strides;
+    for (int d = 0; d < f2c_max_rank; ++d) {
+        p._strides[d] = src._strides[d];
+    }
     p.has_lower = true;
     p.owns = false;
     auto ei = ext.begin();
@@ -3812,13 +4102,11 @@ inline poly_array<1, T> poly_array<N, T>::operator()(int i1, all_bound) const {
     r.has_lower = false;
     r.owns = false;
     r._lb[0] = 1;
-    // Column ``i1``: the leading dimension, so consecutive elements are
-    // ``_ext[0]`` apart in the base's array.
-    r._data = static_cast<char*>(_data)
-            + static_cast<size_t>(i1 - _lb[0]) * stride()
-              * static_cast<size_t>(_stride);
+    const ptrdiff_t idx[2] = {static_cast<ptrdiff_t>(i1), _lb[1]};
+    r._data = _coord_byte_ptr(idx, 2);
     r._ext[0] = _ext[1];
-    r._stride = static_cast<int>(_stride) * static_cast<int>(_ext[0]);
+    const ptrdiff_t st = elem_stride(1);
+    r._set_strides(&st, 1);
     return r;
 }
 
@@ -3831,12 +4119,11 @@ inline poly_array<1, T> poly_array<N, T>::operator()(all_bound, int i2) const {
     r.has_lower = false;
     r.owns = false;
     r._lb[0] = 1;
-    // Row ``i2``: a contiguous run along the leading dimension.
-    r._data = static_cast<char*>(_data)
-            + static_cast<size_t>(i2 - _lb[1]) * stride()
-              * static_cast<size_t>(_stride) * static_cast<size_t>(_ext[0]);
+    const ptrdiff_t idx[2] = {_lb[0], static_cast<ptrdiff_t>(i2)};
+    r._data = _coord_byte_ptr(idx, 2);
     r._ext[0] = _ext[0];
-    r._stride = static_cast<int>(_stride);
+    const ptrdiff_t st = elem_stride(0);
+    r._set_strides(&st, 1);
     return r;
 }
 
@@ -4171,6 +4458,26 @@ template<int N, typename T, typename A>
 inline void poly_bind_ptr(poly_array<N, T>& p, const A& target,
                           const poly_type* tag,
                           size_t elen = POLY_LEN_FROM_VALUE) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_has_assoc_base<D>::value
+                  || poly_has_first_elem<D>::value) {
+        p._data = const_cast<void*>(static_cast<const void*>(elem_ptr_of(target)));
+        p.type = tag;
+        p.len = (elen == POLY_LEN_FROM_VALUE)
+            ? poly_first_elem_len(target) : elen;
+        for (int d = 0; d < N; ++d) {
+            p._ext[d] = elem_extent_of(target, d);
+            p._lb[d] = 1;
+        }
+        ptrdiff_t st[f2c_max_rank] = {};
+        for (int d = 0; d < N && d < f2c_max_rank; ++d) {
+            st[d] = elem_stride_of(target, d);
+        }
+        p._set_strides(st, N);
+        p.has_lower = true;
+        p.owns = false;
+        return;
+    }
     const auto& a = poly_arr_of(target);
     p._data = const_cast<void*>(poly_data_of(a));
     p.type = tag;
@@ -4179,13 +4486,11 @@ inline void poly_bind_ptr(poly_array<N, T>& p, const A& target,
         p._ext[d] = static_cast<ptrdiff_t>(a.extent(d));
         p._lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
     }
-    // The association's ELEMENT STEP, read from the same place every other
-    // descriptor builder reads it.  Omitting it left the descriptor claiming a
-    // DENSE association, so every element walk stepped one element of the
-    // component type instead of one BASE element — ``cptr(1:3) => tgt%der%r``
-    // then read the integers next to each ``r`` rather than the next ``r``
-    // (F2018 9.7.1 R927: the association is the section, gaps included).
-    p._stride = elem_stride_of(a);
+    ptrdiff_t st[f2c_max_rank] = {};
+    for (int d = 0; d < N && d < f2c_max_rank; ++d) {
+        st[d] = elem_stride_of(a, d);
+    }
+    p._set_strides(st, N);
     p.has_lower = true;
     p.owns = false;      // the target owns its storage, not this association
 }
@@ -4224,74 +4529,110 @@ inline poly_array<N> poly_array_view(
         static_cast<const arr<U, R>&>(src), tag, lbs, elen, extents);
 }
 
+template<typename A>
+inline bool _poly_can_borrow_in_place(const A& src) {
+    using D = std::decay_t<A>;
+    if constexpr (poly_storage_in_place<D>::value) {
+        return true;
+    } else if constexpr (std::is_same_v<D, fstrs_view>) {
+        if (src.data() == nullptr) return false;
+        const size_t el = src.size();
+        if (el == 0) return true;
+        const ptrdiff_t pel = static_cast<ptrdiff_t>(el);
+        const int r = src.rank();
+        for (int d = 0; d < r; ++d) {
+            if (src.stride_bytes(d) % pel != 0) return false;
+        }
+        return true;
+    } else if constexpr (poly_has_section_step<D>::value && poly_has_first_elem<D>::value) {
+        return src.first_elem() != nullptr && src.section_rank() > 0;
+    } else if constexpr (poly_has_assoc_base<D>::value && poly_has_assoc_step<D>::value) {
+        if (src._arr == nullptr || !src._arr->is_allocated()) return false;
+        if constexpr (std::is_same_v<typename D::value_type, fstring<0>>) {
+            const ptrdiff_t es = src.assoc_elem_span();
+            if (es == 0) return true;
+            for (int k = 0; k < D::assoc_rank(); ++k) {
+                if (src.assoc_stride_bytes(k) % es != 0) return false;
+            }
+            return true;
+        } else {
+            return src.assoc_elem_span() == static_cast<ptrdiff_t>(sizeof(typename D::value_type));
+        }
+    } else {
+        return false;
+    }
+}
+
+template<typename A>
+inline bool _poly_can_borrow_compile_time(const A& src) {
+    return _poly_can_borrow_in_place(src);
+}
+
 template<int N, typename A>
 inline poly_array<N> poly_array_view(
         const A& src, const poly_type* tag,
         std::initializer_list<ptrdiff_t> lbs = {},
         size_t elen = POLY_LEN_FROM_VALUE,
         std::initializer_list<ptrdiff_t> extents = {}) {
-    if constexpr (!poly_storage_in_place<A>::value) {
-        // A SECTION (or any array value the container materializes): Fortran
-        // associates it through a copy-in temporary (F2018 15.5.5.2), so the
-        // descriptor owns that temporary — a pointer into a copy would dangle
-        // as soon as the view was built.
+    using D = std::decay_t<A>;
+    constexpr bool can_borrow_type =
+        poly_storage_in_place<D>::value
+        || std::is_same_v<D, fstrs_view>
+        || (poly_has_section_step<D>::value && poly_has_first_elem<D>::value)
+        || (poly_has_assoc_base<D>::value && poly_has_assoc_step<D>::value);
+    if constexpr (!can_borrow_type) {
         poly_array<N> r;
         r.assign_from(src, tag, elen);
         auto li0 = lbs.begin();
         for (int d = 0; d < N && li0 != lbs.end(); ++d) r._lb[d] = *li0++;
+        auto ei0 = extents.begin();
+        for (int d = 0; d < N && ei0 != extents.end(); ++d) r._ext[d] = *ei0++;
         return r;
-    }
-    const auto& a = poly_arr_of(src);
-    poly_array<N> p;
-    // The association's ELEMENT STEP travels with it: the actual may be a
-    // stepped section's pointer, and F2018 15.5.2.4 makes the dummy denote
-    // that actual's elements, not a dense copy of them (measured:
-    // gap_dg_is_contiguous_4's ``sub_star``, where the callee answered
-    // present-and-contiguous for a stride-3 association).  Read from the
-    // OBJECT by the same helper the caller uses for the native descriptor —
-    // one answer, two descriptors.
-    p._stride = elem_stride_of(a);
-    p._data = const_cast<void*>(poly_data_of(a));
-    p.type = tag;
-    p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
-                                          : elen;
-    auto li = lbs.begin();
-    // A DUMMY that states its own EXTENT (an explicit-shape ``class(t) ::
-    // x(2)``) associates only that many elements (F2018 15.5.2.4), so the
-    // descriptor the callee binds states the DUMMY's shape, not the actual's
-    // — the data pointer is still the actual's, so writes reach it.
-    auto ei = extents.begin();
-    // The SOURCE's own rank, which bounds the dimensions it can answer for.
-    // A rank-1 actual bound to a rank-N dummy is legal Fortran (sequence
-    // association, F2018 15.5.2.4: the dummy's elements are the actual's
-    // elements in array element order), and the descriptor built for it must
-    // then take the shape the DUMMY declares.  Asking the source for
-    // dimensions it does not have reads past its shape (``arr<T,1>::extent``
-    // does no bounds check): measured as ``std::length_error`` from
-    // ``vector::_M_default_append`` in gap_dg_class_dummy_11's ``d2(f, n, 0)``
-    // — ``type(foo) :: f(:)`` handed to ``class(foo) :: x(n,n,n)`` — where
-    // the garbage extents became a resize count.
-    const int _src_rank = static_cast<int>(_f2c_array_rank(a));
-    for (int d = 0; d < N; ++d) {
-        // A dimension the SOURCE has answers from it; a dimension beyond the
-        // source's rank can only come from the caller's extents, and reads 1
-        // when none were given (the whole actual is already covered by the
-        // dimensions it does have).
-        const bool _from_src = d < _src_rank;
-        p._ext[d] = (ei != extents.end()) ? *ei++
+    } else {
+        if (!_poly_can_borrow_in_place(src)) {
+            poly_array<N> r;
+            r.assign_from(src, tag, elen);
+            auto li0 = lbs.begin();
+            for (int d = 0; d < N && li0 != lbs.end(); ++d) r._lb[d] = *li0++;
+            auto ei0 = extents.begin();
+            for (int d = 0; d < N && ei0 != extents.end(); ++d) r._ext[d] = *ei0++;
+            return r;
+        }
+        poly_array<N> p;
+        p._data = const_cast<void*>(poly_data_of(src));
+        p.type = tag;
+        p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(src)
+                                              : elen;
+        auto li = lbs.begin();
+        auto ei = extents.begin();
+        const int _src_rank = _poly_result_rank(src);
+        const int nd = N > 0 ? N : _src_rank;
+        if constexpr (N == 0) p._rank = nd;
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            const bool _from_src = d < _src_rank;
+            p._ext[d] = (ei != extents.end()) ? *ei++
+                                             : (_from_src
+                                                ? elem_extent_of(src, d)
+                                                : static_cast<ptrdiff_t>(1));
+            p._lb[d] = (li != lbs.end()) ? *li++
                                          : (_from_src
-                                            ? static_cast<ptrdiff_t>(
-                                                  a.extent(d))
+                                            ? elem_lbound_of(src, d)
                                             : static_cast<ptrdiff_t>(1));
-        p._lb[d] = (li != lbs.end()) ? *li++
-                                     : (_from_src
-                                        ? static_cast<ptrdiff_t>(
-                                              a.lbound(d))
-                                        : static_cast<ptrdiff_t>(1));
+        }
+        ptrdiff_t st[f2c_max_rank] = {};
+        for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+            if (d < _src_rank) {
+                st[d] = elem_stride_of(src, d);
+            } else {
+                st[d] = (d == 0) ? 1
+                                 : st[d - 1] * (p._ext[d - 1] > 0 ? p._ext[d - 1] : 1);
+            }
+        }
+        p._set_strides(st, nd);
+        p.has_lower = true;
+        p.owns = false;
+        return p;
     }
-    p.has_lower = true;
-    p.owns = false;
-    return p;
 }
 
 // ── Construct association (F2018 19.5.1.6) ─────────────────────

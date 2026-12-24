@@ -483,6 +483,8 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                         proc_actual=ov_proc_actual,
                         has_iface_dummy_type=ov_has_iface_dtype,
                         is_passed_object=is_passed_obj_slot,
+                        assoc_env=state.call_assoc_env.get(ov_node.node_id),
+                        guard=cg,
                     )
                     ov_arg_cases.append(GuardedCase(cg, ov_arg_plan, (ov_node.origin,)))
             rem_guard = (
@@ -535,6 +537,8 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                             proc_actual=ov_proc_actual,
                             has_iface_dummy_type=ov_has_iface_dtype,
                             is_passed_object=is_passed_obj_slot,
+                            assoc_env=state.call_assoc_env.get(ov_node.node_id),
+                            guard=rem_guard,
                         ),
                         (ov_node.origin,),
                     )

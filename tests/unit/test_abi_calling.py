@@ -179,7 +179,7 @@ class TestAssumedChar:
                      type=CppFundamentalType("char", 1))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c_i4 _f2c_len_s_safe" in joined
+        assert "f2c::f2c_len_t _f2c_len_s_safe" in joined
         assert "f2c::fstring_view s(" in joined
 
 

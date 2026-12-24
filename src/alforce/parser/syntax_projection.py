@@ -298,6 +298,7 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.IDENTIFIER: frozenset({"name"}),
     SourceSyntaxClass.IFBLOCK: frozenset({
         "condition", "then_body", "else_if_blocks", "else_body", "endif_label",
+        "construct_name",
     }),
     SourceSyntaxClass.IMPLIEDDO: frozenset({"body", "var", "start", "end", "step"}),
     SourceSyntaxClass.IMPORTSTMT: frozenset({"mode", "names"}),
@@ -1054,6 +1055,7 @@ def _proj_ast_only(
             eib_v = None
             else_v = None
             elbl_v = None
+            cname_v = ""
             lbl_v = 0
             ln_v = 0
             cl_v = 0
@@ -1070,6 +1072,8 @@ def _proj_ast_only(
                     else_v = f.value
                 elif fk == "endif_label":
                     elbl_v = f.value
+                elif fk == "construct_name" and type(f.value) is SyntaxScalar:
+                    cname_v = cast(str, f.value.value)
                 elif fk == "label" and type(f.value) is SyntaxScalar:
                     lbl_v = cast(int, f.value.value)
                 elif fk == "line" and type(f.value) is SyntaxScalar:
@@ -1096,7 +1100,7 @@ def _proj_ast_only(
                     ln_v = 1
                 return IfBlock(
                     condition=cond_p, then_body=then_p, else_if_blocks=eib_p,
-                    else_body=else_p, endif_label=elbl_p,
+                    else_body=else_p, endif_label=elbl_p, construct_name=cname_v,
                     label=lbl_v, line=ln_v, col=cl_v, source_file=source_file,
                 )
         elif sc is SourceSyntaxClass.DOLOOP:
@@ -1895,11 +1899,12 @@ def _project_value(
                     do_p.line = 1
                 projected = do_p
             elif kind == "ifblock":
-                node_obj, has_else, ielbl, lbl_v, line_v, col_v = metadata
+                node_obj, has_else, ielbl, cname, lbl_v, line_v, col_v = metadata
                 if_p = IfBlock(
                     condition=children[0], then_body=children[1],
                     else_if_blocks=[], else_body=children[2] if has_else else [],
-                    endif_label=ielbl, label=lbl_v, line=line_v, col=col_v,
+                    endif_label=ielbl, construct_name=cname,
+                    label=lbl_v, line=line_v, col=col_v,
                     source_file=source_file,
                 )
                 if node_obj.source_tokens:
@@ -2306,7 +2311,15 @@ def _project_value(
                                 active_guard, active_arm_path, projected, "indices",
                             )
                     elif node.syntax_class is SourceSyntaxClass.ARRAYREF and id(node) in lhs_member_array_ids:
-                        pass
+                        if expr_sink is not None and type(fields.get("indices")) is SyntaxSequence:
+                            actual_seq = SyntaxActualArgumentSequence(tuple(
+                                ActualArgumentProductionResult(it, SyntaxAbsent(), False)
+                                for it in fields["indices"].items
+                            ))
+                            expr_sink(
+                                "expr_list", projected.indices, actual_seq,
+                                active_guard, active_arm_path, projected, "indices",
+                            )
                     elif node.syntax_class in _EXPRESSION_SYNTAX_CLASSES and (
                             node.syntax_class is not SourceSyntaxClass.LITERAL or bool(node.source_tokens)):
                         if expr_sink is not None:
@@ -3056,11 +3069,12 @@ def _project_value(
                     if has_start:
                         work.append((d_start, allow_choice, False, None, in_expr))
                     continue
-            if sc is SourceSyntaxClass.IFBLOCK and 5 <= len(current.fields) <= 8:
+            if sc is SourceSyntaxClass.IFBLOCK and 5 <= len(current.fields) <= 9:
                 if_cond: Any = None
                 if_then: Any = None
                 if_else: Any = None
                 ielbl = 0
+                cname = ""
                 lbl_v = 0
                 line_v = 0
                 col_v = 0
@@ -3078,6 +3092,8 @@ def _project_value(
                         if_else = fval
                     elif fk == "endif_label" and type(fval) is SyntaxScalar:
                         ielbl = cast(int, fval.value)
+                    elif fk == "construct_name" and type(fval) is SyntaxScalar:
+                        cname = cast(str, fval.value)
                     elif fk == "label" and type(fval) is SyntaxScalar:
                         lbl_v = cast(int, fval.value)
                     elif fk == "line" and type(fval) is SyntaxScalar:
@@ -3091,7 +3107,7 @@ def _project_value(
                     has_else = bool(if_else.items)
                     cnt = 2 + int(has_else)
                     work.append((current, allow_choice, True,
-                                 ("ifblock", cnt, (current, has_else, ielbl, lbl_v, line_v, col_v)), in_expr))
+                                 ("ifblock", cnt, (current, has_else, ielbl, cname, lbl_v, line_v, col_v)), in_expr))
                     if has_else:
                         work.append((if_else, allow_choice, False, None, in_expr))
                     work.append((if_then, allow_choice, False, None, in_expr))

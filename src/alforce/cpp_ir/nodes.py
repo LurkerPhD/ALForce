@@ -283,6 +283,9 @@ class CppFunction:
     guard_end_directive: str = "#endif"
     is_static_helper: bool = False       # file-scope static helper (e.g. ENTRY _impl)
     skip_void_deref: bool = False        # thin forwarding stub: skip expand_void_params()
+    #: Function-level declarative OpenMP pragmas (e.g. ``declare simd``) that
+    #: must immediately precede the function declaration and definition.
+    omp_directives: List['CppOmpDirective'] = field(default_factory=list)
 
 
 def cpp_function_leaves(func: CppFunction) -> Iterator[CppFunction]:
@@ -556,16 +559,52 @@ class CppOmpPrivateArray:
     type_name: str = ""
 
 
+@dataclass(frozen=True)
+class CppOmpReductionClause:
+    """One structured OpenMP reduction clause.
+
+    Covers ``reduction``, ``task_reduction``, and ``in_reduction`` clauses with
+    their C/C++ reduction identifier, optional modifier (e.g. ``inscan``), and
+    list items.
+    """
+    kind: str = "reduction"
+    modifier: str = ""
+    operator: str = "+"
+    items: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CppOmpClauseSet:
+    """Structured representation of an OpenMP directive's construct and clauses.
+
+    ``construct`` holds the leading C/C++ construct words (preserving attached
+    names such as ``critical(my_crit)``).  ``extra_clauses`` retains every
+    unmigrated clause verbatim so nothing is silently dropped.  ``order``
+    records ``(slot, index)`` pairs from the source directive so rendering
+    preserves original clause ordering.  ``unclassified_refs`` records free
+    references in a ``default(none)`` region that are not covered by explicit,
+    predetermined, region-local, or compiler-synthesized rules.
+    """
+    construct: str = ""
+    default: Optional[str] = None
+    shared: Tuple[str, ...] = ()
+    private: Tuple[str, ...] = ()
+    firstprivate: Tuple[str, ...] = ()
+    lastprivate: Tuple[str, ...] = ()
+    reductions: Tuple[CppOmpReductionClause, ...] = ()
+    extra_clauses: Tuple[str, ...] = ()
+    order: Tuple[Tuple[str, int], ...] = ()
+    unclassified_refs: Tuple[str, ...] = ()
+
+
 @dataclass
 class CppOmpDirective(CppStatement):
     """An OpenMP pragma, at its statement position.
 
-    ``payload`` is the C pragma's own text — the Fortran directive already
-    translated by the one place that knows the mapping
-    (``src/lowering/stmt_hir.py::omp_payload_to_c``) — so the emitter only
-    writes ``#pragma omp `` in front of it.  Pending a pragma is a no-op for a
-    compiler without OpenMP, which is what makes the generated code buildable
-    with and without the flag.
+    ``clauses`` carries the structured construct/clause model rendered by
+    ``cpp_ir._emit_stmts.render_omp_clauses``; ``payload`` keeps the rendered
+    C pragma text for backward compatibility and for directly constructed
+    directives whose ``clauses`` is ``None``.
 
     ``mapped`` is False when the Fortran directive's name is not one the
     mapping table recognises: the pragma is still emitted (dropping it would
@@ -580,6 +619,7 @@ class CppOmpDirective(CppStatement):
     """
     payload: str = ""
     mapped: bool = True
+    clauses: Optional[CppOmpClauseSet] = None
     array_reductions: Tuple[CppOmpArrayReduction, ...] = ()
     private_arrays: Tuple[CppOmpPrivateArray, ...] = ()
 

@@ -10,6 +10,7 @@ from alforce.hir.semantic_builder import (
     CollectedRefRecord,
     SemanticBuilder,
     is_assignment_shaped_data_stmt,
+    source_actual_nodes,
     source_array_subscripts,
     source_decl_dimension_arms,
     source_field,
@@ -696,12 +697,24 @@ def _collect_refs_recursive(
                         in_array_ctor=in_array_ctor, is_write_ctx=False,
                         stmt_func_dummies=stmt_func_dummies,
                     )
+                elif isinstance(val, SourceActual):
+                    for an_id in source_actual_nodes(val):
+                        _collect_refs_recursive(
+                            builder, scope_id, an_id, dc, seen,
+                            decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                            in_array_ctor=in_array_ctor, is_write_ctx=False,
+                            stmt_func_dummies=stmt_func_dummies,
+                        )
                 elif isinstance(val, SourceSequenceValue):
                     for seq_sub in val.items:
                         _visit_member_sub(seq_sub)
                 elif isinstance(val, SourceMappingValue):
                     for entry in val.entries:
                         _visit_member_sub(entry.value)
+                elif isinstance(val, SourceChoice):
+                    for alt in val.alternatives:
+                        for alt_item in alt.items:
+                            _visit_member_sub(alt_item)
             for fld_name in ("indices", "keyword_args"):
                 for sub_item in source_field(node, fld_name):
                     _visit_member_sub(sub_item)

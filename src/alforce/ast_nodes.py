@@ -759,6 +759,7 @@ class IfBlock(ASTNode):
     else_if_blocks: list = field(default_factory=list)  # list of (condition, body) tuples
     else_body: list = field(default_factory=list)
     endif_label: int = 0   # label on END IF statement
+    construct_name: str = ""  # F90 construct name: "outer" in "outer: if (...) then"
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.IF_BLOCK

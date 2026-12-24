@@ -537,6 +537,114 @@ inline auto operator!=(const U& a, const scalar_ptr<T>& b)
     -> decltype(a != static_cast<const T&>(b)) {
     return a != static_cast<const T&>(b);
 }
+template<typename T, typename U,
+         std::enable_if_t<is_f2c_char_scalar_v<T> || is_f2c_char_scalar_v<U>, int> = 0>
+inline auto operator==(const scalar_ptr<T>& a, const scalar_ptr<U>& b)
+    -> decltype(static_cast<const T&>(a) == static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) == static_cast<const U&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<is_f2c_char_scalar_v<T> || is_f2c_char_scalar_v<U>, int> = 0>
+inline auto operator!=(const scalar_ptr<T>& a, const scalar_ptr<U>& b)
+    -> decltype(static_cast<const T&>(a) != static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) != static_cast<const U&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator<(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) < b) {
+    return static_cast<const T&>(a) < b;
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator<(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a < static_cast<const T&>(b)) {
+    return a < static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator<=(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) <= b) {
+    return static_cast<const T&>(a) <= b;
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator<=(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a <= static_cast<const T&>(b)) {
+    return a <= static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator>(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) > b) {
+    return static_cast<const T&>(a) > b;
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator>(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a > static_cast<const T&>(b)) {
+    return a > static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator>=(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) >= b) {
+    return static_cast<const T&>(a) >= b;
+}
+template<typename T, typename U,
+         std::enable_if_t<
+             is_f2c_char_scalar_v<T> &&
+             !is_scalar_ptr<std::decay_t<U>>::value &&
+             !std::is_same_v<std::decay_t<U>, std::nullptr_t>, int> = 0>
+inline auto operator>=(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a >= static_cast<const T&>(b)) {
+    return a >= static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<is_f2c_char_scalar_v<T> || is_f2c_char_scalar_v<U>, int> = 0>
+inline auto operator<(const scalar_ptr<T>& a, const scalar_ptr<U>& b)
+    -> decltype(static_cast<const T&>(a) < static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) < static_cast<const U&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<is_f2c_char_scalar_v<T> || is_f2c_char_scalar_v<U>, int> = 0>
+inline auto operator<=(const scalar_ptr<T>& a, const scalar_ptr<U>& b)
+    -> decltype(static_cast<const T&>(a) <= static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) <= static_cast<const U&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<is_f2c_char_scalar_v<T> || is_f2c_char_scalar_v<U>, int> = 0>
+inline auto operator>(const scalar_ptr<T>& a, const scalar_ptr<U>& b)
+    -> decltype(static_cast<const T&>(a) > static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) > static_cast<const U&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<is_f2c_char_scalar_v<T> || is_f2c_char_scalar_v<U>, int> = 0>
+inline auto operator>=(const scalar_ptr<T>& a, const scalar_ptr<U>& b)
+    -> decltype(static_cast<const T&>(a) >= static_cast<const U&>(b)) {
+    return static_cast<const T&>(a) >= static_cast<const U&>(b);
+}
 
 // ── Logical operators with a descriptor operand ────────────────
 //

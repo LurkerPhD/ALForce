@@ -87,6 +87,7 @@ from alforce.hir.source_model import (
     SourceFieldValueChoice,
     SourceForm,
     SourceLiteralKindSyntax,
+    SOURCE_CONSTRUCT_BODY_FIELDS,
     SourceMappingValue,
     SourceNameSyntax,
     SourceScalarValue,
@@ -102,6 +103,7 @@ from alforce.passes._op_plan_io import plan_io_operations
 from alforce.passes._op_plan_overrides import plan_call_overrides, plan_intrinsic_calls
 from alforce.passes._op_plan_proc import plan_procedures
 from alforce.passes._op_plan_state import (
+    AssocBinding,
     OperationPlanState,
     _resolve_iface_result_char_len,
     classify_result_kind,
@@ -210,52 +212,88 @@ def _plan_calls(state: OperationPlanState) -> None:
 
     construct_assoc_names_by_origin: dict[object, set[str]] = {}
     if builder.has_syntax_class(SourceSyntaxClass.SELECTTYPE, SourceSyntaxClass.ASSOCIATECONSTRUCT):
+        _call_node_ids: set[NodeID] = {c.node_id for c in builder.calls()}
+        for _co_ev in builder.call_overrides():
+            _call_node_ids.add(_co_ev.node_id)
         _seen_assoc_walk: set[NodeID] = set()
-        _assoc_stack: list[object] = [SourceChild(node_id=_u.unit_node_id) for _u in builder.units()]
+        _assoc_stack: list[tuple[object, AssocBinding | None]] = [
+            (SourceChild(node_id=_u.unit_node_id), None) for _u in builder.units()
+        ]
         _skip_leaf_types = (SourceScalarValue, NoSourceValue, SourceNameSyntax, SourceLiteralKindSyntax, SourceTokenSlice)
         while _assoc_stack:
-            val = _assoc_stack.pop()
+            val, cur_env = _assoc_stack.pop()
             if isinstance(val, SourceChild):
                 if val.node_id in _seen_assoc_walk or not builder.has_source_node(val.node_id):
                     continue
                 _seen_assoc_walk.add(val.node_id)
+                if cur_env is not None and val.node_id in _call_node_ids:
+                    state.call_assoc_env[val.node_id] = cur_env
                 _sn = builder.source_node(val.node_id)
                 _sp = _sn.node_id.structural_path
                 _stag = str(_sp[1]) if len(_sp) > 1 else ""
                 if _stag == "SelectType":
                     _an = source_scalar_str(_sn, "name").strip().lower()
-                    if _an:
+                    _sel_f = source_single_field(_sn, "selector")
+                    _inner_env = cur_env
+                    if _an and isinstance(_sel_f, SourceChild) and builder.has_source_node(_sel_f.node_id):
                         construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
-                elif _stag == "AssociateConstruct":
+                        _sel_paren = source_scalar_bool(builder.source_node(_sel_f.node_id), "parenthesized", False)
+                        _inner_env = AssocBinding(_an, _sel_f.node_id, _sel_paren, cur_env, cur_env)
+                    elif _an:
+                        construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                    for _bfld in SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"]:
+                        for _it in source_field(_sn, _bfld):
+                            if type(_it) not in _skip_leaf_types:
+                                _assoc_stack.append((_it, _inner_env))
+                    if isinstance(_sel_f, SourceChild):
+                        _assoc_stack.append((_sel_f, cur_env))
+                    continue
+                if _stag == "AssociateConstruct":
+                    _inner_env = cur_env
+                    _tgt_items: list[SourceChild] = []
                     for _ai in source_field(_sn, "associations"):
                         if isinstance(_ai, SourceChild) and builder.has_source_node(_ai.node_id):
                             _anode_op = builder.source_node(_ai.node_id)
                             _an = source_scalar_str(_anode_op, "name").strip().lower()
-                            if _an and isinstance(source_single_field(_anode_op, "target"), SourceChild):
-                                construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                            _tgt_f = source_single_field(_anode_op, "target")
+                            if isinstance(_tgt_f, SourceChild):
+                                _tgt_items.append(_tgt_f)
+                                if _an and builder.has_source_node(_tgt_f.node_id):
+                                    construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                                    _sel_paren = (
+                                        source_scalar_bool(_anode_op, "selector_parenthesized", False)
+                                        or source_scalar_bool(builder.source_node(_tgt_f.node_id), "parenthesized", False)
+                                    )
+                                    _inner_env = AssocBinding(_an, _tgt_f.node_id, _sel_paren, _inner_env, cur_env)
+                    for _it in source_field(_sn, "body"):
+                        if type(_it) not in _skip_leaf_types:
+                            _assoc_stack.append((_it, _inner_env))
+                    for _tf in _tgt_items:
+                        _assoc_stack.append((_tf, cur_env))
+                    continue
                 for _fld in _sn.fields:
                     for _it in _fld.items:
                         if type(_it) not in _skip_leaf_types:
-                            _assoc_stack.append(_it)
+                            _assoc_stack.append((_it, cur_env))
             elif isinstance(val, SourceSequenceValue):
                 for _it in val.items:
                     if type(_it) not in _skip_leaf_types:
-                        _assoc_stack.append(_it)
+                        _assoc_stack.append((_it, cur_env))
             elif isinstance(val, SourceUnitBodySyntax):
                 for _bi in val.source_order:
-                    _assoc_stack.append(_bi.child)
+                    _assoc_stack.append((_bi.child, cur_env))
             elif isinstance(val, SourceChoice):
                 for _alt in val.alternatives:
                     for _it in _alt.items:
                         if type(_it) not in _skip_leaf_types:
-                            _assoc_stack.append(_it)
+                            _assoc_stack.append((_it, cur_env))
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
-                    _assoc_stack.append(_valt.value)
+                    _assoc_stack.append((_valt.value, cur_env))
             elif isinstance(val, SourceMappingValue):
                 for _ent in val.entries:
                     if type(_ent.value) not in _skip_leaf_types:
-                        _assoc_stack.append(_ent.value)
+                        _assoc_stack.append((_ent.value, cur_env))
 
     for _inv_rec in builder.invalid_subdomains():
         if _inv_rec.status is ConfigDomainStatus.SOURCE_INVALID:
@@ -966,6 +1004,8 @@ def _plan_calls(state: OperationPlanState) -> None:
                                                     or (iface_is_opt and iface_is_val)
                                                 ),
                                                 proc_actual=proc_actual,
+                                                assoc_env=state.call_assoc_env.get(call.node_id),
+                                                guard=case_guard,
                                             )
                                             if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
                                                     and actual_node and not arg_plan.actual_is_definable):

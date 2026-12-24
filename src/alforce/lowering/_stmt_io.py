@@ -102,7 +102,7 @@ from alforce.lowering.bound_array import (
 )
 from alforce.lowering._stmt_constructs import _as_elem_substr_view
 from alforce.lowering._stmt_storage import is_uncond_module_common_scalar, module_var_ref_expr
-from alforce.lowering.bound_expr import lower_bound_expr
+from alforce.lowering.bound_expr import lower_bound_expr, lower_scalar_param_expr
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -426,8 +426,14 @@ def _lower_io_statement(
             None,
         )
         if ref_io is not None and program.reference(ref_io).targets.cases:
-            eid_io = guarded_case_value(program.reference(ref_io).targets, bnode.source_guard, program.guard_arena())
+            io_arena = program.guard_arena()
+            eid_io = guarded_case_value(program.reference(ref_io).targets, bnode.source_guard, io_arena)
             np_io = program.single_name_for(eid_io)
+            folded_io = lower_scalar_param_expr(
+                program, eid_io, np_io.module_name, bnode.source_guard, io_arena, int_width, real_width,
+            )
+            if folded_io is not None:
+                return folded_io.render()
             return module_var_ref_expr(program, eid_io, np_io).render()
         from alforce.abi.target import DEFAULT_TARGET
         return DEFAULT_TARGET.safe_ident(low_n)
@@ -476,11 +482,17 @@ def _lower_io_statement(
             if isinstance(uval, IOReferenceControl):
                 bref_u = program.reference(uval.reference)
                 if bref_u.targets.cases:
-                    eid_u = guarded_case_value(bref_u.targets, bnode.source_guard, program.guard_arena())
+                    io_arena = program.guard_arena()
+                    eid_u = guarded_case_value(bref_u.targets, bnode.source_guard, io_arena)
                     np_u = program.single_name_for(eid_u)
                     low_u = np_u.emitted_name.strip().lower()
                     if low_u in active_state.local_vars:
                         return active_state.local_vars[low_u]
+                    folded_u = lower_scalar_param_expr(
+                        program, eid_u, np_u.module_name, bnode.source_guard, io_arena, int_width, real_width,
+                    )
+                    if folded_u is not None:
+                        return folded_u.render()
                     return module_var_ref_expr(program, eid_u, np_u).render()
         uf = source_single_field(syntax, "unit")
         if isinstance(uf, SourceChild):

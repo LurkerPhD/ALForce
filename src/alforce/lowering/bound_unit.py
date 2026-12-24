@@ -1394,11 +1394,12 @@ def _lower_bound_program_impl(
                     )
 
             from alforce.lowering.bound_omp import (
-                omp_constant_names_for_scope,
+                build_omp_scope_context,
                 reattach_pending_omp_directives,
             )
             exec_stmts = reattach_pending_omp_directives(
-                exec_stmts, constant_names=omp_constant_names_for_scope(program, state.scope_id),
+                exec_stmts,
+                scope_ctx=build_omp_scope_context(program, state.scope_id),
             )
 
             implicit_stmts = lower_bound_implicit_decls(
@@ -1678,6 +1679,7 @@ def _lower_bound_program_impl(
                                         real_width,
                                         lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
                                         elem_type_override=comp_t,
+                                        for_var_decl=isinstance(m_cpp_type, CppArrayType),
                                     )
                                 else:
                                     init_expr = lower_bound_expr(

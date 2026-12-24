@@ -153,14 +153,14 @@ def _lower_body_fields(
             state=state,
         )
     from alforce.lowering.bound_omp import (
-        omp_abi_companions,
-        omp_constant_names_for_scope,
+        build_omp_scope_context,
         reattach_pending_omp_directives,
     )
     return reattach_pending_omp_directives(
         out,
-        constant_names=omp_constant_names_for_scope(program, state.scope_id),
-        abi_companions=omp_abi_companions(program, state.optional_bindings),
+        scope_ctx=build_omp_scope_context(
+            program, state.scope_id, state.optional_bindings,
+        ),
     )
 
 
@@ -400,6 +400,11 @@ def _lower_if_block(
     endif_label = source_scalar_int(syntax, "endif_label", 0)
     if endif_label > 0:
         result.append(CppLabel(label=endif_label))
+    cname = source_scalar_str(syntax, "construct_name").strip().lower()
+    if cname:
+        exit_label = f"f2c_exit_{cname}"
+        state.reserved_exit_labels.add(exit_label)
+        result.append(CppLabel(name=exit_label))
     return result
 
 
@@ -712,10 +717,10 @@ def _lower_do_loop(
 ) -> list[CppStatement]:
     from alforce.lowering.bound_stmt import _DoExitFrame
 
-    cname = source_scalar_str(syntax, "construct_name").strip()
+    cname = source_scalar_str(syntax, "construct_name").strip().lower()
     if cname:
         exit_label = f"f2c_exit_{cname}"
-        state.reserved_exit_labels.add(exit_label.lower())
+        state.reserved_exit_labels.add(exit_label)
     else:
         while True:
             state.do_exit_counter += 1

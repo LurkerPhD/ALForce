@@ -15,7 +15,7 @@
 ! line — leaving `default(none)` with no private/shared clauses, which g++
 ! rejects.
 !
-! CHECK: HAS #pragma omp parallel for default(none) schedule(guided) private(i, y_tmp_i) shared(n, a, ia)
+! CHECK: HAS #pragma omp parallel for default(none) schedule(guided) private(i, y_tmp_i) shared(n, a, ia, _do_end_1)
 ! CHECK: NOT $omp&
 program gap_omp_ampersand_continuation_clauses
   implicit none

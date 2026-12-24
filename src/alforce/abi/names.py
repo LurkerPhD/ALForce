@@ -24,6 +24,7 @@ F2C_DOUBLE_CTOR = "f2c_r8"       # DOUBLE PRECISION is 8 bytes in every config
 F2C_LOGICAL_CTOR = "f2c_l{w}"   # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 ARRAY_AGGREGATE_PREFIXES = ("f2c::array<", "f2c::arr<")
+RUNTIME_NAMESPACE_PREFIX = "f2c::"
 MODULE_NAMESPACE_PREFIX = "f2c_mod"
 
 
@@ -479,8 +480,10 @@ def copy_array_value_fn_name(rank: int) -> str:
     return f"f2c::copy_array_value<{rank}>"
 
 
-def value_of_fn_name() -> str:
+def value_of_fn_name(rank: int | None = None) -> str:
     """Runtime adapter that materializes a non-definable value."""
+    if rank is not None and rank > 0:
+        return f"f2c::value_of<{rank}>"
     return "f2c::value_of"
 
 
@@ -1068,6 +1071,11 @@ def abi_call_fn_name() -> str:
 def intent_out_fn_name() -> str:
     """Return the C++ adapter marking an ALLOCATABLE, INTENT(OUT) actual argument."""
     return "f2c::intent_out"
+
+
+def abi_ref_fn_name() -> str:
+    """Return the C++ adapter marking a by-reference scalar argument (e.g. C_PTR)."""
+    return "f2c::abi_ref"
 
 
 def alloc_char_res_params_macro_name() -> str:

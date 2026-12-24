@@ -1,0 +1,6 @@
+# gap_converted_extension_synth_vtab_copy — convert list
+# Mirror the 035-dftbplus layering: convert conv_ext.f90 and native_base_mod.f90
+# (full type context), while the mixed binary links conv_ext.cpp as C++ against
+# native Fortran native_base_mod.f90 (abstract base stays native Fortran).
+conv_ext.f90
+native_base_mod.f90

@@ -74,7 +74,7 @@ end program main
 """,
     )
     assert "f2c::call_char_ret<5>(F2C_ABI_MODULE(p2_buf_mod, fixed_str)" in cpp
-    assert "f2c::call_char_ret(static_cast<f2c_i4>(" in cpp
+    assert "f2c::call_char_ret(static_cast<f2c::f2c_len_t>(" in cpp
     assert "f2c::call_arr_ret<f2c_r8, 2>({" in cpp
     assert "[&]() ->" not in cpp
 

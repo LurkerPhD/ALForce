@@ -40,6 +40,7 @@ from alforce.lowering._call_slot import (
     _lower_subscript_tokens,
     _next_retbuf_idx,
     _slot_parts,
+    _slot_tag,
     reset_retbuf_counter,
     retbuf_scope,
 )
@@ -739,9 +740,10 @@ def _call_parts(
             continue
         from alforce.lowering.bound_guards import guarded_argument, guarded_statements
 
-        slot_name = f"_f2c_slot_{number}"
-        flag_name = f"_f2c_presence_{number}"
-        len_name = f"_f2c_length_{number}"
+        slot_tag = _slot_tag(number)
+        slot_name = f"_f2c_slot_{slot_tag}"
+        flag_name = f"_f2c_presence_{slot_tag}"
+        len_name = f"_f2c_length_{slot_tag}"
         pre_cases: list[tuple[GuardID, list[CppStatement]]] = []
         post_cases: list[tuple[GuardID, list[CppStatement]]] = []
         dealloc_cases: list[tuple[GuardID, list[CppStatement]]] = []
@@ -1074,7 +1076,7 @@ def _call_parts(
                 expr = CppFunctionCall(name=abi_symbol, args=args)
         else:
             from alforce.hir.semantic_plans import FallbackSlotBudget, NoKnownProcedure
-            from alforce.hir.semantic_values import GuardedValue, IntrinsicCategory, IntrinsicTypeExpr
+            from alforce.hir.semantic_values import DerivedTypeExpr, GuardedValue, IntrinsicCategory, IntrinsicTypeExpr
 
             call_args = list(args)
             call_lengths = list(lengths)
@@ -1109,6 +1111,20 @@ def _call_parts(
                         call_lengths.append(CppLiteral(value="0", lit_type="INTEGER"))
             from alforce.abi.target import DEFAULT_TARGET as _ABI_T_call
             abi_fn_sym = _ABI_T_call.source_symbol(abi_symbol)
+
+            def _is_pointer_scalar_by_ref(idx_s: int, a: CppExpression) -> bool:
+                """True when *a* is a ``CppF2CArg`` over a by-reference scalar ISO-C pointer."""
+                if not isinstance(a, CppF2CArg) or len(call_args) != len(plan.argument_slots):
+                    return False
+                ap_s = _first_live_arg_plan(plan.argument_slots[idx_s], domain, arena)
+                if ap_s.actual_rank != 0 or ap_s.representation is not PassingKind.BY_REFERENCE:
+                    return False
+                eff_t = ap_s.actual_type if not isinstance(ap_s.actual_type, NoTypeExpr) else ap_s.dummy_type
+                return (
+                    isinstance(eff_t, DerivedTypeExpr)
+                    and eff_t.type_id.defining_entity.kind is EntityKind.SYNTHETIC
+                )
+
             can_abi_call = (
                 not flags
                 and not used_fallback_budget
@@ -1167,7 +1183,7 @@ def _call_parts(
                 ):
                     can_abi_call = False
             if can_abi_call:
-                from alforce.abi.names import abi_call_fn_name, intent_out_fn_name
+                from alforce.abi.names import abi_call_fn_name, abi_ref_fn_name, intent_out_fn_name
 
                 use_intent_out_adapter = _can_use_intent_out_abi_call(
                     program, domain, slot_deallocs, guarded_deallocs, call_args, int_width, real_width
@@ -1181,6 +1197,8 @@ def _call_parts(
                     if isinstance(a, CppF2CArg):
                         widened = a.widened_inner()
                         if widened is not None:
+                            if _is_pointer_scalar_by_ref(idx_a, a):
+                                return CppFunctionCall(name=abi_ref_fn_name(), args=[widened])
                             return widened
                     return a
 

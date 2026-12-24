@@ -269,31 +269,37 @@ def apply_binary_semantic_const(
     )
 
 
-def eval_const_array_subscript(
-    arr: ConstArrayValue,
+def resolve_array_subscript_indices(
+    shape: tuple[int, ...],
+    lower_bounds: tuple[int, ...],
     specs: tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
-) -> SemanticConstValue | None:
-    """Index or slice a ConstArrayValue using scalar ints, rank-1 int vectors, or triplets."""
-    rank = len(arr.shape)
+) -> int | tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Resolve Fortran subscripts/triplets/vector subscripts to flat element positions.
+
+    Returns a single flat index ``int`` for scalar element access,
+    ``(section_shape, flat_indices)`` for an array section, or ``None`` if invalid
+    or out of bounds.
+    """
+    rank = len(shape)
     if len(specs) != rank:
         return None
-    lbs = arr.lower_bounds if len(arr.lower_bounds) == rank else (1,) * rank
-    ubs = tuple(lb + ext - 1 for lb, ext in zip(lbs, arr.shape))
-    strides = _col_major_strides(arr.shape)
+    lbs = lower_bounds if len(lower_bounds) == rank else (1,) * rank
+    ubs = tuple(lb + ext - 1 for lb, ext in zip(lbs, shape))
+    strides = _col_major_strides(shape)
 
     if all(isinstance(sp, int) and not isinstance(sp, bool) for sp in specs):
         flat = 0
         for dim_i, sp in enumerate(specs):
             assert isinstance(sp, int)
-            if arr.shape[dim_i] <= 0 or not (lbs[dim_i] <= sp <= ubs[dim_i]):
+            if shape[dim_i] <= 0 or not (lbs[dim_i] <= sp <= ubs[dim_i]):
                 return None
             flat += (sp - lbs[dim_i]) * strides[dim_i]
-        return arr.elements[flat]
+        return flat
 
     per_dim: list[list[int]] = []
     out_shape: list[int] = []
     for dim_i, sp in enumerate(specs):
-        lb, ub, ext = lbs[dim_i], ubs[dim_i], arr.shape[dim_i]
+        lb, ub, ext = lbs[dim_i], ubs[dim_i], shape[dim_i]
         if isinstance(sp, int) and not isinstance(sp, bool):
             if ext <= 0 or not (lb <= sp <= ub):
                 return None
@@ -332,13 +338,29 @@ def eval_const_array_subscript(
 
     if not out_shape:
         return None
-    elems: list[ScalarConstValue] = []
-    for rev_coord in product(*reversed(per_dim)):
-        coord = tuple(reversed(rev_coord))
-        flat = sum(c * st for c, st in zip(coord, strides))
-        elems.append(arr.elements[flat])
-    shp = tuple(out_shape)
-    return ConstArrayValue(shape=shp, elements=tuple(elems), lower_bounds=(1,) * len(shp))
+    flat_indices = tuple(
+        sum(c * st for c, st in zip(reversed(rev_coord), strides))
+        for rev_coord in product(*reversed(per_dim))
+    )
+    return (tuple(out_shape), flat_indices)
+
+
+def eval_const_array_subscript(
+    arr: ConstArrayValue,
+    specs: tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+) -> SemanticConstValue | None:
+    """Index or slice a ConstArrayValue using scalar ints, rank-1 int vectors, or triplets."""
+    resolved = resolve_array_subscript_indices(arr.shape, arr.lower_bounds, specs)
+    if resolved is None:
+        return None
+    if isinstance(resolved, int):
+        return arr.elements[resolved]
+    shp, flat_indices = resolved
+    return ConstArrayValue(
+        shape=shp,
+        elements=tuple(arr.elements[idx] for idx in flat_indices),
+        lower_bounds=(1,) * len(shp),
+    )
 
 
 def eval_reshape_const(

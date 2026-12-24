@@ -1918,7 +1918,7 @@ def _lower_bound_stmt_body(
 
     elif tag == "ASTNode":
         nt = source_scalar_int(syntax, "node_type", -1)
-        loop_name = source_scalar_str(syntax, "loop_name").strip()
+        loop_name = source_scalar_str(syntax, "loop_name").strip().lower()
         if nt in (NodeType.CONTINUE.value, NodeType.PAUSE.value):
             stmts = []
         elif nt == NodeType.CYCLE.value:

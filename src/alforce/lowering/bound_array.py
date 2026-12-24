@@ -1326,8 +1326,9 @@ def lower_array_constructor(
     local_vars: Mapping[str, str] | None = None,
     *,
     elem_type_override: TypeExpr | None = None,
+    for_var_decl: bool = False,
 ) -> CppExpression:
-    """Lower ArrayConstructor into typed f2c::array<T, 1> or f2c::ac_values<T>."""
+    """Lower ArrayConstructor into a braced initializer list, f2c::array<T, 1>, or f2c::ac_values<T>."""
     elem_t = elem_type_override if elem_type_override is not None else expr_type_in_domain(program, node_id)
     val_nodes = [
         it.node_id for it in source_field(syntax, "values") if isinstance(it, SourceChild)
@@ -1416,6 +1417,8 @@ def lower_array_constructor(
                 e_expr = CppStaticCast(target_type=elem_cpp_s, inner=e_expr)
         rendered_elems.append(e_expr)
 
+    if for_var_decl:
+        return CppInitializerList(elements=rendered_elems)
     if not rendered_elems:
         return CppAggregateInit(type_name=arr_type_name(elem_cpp_s, 1), elements=[])
     return CppFunctionCall(
@@ -1487,6 +1490,63 @@ def _bind_dummy_order_with_mask(
             bound["mask"] = dim_nid
             del bound["dim"]
     return bound
+
+
+def _is_ptr_array_var_expr(
+    program: BoundProgram,
+    nid: NodeID,
+    expr: CppExpression,
+) -> bool:
+    if not isinstance(expr, CppVariableRef):
+        return False
+    bnode = program.node(nid)
+    if not isinstance(bnode.records, tuple):
+        return False
+    ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+    if ref_id is None:
+        return False
+    guard = bnode.source_guard
+    arena = program.guard_arena()
+    eid = guarded_case_value_or_none(program.reference(ref_id).targets, guard, arena)
+    if eid is None or not program.has_entity(eid):
+        return False
+    decls = program.entity(eid).declarations
+    if not decls:
+        return False
+    decl = decls[0]
+    role = guarded_case_value_or_none(decl.role, guard, arena)
+    if (
+        role is None
+        or not role.pointer
+        or role.component
+        or role.entity_kind is EntityKind.PROCEDURE
+    ):
+        return False
+    shp = guarded_case_value_or_none(decl.shape, guard, arena)
+    if not isinstance(shp, ShapeSpec) or len(shp.dimensions) <= 1:
+        return False
+    from alforce.lowering.bound_guards import guarded_comp_type_or_none
+
+    te = guarded_comp_type_or_none(decl.type, guard, arena)
+    return not (
+        isinstance(te, UnlimitedPolymorphicTypeExpr)
+        or (isinstance(te, DerivedTypeExpr) and te.polymorphic)
+    )
+
+
+def _materialize_rank_sensitive_arg(
+    program: BoundProgram,
+    nid: NodeID,
+    expr: CppExpression,
+    rank: int | None = None,
+) -> CppExpression:
+    mat = _materialize_section_if_needed(program, nid, expr, rank)
+    if mat is not expr:
+        return mat
+    rk = rank if rank is not None else expr_rank_in_domain(program, nid)
+    if rk > 1 and _is_ptr_array_var_expr(program, nid, expr):
+        return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
+    return expr
 
 
 def _materialize_section_if_needed(
@@ -1885,7 +1945,7 @@ def lower_array_or_elemental_call(
     if fn_name == "MATMUL":
         bound_mm = _bind_dummy_order(actuals, ("matrix_a", "matrix_b"))
         mm_args = [
-            _materialize_section_if_needed(
+            _materialize_rank_sensitive_arg(
                 program,
                 bound_mm[k],
                 lower_expr(program, bound_mm[k], int_width, real_width, local_vars),
@@ -1924,7 +1984,10 @@ def lower_array_or_elemental_call(
                 if k in ("dim", "ncopies"):
                     arg_e = cast_to_c_int_if_wide(program, nid_tr, arg_e, int_width)
                 elif k in ("vector_a", "vector_b", "matrix", "array", "mask", "vector", "field", "source", "tsource", "fsource"):
-                    arg_e = _materialize_section_if_needed(program, nid_tr, arg_e, argument_rank(nid_tr))
+                    if fn_name == "TRANSPOSE":
+                        arg_e = _materialize_rank_sensitive_arg(program, nid_tr, arg_e, argument_rank(nid_tr))
+                    else:
+                        arg_e = _materialize_section_if_needed(program, nid_tr, arg_e, argument_rank(nid_tr))
                 tr_args.append(arg_e)
         if fn_name in ORDERED_ARGUMENT_INTRINSICS:
             ord_fn, ord_agg = ORDERED_ARGUMENT_INTRINSICS[fn_name]

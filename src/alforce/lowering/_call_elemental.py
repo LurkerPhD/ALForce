@@ -22,6 +22,7 @@ from alforce.lowering._call_slot import (
     _cpp_type,
     _first_live_arg_plan,
     _length,
+    _slot_tag,
 )
 
 def _lower_elemental_loop_call(
@@ -513,7 +514,7 @@ def _lower_elemental_loop_call(
                 flag_exprs.append(opt_cond or opt_ptr_direct)
             continue
 
-        sname = f"_f2c_slot_{number}"
+        sname = f"_f2c_slot_{_slot_tag(number)}"
         from alforce.hir.semantic_values import DerivedTypeExpr as _DTE_el, UnlimitedPolymorphicTypeExpr as _UPTE_el
         from alforce.cpp_ir.expressions import CppUnaryOp as _CUO_el
         is_poly_el_act = isinstance(act_slot.actual_type, _DTE_el) and act_slot.actual_type.polymorphic

@@ -48,6 +48,20 @@ namespace f2c {
 // and valid Fortran array ranks 1..15.
 inline constexpr int dynamic_rank = -1;
 
+// Governs how ``f2c::value_of<Rank>(v)`` adapts an array operand at a call
+// site that knows the Fortran rank:
+//   borrow_or_copy       — preserve backing storage/strides for non-owning
+//                          views (or move/copy owning arrays via unranked
+//                          ``value_of``).
+//   materialize_own_rank — materialize via ``to_arr()`` (already preserves rank).
+//   materialize_at_rank  — materialize via ``to_arr_ranked<Rank>()`` so lazy
+//                          trees and sections do not flatten to rank 1.
+enum class array_value_policy {
+    borrow_or_copy,
+    materialize_own_rank,
+    materialize_at_rank,
+};
+
 // Forward declaration for non-aliasing owning snapshots returned by
 // ``copy_owned_flat`` (defined in array_v2.h).
 template<typename T, int N> struct arr;
@@ -64,6 +78,19 @@ struct array_traits {
 template<typename A>
 struct array_traits<A, std::void_t<typename A::_f2c_nested_array_traits>>
     : A::_f2c_nested_array_traits {};
+
+template<typename A, typename = void>
+struct _f2c_value_policy_helper {
+    static constexpr array_value_policy value = array_value_policy::borrow_or_copy;
+};
+template<typename A>
+struct _f2c_value_policy_helper<
+    A, std::void_t<decltype(array_traits<A>::value_policy)>> {
+    static constexpr array_value_policy value = array_traits<A>::value_policy;
+};
+template<typename A>
+inline constexpr array_value_policy f2c_value_policy_v =
+    _f2c_value_policy_helper<std::decay_t<A>>::value;
 
 // Convenience query traits (decay only for type lookup; never strip const
 // from actual element-read/write signatures).
@@ -124,15 +151,61 @@ inline constexpr bool is_f2c_section_v = _f2c_rank_helper<A>::section;
 template<typename A>
 inline constexpr bool is_f2c_lazy_expr_v = _f2c_rank_helper<A>::lazy_expr;
 
-// Closed marker for CHARACTER scalar types (fstring<N>, fstring_view,
-// fstring_dyn, substr_proxy<S>, fortran_char), specialized in
-// fortran_string.h.  Used only to keep byte-size inquiries (size_of /
-// storage_size / c_sizeof) partitioned cleanly without legacy is_array_like.
+// Classification of how a scalar CHARACTER representation determines its length.
+enum class char_length_kind {
+    none = 0,
+    compile_time,   // fstring<N>, char
+    runtime_fixed,  // fstring_view, fstring_dyn, substr_proxy<S>
+    deferred_alloc, // fortran_char, char_component_ref
+    external_c,     // const char*, char* (NUL-terminated)
+    external_cpp,   // std::string
+};
+
+// Closed opt-in capability registry for scalar CHARACTER representations.
+// Array representations (e.g. fstrs_view) remain solely in array_traits<A>.
+// Specializations live in fortran_string.h where all string types are visible.
 template<typename T>
-struct is_f2c_char_scalar : std::false_type {};
+struct char_scalar_traits {
+    static constexpr bool is_char_scalar = false;
+    static constexpr bool is_f2c_char = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_aliased = false;
+    static constexpr bool is_abi_scalar = false;
+    static constexpr char_length_kind length_kind = char_length_kind::none;
+    static constexpr std::size_t static_len = 0;
+};
+
+template<typename T>
+inline constexpr bool is_char_scalar_v =
+    char_scalar_traits<std::decay_t<T>>::is_char_scalar;
+
+// Closed marker for F2C runtime CHARACTER scalar types (fstring<N>,
+// fstring_view, fstring_dyn, substr_proxy<S>, fortran_char,
+// char_component_ref).  Single source of truth shared by is_fstring_like,
+// byte-size inquiries, and unified operators.
+template<typename T>
+struct is_f2c_char_scalar
+    : std::bool_constant<char_scalar_traits<std::decay_t<T>>::is_f2c_char> {};
 
 template<typename T>
 inline constexpr bool is_f2c_char_scalar_v =
-    is_f2c_char_scalar<std::decay_t<T>>::value;
+    is_f2c_char_scalar<T>::value;
+
+template<typename T>
+inline constexpr bool is_char_writable_v =
+    char_scalar_traits<std::decay_t<T>>::is_writable;
+
+template<typename T>
+inline constexpr bool is_char_aliased_v =
+    char_scalar_traits<std::decay_t<T>>::is_aliased;
+
+template<typename T>
+inline constexpr bool is_char_abi_scalar_v =
+    char_scalar_traits<std::decay_t<T>>::is_abi_scalar;
+
+template<typename A, typename B>
+inline constexpr bool is_f2c_char_binary_op_v =
+    is_char_scalar_v<A> && is_char_scalar_v<B>
+    && (is_f2c_char_scalar_v<A> || is_f2c_char_scalar_v<B>);
 
 }  // namespace f2c

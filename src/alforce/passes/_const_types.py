@@ -7,6 +7,10 @@ from collections.abc import Mapping, Sequence
 from alforce.hir.guards import Proof
 from alforce.hir.semantic_builder import (
     CollectedDeclArm,
+    CollectedEntryRecord,
+    CollectedInterfaceProcedure,
+    CollectedUnitRecord,
+    interface_type_str_to_expr,
     source_array_subscripts,
     source_field,
     source_implied_do_all_parts,
@@ -21,6 +25,7 @@ from alforce.hir.semantic_values import (
     ConstArrayValue,
     DefaultKind,
     DeferredCharacterLength,
+    DerivedTypeExpr,
     EntityID,
     ExplicitKind,
     GuardID,
@@ -30,6 +35,7 @@ from alforce.hir.semantic_values import (
     NodeID,
     OriginID,
     ScopeID,
+    TypeExpr,
 )
 from alforce.hir.source_model import (
     SourceChild,
@@ -44,6 +50,7 @@ from alforce.hir.source_model import (
 )
 from alforce.intrinsics import (
     ARRAY_TRANSFORM_DUMMY_NAMES,
+    FORTRAN_INTRINSIC_TO_C,
     intrinsic_module_kind,
 )
 from alforce.kind_defaults import (
@@ -651,6 +658,10 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             arr_parts = source_array_subscripts(node)
             if arr_parts is not None and arr_parts[0] is not None:
                 bname = arr_parts[0].lower()
+                if local_types is not None and bname in local_types:
+                    lt = local_types[bname]
+                    if isinstance(lt, IntrinsicTypeExpr):
+                        return [(active_guard, lt, (node.origin,))]
                 if self._entity_is_array(scope_id, bname, active_guard):
                     return self._resolve_entity_intrinsic_types(
                         scope_id, bname, active_guard, node.origin
@@ -660,9 +671,13 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             base_name, base_target_id, lo_id, hi_id = sub_parts
             base_cases: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             if base_name is not None:
-                base_cases = self._resolve_entity_intrinsic_types(
-                    scope_id, base_name.lower(), active_guard, node.origin
-                )
+                bname_sub = base_name.lower()
+                if local_types is not None and bname_sub in local_types and isinstance(local_types[bname_sub], IntrinsicTypeExpr):
+                    base_cases = [(active_guard, local_types[bname_sub], (node.origin,))]
+                else:
+                    base_cases = self._resolve_entity_intrinsic_types(
+                        scope_id, bname_sub, active_guard, node.origin
+                    )
             elif base_target_id is not None:
                 base_cases = self.infer_expr_type_under_guard(
                     base_target_id, scope_id, active_guard, local_types=local_types
@@ -739,10 +754,245 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                 if out_fa:
                     return out_fa
             actuals = extract_call_actuals(node)
+            user_cases = self._resolve_user_call_intrinsic_types(
+                raw_fn, actuals, scope_id, active_guard, node.origin, local_types=local_types
+            )
+            if user_cases is not None:
+                return user_cases
             return self.infer_call_type_cases(
                 raw_fn.upper(), actuals, scope_id, active_guard, node.origin, local_types=local_types
             )
         return []
+
+    def _unit_result_intrinsic_types(
+        self,
+        unit: CollectedUnitRecord,
+        entry: CollectedEntryRecord | None,
+        active_guard: GuardID,
+        origin: OriginID,
+    ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        if unit.unit_kind != "Function":
+            return []
+        res_key = (
+            (entry.result_name or unit.result_name)
+            if entry is not None
+            else unit.result_name
+        ).strip().lower()
+        res_arms = (
+            self.decls_by_key.get((unit.unit_scope, res_key), ())
+            or self.decls_by_key.get((unit.unit_scope, unit.result_name.lower()), ())
+        )
+        if not res_arms:
+            return []
+        actual_key = (unit.unit_scope, res_arms[0].var_name.lower())
+        if actual_key in self._active_ext_type_keys:
+            return []
+        self._active_ext_type_keys.add(actual_key)
+        try:
+            return self._resolve_arm_intrinsic_types(
+                res_arms, unit.unit_scope, active_guard, origin
+            )
+        finally:
+            self._active_ext_type_keys.discard(actual_key)
+
+    def _iface_result_intrinsic_types(
+        self,
+        iface_proc: CollectedInterfaceProcedure,
+        active_guard: GuardID,
+        origin: OriginID,
+    ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        if not iface_proc.return_type:
+            return []
+        res_t = interface_type_str_to_expr(
+            iface_proc.return_type,
+            char_len=iface_proc.return_length,
+            builder=self.builder,
+            scope_id=iface_proc.scope_id,
+            guard=active_guard,
+            iface_uses=iface_proc.uses,
+        )
+        if isinstance(res_t, IntrinsicTypeExpr):
+            return [(active_guard, res_t, (origin,))]
+        return []
+
+    def _expr_rank_for_overload(
+        self,
+        node_id: NodeID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+    ) -> int:
+        solved = self.builder.solved_expr(node_id)
+        if solved is not None:
+            return solved.rank
+        if not self.builder.has_source_node(node_id):
+            return 0
+        node = self.builder.source_node(node_id)
+        st = node.node_id.structural_path
+        tag = str(st[1]) if len(st) > 1 else ""
+        if tag == "Identifier":
+            low = (
+                source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+            ).strip().lower()
+            if not low:
+                return 0
+            arms = self.decls_by_key.get((scope_id, low), ())
+            eff_guard = active_guard
+            if not arms:
+                res = self.builder.resolve_name_in_scope(scope_id, low, active_guard)
+                for rc in res.cases:
+                    ig = self.arena.and_(active_guard, rc.guard)
+                    if self.arena.satisfiable(ig) is not Proof.NO:
+                        orig = rc.edge.original_name.lower() if rc.edge is not None else low
+                        arms = tuple(
+                            a
+                            for a in self.builder.decl_arms_for_scope(rc.entity_id.scope).get(orig, ())
+                            if a.entity_id == rc.entity_id
+                        )
+                        if arms:
+                            eff_guard = ig
+                            break
+            active_arms = [
+                a
+                for a in arms
+                if self.arena.satisfiable(self.arena.and_(eff_guard, a.guard)) is not Proof.NO
+            ]
+            if active_arms:
+                saw_shape = False
+                for a in active_arms:
+                    sgv = self.entity_shapes.get(a.entity_id)
+                    if sgv is None:
+                        continue
+                    saw_shape = True
+                    for sc in sgv.cases:
+                        if (
+                            isinstance(sc.value, ShapeSpec)
+                            and self.arena.satisfiable(self.arena.and_(eff_guard, sc.guard)) is not Proof.NO
+                        ):
+                            return len(sc.value.dimensions)
+                if saw_shape:
+                    return 0
+                return max((len(a.dim_specs) for a in active_arms if a.dim_specs), default=0)
+        if tag in ("ArrayRef", "MemberArrayRef"):
+            ap = source_array_subscripts(node)
+            if ap is not None:
+                return sum(1 for spec in ap[1] if spec.is_range)
+        return 0
+
+    def _resolve_user_call_intrinsic_types(
+        self,
+        raw_fn: str,
+        actuals: list[tuple[str | None, NodeID]],
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        origin: OriginID,
+        *,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
+    ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] | None:
+        """Resolve return type of a generic, module/host/use, interface, or external function call.
+
+        Returns ``None`` when *raw_fn* should still be treated as an intrinsic call
+        by ``infer_call_type_cases``.  Returns a list (possibly empty for a
+        non-intrinsic return type such as a derived type or constructor) when the
+        call resolved to a user entity or cannot be an intrinsic.
+        """
+        low_fn = raw_fn.lower()
+        is_known_intrinsic = raw_fn.upper() in FORTRAN_INTRINSIC_TO_C
+        if self.builder.visible_generics_in_scope(scope_id, low_fn):
+            actual_facts: list[tuple[str | None, TypeExpr | None, int]] = []
+            for kw, aid in actuals:
+                dt_pair = self._resolve_expr_derived_type(aid, scope_id, active_guard)
+                if dt_pair is not None:
+                    act_t: TypeExpr | None = DerivedTypeExpr(
+                        type_id=dt_pair[0].type_id,
+                        polymorphic=False,
+                        parameters=(),
+                    )
+                else:
+                    acases = self.infer_expr_type_under_guard(
+                        aid, scope_id, active_guard, local_types=local_types
+                    )
+                    act_t = acases[0][1] if acases else None
+                act_r = self._expr_rank_for_overload(aid, scope_id, active_guard)
+                actual_facts.append((kw, act_t, act_r))
+            gen_match = self.builder.resolve_generic_specific(
+                scope_id,
+                low_fn,
+                actual_facts,
+                False,
+                active_guard,
+                entity_shapes=self.entity_shapes,
+            )
+            if gen_match is not None:
+                _sp_name, target_u, iface_p, target_e = gen_match
+                out_g: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                cov_g = self.arena.false()
+                if target_u is not None:
+                    tg = self.arena.and_(
+                        active_guard, self.builder.node_guard(target_u.unit_node_id)
+                    )
+                    if target_e is not None:
+                        tg = self.arena.and_(tg, target_e.guard)
+                    if self.arena.satisfiable(tg) is not Proof.NO:
+                        out_g.extend(self._unit_result_intrinsic_types(target_u, target_e, tg, origin))
+                        cov_g = self.arena.or_(cov_g, tg)
+                rem_g = self.arena.and_(active_guard, self.arena.not_(cov_g))
+                if iface_p is not None and self.arena.satisfiable(rem_g) is not Proof.NO:
+                    ig = self.arena.and_(rem_g, iface_p.guard)
+                    if self.arena.satisfiable(ig) is not Proof.NO:
+                        out_g.extend(self._iface_result_intrinsic_types(iface_p, ig, origin))
+                return out_g
+            return None if is_known_intrinsic else []
+
+        res_name = self.builder.resolve_name_in_scope(scope_id, low_fn, active_guard)
+        for rc in res_name.cases:
+            if self.arena.satisfiable(self.arena.and_(active_guard, rc.guard)) is Proof.NO:
+                continue
+            im_spec = self.builder.intrinsic_module_entity(rc.entity_id)
+            if im_spec is not None and im_spec.kind_category == "intrinsic_proc":
+                return None
+
+        out: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+        covered = self.arena.false()
+        matched_user = False
+
+        target_u = self.builder.resolve_contained_or_external_procedure(scope_id, low_fn)
+        if target_u is not None and is_known_intrinsic:
+            if not target_u.is_module_procedure and target_u.parent_scope is None:
+                target_u = None
+        if target_u is not None and target_u.unit_kind == "Function":
+            tg = self.arena.and_(active_guard, self.builder.node_guard(target_u.unit_node_id))
+            if self.arena.satisfiable(tg) is not Proof.NO:
+                matched_user = True
+                out.extend(self._unit_result_intrinsic_types(target_u, None, tg, origin))
+                covered = self.arena.or_(covered, tg)
+
+        rem = self.arena.and_(active_guard, self.arena.not_(covered))
+        if self.arena.satisfiable(rem) is not Proof.NO:
+            for ig_h, ip_h in self.builder.find_interface_procs_with_guards(scope_id, low_fn, rem):
+                if ip_h.return_type:
+                    matched_user = True
+                    out.extend(self._iface_result_intrinsic_types(ip_h, ig_h, origin))
+                    covered = self.arena.or_(covered, ig_h)
+
+        if not matched_user and not is_known_intrinsic:
+            ext_entry = self.builder.resolve_external_entry(scope_id, low_fn)
+            if ext_entry is not None:
+                eu, ee = ext_entry
+                if eu.unit_kind == "Function":
+                    eg = self.arena.and_(
+                        active_guard, self.builder.node_guard(eu.unit_node_id), ee.guard
+                    )
+                    if self.arena.satisfiable(eg) is not Proof.NO:
+                        matched_user = True
+                        out.extend(self._unit_result_intrinsic_types(eu, ee, eg, origin))
+
+        if matched_user:
+            return out
+        if not is_known_intrinsic and self.builder.resolve_derived_type_in_scope(
+            scope_id, low_fn, active_guard
+        ) is not None:
+            return []
+        return None
 
     def infer_call_type_cases(
         self,

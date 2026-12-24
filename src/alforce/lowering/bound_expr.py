@@ -34,6 +34,7 @@ from alforce.lowering.bound_guards import (
     expr_rank_in_domain,
     expr_type_in_domain,
     guarded_case_value,
+    guarded_case_value_or_none,
 )
 from alforce.hir.semantic_builder import (
     source_field,
@@ -105,8 +106,142 @@ __all__ = [
     "lower_hollerith_expr",
     "lower_proc_target_expr",
     "lower_scalar_const_value",
+    "lower_scalar_param_expr",
     "operand_field_arms",
 ]
+
+
+def lower_scalar_param_expr(
+    program: BoundProgram,
+    target_eid: EntityID,
+    module_name: str,
+    target_guard: GuardID,
+    arena: GuardArena,
+    int_width: int,
+    real_width: int,
+    *,
+    type_guards: tuple[GuardID, ...] | None = None,
+    type_for_guard: Callable[[GuardID], TypeExpr | None] | None = None,
+    missing_build_type_label: str = "",
+) -> CppExpression | None:
+    """Fold a module PARAMETER or SYNTHETIC scalar EntityID to a CppExpression.
+
+    Returns ``None`` when ``target_eid`` is not a scalar PARAMETER/SYNTHETIC
+    entity whose value must be folded directly at reference sites.
+    """
+    is_synth = target_eid.kind is EntityKind.SYNTHETIC
+    if not (is_synth or module_name):
+        return None
+    if not is_synth and not any(
+        role.value.parameter
+        for decl in program.entity(target_eid).declarations
+        for role in decl.role.cases
+    ):
+        return None
+    cv = program.constant_value(target_eid)
+    if (
+        cv is None
+        or not cv.cases
+        or any(isinstance(c.value, ConstArrayValue) for c in cv.cases)
+    ):
+        return None
+
+    def _resolve_type(guard_ctx: GuardID) -> TypeExpr | None:
+        if type_for_guard is not None:
+            return type_for_guard(guard_ctx)
+        for decl in program.entity(target_eid).declarations:
+            if decl.type.cases:
+                decl_t = guarded_case_value_or_none(decl.type, guard_ctx, arena)
+                if decl_t is not None:
+                    return decl_t
+        return None
+
+    def _const_lit(cval: object, guard_ctx: GuardID) -> CppExpression | None:
+        if isinstance(cval, bool):
+            return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
+        if isinstance(cval, int):
+            # Route through the scalar-literal authority so an explicitly
+            # kind-ed INTEGER keeps its C++ spelling (e.g. kind-16 literals).
+            return lower_scalar_const_value(
+                cval,
+                _resolve_type(guard_ctx),
+                real_width,
+                int_width=int_width,
+            )
+        if isinstance(cval, Decimal):
+            return lower_scalar_const_value(
+                cval,
+                _resolve_type(guard_ctx),
+                real_width,
+                int_width=int_width,
+            )
+        if isinstance(cval, float):
+            return CppLiteral(value=repr(cval), lit_type="REAL")
+        if isinstance(cval, str):
+            return lower_scalar_const_value(
+                cval,
+                _resolve_type(guard_ctx),
+                real_width,
+                int_width=int_width,
+            )
+        if isinstance(cval, complex):
+            return lower_scalar_const_value(
+                cval,
+                _resolve_type(target_guard),
+                real_width,
+                int_width=int_width,
+            )
+        return None
+
+    from alforce.cpp_ir.expressions import CppIifeExpr
+    from alforce.cpp_ir.nodes import CppReturn, CppStatement
+    from alforce.lowering.bound_guards import guarded_statements
+
+    param_branches: list[tuple[GuardID, list[CppStatement]]] = []
+    eff_type_guards = type_guards if type_guards else (target_guard,)
+    for ccase in cv.cases:
+        for _tg in eff_type_guards:
+            active = arena.and_(target_guard, ccase.guard, _tg)
+            if arena.satisfiable(active) is Proof.NO:
+                continue
+            lit: CppExpression | None
+            if isinstance(ccase.value, BuildConstantExpression):
+                # An inlined initializer still has the declared type of the
+                # PARAMETER, not the type of the macro replacement.
+                from alforce.cpp_ir.emitter import emit_type
+
+                val = lower_bound_expr(
+                    program,
+                    ccase.value.node_id,
+                    int_width,
+                    real_width,
+                    arena=arena,
+                    active_guard=active,
+                )
+                declared_type = _resolve_type(active)
+                if declared_type is None:
+                    label = missing_build_type_label or str(target_eid)
+                    raise ValueError(f"build-dependent PARAMETER reference missing type: {label}")
+                target_type = type_expr_to_cpp(
+                    declared_type, int_width, real_width, program=program,
+                )
+                lit = CppStaticCast(target_type=emit_type(target_type), inner=val)
+            else:
+                lit = _const_lit(ccase.value, active)
+            if lit is not None:
+                param_branches.append((active, [CppReturn(value_expr=lit)]))
+    if not param_branches:
+        return None
+    if len(param_branches) == 1 or all(
+        b[1] == param_branches[0][1] for b in param_branches[1:]
+    ):
+        first_p = param_branches[0][1][0]
+        if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
+            return first_p.value_expr
+    return CppIifeExpr(
+        stmts=guarded_statements(program, arena, target_guard, param_branches),
+        capture="",
+    )
 
 
 def operand_field_arms(
@@ -401,110 +536,26 @@ def lower_bound_expr(
             if cray_expr is not None:
                 return cray_expr
             np = program.name_for(target_eid, target_guard, _arena_id)
-            if target_eid.kind is EntityKind.SYNTHETIC or any(
-                role.value.parameter
-                for decl in program.entity(target_eid).declarations
-                for role in decl.role.cases
-            ):
-                cv = program.constant_value(target_eid)
-                if (
-                    cv is not None
-                    and cv.cases
-                    and all(not isinstance(c.value, ConstArrayValue) for c in cv.cases)
-                    and (target_eid.kind is EntityKind.SYNTHETIC or bool(np.module_name))
-                ):
-                    def _const_lit(cval: object, guard_ctx: GuardID | None = None) -> CppExpression | None:
-                        if isinstance(cval, bool):
-                            return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
-                        if isinstance(cval, int):
-                            # Route through the scalar-literal authority so an
-                            # explicitly kind-ed INTEGER keeps its C++ spelling:
-                            # a kind-16 value beyond 2**63 has no bare decimal
-                            # literal and must be assembled (see ``_lower_literal_node``).
-                            return lower_scalar_const_value(
-                                cval,
-                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
-                                if guard_ctx is not None
-                                else expr_type_in_domain(program, node_id),
-                                real_width,
-                                int_width=int_width,
-                            )
-                        if isinstance(cval, Decimal):
-                            return lower_scalar_const_value(
-                                cval,
-                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
-                                if guard_ctx is not None
-                                else expr_type_in_domain(program, node_id),
-                                real_width,
-                                int_width=int_width,
-                            )
-                        if isinstance(cval, float):
-                            return CppLiteral(value=repr(cval), lit_type="REAL")
-                        if isinstance(cval, str):
-                            return lower_scalar_const_value(
-                                cval,
-                                expr_type_in_domain(program, node_id, guard_ctx, _arena_id)
-                                if guard_ctx is not None
-                                else expr_type_in_domain(program, node_id),
-                                real_width,
-                                int_width=int_width,
-                            )
-                        if isinstance(cval, complex):
-                            return lower_scalar_const_value(
-                                cval, expr_type_in_domain(program, node_id), real_width, int_width=int_width
-                            )
-                        return None
-
-                    from alforce.cpp_ir.expressions import CppIifeExpr
-                    from alforce.cpp_ir.nodes import CppReturn, CppStatement
-                    from alforce.lowering.bound_guards import guarded_statements
-
-                    param_branches: list[tuple[GuardID, list[CppStatement]]] = []
-                    _id_tgv = program.expr_guarded_type(node_id)
-                    _id_type_guards = (
-                        tuple(tc.guard for tc in _id_tgv.cases)
-                        if _id_tgv is not None and len(_id_tgv.cases) > 1
-                        else (target_guard,)
-                    )
-                    for ccase in cv.cases:
-                        for _tg in _id_type_guards:
-                            active = _arena_id.and_(target_guard, ccase.guard, _tg)
-                            if _arena_id.satisfiable(active) is Proof.NO:
-                                continue
-                            lit: CppExpression | None
-                            if isinstance(ccase.value, BuildConstantExpression):
-                                # An inlined initializer still has the declared type of
-                                # the PARAMETER, not the type of the macro replacement.
-                                from alforce.cpp_ir.emitter import emit_type
-
-                                val = lower_bound_expr(
-                                    program, ccase.value.node_id, int_width, real_width,
-                                    arena=_arena_id, active_guard=active,
-                                )
-                                declared_type = expr_type_in_domain(program, node_id, active, _arena_id)
-                                if declared_type is None:
-                                    raise ValueError(f"build-dependent PARAMETER reference missing type: {node_id}")
-                                target_type = type_expr_to_cpp(
-                                    declared_type, int_width, real_width, program=program,
-                                )
-                                lit = CppStaticCast(target_type=emit_type(target_type), inner=val)
-                            else:
-                                lit = _const_lit(ccase.value, active)
-                            if lit is not None:
-                                param_branches.append((active, [CppReturn(value_expr=lit)]))
-                    if param_branches:
-                        if len(param_branches) == 1 or all(
-                            b[1] == param_branches[0][1] for b in param_branches[1:]
-                        ):
-                            first_p = param_branches[0][1][0]
-                            if isinstance(first_p, CppReturn) and first_p.value_expr is not None:
-                                return first_p.value_expr
-                        return CppIifeExpr(
-                            stmts=guarded_statements(
-                                program, _arena_id, target_guard, param_branches
-                            ),
-                            capture="",
-                        )
+            _id_tgv = program.expr_guarded_type(node_id)
+            _id_type_guards = (
+                tuple(tc.guard for tc in _id_tgv.cases)
+                if _id_tgv is not None and len(_id_tgv.cases) > 1
+                else None
+            )
+            folded_param = lower_scalar_param_expr(
+                program,
+                target_eid,
+                np.module_name,
+                target_guard,
+                _arena_id,
+                int_width,
+                real_width,
+                type_guards=_id_type_guards,
+                type_for_guard=lambda g: expr_type_in_domain(program, node_id, g, _arena_id),
+                missing_build_type_label=str(node_id),
+            )
+            if folded_param is not None:
+                return folded_param
             safe_name = np.emitted_name
             expr_raw_name = raw_name or safe_name
             is_local_mpa = bool(np.module_name) and target_eid in local_mod_param_array_eids(program)

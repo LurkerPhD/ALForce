@@ -212,6 +212,17 @@ def _result_protocol_case(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class AssocBinding:
+    """Lexical ASSOCIATE / SELECT TYPE binding visible at a call site."""
+
+    name: str
+    selector_node: NodeID
+    parenthesized: bool
+    prev: AssocBinding | None
+    selector_env: AssocBinding | None
+
+
 @dataclass
 class OperationPlanState:
     """Explicit state shared across the phases of ``OperationPlanPass.run``."""
@@ -240,6 +251,7 @@ class OperationPlanState:
     proc_units_by_parent_name: dict[tuple[ScopeID | None, str], list[Any]] = field(default_factory=dict)
     invalid_subdomains_by_node: dict[NodeID, list[GuardID]] = field(default_factory=dict)
     call_plan_nodes: set[NodeID] = field(default_factory=set)
+    call_assoc_env: dict[NodeID, AssocBinding] = field(default_factory=dict)
 
     def get_b_decls(self, eid: EntityID) -> tuple[Any, ...]:
         """Return cached bound declarations for *eid*."""

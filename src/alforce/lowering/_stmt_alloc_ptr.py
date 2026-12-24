@@ -823,7 +823,7 @@ def _lower_pointer_assignment(
     tgt_st = tgt_syn.node_id.structural_path
     tgt_tag = str(tgt_st[1]) if len(tgt_st) > 1 else ""
     lhs: CppExpression | None = None
-    if tgt_tag == "ArrayRef":
+    if tgt_tag in ("ArrayRef", "MemberArrayRef"):
         t_parts = source_array_subscripts(tgt_syn)
         if t_parts is not None and any(s.is_range for s in t_parts[1]):
             all_bounds = all(
@@ -858,15 +858,32 @@ def _lower_pointer_assignment(
                                 non_ptr_shadows=state.non_ptr_shadows,
                             ),
                         ))
-            raw_tname = source_scalar_str(tgt_syn, "name").strip().lower()
-            if raw_tname and raw_tname in state.local_vars:
-                lhs = CppVariableRef(name=state.local_vars[raw_tname])
-            elif isinstance(tgt_bnode.records, tuple):
-                t_ref_id = next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
-                if t_ref_id is not None:
-                    t_eid = guarded_case_value(program.reference(t_ref_id).targets, tgt_bnode.source_guard, program.guard_arena())
-                    t_np = program.single_name_for(t_eid)
-                    lhs = CppVariableRef(name=t_np.emitted_name, module_name=t_np.module_name)
+            if tgt_tag == "ArrayRef":
+                raw_tname = source_scalar_str(tgt_syn, "name").strip().lower()
+                if raw_tname and raw_tname in state.local_vars:
+                    lhs = CppVariableRef(name=state.local_vars[raw_tname])
+                elif isinstance(tgt_bnode.records, tuple):
+                    t_ref_id = next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
+                    if t_ref_id is not None:
+                        t_eid = guarded_case_value(program.reference(t_ref_id).targets, tgt_bnode.source_guard, program.guard_arena())
+                        t_np = program.single_name_for(t_eid)
+                        lhs = CppVariableRef(name=t_np.emitted_name, module_name=t_np.module_name)
+            else:
+                from alforce.lowering._expr_member import _lower_member_expr
+                lhs = _lower_member_expr(
+                    program,
+                    tgt_f.node_id,
+                    tgt_syn,
+                    "MemberAccess",
+                    int_width,
+                    real_width,
+                    local_vars=state.local_vars or None,
+                    is_lhs=True,
+                    optional_bindings=state.optional_bindings,
+                    non_ptr_shadows=state.non_ptr_shadows,
+                    get_arena=program.guard_arena,
+                    lower_bound_expr=lower_bound_expr,
+                )
     if lhs is None:
         lhs = lower_bound_expr(
             program, tgt_f.node_id, int_width, real_width,

@@ -236,6 +236,31 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         return 130
 
 
+def _cmd_wait_event(args: argparse.Namespace) -> int:
+    import json
+    from edd import config, wait_event
+
+    db_p = (
+        Path(args.db).resolve()
+        if args.db
+        else store.db_path_for_repo(config.PROJECT_ROOT)
+    )
+    ev = wait_event.wait_for_event(
+        db_p,
+        workflow_id=args.workflow_id or None,
+        corpus=args.corpus or None,
+        since_unit_id=args.since_unit_id,
+        since_alert_id=args.since_alert_id,
+        poll_interval=float(args.poll_interval),
+        max_wait=float(args.max_wait),
+    )
+    if ev is None:
+        print(json.dumps({'event': 'timeout', 'max_wait': float(args.max_wait)}))
+        return 124
+    print(json.dumps(ev, ensure_ascii=False))
+    return 0
+
+
 def _cmd_supervise(args: argparse.Namespace) -> int:
     from edd import config, webprogress
     rows = webprogress.discover_supervise_corpora(
@@ -318,6 +343,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument('--log-file', default=None, help='Daemon log file')
     p_mcp.add_argument('--pid-file', default=None, help='PID lock file')
     p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_wait = sub.add_parser(
+        'wait-event',
+        help='Block read-only until a matching unit or alert receipt arrives in state.db',
+    )
+    p_wait.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_wait.add_argument('--workflow-id', default=None, help='Filter to workflow ID (or its children)')
+    p_wait.add_argument('--corpus', default=None, help='Filter to corpus name')
+    p_wait.add_argument('--since-unit-id', type=int, default=None, help='Starting units.id watermark')
+    p_wait.add_argument('--since-alert-id', type=int, default=None, help='Starting alerts.id watermark')
+    p_wait.add_argument('--poll-interval', type=float, default=2.0,
+                        help='Poll interval in seconds (default: 2.0)')
+    p_wait.add_argument('--max-wait', type=float, default=0.0,
+                        help='Maximum wait in seconds (0 = wait indefinitely)')
+    p_wait.set_defaults(func=_cmd_wait_event)
 
     p_sup = sub.add_parser('supervise', help='Emit supervise page corpus discovery & line counts')
     p_sup.add_argument('--db', default=None, help='Path to SQLite state.db')

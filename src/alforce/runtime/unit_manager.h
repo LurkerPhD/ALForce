@@ -161,8 +161,9 @@ static_assert(offsetof(F2cGfcStParameterClose, status) == 48,
 // Fortran side can use it.  Layout follows the gfortran runtime ABI
 // (libgfortran/io/io.h st_parameter_open, GFORTRAN_8): common(48) +
 // recl_in(GFC_IO_INT, 8) + CHARACTER2(file) + CHARACTER1(status) +
-// CHARACTER2(access) + CHARACTER1(form) — offsets verified below and by
-// gfortran 13 codegen.
+// CHARACTER2(access) + CHARACTER1(form) + CHARACTER2(blank) +
+// CHARACTER1(position) — offsets verified below and by gfortran 15.2
+// codegen.
 struct F2cGfcStParameterOpen {
     F2cGfcStParameterCommon common;
     int64_t recl_in;         // GFC_IO_INT @48
@@ -174,14 +175,19 @@ struct F2cGfcStParameterOpen {
     char* access;
     char* form;              // CHARACTER1(form): ptr then len @104
     size_t form_len;
+    size_t blank_len;        // CHARACTER2(blank) @120
+    char* blank;
+    char* position;          // CHARACTER1(position): ptr then len @136
+    size_t position_len;
 };
 
-#define F2C_IOPARM_OPEN_HAS_RECL_IN (1 << 7)
-#define F2C_IOPARM_OPEN_HAS_FILE    (1 << 8)
-#define F2C_IOPARM_OPEN_HAS_STATUS  (1 << 9)
-#define F2C_IOPARM_OPEN_HAS_ACCESS  (1 << 10)
-#define F2C_IOPARM_OPEN_HAS_FORM    (1 << 11)
-#define F2C_IOPARM_HAS_IOSTAT       (1 << 5)
+#define F2C_IOPARM_OPEN_HAS_RECL_IN  (1 << 7)
+#define F2C_IOPARM_OPEN_HAS_FILE     (1 << 8)
+#define F2C_IOPARM_OPEN_HAS_STATUS   (1 << 9)
+#define F2C_IOPARM_OPEN_HAS_ACCESS   (1 << 10)
+#define F2C_IOPARM_OPEN_HAS_FORM     (1 << 11)
+#define F2C_IOPARM_OPEN_HAS_POSITION (1 << 13)
+#define F2C_IOPARM_HAS_IOSTAT        (1 << 5)
 
 extern "C" void _gfortran_st_open(F2cGfcStParameterOpen*) __attribute__((weak));
 
@@ -195,6 +201,8 @@ static_assert(offsetof(F2cGfcStParameterOpen, access) == 96,
               "gfortran open.access offset mismatch");
 static_assert(offsetof(F2cGfcStParameterOpen, form) == 104,
               "gfortran open.form offset mismatch");
+static_assert(offsetof(F2cGfcStParameterOpen, position) == 136,
+              "gfortran open.position offset mismatch");
 
 
 // ifort runtime marker — resolves to a non-NULL address iff the program is
@@ -213,7 +221,7 @@ static_assert(offsetof(F2cGfcStParameterOpen, form) == 104,
 // rcx=litpack (one 4-byte descriptor per keyword in statement order,
 // terminated by 1), r8=str_zone (interleaved value/pointer pairs, one
 // per keyword: file=[len,ptr], recl=[value], status=[len,ptr],
-// access=[len,ptr], form=[len,ptr]).  This is the ifort internal ABI —
+// access=[len,ptr], form=[len,ptr], optional position=[len,ptr]).  This is the ifort internal ABI —
 // it is not documented, but the layout is stable across the 2021.x
 // line and is validated by the gap_cpp_open_fortran_write test.
 extern "C" int for_open(void* params, int unit, uint64_t flags,
@@ -876,7 +884,8 @@ public:
     // ABI entry points (see the struct definitions above).
     static void register_with_fortran_runtime(
         int unit, const char* filename, const char* access,
-        const char* form, const char* status, int64_t recl) {
+        const char* form, const char* status, int64_t recl,
+        const char* position = nullptr) {
         // The C++ side has already created the file when STATUS='NEW',
         // so the runtime's NEW check ("file must not exist") would fail.
         // Register with UNKNOWN semantics instead — the connection is
@@ -898,6 +907,7 @@ public:
              || strcasecmp(status, "REPLACE") == 0
              || strcasecmp(status, "SCRATCH") == 0)
                 ? "UNKNOWN" : status;
+        const bool has_position = (position && *position);
         if (_gfortran_st_open) {
             F2cGfcStParameterOpen op;
             memset(&op, 0, sizeof(op));
@@ -926,31 +936,45 @@ public:
             op.access_len = strlen(access);
             op.form = const_cast<char*>(form);
             op.form_len = strlen(form);
+            if (has_position) {
+                op.common.flags |= F2C_IOPARM_OPEN_HAS_POSITION;
+                op.position = const_cast<char*>(position);
+                op.position_len = strlen(position);
+            }
             _gfortran_st_open(&op);
         } else if (for_open) {
             // ifort internal ABI — one 4-byte litpack descriptor per
             // keyword (statement order, terminator 1) and an interleaved
             // value zone: file=[len,ptr], recl=[value], status=[len,ptr],
-            // access=[len,ptr], form=[len,ptr].  Verified against ifort
-            // 2021.4 codegen; the unit is registered even if the flags
-            // differ from what the compiler would emit for a partial
-            // keyword set — the descriptors only carry keyword identity
-            // and the zone carries the values.
-            uint32_t litpack[6] = {
+            // access=[len,ptr], form=[len,ptr], optional position=[len,ptr].
+            // Verified against ifort 2021.4 codegen (position descriptor
+            // 0x3d0438).  The unit is registered even if the flags differ
+            // from what the compiler would emit for a partial keyword set —
+            // the descriptors only carry keyword identity and the zone
+            // carries the values.
+            uint32_t litpack[7] = {
                 0xd0438,   // file
                 0x15010b,  // recl
                 0x1a0438,  // status
                 0x20438,   // access
                 0xf0438,   // form
-                1          // terminator
+                1,         // terminator (overwritten if position is set)
+                0
             };
-            int64_t zone[9] = {
+            int64_t zone[11] = {
                 (int64_t)strlen(filename), (int64_t)(intptr_t)filename,  // file
                 (int64_t)recl,                                            // recl
                 (int64_t)strlen(reg_status), (int64_t)(intptr_t)reg_status,  // status
                 (int64_t)strlen(access), (int64_t)(intptr_t)access,      // access
-                (int64_t)strlen(form), (int64_t)(intptr_t)form           // form
+                (int64_t)strlen(form), (int64_t)(intptr_t)form,          // form
+                0, 0                                                      // position
             };
+            if (has_position) {
+                litpack[5] = 0x3d0438;  // position
+                litpack[6] = 1;         // terminator
+                zone[9] = (int64_t)strlen(position);
+                zone[10] = (int64_t)(intptr_t)position;
+            }
             alignas(8) int64_t params[8] = {0};
             for_open(params, unit, 0x12083a4ff03ULL, litpack, zone);
         }
@@ -2825,7 +2849,7 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
     // converts RECL with its own unit.
     register_with_fortran_runtime(unit, info.filename.c_str(),
                                   info.access.c_str(), info.form.c_str(),
-                                  info.status.c_str(), recl);
+                                  info.status.c_str(), recl, position);
     // The Fortran runtime now owns a connection for this unit, so a
     // later Fortran I/O statement may touch the file at any moment
     // through it.  Flag the connection so unformatted writes stay

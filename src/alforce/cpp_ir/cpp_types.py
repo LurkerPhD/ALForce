@@ -623,6 +623,7 @@ KIND_DESC_ARRAY = "desc_array"
 # a native Fortran array descriptor slot at call sites / procedure entry.
 KIND_PTR_ARRAY_DUMMY_ARG = "ptr_array_dummy_arg"
 KIND_PTR_ARRAY_DUMMY_SCOPE = "ptr_array_dummy_scope"
+KIND_ALLOC_ARRAY_RESULT_SCOPE = "alloc_array_result_scope"
 
 
 @dataclass

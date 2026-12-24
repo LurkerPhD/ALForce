@@ -799,6 +799,78 @@ inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args
     return _res;
 }
 
+// Invoke an ALLOCATABLE array-returning Fortran ABI procedure with a
+// caller-initialized unallocated descriptor in the hidden first argument.
+template <typename T, int Rank, typename Fn, typename... Args>
+inline fortran_array<T, Rank> call_alloc_array_ret(Fn&& fn, Args&&... args) {
+    fortran_array<T, Rank> _res{};
+#ifdef F2C_ABI_IFORT
+    _res._flags = 0x40000080;
+#endif
+    std::forward<Fn>(fn)(static_cast<void*>(&_res), std::forward<Args>(args)...);
+    return _res;
+}
+
+// Callee-side RAII binder transferring a local fortran_array<T, Rank> result
+// into the hidden first-argument descriptor slot of an ALLOCATABLE array
+// function, ensuring entry deallocation per F2018 9.7.3.2.
+template <typename T, int Rank>
+class alloc_array_result_scope {
+public:
+    using desc_type = fortran_array<T, Rank>;
+
+    alloc_array_result_scope(desc_type& res, void* desc_slot) noexcept
+        : res_(res), desc_(static_cast<desc_type*>(desc_slot)) {
+        if (desc_ != nullptr) {
+#ifdef F2C_ABI_IFORT
+            if ((desc_->_flags & 1) != 0 && desc_->base_addr != nullptr) {
+                desc_->deallocate();
+            } else {
+                desc_->base_addr = nullptr;
+                desc_->elem_len = 0;
+                desc_->_reserved0 = 0;
+                desc_->_flags = 0x40000080;
+                desc_->_rank = Rank;
+                desc_->_type = 0;
+                for (int k = 0; k < Rank; ++k) {
+                    desc_->dim[k] = {};
+                }
+            }
+#else
+            desc_->deallocate();
+#endif
+        }
+    }
+
+    ~alloc_array_result_scope() noexcept {
+        if (desc_ != nullptr && res_.is_allocated()) {
+            desc_->rebind_from(res_);
+#ifdef F2C_ABI_IFORT
+            res_.base_addr = nullptr;
+            res_._flags = 0x40000080;
+#else
+            res_.data = nullptr;
+            res_.offset = 0;
+            res_.span = 0;
+#endif
+            for (int k = 0; k < Rank; ++k) {
+                res_.dim[k] = {};
+            }
+        } else {
+            res_.deallocate();
+        }
+    }
+
+    alloc_array_result_scope(const alloc_array_result_scope&) = delete;
+    alloc_array_result_scope& operator=(const alloc_array_result_scope&) = delete;
+    alloc_array_result_scope(alloc_array_result_scope&&) = delete;
+    alloc_array_result_scope& operator=(alloc_array_result_scope&&) = delete;
+
+private:
+    desc_type& res_;
+    desc_type* desc_;
+};
+
 // Tag an ALLOCATABLE, INTENT(OUT) actual argument so f2c::abi_call
 // deallocates it on entry after all call-site expressions are evaluated.
 template <typename T>

@@ -1103,6 +1103,16 @@ def call_alloc_char_ret_fn_name() -> str:
     return "f2c::call_alloc_char_ret"
 
 
+def alloc_array_result_scope_type_name() -> str:
+    """Return the C++ RAII scope template binding an ALLOCATABLE array result descriptor."""
+    return "f2c::alloc_array_result_scope"
+
+
+def call_alloc_array_ret_fn_name() -> str:
+    """Return the C++ helper template invoking ALLOCATABLE array-returning Fortran ABI functions."""
+    return "f2c::call_alloc_array_ret"
+
+
 def alloc_char_dummy_params_macro_name() -> str:
     """Return the ABI macro declaring deferred-length ALLOCATABLE CHARACTER dummy params."""
     return "F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS"

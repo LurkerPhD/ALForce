@@ -183,6 +183,8 @@ def _build_abi_param_types_str(
             p_types.extend(["void*", f2c_len_type_name()])
         elif variant.result.kind is ResultKind.ARRAY_BUFFER:
             p_types.append("void*")
+        elif variant.result.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+            p_types.append("void*")
         elif variant.result.kind is ResultKind.DESCRIPTOR:
             p_types.append(alloc_char_res_types_macro_name())
     slot_plans = [_first_live_arg_plan(grp, domain, arena) for grp in plan.argument_slots]
@@ -1263,7 +1265,12 @@ def lower_bound_call_stmt(
             continue
         if (not isinstance(case.value.continuation, AlternateReturnContinuation)
                 and isinstance(case.value.result, ResultProtocol)
-                and case.value.result.kind in (ResultKind.CHARACTER_BUFFER, ResultKind.ARRAY_BUFFER, ResultKind.DESCRIPTOR)):
+                and case.value.result.kind in (
+                    ResultKind.CHARACTER_BUFFER,
+                    ResultKind.ARRAY_BUFFER,
+                    ResultKind.DESCRIPTOR,
+                    ResultKind.ALLOC_ARRAY_DESCRIPTOR,
+                )):
             fn_expr = lower_bound_user_func_call(
                 program, arena, None, plan, int_width, real_width,
                 state.local_vars or None, state.optional_bindings,

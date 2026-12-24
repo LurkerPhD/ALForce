@@ -286,6 +286,47 @@ def shape_to_cpp_array_type(elem_cpp: CppType, shape: ShapeSpec) -> CppArrayType
     )
 
 
+def alloc_array_result_elem_and_rank(
+    type_expr: TypeExpr,
+    shape: ShapeState,
+    int_width: int,
+    real_width: int,
+    *,
+    program: BoundProgram | None = None,
+) -> tuple[CppType, str, int]:
+    """Return ``(elem_cpp_type, elem_cpp_name, rank)`` for an ALLOCATABLE array result descriptor."""
+    from alforce.cpp_ir.cpp_types import is_packed_char_array
+    from alforce.hir.semantic_values import IntentMode as _IM_aa
+    from alforce.type_mapping import fstring_type_name
+
+    syn_role = Role(
+        entity_kind=EntityKind.DATA,
+        parameter=False,
+        statement_function=False,
+        dummy=False,
+        result=True,
+        component=False,
+        optional=False,
+        value=False,
+        intent=_IM_aa.UNSPECIFIED,
+        allocatable=True,
+        pointer=False,
+        target=False,
+        polymorphic=False,
+        save=False,
+        external=False,
+        intrinsic=False,
+        contiguous=False,
+        volatile=False,
+        asynchronous=False,
+    )
+    arr_t = decl_cpp_type(type_expr, shape, syn_role, int_width, real_width, program=program)
+    if not isinstance(arr_t, CppArrayType) or not arr_t.owning_descriptor:
+        raise ValueError(f"expected owning descriptor array type for allocatable array result, got {arr_t!r}")
+    elem_name = fstring_type_name(0) if is_packed_char_array(arr_t) else type_to_string(arr_t.element_type)
+    return arr_t.element_type, elem_name, len(arr_t.extents)
+
+
 def decl_cpp_type(
     type_expr: TypeExpr,
     shape: ShapeState,

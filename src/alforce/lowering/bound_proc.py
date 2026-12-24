@@ -13,6 +13,7 @@ from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
 from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dummy_scope_type_name,
                                ptr_array_dummy_scope_type_name,
                                ptr_char_dummy_scope_type_name,
+                           alloc_array_result_scope_type_name,
                            alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
                            array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
@@ -20,7 +21,8 @@ from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dumm
                            poly_array_type_name, proc_scope_type_name)
 from alforce.cpp_ir.cpp_types import (CppFundamentalType, CppNamedType, CppPointerType,
                                       CppReferenceType, CppStringType, CppTemplateType, CppType,
-                                      KIND_PTR_ARRAY_DUMMY_SCOPE, is_ptr_array_descriptor_type)
+                                      KIND_ALLOC_ARRAY_RESULT_SCOPE, KIND_PTR_ARRAY_DUMMY_SCOPE,
+                                      is_ptr_array_descriptor_type)
 from alforce.cpp_ir.emitter import emit_type
 from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
@@ -40,7 +42,7 @@ from alforce.hir.semantic_values import (AssumedCharacterLength, EntityID, Entit
                                      NodeID,
                                      SpecificationCharacterLength)
 from alforce.hir.source_model import SourceChild, SourceSyntaxClass, SourceUnitBodyPhase, SourceUnitBodySyntax
-from alforce.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
+from alforce.lowering.bound_array import alloc_array_result_elem_and_rank, decl_cpp_type, type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
 from alforce.lowering.bound_expr import lower_bound_expr
 from alforce.lowering.bound_stmt import (
@@ -784,6 +786,51 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                     ),
                 )
             )
+        elif result_case.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+            params.append(CppParam(name=ARRAY_RESULT_PARAM_NAME, cpp_name=ARRAY_RESULT_PARAM_NAME,
+                                   type=CppFundamentalType('void', 0), is_void_ptr=True))
+            ptr = param_void_ptr_name(params[-1])
+            decl_aa = res_decls[0]
+            scope_t_aa = alloc_array_result_scope_type_name()
+            scope_var_aa = f"_f2c_res_scope_{result_name}"
+            aa_entries_stmts: list[tuple[GuardID, list[CppStatement]]] = []
+            for type_case in active_types:
+                for shape_case in decl_aa.shape.cases:
+                    guard_aa = arena.and_(domain, type_case.guard, shape_case.guard)
+                    if arena.satisfiable(guard_aa) is Proof.NO or not isinstance(shape_case.value, ShapeSpec):
+                        continue
+                    elem_t_aa, elem_aa, rank_aa = alloc_array_result_elem_and_rank(
+                        type_case.value, shape_case.value, int_width, real_width, program=program,
+                    )
+                    desc_type_aa = CppNamedType(name=fortran_descriptor_type_name(elem_aa, rank_aa))
+                    scope_name_aa = f"{scope_t_aa}<{elem_aa}, {rank_aa}>"
+                    aa_entries_stmts.append(
+                        (
+                            guard_aa,
+                            [
+                                CppVarDecl(
+                                    name=result_name,
+                                    type=desc_type_aa,
+                                    init_expr=CppInitializerList(elements=[]),
+                                ),
+                                CppVarDecl(
+                                    name=scope_var_aa,
+                                    type=CppTemplateType(
+                                        kind=KIND_ALLOC_ARRAY_RESULT_SCOPE,
+                                        name=scope_name_aa,
+                                        element_type=elem_t_aa,
+                                        rank=rank_aa,
+                                    ),
+                                    init_expr=CppFunctionCall(
+                                        name=scope_name_aa,
+                                        args=[CppVariableRef(name=result_name), CppVariableRef(name=ptr)],
+                                    ),
+                                    init_direct=True,
+                                ),
+                            ],
+                        )
+                    )
+            result_bindings.extend(guarded_statements(program, arena, domain, aa_entries_stmts))
         else:
             raise ValueError('unsupported procedure result protocol')
     elif not isinstance(result_case, NoResult):
@@ -1336,6 +1383,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                             ResultKind.ARRAY_BUFFER,
                                             ResultKind.CHARACTER_BUFFER,
                                             ResultKind.DESCRIPTOR,
+                                            ResultKind.ALLOC_ARRAY_DESCRIPTOR,
                                         ):
                                             is_buf_dummy = True
                             is_void_dummy_proc = isinstance(cpp_type, CppStringType) or is_buf_dummy or (is_sub_dummy and not has_alt_ret_dummy)
@@ -1609,6 +1657,42 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 init_expr=CppVariableRef(name=desc_res_name),
                             )
                         )
+            elif isinstance(result_case, ResultProtocol) and result_case.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+                desc_res_name_aa = program.name_for(result_case.entity, domain, arena).emitted_name
+                res_decls_sib = program.entity(result_case.entity).declarations
+                if res_decls_sib:
+                    for res_case in sibling_plan.result.cases:
+                        if not isinstance(res_case.value, ResultProtocol):
+                            continue
+                        sib_reid = res_case.value.entity
+                        if sib_reid in emitted or sib_reid == result_case.entity:
+                            continue
+                        if res_case.value.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+                            sib_res_name = program.name_for(sib_reid, res_case.guard, arena).emitted_name
+                            emitted.add(sib_reid)
+                            sib_entries_stmts: list[tuple[GuardID, list[CppStatement]]] = []
+                            for type_case in active_types:
+                                for shape_case in res_decls_sib[0].shape.cases:
+                                    guard_sib = arena.and_(domain, res_case.guard, type_case.guard, shape_case.guard)
+                                    if arena.satisfiable(guard_sib) is Proof.NO or not isinstance(shape_case.value, ShapeSpec):
+                                        continue
+                                    _, elem_sib, rank_sib = alloc_array_result_elem_and_rank(
+                                        type_case.value, shape_case.value, int_width, real_width, program=program,
+                                    )
+                                    desc_ref_t_aa = CppNamedType(name=fortran_descriptor_type_name(elem_sib, rank_sib))
+                                    sib_entries_stmts.append(
+                                        (
+                                            guard_sib,
+                                            [
+                                                CppVarDecl(
+                                                    name=sib_res_name,
+                                                    type=CppReferenceType(pointee_type=desc_ref_t_aa),
+                                                    init_expr=CppVariableRef(name=desc_res_name_aa),
+                                                )
+                                            ],
+                                        )
+                                    )
+                            result_bindings.extend(guarded_statements(program, arena, domain, sib_entries_stmts))
             for slot_group in sibling_plan.formal_slots:
                 for slot_case in slot_group.cases:
                     s_slot = slot_case.value

@@ -1,0 +1,8 @@
+# gap_mixed_ptr_array_out_dummy_abi — convert list
+# Mirrors the dftbplus mixed bisect build (bisect_logs/092.log):
+# the caller (main.f90) is converted to C++, while numderivs2.f90
+# (getDerivMatrixPtr, rank-2 real(dp), pointer, intent(out) dummy) and
+# mainio.f90 (writeHessianOut / writeAutotestTag) stay native Fortran.
+# native_mod.f90 is listed so the pipeline resolves the module interface.
+consumer.f90
+native_mod.f90

@@ -1137,6 +1137,33 @@ def _lower_bound_stmt_body(
                         real_width,
                         active_state=active_state,
                     ) or []
+                if not pair_stmts and tgt_tag_raw == "ArrayRef" and tag != "DataStmt":
+                    from alforce.lowering._stmt_array_loop import try_lower_1d_slice_assign
+
+                    eff_assign_g = active_g if active_g is not None else bnode.source_guard
+                    pair_stmts = try_lower_1d_slice_assign(
+                        program,
+                        arena,
+                        eff_assign_g,
+                        tgt.node_id,
+                        val.node_id,
+                        int_width=int_width,
+                        real_width=real_width,
+                        local_vars=active_state.local_vars or None,
+                        assoc_entities=frozenset(active_state.assoc_entities),
+                        lower_expr=lambda nid_e, is_l: lower_bound_expr(
+                            program,
+                            nid_e,
+                            int_width,
+                            real_width,
+                            local_vars=active_state.local_vars or None,
+                            is_lhs=is_l,
+                            optional_bindings=active_state.optional_bindings,
+                            non_ptr_shadows=active_state.non_ptr_shadows,
+                            arena=expr_arena,
+                            active_guard=active_g,
+                        ),
+                    ) or []
                 if not pair_stmts:
                     lhs = lower_bound_expr(
                         program,

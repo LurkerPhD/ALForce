@@ -470,6 +470,21 @@ def elem_extent_of_fn_name() -> str:
     return "f2c::elem_extent_of"
 
 
+def slice_span_1d_fn_name() -> str:
+    """Runtime helper returning a lightweight 1-D strided slice span."""
+    return "f2c::slice_span_1d"
+
+
+def sec_upto_fn_name() -> str:
+    """Runtime tag constructor for an open-lower section bound (:hi)."""
+    return "f2c::sec::upto"
+
+
+def sec_from_fn_name() -> str:
+    """Runtime tag constructor for an open-upper section bound (lo:)."""
+    return "f2c::sec::from"
+
+
 def char_array_pack_type_name() -> str:
     """Call-scoped contiguous byte storage for CHARACTER array actuals."""
     return "f2c::char_array_pack"

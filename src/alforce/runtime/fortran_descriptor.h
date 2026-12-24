@@ -2423,12 +2423,64 @@ public:
         // then required ``fstring_view::to_arr()``, which does not exist
         // (measured: gap_dg_alloc_comp_assign_6's
         // ``concat_string%chars(len+1:) = string_b``).
+        // Fused store of a lazy element-wise expression (``_ew_*`` family):
+        // one pass, no temporary, mirroring ``arr::_assign_ew`` and
+        // ``arrs_section::_assign_ew``.  Declines (false) when this section
+        // is not one arithmetic run or when an operand's storage may overlap
+        // it other than element-for-element, so the caller falls back to
+        // materializing the right-hand side first (F2018 10.2.1.3).
+        template <typename V>
+        __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+            if constexpr (_is_char_marker || std::is_void_v<T> || std::is_const_v<T>) {
+                (void)e0;
+                return false;
+            } else {
+                const T* p0 = nullptr;
+                std::ptrdiff_t dstep = 1;
+                int n = 0;
+                if (!_linear(p0, dstep, n)) return false;
+                if (n <= 0) return true;
+                // Local copy keeps expression geometry in registers across
+                // stores under -fno-strict-aliasing.
+                const V e = e0;
+                const int en = e._n();
+                const int m = n < en ? n : en;
+                if (m <= 0) return true;
+                T* d = const_cast<T*>(p0);
+                const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
+                const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(
+                    d + static_cast<std::ptrdiff_t>(m - 1) * dstep);
+                const std::uintptr_t lo = first < last ? first : last;
+                const std::uintptr_t hi = (first < last ? last : first)
+                                        + static_cast<std::uintptr_t>(sizeof(T) - 1);
+                if (e._clash(lo, hi, first, dstep)) return false;
+                if (e._lin()) {
+                    if (dstep == 1) {
+                        for (int i = 0; i < m; ++i)
+                            d[i] = static_cast<T>(e._at(i));
+                    } else {
+                        for (int i = 0; i < m; ++i)
+                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                static_cast<T>(e._at(i));
+                    }
+                } else {
+                    for (int i = 0; i < m; ++i)
+                        d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                            static_cast<T>(e._atg(i));
+                }
+                return true;
+            }
+        }
+
         template <typename SliceLike,
                   std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
                       && _has_to_arr<std::decay_t<SliceLike>>::value
                       && !std::is_same_v<std::decay_t<SliceLike>,
                                          std::initializer_list<T>>, int> = 0>
         slice_view& operator=(const SliceLike& src) {
+            if constexpr (_is_ew_expr<std::decay_t<SliceLike>>::value) {
+                if (_assign_ew(src)) return *this;
+            }
             // The source's OWN element type (``auto``), not ``arr<T, R>``:
             // the store below converts per element, which is what a
             // whole-array assignment of a different element type means (see
@@ -5662,6 +5714,256 @@ inline void move_alloc(F& from, arr<T, N>& to) {
     }
     to = from.to_arr();
     from.deallocate();
+}
+
+// ── Lightweight 1-D strided slice span for scalarized array-section loops ──
+// Extracts (base pointer, element stride, element count, ok) in one flat pass
+// without constructing slice_view / arrs_section / _ew_* objects.  Returns
+// ok == false when the descriptor is unallocated, has a mismatched element
+// span, is not rank-1 (rcnt != 1), or (under ifort ABI) has a non-multiple
+// byte stride so the caller can leave the assignment unscalarized.
+template <typename T>
+struct slice_span_1d_t {
+    T* p = nullptr;
+    std::ptrdiff_t step = 0;
+    std::ptrdiff_t n = 0;
+    bool ok = false;
+};
+
+__attribute__((always_inline)) inline std::ptrdiff_t _section_count_pd(
+    std::ptrdiff_t lo, std::ptrdiff_t hi, std::ptrdiff_t st) noexcept {
+    if (st == 0) return 0;
+    if (st > 0) return lo > hi ? 0 : (hi - lo) / st + 1;
+    return lo < hi ? 0 : (lo - hi) / (-st) + 1;
+}
+
+template <typename Arg>
+inline constexpr bool _is_span_range_arg_v =
+    std::is_same_v<std::decay_t<Arg>, all_bound>
+    || std::is_same_v<std::decay_t<Arg>, upto_bound>
+    || std::is_same_v<std::decay_t<Arg>, from_bound>
+    || std::is_same_v<std::decay_t<Arg>, range>;
+
+template <typename A>
+__attribute__((always_inline)) inline void _span1d_scan_desc(
+    const A&, int, std::ptrdiff_t&, std::ptrdiff_t&, std::ptrdiff_t&) noexcept {}
+
+template <typename A, typename Arg0, typename... Rest>
+__attribute__((always_inline)) inline void _span1d_scan_desc(
+    const A& a, int d, std::ptrdiff_t& off, std::ptrdiff_t& step,
+    std::ptrdiff_t& n, Arg0 a0, Rest... rest) noexcept {
+    using D = std::decay_t<Arg0>;
+    const std::ptrdiff_t lb = a._lbound(d);
+    const std::ptrdiff_t ext = a._extent(d);
+#ifdef F2C_ABI_IFORT
+    const std::ptrdiff_t sd = a._dims()[d].stride_bytes;
+#else
+    const std::ptrdiff_t sd = a._dims()[d].stride;
+#endif
+    if constexpr (std::is_same_v<D, all_bound>) {
+        step = sd;
+        n = ext;
+    } else if constexpr (std::is_same_v<D, upto_bound>) {
+        const std::ptrdiff_t hi = static_cast<std::ptrdiff_t>(a0.hi);
+        step = sd;
+        n = _section_count_pd(lb, hi, 1);
+    } else if constexpr (std::is_same_v<D, from_bound>) {
+        const std::ptrdiff_t lo = static_cast<std::ptrdiff_t>(a0.lo);
+        const std::ptrdiff_t ub = lb + ext - 1;
+        off += (lo - lb) * sd;
+        step = sd;
+        n = _section_count_pd(lo, ub, 1);
+    } else if constexpr (std::is_same_v<D, range>) {
+        const std::ptrdiff_t lo = (a0.start == sec_elided) ? lb : static_cast<std::ptrdiff_t>(a0.start);
+        const std::ptrdiff_t hi = (a0.end == sec_elided) ? (lb + ext - 1) : static_cast<std::ptrdiff_t>(a0.end);
+        const std::ptrdiff_t st = a0.step ? static_cast<std::ptrdiff_t>(a0.step) : 1;
+        off += (lo - lb) * sd;
+        step = st * sd;
+        n = _section_count_pd(lo, hi, st);
+    } else {
+        off += (static_cast<std::ptrdiff_t>(a0) - lb) * sd;
+    }
+    _span1d_scan_desc(a, d + 1, off, step, n, rest...);
+}
+
+template <typename T, int Rank, typename... Args,
+          std::enable_if_t<!std::is_void_v<T>
+                           && !fortran_array<T, Rank>::_is_char_marker
+                           && std::is_arithmetic_v<T>
+                           && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    fortran_array<T, Rank>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        constexpr std::ptrdiff_t es = static_cast<std::ptrdiff_t>(sizeof(T));
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_desc(a, 0, off, step, n, args...);
+        const bool ok = a.is_allocated() && a._elem_span() == es;
+#ifdef F2C_ABI_IFORT
+        if (!ok || (n > 1 && step % es != 0)) return {};
+        return {a._elem_ptr_bytes_unchecked(off), n > 1 ? step / es : 1, n, true};
+#else
+        return {ok ? (static_cast<T*>(a.data) + off) : nullptr, step, n, ok};
+#endif
+    }
+}
+
+template <typename T, int Rank, typename... Args,
+          std::enable_if_t<!std::is_void_v<T>
+                           && !fortran_array<T, Rank>::_is_char_marker
+                           && std::is_arithmetic_v<T>
+                           && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const fortran_array<T, Rank>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        constexpr std::ptrdiff_t es = static_cast<std::ptrdiff_t>(sizeof(T));
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_desc(a, 0, off, step, n, args...);
+        const bool ok = a.is_allocated() && a._elem_span() == es;
+#ifdef F2C_ABI_IFORT
+        if (!ok || (n > 1 && step % es != 0)) return {};
+        return {a._elem_ptr_bytes_unchecked(off), n > 1 ? step / es : 1, n, true};
+#else
+        return {ok ? (static_cast<const T*>(a.data) + off) : nullptr, step, n, ok};
+#endif
+    }
+}
+
+template <typename A>
+__attribute__((always_inline)) inline void _span1d_scan_shaped(
+    const A&, int, std::ptrdiff_t, std::ptrdiff_t&, std::ptrdiff_t&,
+    std::ptrdiff_t&) noexcept {}
+
+template <typename A, typename Arg0, typename... Rest>
+__attribute__((always_inline)) inline void _span1d_scan_shaped(
+    const A& a, int d, std::ptrdiff_t fs, std::ptrdiff_t& off,
+    std::ptrdiff_t& step, std::ptrdiff_t& n, Arg0 a0, Rest... rest) noexcept {
+    using D = std::decay_t<Arg0>;
+    const std::ptrdiff_t lb = static_cast<std::ptrdiff_t>(a.lbound(d));
+    const std::ptrdiff_t ext = static_cast<std::ptrdiff_t>(a.extent(d));
+    if constexpr (std::is_same_v<D, all_bound>) {
+        step = fs;
+        n = ext;
+    } else if constexpr (std::is_same_v<D, upto_bound>) {
+        const std::ptrdiff_t hi = static_cast<std::ptrdiff_t>(a0.hi);
+        step = fs;
+        n = _section_count_pd(lb, hi, 1);
+    } else if constexpr (std::is_same_v<D, from_bound>) {
+        const std::ptrdiff_t lo = static_cast<std::ptrdiff_t>(a0.lo);
+        const std::ptrdiff_t ub = lb + ext - 1;
+        off += (lo - lb) * fs;
+        step = fs;
+        n = _section_count_pd(lo, ub, 1);
+    } else if constexpr (std::is_same_v<D, range>) {
+        const std::ptrdiff_t lo = (a0.start == sec_elided) ? lb : static_cast<std::ptrdiff_t>(a0.start);
+        const std::ptrdiff_t hi = (a0.end == sec_elided) ? (lb + ext - 1) : static_cast<std::ptrdiff_t>(a0.end);
+        const std::ptrdiff_t st = a0.step ? static_cast<std::ptrdiff_t>(a0.step) : 1;
+        off += (lo - lb) * fs;
+        step = st * fs;
+        n = _section_count_pd(lo, hi, st);
+    } else {
+        off += (static_cast<std::ptrdiff_t>(a0) - lb) * fs;
+    }
+    _span1d_scan_shaped(a, d + 1, fs * ext, off, step, n, rest...);
+}
+
+template <typename T, int N, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    arr<T, N>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        const std::ptrdiff_t fs0 = static_cast<std::ptrdiff_t>(a.elem_step());
+        _span1d_scan_shaped(a, 0, fs0, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int N, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const arr<T, N>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        const T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        const std::ptrdiff_t fs0 = static_cast<std::ptrdiff_t>(a.elem_step());
+        _span1d_scan_shaped(a, 0, fs0, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    farrs<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        return {a.data() + off, step, n, true};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const farrs<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        return {a.data() + off, step, n, true};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    farrs_view<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const farrs_view<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        const T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
 }
 
 } // namespace f2c

@@ -435,6 +435,21 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
                     reason='--resume ignores non-default --target',
                 )
             _hydrate_bisect_state(ctx, existing_bisect)
+            ctx.bad -= ctx.clean
+            requeued_bad = [
+                k for k in sorted(ctx.bad)
+                if k not in ctx.clean and ctx.stem_status.get(k) != st.STATE_F2C_FAIL
+            ]
+            if requeued_bad:
+                for k in requeued_bad:
+                    ctx.bad.discard(k)
+                    if k not in ctx.suspect:
+                        ctx.suspect.append(k)
+                log.action(
+                    f'reconciled {len(requeued_bad)} stale bad stem(s) back to suspect '
+                    f'(status != F2C_FAIL): {", ".join(requeued_bad[:5])}',
+                    action=Action.INFO,
+                )
             # Force clean first build on resume against potentially partial .o files,
             # while preserving exact batch_queue / layer_queue so completed batches
             # are never re-run.
@@ -1308,6 +1323,7 @@ def u_bisect_after_fix(inp: BisectAfterFixInput) -> BisectAfterFixResult:
 
     with store_mod.Store(db_p) as s:
         if outcome == 'done':
+            ctx.bad.discard(key)
             if key not in ctx.suspect:
                 ctx.suspect.append(key)
             ctx.batch_queue.append(([key], inp.batch_level, None))
@@ -1318,6 +1334,7 @@ def u_bisect_after_fix(inp: BisectAfterFixInput) -> BisectAfterFixResult:
                 action=Action.VERIFY,
             )
         elif outcome == 'retry':
+            ctx.bad.discard(key)
             if key not in ctx.suspect:
                 ctx.suspect.append(key)
             if getattr(ctx, 'deps', None) is not None:

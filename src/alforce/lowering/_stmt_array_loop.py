@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from alforce.abi.names import (
+    for_each_1d_fn_name,
     open_section_arg,
     range_type_name,
     sec_elided_name,
@@ -18,6 +19,7 @@ from alforce.cpp_ir.expressions import (
     CppBinaryOp,
     CppExpression,
     CppFunctionCall,
+    CppLambdaExpr,
     CppLiteral,
     CppMemberAccess,
     CppParenExpr,
@@ -28,7 +30,6 @@ from alforce.cpp_ir.expressions import (
 from alforce.cpp_ir.nodes import (
     CppCompound,
     CppExprStmt,
-    CppFor,
     CppIf,
     CppStatement,
     CppVarDecl,
@@ -594,42 +595,45 @@ def try_lower_1d_slice_assign(
             )
         )
 
-    unit_loop = CppFor(
-        init="ptrdiff_t _f2c_i = 0",
-        cond_obj=CppBinaryOp(
-            left=idx_var, op=" < ", right=CppVariableRef(name="_f2c_n")
-        ),
-        incr="++_f2c_i",
-        body=[
-            CppExprStmt(
-                expr_obj=CppBinaryOp(
-                    left=CppSubscript(target=CppVariableRef(name="_f2c_p0"), index=idx_var),
-                    op=" = ",
-                    right=rhs_unit,
-                )
-            )
-        ],
-    )
-    strided_loop = CppFor(
-        init="ptrdiff_t _f2c_i = 0",
-        cond_obj=CppBinaryOp(
-            left=idx_var, op=" < ", right=CppVariableRef(name="_f2c_n")
-        ),
-        incr="++_f2c_i",
-        body=[
-            CppExprStmt(
-                expr_obj=CppBinaryOp(
-                    left=CppSubscript(
-                        target=CppVariableRef(name="_f2c_p0"),
-                        index=CppBinaryOp(
-                            left=idx_var, op=" * ", right=CppVariableRef(name="_f2c_st0")
-                        ),
+    n_ref = CppVariableRef(name="_f2c_n")
+    unit_loop = CppExprStmt(
+        expr_obj=CppFunctionCall(
+            name=for_each_1d_fn_name(),
+            args=[
+                n_ref,
+                CppLambdaExpr(
+                    params=["ptrdiff_t _f2c_i"],
+                    body=CppBinaryOp(
+                        left=CppSubscript(target=CppVariableRef(name="_f2c_p0"), index=idx_var),
+                        op=" = ",
+                        right=rhs_unit,
                     ),
-                    op=" = ",
-                    right=rhs_strided,
-                )
-            )
-        ],
+                ),
+            ],
+            is_intrinsic=True,
+        )
+    )
+    strided_loop = CppExprStmt(
+        expr_obj=CppFunctionCall(
+            name=for_each_1d_fn_name(),
+            args=[
+                n_ref,
+                CppLambdaExpr(
+                    params=["ptrdiff_t _f2c_i"],
+                    body=CppBinaryOp(
+                        left=CppSubscript(
+                            target=CppVariableRef(name="_f2c_p0"),
+                            index=CppBinaryOp(
+                                left=idx_var, op=" * ", right=CppVariableRef(name="_f2c_st0")
+                            ),
+                        ),
+                        op=" = ",
+                        right=rhs_strided,
+                    ),
+                ),
+            ],
+            is_intrinsic=True,
+        )
     )
     inner_stmts.append(
         CppIf(

@@ -475,6 +475,11 @@ def slice_span_1d_fn_name() -> str:
     return "f2c::slice_span_1d"
 
 
+def for_each_1d_fn_name() -> str:
+    """Runtime helper dispatching a 1-D index loop with small-extent unrolling."""
+    return "f2c::for_each_1d"
+
+
 def sec_upto_fn_name() -> str:
     """Runtime tag constructor for an open-lower section bound (:hi)."""
     return "f2c::sec::upto"

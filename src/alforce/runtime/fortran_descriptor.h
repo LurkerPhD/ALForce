@@ -216,6 +216,16 @@ struct _is_slice_arr_rhs<A, Slice, true>
                          && !is_f2c_char_scalar_v<f2c_elem_t<A>>
                          && !_ew_pair_ok<A, Slice>::value> {};
 
+// Element result type for mixed slice_view binary arithmetic (F2018 10.1.5.2.1):
+// preserves identical element types without integer promotion, and delegates
+// distinct pairs to std::common_type (the runtime's single promotion table,
+// specialized for f2c_c8/f2c_c16 in array_v2.h).
+template <typename T, typename U,
+          bool Same = std::is_same_v<std::decay_t<T>, std::decay_t<U>>>
+struct _slice_binop_res : std::common_type<std::decay_t<T>, std::decay_t<U>> {};
+template <typename T, typename U>
+struct _slice_binop_res<T, U, true> { using type = std::decay_t<T>; };
+
 // An ARRAY whose ``data()``/``capacity()`` pair is NOT its element
 // pointer/count, so the generic accessors below cannot walk it: it must
 // materialize through ``to_arr()``, the runtime's one element-materialization
@@ -2634,88 +2644,102 @@ public:
         // A whole-section expression mixing a native-Fortran descriptor
         // array with a converted f2c::arr (or section) lowers to
         // ``slice_view op b`` (either direction).  The result keeps this
-        // view's shape (arr<T,R>), mirroring slice_view op slice_view.
+        // view's shape (rank R) and promotes the element type through
+        // _slice_binop_res (std::common_type, F2018 10.1.5.2.1), converting
+        // both operands to the result type before applying op so e.g. a real
+        // slice_view paired with a complex array never truncates to real.
         // Only operands that are contiguous at runtime use array_traits::data;
         // strided views and sections walk array_traits::flat_elem in
         // column-major order (never raw b.data(), which ignores strides).
         template <typename A, typename Op,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        arr<T, R> _arr_binop(const A& b, Op op) const {
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        arr<_Res, R> _arr_binop(const A& b, Op op) const {
             using _AT = array_traits<std::decay_t<A>>;
             arr<T, R> av = to_arr();
-            arr<T, R> r(av.dims());
+            arr<_Res, R> r(av.dims());
             const int n = av.capacity();
             const T* ap = av.data();
-            T* rp = r.data();
+            _Res* rp = r.data();
             if constexpr (_AT::is_contiguous_static && _AT::has_data) {
                 const auto* bp = _AT::data(b);
                 for (int i = 0; i < n; ++i)
-                    rp[i] = op(ap[i], static_cast<T>(bp[i]));
+                    rp[i] = op(static_cast<_Res>(ap[i]), static_cast<_Res>(bp[i]));
             } else if constexpr (_AT::has_data) {
                 if (_AT::runtime_contiguous(b)) {
                     const auto* bp = _AT::data(b);
                     for (int i = 0; i < n; ++i)
-                        rp[i] = op(ap[i], static_cast<T>(bp[i]));
+                        rp[i] = op(static_cast<_Res>(ap[i]), static_cast<_Res>(bp[i]));
                 } else {
                     for (int i = 0; i < n; ++i)
-                        rp[i] = op(ap[i], static_cast<T>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
+                        rp[i] = op(static_cast<_Res>(ap[i]),
+                                   static_cast<_Res>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
                 }
             } else {
                 for (int i = 0; i < n; ++i)
-                    rp[i] = op(ap[i], static_cast<T>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
+                    rp[i] = op(static_cast<_Res>(ap[i]),
+                               static_cast<_Res>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
             }
             return r;
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator+(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x + y; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator+(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x + y; });
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator-(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x - y; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator-(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x - y; });
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator*(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x * y; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator*(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x * y; });
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator/(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x / y; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator/(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x / y; });
         }
         // Reversed direction: the array operand is on the left of the
         // operator (``krot(:,:) - ke(:,:)`` → arr<T,1> - slice_view).
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator+(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y + x; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator+(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y + x; });
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator-(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y - x; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator-(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y - x; });
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator*(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y * x; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator*(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y * x; });
         }
         template <typename A,
                   std::enable_if_t<!_is_char_marker
-                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0>
-        friend arr<T, R> operator/(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y / x; });
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator/(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y / x; });
         }
 
         struct _f2c_nested_array_traits {
@@ -5963,6 +5987,24 @@ __attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
         _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
         const bool ok = (base != nullptr);
         return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+// Dispatch a 1-D element-wise loop with straight-line unrolling for extents
+// 0..4 so -funroll-all-loops avoids emitting an 8-way Duff's-device entry
+// ladder for short vectors (e.g. 2/3/4-component coordinates).
+template <typename Fn>
+__attribute__((always_inline)) inline void for_each_1d(
+    std::ptrdiff_t n, Fn&& fn) {
+    switch (n) {
+        case 0: break;
+        case 1: fn(0); break;
+        case 2: fn(0); fn(1); break;
+        case 3: fn(0); fn(1); fn(2); break;
+        case 4: fn(0); fn(1); fn(2); fn(3); break;
+        default:
+            for (std::ptrdiff_t i = 0; i < n; ++i) fn(i);
+            break;
     }
 }
 

@@ -37,6 +37,7 @@ class FileCompileFlags:
     fno_automatic: bool | None = None
     finit_local_zero: bool | None = None
     fixed_format: bool | None = None
+    cpp: bool | None = None
     include_dirs: list[str] = field(default_factory=list)
     #: The macro operations this unit was compiled with, as written
     #: (``-DNAME`` / ``-DNAME=value`` / ``-UNAME``), in command-line order.
@@ -58,6 +59,7 @@ class FileCompileFlags:
             "fno_automatic": self.fno_automatic,
             "finit_local_zero": self.finit_local_zero,
             "fixed_format": self.fixed_format,
+            "cpp": self.cpp,
             "include_dirs": list(self.include_dirs),
             "defines": list(self.defines),
             "module_dir": self.module_dir,
@@ -72,6 +74,7 @@ class FileCompileFlags:
             fno_automatic=data.get('fno_automatic'),
             finit_local_zero=data.get('finit_local_zero'),
             fixed_format=data.get('fixed_format'),
+            cpp=data.get('cpp'),
             include_dirs=list(data.get('include_dirs', [])),
             defines=list(data.get('defines', [])),
             module_dir=data.get('module_dir'),
@@ -237,7 +240,16 @@ def parse_compile_commands(path: Path, *,
         # the one-step builds that spell their defines there.
         pre_args = entry.get('preprocess')
         if pre_args:
+            try:
+                pre_tokens = shlex.split(str(pre_args))
+            except ValueError:
+                pre_tokens = []
             flags.defines.extend(_macro_operations(str(pre_args)))
+            for tok in pre_tokens:
+                if tok in ('-cpp', '-fpp'):
+                    flags.cpp = True
+                elif tok in ('-nocpp', '-nofpp'):
+                    flags.cpp = False
         else:
             flags.defines.extend(_macro_operations(
                 ' '.join(args)))
@@ -264,6 +276,10 @@ def parse_compile_commands(path: Path, *,
                 flags.fixed_format = True
             elif arg in ('-ffree-form', '-free'):
                 flags.fixed_format = False
+            elif arg in ('-cpp', '-fpp'):
+                flags.cpp = True
+            elif arg in ('-nocpp', '-nofpp'):
+                flags.cpp = False
             elif arg.startswith('-J') and (len(arg) > 2 or i + 1 < len(args)):
                 if arg == '-J':
                     i += 1

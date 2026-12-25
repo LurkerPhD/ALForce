@@ -88,6 +88,7 @@ def build_source_models(
     fixed_format: Optional[bool],
     candidate_records: object,
     active_operations: Tuple[str, ...] = (),
+    cpp: Optional[bool] = None,
     open_fn: Callable[..., Any] | None = None,
 ) -> Tuple[Any, Any, bool]:
     """Build the live SourceEventBundle, SourceTokenDAG, and is_free flag from raw source."""
@@ -157,7 +158,7 @@ def build_source_models(
         active_operations=active_operations if len(operation_sets) <= 1 else (),
     )
     dag = token_dag_from_source_bundle(
-        bundle, fixed_form=fixed_format, fc=fc, fpp=detect_fpp(raw_text))
+        bundle, fixed_form=fixed_format, fc=fc, fpp=detect_fpp(raw_text), cpp=cpp)
     is_free = not is_fixed
     return bundle, dag, is_free
 

@@ -1308,6 +1308,7 @@ class SourceNormalizationConfig:
     form: SourceForm
     fc: str
     fpp: bool
+    cpp: bool = True
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)

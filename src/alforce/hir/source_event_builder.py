@@ -1607,6 +1607,34 @@ def _normalize_expanded_source_items(
     fc: str, fpp: bool,
 ) -> tuple[SourceItem, ...]:
     """Normalize macro-expanded tokens while preserving guarded continuations."""
+    tautology_cache: dict[GuardID, bool] = {}
+    union_cache: dict[tuple[GuardID, ...], GuardID] = {}
+
+    def union_branch_guards(branches: tuple[_NormalizationBranch, ...]) -> GuardID:
+        key = tuple(branch.guard for branch in branches)
+        cached = union_cache.get(key)
+        if cached is None:
+            cached = arena.or_(*key)
+            union_cache[key] = cached
+        return cached
+
+    def is_tautology(guard: GuardID) -> bool:
+        if guard == arena.true():
+            return True
+        cached = tautology_cache.get(guard)
+        if cached is None:
+            cached = arena.provably_implies(arena.true(), guard)
+            tautology_cache[guard] = cached
+        return cached
+
+    def state_has_fixed_normalizer(cur_state: _NormalizationState) -> bool:
+        if isinstance(cur_state, _NormalizationCursor):
+            return isinstance(cur_state.normalizer, FixedFormNormalizerState)
+        return any(
+            state_has_fixed_normalizer(branch.state)
+            for branch in cur_state.alternatives
+        )
+
     def initial_state(guard: GuardID) -> _NormalizationCursor:
         return _NormalizationCursor(
             guard, FixedFormNormalizerState(guard, fc=fc, fpp=fpp)
@@ -1723,8 +1751,8 @@ def _normalize_expanded_source_items(
             state_signature(state) == state_signature(concrete[0])
             for state in concrete[1:]
         ):
-            guard = arena.or_(*(branch.guard for branch in branches))
-            if arena.provably_implies(arena.true(), guard):
+            guard = union_branch_guards(branches)
+            if is_tautology(guard):
                 guard = arena.true()
             cursor = concrete[0]
             return _NormalizationCursor(
@@ -1741,18 +1769,17 @@ def _normalize_expanded_source_items(
         enclosing_guard: GuardID | None = None,
     ) -> tuple[SourceItem, ...]:
         """Hoist identical token prefixes/suffixes outside a guarded choice."""
-        if not outputs:
+        if not outputs or all(not output for output in outputs):
             return ()
-        covered = arena.or_(*(branch.guard for branch in branches))
+        covered: GuardID | None = None
         if (enclosing_guard is not None
-                and bool(key) and key[0] == "after-conditional"
-                and not arena.provably_implies(enclosing_guard, covered)):
-            if all(not output for output in outputs):
-                return ()
-            return (SourceChoice(tuple(
-                SourceAlternative(branch.arm_id, branch.guard, output)
-                for branch, output in zip(branches, outputs, strict=True)),
-                key, covered),)
+                and bool(key) and key[0] == "after-conditional"):
+            covered = union_branch_guards(branches)
+            if not arena.provably_implies(enclosing_guard, covered):
+                return (SourceChoice(tuple(
+                    SourceAlternative(branch.arm_id, branch.guard, output)
+                    for branch, output in zip(branches, outputs, strict=True)),
+                    key, covered),)
         prefix_count = 0
         prefix_limit = min(map(len, outputs))
         while (prefix_count < prefix_limit
@@ -1777,10 +1804,12 @@ def _normalize_expanded_source_items(
             for output in outputs)
         if all(middle == middles[0] for middle in middles[1:]):
             return (*prefix, *middles[0], *suffix)
+        if covered is None:
+            covered = union_branch_guards(branches)
         choice = SourceChoice(tuple(
             SourceAlternative(branch.arm_id, branch.guard, middle)
             for branch, middle in zip(branches, middles, strict=True)), key,
-            arena.or_(*(branch.guard for branch in branches)))
+            covered)
         return (*prefix, choice, *suffix)
 
     def drain(cursor: _NormalizationCursor
@@ -1914,6 +1943,22 @@ def _normalize_expanded_source_items(
         state: _NormalizationState, token: SourceToken,
     ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
         if isinstance(state, _ForkedNormalizationCursor):
+            if not token.spelling:
+                return state, ()
+            if "\n" not in token.spelling and "\r" not in token.spelling:
+                def _append_plain(cur: _NormalizationState) -> _NormalizationState:
+                    if isinstance(cur, _ForkedNormalizationCursor):
+                        return _ForkedNormalizationCursor(
+                            cur.continuation_key,
+                            tuple(
+                                _NormalizationBranch(
+                                    b.arm_id, b.guard, _append_plain(b.state)
+                                )
+                                for b in cur.alternatives
+                            ),
+                        )
+                    return replace(cur, physical_line=(*cur.physical_line, token))
+                return _append_plain(state), ()
             branches: list[_NormalizationBranch] = []
             outputs: list[tuple[SourceItem, ...]] = []
             for branch in state.alternatives:
@@ -2157,12 +2202,16 @@ def _normalize_expanded_source_items(
                 lines[-1].text[:-1] + "0\n", free_format=not fixed).tokenize()
             if preview_tokens[:len(significant)] != significant:
                 return ()
-        elif (last.kind is not TokenKind.DELIMITER or last.value not in (",", "(")):
+        elif (last.kind is not TokenKind.DELIMITER or last.value not in (",", "(", ")", "]", ";")):
             # Trailing whitespace already separates the prefix's last token
             # from any arm's first token, so the two lexings cannot merge
             # across the cut; keep a string or Hollerith body whole.
             if not (raw and raw[-1] in " \t"):
                 return ()
+            line_text = lines[-1].text.rstrip("\r\n")
+            if _is_inside_string(line_text) or _is_inside_hollerith(line_text):
+                return ()
+        else:
             line_text = lines[-1].text.rstrip("\r\n")
             if _is_inside_string(line_text) or _is_inside_hollerith(line_text):
                 return ()
@@ -2355,7 +2404,7 @@ def _normalize_expanded_source_items(
                 if any(r is True for r in arm_results):
                     res = True
                     break
-                is_partial = not arena.provably_implies(arena.true(), cur_item.source_guard)
+                is_partial = not is_tautology(cur_item.source_guard)
                 if not is_partial and all(r is False for r in arm_results):
                     res = False
                     break
@@ -2528,7 +2577,6 @@ def _normalize_expanded_source_items(
                 tuple(flushed_branches),
                 tuple(flushed_outputs),
                 cur_state.continuation_key,
-                arena.or_(*(br.guard for br in flushed_branches)),
             )
             return collapse(
                 cur_state.continuation_key, tuple(flushed_branches)), factored
@@ -2640,7 +2688,7 @@ def _normalize_expanded_source_items(
                 output.append(item)
                 position += 1
                 continue
-            is_partial_choice = not arena.provably_implies(arena.true(), item.source_guard)
+            is_partial_choice = not is_tautology(item.source_guard)
             if not boundary_decided:
                 if is_partial_choice:
                     state, pre_flushed = flush_complete_fixed_state(state, position)
@@ -2657,9 +2705,13 @@ def _normalize_expanded_source_items(
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
-                after_continues = _first_fixed_line_continues_at(
-                    sequence, position + 1, fc, following_continues,
-                    state_pending_omp(state))
+                after_continues = (
+                    _first_fixed_line_continues_at(
+                        sequence, position + 1, fc, following_continues,
+                        state_pending_omp(state))
+                    if state_has_fixed_normalizer(state)
+                    else False
+                )
                 for branch in state.alternatives:
                     if not arena.may_be_satisfiable(branch.guard):
                         continue
@@ -2672,24 +2724,31 @@ def _normalize_expanded_source_items(
                 if branches:
                     output.extend(factor_branch_outputs(
                         tuple(branches), tuple(branch_outputs),
-                        state.continuation_key,
-                        arena.or_(*(branch.guard for branch in branches))))
+                        state.continuation_key))
                     state = collapse(state.continuation_key, tuple(branches))
                 position += 1
                 continue
 
             entry_state = state
+            is_fixed_entry = (
+                isinstance(state, _NormalizationCursor)
+                and isinstance(state.normalizer, FixedFormNormalizerState)
+            )
             arm_fc = (
                 state.normalizer.fc
-                if isinstance(state, _NormalizationCursor)
-                and isinstance(state.normalizer, FixedFormNormalizerState)
+                if is_fixed_entry and isinstance(state.normalizer, FixedFormNormalizerState)
                 else fc
             )
-            after_continues = _first_fixed_line_continues_at(
-                sequence, position + 1, arm_fc, following_continues,
-                state_pending_omp(state))
+            after_continues = (
+                _first_fixed_line_continues_at(
+                    sequence, position + 1, arm_fc, following_continues,
+                    state_pending_omp(state))
+                if is_fixed_entry
+                else False
+            )
             alternatives: list[SourceAlternative] = []
             branches = []
+            entry_implies_source: bool | None = None
             for alternative in item.alternatives:
                 branch_guard = arena.and_(state.guard, alternative.guard)
                 if state.guard != arena.true() and not arena.may_be_satisfiable(branch_guard):
@@ -2703,10 +2762,14 @@ def _normalize_expanded_source_items(
                     branch_state, arm_flushed = flush_complete_fixed_state(
                         branch_state, position + 1)
                     branch_items = (*branch_items, *arm_flushed)
-                if (not arena.provably_implies(entry_state.guard, item.source_guard)
-                        and can_factor_choice_boundary(branch_state)):
-                    branch_state, arm_boundary = factor_choice_boundary(branch_state)
-                    branch_items = (*branch_items, *arm_boundary)
+                if can_factor_choice_boundary(branch_state):
+                    if entry_implies_source is None:
+                        entry_implies_source = arena.provably_implies(
+                            entry_state.guard, item.source_guard
+                        )
+                    if not entry_implies_source:
+                        branch_state, arm_boundary = factor_choice_boundary(branch_state)
+                        branch_items = (*branch_items, *arm_boundary)
                 alternatives.append(SourceAlternative(
                     alternative.arm_id, branch_guard, branch_items))
                 branches.append(_NormalizationBranch(

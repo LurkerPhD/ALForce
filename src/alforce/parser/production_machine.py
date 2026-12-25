@@ -200,6 +200,7 @@ class CallSiteID(Enum):
     CALL_ARG_EXPR = "call_arg_expr"
     TYPE_BODY_SEGMENT = "type_body_segment"
     TYPE_CONTAINS_SEGMENT = "type_contains_segment"
+    TYPE_BINDING_STMT = "type_binding_stmt"
     PROGRAM_FILE_SEGMENT = "program_file_segment"
     INTERFACE_BODY_SEGMENT = "interface_body_segment"
 
@@ -436,6 +437,7 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.CALL_ARG_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.TYPE_BODY_SEGMENT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.TYPE_CONTAINS_SEGMENT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.TYPE_BINDING_STMT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.PROGRAM_FILE_SEGMENT: ReturnPortID.STATEMENT_RESULT,
     CallSiteID.INTERFACE_BODY_SEGMENT: ReturnPortID.STATEMENT_RESULT,
 }
@@ -2335,6 +2337,7 @@ class TypeDeclFrame(_EvolvableFrame):
     finals: tuple[str, ...] = ()
     final_entries: tuple[tuple[str, SyntaxTokenValue], ...] = ()
     in_contains: bool = False
+    single_binding: bool = False
     stop_at_return_depth: int = -1
     choice_path_depth: int = -1
     cur_var_type: str = ""
@@ -5931,6 +5934,62 @@ class ProductionMachine:
                     seen.add(id(candidate))
                     yield candidate
 
+    @staticmethod
+    def _value_has_tokens_from_choice(
+        value: ProductionPortValue,
+        source_choice: SourceChoice,
+    ) -> bool:
+        """True if *value* retains any SourceToken belonging to *source_choice*."""
+        choice_token_ids: set[int] = set()
+        choice_stack: list[object] = [
+            item
+            for alt in source_choice.alternatives
+            for item in alt.items
+        ]
+        while choice_stack:
+            cur = choice_stack.pop()
+            if type(cur) is SourceToken:
+                choice_token_ids.add(id(cur))
+            elif isinstance(cur, SourceChoice):
+                for alt in cur.alternatives:
+                    choice_stack.extend(alt.items)
+        if not choice_token_ids:
+            return False
+        val_stack: list[object] = [value]
+        while val_stack:
+            cur = val_stack.pop()
+            cur_t = type(cur)
+            if cur_t is SourceToken:
+                if id(cur) in choice_token_ids:
+                    return True
+            elif cur_t is StatementProductionResult:
+                val_stack.append(cast(StatementProductionResult, cur).value)
+            elif cur_t is SelectorProductionResult:
+                sel = cast(SelectorProductionResult, cur)
+                val_stack.append(sel.syntax)
+                val_stack.append(sel.expression)
+            elif cur_t is SyntaxNode:
+                node = cast(SyntaxNode, cur)
+                for tok in node.source_tokens:
+                    if id(tok) in choice_token_ids:
+                        return True
+                for fld in node.fields:
+                    val_stack.append(fld.value)
+            elif cur_t is SyntaxSequence:
+                val_stack.extend(cast(SyntaxSequence, cur).items)
+            elif cur_t is SyntaxChoice:
+                for syn_alt in cast(SyntaxChoice, cur).alternatives:
+                    val_stack.append(syn_alt.value)
+            elif cur_t is SyntaxTokenValue:
+                for sl in cast(SyntaxTokenValue, cur).source_slices:
+                    if id(sl.token) in choice_token_ids:
+                        return True
+            elif cur_t is SyntaxActualArgumentSequence:
+                val_stack.extend(cast(SyntaxActualArgumentSequence, cur).items)
+            elif cur_t is ActualArgumentProductionResult:
+                val_stack.append(cast(ActualArgumentProductionResult, cur).expression)
+        return False
+
     def _join_return_port_choices(
         self,
         items: tuple[MachineWorkItem, ...],
@@ -5976,7 +6035,14 @@ class ProductionMachine:
                 owner = group[0].cursor.current.input
                 if not isinstance(owner, CanonicalSourceInput):
                     continue
-                if len(indices) < 2:
+                has_sole_live_tail = (
+                    len(indices) == 1
+                    and any(
+                        path and path[-1].sole_live_choice is not None
+                        for path in group[0].source_paths
+                    )
+                )
+                if len(indices) < 2 and not has_sole_live_tail:
                     lr = group[0].last_return
                     if lr is None or not (
                             isinstance(lr.value, StatementProductionResult)
@@ -5992,7 +6058,14 @@ class ProductionMachine:
                 for source_choice in self._join_candidate_choices(
                         group, group_normalized, owner):
                     if len(indices) == 1 and len(source_choice.alternatives) != 1:
-                        continue
+                        if not (
+                            has_sole_live_tail
+                            and any(
+                                path and path[-1].sole_live_choice is source_choice
+                                for path in group[0].source_paths
+                            )
+                        ):
+                            continue
                     explicit_arms: tuple[tuple[SourceAlternativeID, GuardID, GuardID], ...] = tuple(
                         (arm.arm_id, arm.guard, self.guards.and_(source_choice.source_guard, arm.guard))
                         for arm in source_choice.alternatives)
@@ -6021,14 +6094,25 @@ class ProductionMachine:
                         sub_groups.setdefault(outer_paths, []).append(index)
                     joined_any = False
                     for outer_paths, sub_indices in sub_groups.items():
+                        is_sole_live_redundant = False
                         if len(sub_indices) == 1:
-                            if len(source_choice.alternatives) != 1:
-                                continue
-                            lr = current[sub_indices[0]].last_return
-                            if lr is None or not (
-                                    isinstance(lr.value, StatementProductionResult)
-                                    and lr.value.kind is StatementResultKind.STATEMENT_SEGMENT):
-                                continue
+                            sole_item = current[sub_indices[0]]
+                            is_sole_live_redundant = (
+                                any(outer_paths)
+                                and len(source_choice.alternatives) > 1
+                                and any(
+                                    path and path[-1].sole_live_choice is source_choice
+                                    for path in sole_item.source_paths
+                                )
+                            )
+                            if not is_sole_live_redundant:
+                                if len(source_choice.alternatives) != 1:
+                                    continue
+                                lr = sole_item.last_return
+                                if lr is None or not (
+                                        isinstance(lr.value, StatementProductionResult)
+                                        and lr.value.kind is StatementResultKind.STATEMENT_SEGMENT):
+                                    continue
                         sub_group = tuple(current[index] for index in sub_indices)
                         by_arm: dict[SourceAlternativeID, MachineWorkItem] = {}
                         compatible = True
@@ -6065,6 +6149,33 @@ class ProductionMachine:
                                     outer_guard, eff_guard)) is not Proof.NO
                                 for arm_id, _arm_guard, eff_guard in all_arms
                                 if arm_id not in by_arm):
+                            continue
+                        if is_sole_live_redundant:
+                            first = sub_group[0]
+                            assert first.last_return is not None
+                            if self._value_has_tokens_from_choice(first.last_return.value, source_choice):
+                                continue
+                            remaining_paths = tuple(dict.fromkeys(
+                                tuple(entry for entry in path if entry.arm_id not in arm_ids)
+                                for item in sub_group for path in item.source_paths))
+                            joined_item = first._clone(
+                                cursor=cursors[key],
+                                active_guard=(
+                                    self.guards.true()
+                                    if not any(path for path in remaining_paths)
+                                    else self._remaining_paths_guard(remaining_paths)
+                                ),
+                                source_paths=remaining_paths,
+                                last_token=None,
+                                last_return=ProductionResume(
+                                    first.last_return.caller,
+                                    first.last_return.return_port,
+                                    first.last_return.value,
+                                ),
+                            )
+                            replacement[sub_indices[0]] = joined_item
+                            removed.update(sub_indices[1:])
+                            joined_any = True
                             continue
                         present_arms = tuple(
                             (arm_id, arm_guard)

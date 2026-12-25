@@ -8,7 +8,8 @@ from typing import TypeVar
 from alforce.cpp_ir.cpp_types import CppFundamentalType, CppType
 from alforce.cpp_ir.expressions import CppExpression, CppPreprocessorArgArm, CppPreprocessorArgChoice
 from alforce.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPreprocessorChoice,
-                              CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement, CppStructMember)
+                              CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement,
+                              CppStructBinding, CppStructMember)
 from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof, select_guarded_case
 from alforce.hir.semantic_plans import NoShape, ShapeSpec, ShapeState
@@ -381,3 +382,32 @@ def guarded_struct_members(
     if all(not body for _, body in arm_pairs):
         return []
     return [CppStructMember(guarded_arms=arm_pairs)]
+
+
+def guarded_struct_bindings(
+    program: BoundProgram,
+    arena: GuardArena,
+    domain: GuardID,
+    cases: Sequence[tuple[GuardID, list[CppStructBinding]]],
+    visited: frozenset[OriginID] = frozenset(),
+) -> list[CppStructBinding]:
+    if not visited:
+        cases = _coalesce_cases(arena, domain, cases)
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value or []
+    if not _active_cases(arena, domain, cases):
+        return []
+    origin, arms = _split(program, arena, domain, cases, visited)
+    arm_pairs = [
+        (
+            directive,
+            guarded_struct_bindings(program, arena, branch, cases, visited | {origin})
+            if arena.satisfiable(branch) is not Proof.NO
+            else [],
+        )
+        for directive, branch in arms
+    ]
+    if all(not body for _, body in arm_pairs):
+        return []
+    return [CppStructBinding(guarded_arms=arm_pairs)]

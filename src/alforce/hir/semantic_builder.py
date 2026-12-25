@@ -3720,25 +3720,53 @@ class SemanticBuilder:
         self._require_open_read()
         return self._derived_types_by_entity.get(entity_id)
 
-    def resolve_derived_type_in_scope(
+    def resolve_derived_types_in_scope(
         self, scope_id: ScopeID, type_name: str, guard: GuardID
-    ) -> CollectedDerivedTypeRecord | None:
+    ) -> tuple[tuple[GuardID, CollectedDerivedTypeRecord], ...]:
         self._require_open_read()
         low = type_name.strip().lower()
+        arena = self._arena
+        out_by_tid: dict[TypeID, tuple[GuardID, CollectedDerivedTypeRecord]] = {}
         res = self.resolve_name_in_scope(scope_id, low, guard)
         for rc in res.cases:
             dt = self._derived_types_by_entity.get(rc.entity_id)
-            if dt is not None:
-                return dt
+            if dt is None:
+                continue
+            inter = arena.and_(guard, rc.guard, dt.guard)
+            if arena.satisfiable(inter) is Proof.NO:
+                continue
+            if dt.type_id in out_by_tid:
+                prev_g, prev_dt = out_by_tid[dt.type_id]
+                out_by_tid[dt.type_id] = (arena.or_(prev_g, inter), prev_dt)
+            else:
+                out_by_tid[dt.type_id] = (inter, dt)
+        if out_by_tid:
+            return tuple(out_by_tid.values())
         walk: ScopeID | None = scope_id
         visited: set[ScopeID] = set()
         while walk is not None and walk not in visited:
             visited.add(walk)
+            found_in_scope: dict[TypeID, tuple[GuardID, CollectedDerivedTypeRecord]] = {}
             for dt in self._derived_types:
                 if dt.scope_id == walk and dt.name == low:
-                    return dt
+                    inter = arena.and_(guard, dt.guard)
+                    if arena.satisfiable(inter) is Proof.NO:
+                        continue
+                    if dt.type_id in found_in_scope:
+                        prev_g, prev_dt = found_in_scope[dt.type_id]
+                        found_in_scope[dt.type_id] = (arena.or_(prev_g, inter), prev_dt)
+                    else:
+                        found_in_scope[dt.type_id] = (inter, dt)
+            if found_in_scope:
+                return tuple(found_in_scope.values())
             walk = self.parent_scope_of(walk)
-        return None
+        return ()
+
+    def resolve_derived_type_in_scope(
+        self, scope_id: ScopeID, type_name: str, guard: GuardID
+    ) -> CollectedDerivedTypeRecord | None:
+        matches = self.resolve_derived_types_in_scope(scope_id, type_name, guard)
+        return matches[0][1] if matches else None
 
     def derived_type_ancestors(
         self, type_id: TypeID, guard: GuardID
@@ -3747,22 +3775,23 @@ class SemanticBuilder:
         self._require_open_read()
         out: list[tuple[GuardID, CollectedDerivedTypeRecord]] = []
         visited: set[tuple[TypeID, GuardID]] = {(type_id, guard)}
-        cur = self._derived_types_by_id.get(type_id)
-        cur_guard = guard
-        while cur is not None and cur.extends_name:
-            parent_dt = self.resolve_derived_type_in_scope(cur.scope_id, cur.extends_name, cur_guard)
-            if parent_dt is None:
-                break
-            inter = self.guard_arena().and_(cur_guard, parent_dt.guard)
-            if self.guard_arena().satisfiable(inter) is Proof.NO:
-                break
-            key = (parent_dt.type_id, inter)
-            if key in visited:
-                break
-            visited.add(key)
-            out.append((inter, parent_dt))
-            cur = parent_dt
-            cur_guard = inter
+        start = self._derived_types_by_id.get(type_id)
+        if start is None:
+            return ()
+        queue: list[tuple[GuardID, CollectedDerivedTypeRecord]] = [(guard, start)]
+        while queue:
+            cur_guard, cur = queue.pop(0)
+            if not cur.extends_name:
+                continue
+            for inter, parent_dt in self.resolve_derived_types_in_scope(
+                cur.scope_id, cur.extends_name, cur_guard
+            ):
+                key = (parent_dt.type_id, inter)
+                if key in visited:
+                    continue
+                visited.add(key)
+                out.append((inter, parent_dt))
+                queue.append((inter, parent_dt))
         return tuple(out)
 
     def resolve_type_binding(

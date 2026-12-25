@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from alforce.cpp_ir.cpp_types import (
     CppType, CppArrayType,
@@ -14,6 +14,7 @@ from alforce.cpp_ir.cpp_types import (
 )
 from alforce.cpp_ir.nodes import (
     CppTranslationUnit,
+    CppStructBinding,
     CppStructDef,
     CppStructMember,
     CppFunction,
@@ -553,36 +554,61 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     for sd in tu.struct_defs:
         sd_poly_lines: List[str] = []
         flat: List[str] = []
-        for b in sd.bindings:
-            if not b.name or b.generics:
-                continue
-            if getattr(b, 'deferred', False):
-                flat.append('{"%s", nullptr}' % b.name.lower())
-                continue
-            if not b.target:
-                continue
-            addr: CppExpression
-            if b.target_abi_symbol:
-                addr = CppReinterpretCast(
-                    target_type="void*",
-                    inner=CppAddrOf(inner=CppVariableRef(name=b.target_abi_symbol)),
-                )
-            else:
-                from alforce.abi.call_lowering import named_procedure_address
-                addr = named_procedure_address(
-                    b.target, getattr(b, "target_module", "") or ""
-                )
-            flat.append('{"%s", %s}' % (b.name.lower(),
-                                        addr.render(emit_type)))
+        has_guarded_bindings = False
+
+        def _collect_poly_binding_lines(bindings_seq: Sequence[CppStructBinding]) -> None:
+            nonlocal has_guarded_bindings
+            for b in bindings_seq:
+                if b.guarded_arms is not None:
+                    has_guarded_bindings = True
+                    for directive, arm_bs in b.guarded_arms:
+                        dir_line = directive if directive.lstrip().startswith("#") else f"#if {directive}"
+                        flat.append(dir_line)
+                        _collect_poly_binding_lines(arm_bs)
+                    flat.append("#endif")
+                    continue
+                if not b.name or b.generics:
+                    continue
+                if getattr(b, 'deferred', False):
+                    flat.append('            {"%s", nullptr},' % b.name.lower())
+                    continue
+                if not b.target:
+                    continue
+                addr: CppExpression
+                if b.target_abi_symbol:
+                    addr = CppReinterpretCast(
+                        target_type="void*",
+                        inner=CppAddrOf(inner=CppVariableRef(name=b.target_abi_symbol)),
+                    )
+                else:
+                    from alforce.abi.call_lowering import named_procedure_address
+                    addr = named_procedure_address(
+                        b.target, getattr(b, "target_module", "") or ""
+                    )
+                flat.append('            {"%s", %s},' % (b.name.lower(),
+                                                         addr.render(emit_type)))
+
+        _collect_poly_binding_lines(sd.bindings)
         if flat:
-            entries = (
-                "        static const f2c::poly_binding _t[] = {\n"
-                + "".join(f"            {e},\n" for e in flat)
-                + "        };\n")
-            sd_poly_lines.append(
-                f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
-                f"static const poly_binding* table(size_t& n) {{\n"
-                f"{entries}        n = sizeof(_t) / sizeof(_t[0]); return _t; }} }}; }}")
+            if has_guarded_bindings:
+                entries = (
+                    "        static const f2c::poly_binding _t[] = {\n"
+                    + "".join(f"{e}\n" for e in flat)
+                    + '            {"", nullptr}\n'
+                    + "        };\n")
+                sd_poly_lines.append(
+                    f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
+                    f"static const poly_binding* table(size_t& n) {{\n"
+                    f"{entries}        n = (sizeof(_t) / sizeof(_t[0])) - 1; return _t; }} }}; }}")
+            else:
+                entries = (
+                    "        static const f2c::poly_binding _t[] = {\n"
+                    + "".join(f"{e}\n" for e in flat)
+                    + "        };\n")
+                sd_poly_lines.append(
+                    f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
+                    f"static const poly_binding* table(size_t& n) {{\n"
+                    f"{entries}        n = sizeof(_t) / sizeof(_t[0]); return _t; }} }}; }}")
         has_scalar_fin = _poly_final_has(sd, by_name)
         has_array_fin = _poly_final_array_has(sd, by_name)
         if has_scalar_fin or has_array_fin:

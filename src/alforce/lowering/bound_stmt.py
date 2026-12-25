@@ -529,6 +529,31 @@ def lower_bound_body_item(
                 )
             return
         first_arm = item.alternatives[0].arm_id
+        if not all(isinstance(alt.arm_id, ArmID) for alt in item.alternatives):
+            arm_cases: list[tuple[GuardID, list[CppStatement]]] = []
+            for macro_alt in item.alternatives:
+                macro_stmts: list[CppStatement] = []
+                for sub in macro_alt.items:
+                    lower_bound_body_item(
+                        program,
+                        arena,
+                        sub,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        macro_stmts,
+                        state=active_state,
+                        enclosing_guard=macro_alt.guard,
+                    )
+                arm_cases.append((macro_alt.guard, macro_stmts))
+            if not any(macro_stmts for _g, macro_stmts in arm_cases):
+                return
+            from alforce.lowering.bound_guards import guarded_statements
+
+            body_stmts.extend(
+                guarded_statements(program, arena, active_enclosing, arm_cases)
+            )
+            return
         assert isinstance(first_arm, ArmID)
         origin = first_arm.conditional_origin
         arm_results: list[tuple[ArmID, list[CppStatement]]] = []

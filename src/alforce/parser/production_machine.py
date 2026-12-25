@@ -5040,19 +5040,38 @@ class ProductionMachine:
                     if resume is None or resume.caller is None:
                         selected = index
                         break
-                    waiting = False
-                    for peer_index, peer in enumerate(pending):
-                        if peer_index == index or peer.completed or peer.stack is None:
+                if selected is None:
+                    # O(P * depth) exact equivalent of the pairwise
+                    # is_strict_ancestor wait check: map every strict ancestor
+                    # stack slot of any non-completed peer to either that
+                    # peer's caller slot (if all blocking peers share one
+                    # caller) or -1 (blocked for every candidate).
+                    stack_table = self.stack_table
+                    blocked: dict[int, int] = {}
+                    for peer in pending:
+                        if peer.completed or peer.stack is None:
                             continue
-                        if (peer.last_return is not None
-                                and peer.last_return.caller == resume.caller):
-                            continue
-                        if self.stack_table.is_strict_ancestor(resume.caller, peer.stack):
-                            waiting = True
+                        peer_caller_slot = (
+                            peer.last_return.caller.slot
+                            if peer.last_return is not None
+                            and peer.last_return.caller is not None
+                            else -1
+                        )
+                        anc = stack_table.record(peer.stack).parent
+                        while anc is not None:
+                            prev = blocked.get(anc.slot)
+                            if prev is None:
+                                blocked[anc.slot] = peer_caller_slot
+                            elif prev != peer_caller_slot:
+                                blocked[anc.slot] = -1
+                            anc = stack_table.record(anc).parent
+                    for index, candidate in enumerate(pending):
+                        resume = candidate.last_return
+                        assert resume is not None and resume.caller is not None
+                        blocker = blocked.get(resume.caller.slot)
+                        if blocker is None or blocker == resume.caller.slot:
+                            selected = index
                             break
-                    if not waiting:
-                        selected = index
-                        break
                 if selected is None:
                     raise ValueError("production return frontier has no runnable item")
                 item = pending[selected]

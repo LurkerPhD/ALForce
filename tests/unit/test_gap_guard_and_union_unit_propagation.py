@@ -44,8 +44,8 @@ def test_and_detects_contradiction_when_all_union_arms_falsified() -> None:
     assert arena.and_(a, union) == arena.false()
 
 
-def test_and_prunes_falsified_conjunct_arms_and_retains_live_disjunction() -> None:
-    """A & ((!A & B) | (C & D) | (E & F)) drops only the falsified arm."""
+def test_and_retains_existing_union_without_fragmenting_when_multiple_arms_live() -> None:
+    """A & ((!A & B) | (C & D) | (E & F)) stays equivalent without allocating a new or() node."""
     arena = GuardArena()
     a = arena.atom(("s", 0), ("e",), ("A",))
     b = arena.atom(("s", 1), ("e",), ("B",))
@@ -59,7 +59,8 @@ def test_and_prunes_falsified_conjunct_arms_and_retains_live_disjunction() -> No
         arena.and_(c, d),
         arena.and_(e, f),
     )
+    or_nodes_before = len(arena._or_nodes)
     reduced = arena.and_(a, union)
+    assert len(arena._or_nodes) == or_nodes_before
     expected = arena.and_(a, arena.or_(arena.and_(c, d), arena.and_(e, f)))
-    assert reduced == expected
     assert arena.equivalent(reduced, expected) is Proof.YES

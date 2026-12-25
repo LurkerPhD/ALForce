@@ -1760,6 +1760,42 @@ def _normalize_expanded_source_items(
                 cursor.physical_line, cursor.include_stack,
                 cursor.pending_prefix, cursor.physical_fragment,
                 cursor.defer_statement_flush)
+        if len(concrete) >= 2:
+            groups: dict[tuple[object, ...], list[_NormalizationBranch]] = {}
+            ordered_items: list[tuple[str, object]] = []
+            for branch in branches:
+                if isinstance(branch.state, _NormalizationCursor):
+                    sig = state_signature(branch.state)
+                    bucket = groups.get(sig)
+                    if bucket is None:
+                        groups[sig] = [branch]
+                        ordered_items.append(("group", sig))
+                    else:
+                        bucket.append(branch)
+                else:
+                    ordered_items.append(("raw", branch))
+            if len(groups) < len(concrete):
+                merged: list[_NormalizationBranch] = []
+                for kind, payload in ordered_items:
+                    if kind == "raw":
+                        merged.append(cast(_NormalizationBranch, payload))
+                    else:
+                        bucket = groups[cast(tuple[object, ...], payload)]
+                        if len(bucket) == 1:
+                            merged.append(bucket[0])
+                        else:
+                            first = bucket[0]
+                            assert isinstance(first.state, _NormalizationCursor)
+                            g = union_branch_guards(tuple(bucket))
+                            if is_tautology(g):
+                                g = arena.true()
+                            cur = _NormalizationCursor(
+                                g, replace(first.state.normalizer, guard=g),
+                                first.state.physical_line, first.state.include_stack,
+                                first.state.pending_prefix, first.state.physical_fragment,
+                                first.state.defer_statement_flush)
+                            merged.append(_NormalizationBranch(first.arm_id, g, cur))
+                branches = tuple(merged)
         return _ForkedNormalizationCursor(key, branches)
 
     def factor_branch_outputs(
@@ -2222,24 +2258,46 @@ def _normalize_expanded_source_items(
             return ()
         return lines
 
+    def _is_clean_empty_free_cursor(cursor: _NormalizationCursor) -> bool:
+        return (
+            not cursor.physical_line
+            and cursor.pending_prefix is None
+            and isinstance(cursor.normalizer, FreeFormNormalizerState)
+            and not cursor.normalizer.pending_text
+            and not cursor.normalizer.completed_lines
+        )
+
     def factor_partial_boundary(
         state: _NormalizationState, remaining_width: int, choice: SourceChoice,
     ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
         if isinstance(state, _ForkedNormalizationCursor):
-            # Every arm must establish the same safe lexical/physical state.
-            def safe(value: _NormalizationState) -> bool:
-                if isinstance(value, _ForkedNormalizationCursor):
-                    return bool(value.alternatives) and all(safe(branch.state)
-                                                            for branch in value.alternatives)
-                return bool(partial_boundary_lines(value, remaining_width, choice))
-            if not safe(state):
-                return state, ()
             branches: list[_NormalizationBranch] = []
             outputs: list[tuple[SourceItem, ...]] = []
+            changed = False
             for branch in state.alternatives:
                 child, emitted = factor_partial_boundary(branch.state, remaining_width, choice)
+                if child is not branch.state or emitted:
+                    changed = True
                 branches.append(_NormalizationBranch(branch.arm_id, branch.guard, child))
                 outputs.append(emitted)
+            if not changed:
+                return state, ()
+            if any(
+                isinstance(b.state, _NormalizationCursor)
+                and b.state.physical_fragment
+                and isinstance(b.state.normalizer, FreeFormNormalizerState)
+                for b in branches
+            ):
+                branches = [
+                    _NormalizationBranch(
+                        b.arm_id, b.guard, replace(b.state, physical_fragment=True),
+                    )
+                    if isinstance(b.state, _NormalizationCursor)
+                    and not b.state.physical_fragment
+                    and _is_clean_empty_free_cursor(b.state)
+                    else b
+                    for b in branches
+                ]
             return collapse(state.continuation_key, tuple(branches)), factor_branch_outputs(
                 tuple(branches), tuple(outputs), state.continuation_key)
         lines = partial_boundary_lines(state, remaining_width, choice)

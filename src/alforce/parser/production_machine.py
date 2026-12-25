@@ -5041,37 +5041,22 @@ class ProductionMachine:
                         selected = index
                         break
                 if selected is None:
-                    # O(P * depth) exact equivalent of the pairwise
-                    # is_strict_ancestor wait check: map every strict ancestor
-                    # stack slot of any non-completed peer to either that
-                    # peer's caller slot (if all blocking peers share one
-                    # caller) or -1 (blocked for every candidate).
-                    stack_table = self.stack_table
-                    blocked: dict[int, int] = {}
-                    for peer in pending:
-                        if peer.completed or peer.stack is None:
-                            continue
-                        peer_caller_slot = (
-                            peer.last_return.caller.slot
-                            if peer.last_return is not None
-                            and peer.last_return.caller is not None
-                            else -1
-                        )
-                        anc = stack_table.record(peer.stack).parent
-                        while anc is not None:
-                            prev = blocked.get(anc.slot)
-                            if prev is None:
-                                blocked[anc.slot] = peer_caller_slot
-                            elif prev != peer_caller_slot:
-                                blocked[anc.slot] = -1
-                            anc = stack_table.record(anc).parent
+                    # Every pending item holds a non-root return resume whose
+                    # active stack equals ``resume.caller``.  An item at the
+                    # maximum stack depth cannot be a strict ancestor of any
+                    # peer stack, so picking a deepest return caller in O(P)
+                    # preserves the strict-ancestor wait invariant without
+                    # walking ancestor chains and drains nested child frames
+                    # before advancing shallower outer frames.
+                    depths = self.stack_table._depths
+                    best_depth = -1
                     for index, candidate in enumerate(pending):
                         resume = candidate.last_return
                         assert resume is not None and resume.caller is not None
-                        blocker = blocked.get(resume.caller.slot)
-                        if blocker is None or blocker == resume.caller.slot:
+                        depth = depths[resume.caller.slot]
+                        if depth > best_depth:
+                            best_depth = depth
                             selected = index
-                            break
                 if selected is None:
                     raise ValueError("production return frontier has no runnable item")
                 item = pending[selected]

@@ -387,13 +387,14 @@ struct open_builder {
         return *this;
     }
 
-    // Overload for fstring<N> — handles non-null-terminated space-padded strings
-    template<size_t N>
-    open_builder& file(const fstring<N>& s) {
-        has_file_ = true;
-        filename_.assign(s.data(), s.capacity());
-        trim_filename(filename_);
-        return *this;
+    // Overload for all runtime CHARACTER scalar types (fstring<N>,
+    // fstring_dyn, substr_proxy<S>, fortran_char, char_component_ref) —
+    // handles non-null-terminated space-padded/deferred-length strings so
+    // implicit operator const char*() cannot fall through to file(const char*)
+    // and read past the buffer with strlen.
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& file(const S& s) {
+        return file(fstring_view(detail::char_scalar_data(s), detail::char_scalar_len(s)));
     }
 
     // Overload for fstring_view — CHARACTER*(*) assumed-length dummy
@@ -411,14 +412,12 @@ struct open_builder {
     open_builder& status(const char* s) { status_ = s ? s : "";   return *this; }
     open_builder& status(const std::string& s) { status_ = s; return *this; }
 
-    // Overload for fstring<N> — Fortran space-padded strings are not
-    // NUL-terminated; STATUS= values are compared with trailing blanks
-    // ignored (same pattern as the fstring<N> file() overload above).
-    template<size_t N>
-    open_builder& status(const fstring<N>& s) {
-        status_.assign(s.data(), s.capacity());
-        while (!status_.empty() && status_.back() == ' ') status_.pop_back();
-        return *this;
+    // Overload for all runtime CHARACTER scalar types — Fortran strings are
+    // not NUL-terminated; STATUS= values are compared with trailing blanks
+    // ignored (same pattern as the file() overload above).
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& status(const S& s) {
+        return status(fstring_view(detail::char_scalar_data(s), detail::char_scalar_len(s)));
     }
 
     // Overload for fstring_view — CHARACTER*(*) assumed-length dummy
@@ -439,10 +438,13 @@ struct open_builder {
     // space-padded and not NUL-terminated; trailing blanks are stripped
     // before storage — mirroring the status() overloads so value
     // comparisons in open_unit() ("APPEND", "READWRITE", ...) match.
-    template<size_t N>
-    static void store_spec(std::string& dst, const fstring<N>& s) {
-        dst.assign(s.data(), s.capacity());
+    static void store_spec(std::string& dst, const std::string& s) {
+        dst = s;
         while (!dst.empty() && dst.back() == ' ') dst.pop_back();
+    }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    static void store_spec(std::string& dst, const S& s) {
+        store_spec(dst, fstring_view(detail::char_scalar_data(s), detail::char_scalar_len(s)));
     }
     static void store_spec(std::string& dst, const fstring_view& s) {
         if (s.data()) dst.assign(s.data(), s.capacity());
@@ -453,42 +455,51 @@ struct open_builder {
     }
 
     open_builder& access(const char* a) { store_spec(access_, a); return *this; }
-    template<size_t N>
-    open_builder& access(const fstring<N>& s) { store_spec(access_, s); return *this; }
+    open_builder& access(const std::string& s) { store_spec(access_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& access(const S& s) { store_spec(access_, s); return *this; }
     open_builder& access(const fstring_view& s) { store_spec(access_, s); return *this; }
     open_builder& form(const char* f) { store_spec(form_, f); return *this; }
-    template<size_t N>
-    open_builder& form(const fstring<N>& s) { store_spec(form_, s); return *this; }
+    open_builder& form(const std::string& s) { store_spec(form_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& form(const S& s) { store_spec(form_, s); return *this; }
     open_builder& form(const fstring_view& s) { store_spec(form_, s); return *this; }
     open_builder& blank(const char* b) { store_spec(blank_, b); return *this; }
-    template<size_t N>
-    open_builder& blank(const fstring<N>& s) { store_spec(blank_, s); return *this; }
+    open_builder& blank(const std::string& s) { store_spec(blank_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& blank(const S& s) { store_spec(blank_, s); return *this; }
     open_builder& blank(const fstring_view& s) { store_spec(blank_, s); return *this; }
     open_builder& position(const char* p) { store_spec(position_, p); return *this; }
-    template<size_t N>
-    open_builder& position(const fstring<N>& s) { store_spec(position_, s); return *this; }
+    open_builder& position(const std::string& s) { store_spec(position_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& position(const S& s) { store_spec(position_, s); return *this; }
     open_builder& position(const fstring_view& s) { store_spec(position_, s); return *this; }
     open_builder& action(const char* a) { store_spec(action_, a); return *this; }
-    template<size_t N>
-    open_builder& action(const fstring<N>& s) { store_spec(action_, s); return *this; }
+    open_builder& action(const std::string& s) { store_spec(action_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& action(const S& s) { store_spec(action_, s); return *this; }
     open_builder& action(const fstring_view& s) { store_spec(action_, s); return *this; }
     open_builder& delim(const char* d) { store_spec(delim_, d); return *this; }
-    template<size_t N>
-    open_builder& delim(const fstring<N>& s) { store_spec(delim_, s); return *this; }
+    open_builder& delim(const std::string& s) { store_spec(delim_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& delim(const S& s) { store_spec(delim_, s); return *this; }
     open_builder& delim(const fstring_view& s) { store_spec(delim_, s); return *this; }
     // SIGN= (F2018 12.5.6.8): 'PLUS', 'SUPPRESS' or 'PROCESSOR_DEFINED'.
     open_builder& sign(const char* s) { store_spec(sign_, s); return *this; }
-    template<size_t N>
-    open_builder& sign(const fstring<N>& s) { store_spec(sign_, s); return *this; }
+    open_builder& sign(const std::string& s) { store_spec(sign_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& sign(const S& s) { store_spec(sign_, s); return *this; }
     open_builder& sign(const fstring_view& s) { store_spec(sign_, s); return *this; }
     // DECIMAL= (F2018 12.5.6.7): 'POINT' (default) or 'COMMA'.
     open_builder& decimal(const char* d) { store_spec(decimal_, d); return *this; }
-    template<size_t N>
-    open_builder& decimal(const fstring<N>& s) { store_spec(decimal_, s); return *this; }
+    open_builder& decimal(const std::string& s) { store_spec(decimal_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& decimal(const S& s) { store_spec(decimal_, s); return *this; }
     open_builder& decimal(const fstring_view& s) { store_spec(decimal_, s); return *this; }
     open_builder& pad(const char* p) { store_spec(pad_, p); return *this; }
-    template<size_t N>
-    open_builder& pad(const fstring<N>& s) { store_spec(pad_, s); return *this; }
+    open_builder& pad(const std::string& s) { store_spec(pad_, s); return *this; }
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    open_builder& pad(const S& s) { store_spec(pad_, s); return *this; }
     open_builder& pad(const fstring_view& s) { store_spec(pad_, s); return *this; }
     open_builder& recl(int64_t r)       { recl_ = r;     return *this; }
 
@@ -597,15 +608,18 @@ struct close_builder {
     close_builder& operator=(const close_builder&) = delete;
 
     close_builder& status(const char* s) { status_ = s ? s : ""; return *this; }
-
-    // Overload for fstring<N> — Fortran space-padded strings are not
-    // NUL-terminated; STATUS= values are compared with trailing blanks
-    // ignored (same pattern as the open_builder file()/status() overloads).
-    template<size_t N>
-    close_builder& status(const fstring<N>& s) {
-        status_.assign(s.data(), s.capacity());
+    close_builder& status(const std::string& s) {
+        status_ = s;
         while (!status_.empty() && status_.back() == ' ') status_.pop_back();
         return *this;
+    }
+
+    // Overload for all runtime CHARACTER scalar types — Fortran strings are
+    // not NUL-terminated; STATUS= values are compared with trailing blanks
+    // ignored (same pattern as the open_builder file()/status() overloads).
+    template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+    close_builder& status(const S& s) {
+        return status(fstring_view(detail::char_scalar_data(s), detail::char_scalar_len(s)));
     }
 
     // Overload for fstring_view — CHARACTER*(*) assumed-length dummy

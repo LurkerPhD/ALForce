@@ -105,9 +105,9 @@ def test_drive_skips_join_return_port_choices_when_step_emits_no_return(monkeypa
     join_calls = [0]
     orig_join = ProductionMachine._join_return_port_choices
 
-    def _count_join(self: ProductionMachine, work_items):  # type: ignore[no-untyped-def]
+    def _count_join(self: ProductionMachine, work_items, **kwargs):  # type: ignore[no-untyped-def]
         join_calls[0] += 1
-        return orig_join(self, work_items)
+        return orig_join(self, work_items, **kwargs)
 
     monkeypatch.setattr(ProductionMachine, "_join_return_port_choices", _count_join)
 

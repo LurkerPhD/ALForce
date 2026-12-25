@@ -42,12 +42,35 @@ A case that cannot distinguish a correct fix from an incorrect one is not a case
 - **A check that cannot fail is not a check.** Verify a new assertion fails
   before the fix and passes after.
 
+### Runtime performance fixes: `gap` -> `fix` via `tests/perf/`
+
+Runtime efficiency issues follow the exact same two-commit `gap:` → `fix:`
+workflow as correctness bugs, except the minimal reproduction is a standalone
+Fortran micro-benchmark under `tests/perf/perf_<name>.f`:
+
+1. **Locate the hotspot and isolate it in `tests/perf/perf_<name>.f`** (plus
+   any companion runtime/unit probe under `tests/` if concurrency or invariants
+   need pinning). Measure it with `python3 scripts_v2/test_perf.py` and confirm
+   it reproduces the bottleneck in the same direction and magnitude **before**
+   any `src/` edit.
+2. **Commit the reproduction alone** — `gap: perf_<name> — <reason>` touching
+   only `tests/perf/perf_<name>.f` (and companion `tests/` probes), recording
+   the baseline `wall|cyc` ratio.
+3. **Only then modify `src/`**, verify the micro-benchmark improvement via
+   `scripts_v2/test_perf.py`, pass the full 4-config regression
+   (`python3 scripts_v2/test.py run`, `0 FAIL, 0 DIFF`), and verify the
+   full-corpus ABAB ratio via `scripts_v2/corpus_perf.py`.
+4. **Commit the fix separately** — `fix: perf_<name> — <reason>` touching only
+   `src/` files.
+
 ### One commit, one layer
 
 A single commit must never mix test cases and `src/` fixes:
 
 - `gap: <stem> — <reason>` — only `tests/gap_{stem}*` files
 - `fix: <stem> — <reason>` — only `src/` files
+- `gap: perf_<name> — <reason>` — only `tests/perf/perf_<name>.f` (and companion `tests/` probes)
+- `fix: perf_<name> — <reason>` — only `src/` files
 
 ## Running tests
 

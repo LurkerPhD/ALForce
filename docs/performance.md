@@ -91,6 +91,21 @@ cycles +31.5%、`stalled-cycles-frontend` 17.7×。**
 | 交替同会话、范围不重叠 | 分离效应与会话漂移 |
 | **算法核算**：N × 每次成本 ≈ 观测差 | 计数对不上量级 → 故事是错的，不是测量 |
 
+### 运行效率问题的 `gap` → `fix` 流程（`tests/perf/`）
+
+解决运行效率问题必须与正确性缺陷一样严格遵守两步独立提交的 `gap:` → `fix:` 工作流，
+区别在于最小复现必须是 **`tests/perf/perf_<name>.f`** 微基准案例（而非普通 e2e 用例）：
+
+1. **先定位并提交微基准复现**：在修改任何 `src/` 文件之前，把热点抽象成独立的 Fortran 微基准放入
+   `tests/perf/perf_<name>.f`（如涉及并发或契约，可附带 `tests/runtime/` 探针），用
+   `python3 scripts_v2/test_perf.py` 实测复现同方向、同量级的 `wall|cyc` 差距，然后**单独提交**：
+   `gap: perf_<name> — <reason>`（仅含 `tests/` 文件，记录基线比值）。
+2. **再修改 `src/` 并完成三重验证**：改动 `src/` 后，依次验证：
+   - 微基准复跑（`python3 scripts_v2/test_perf.py`）确认目标差距消除；
+   - 全量 4 配置回归（`python3 scripts_v2/test.py run`）`0 FAIL, 0 DIFF`；
+   - 全语料同会话交替 ABAB（`python3 scripts_v2/corpus_perf.py`）确认真实指标显著下降。
+3. **独立提交修复**：`fix: perf_<name> — <reason>`（仅含 `src/` 文件），严禁与 `tests/` 混在同一个提交中。
+
 **反例纪律**（`AGENTS.md` §6）：
 
 - **"看起来像原因"的代码不是原因** —— 能指出 diff 只是调查的**开始**。

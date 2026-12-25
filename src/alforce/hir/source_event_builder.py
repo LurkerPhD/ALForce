@@ -11,7 +11,7 @@ from typing import Callable, cast
 from alforce.hir.semantic_values import (
     ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,
 )
-from alforce.hir.guards import GuardArena, Proof
+from alforce.hir.guards import GuardArena
 from alforce.hir.source_epochs import SourceMacroEnvironmentIndex
 from alforce.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
@@ -1724,7 +1724,7 @@ def _normalize_expanded_source_items(
             for state in concrete[1:]
         ):
             guard = arena.or_(*(branch.guard for branch in branches))
-            if arena.implies(arena.true(), guard) is Proof.YES:
+            if arena.provably_implies(arena.true(), guard):
                 guard = arena.true()
             cursor = concrete[0]
             return _NormalizationCursor(
@@ -1746,7 +1746,7 @@ def _normalize_expanded_source_items(
         covered = arena.or_(*(branch.guard for branch in branches))
         if (enclosing_guard is not None
                 and bool(key) and key[0] == "after-conditional"
-                and arena.implies(enclosing_guard, covered) is not Proof.YES):
+                and not arena.provably_implies(enclosing_guard, covered)):
             if all(not output for output in outputs):
                 return ()
             return (SourceChoice(tuple(
@@ -2355,7 +2355,7 @@ def _normalize_expanded_source_items(
                 if any(r is True for r in arm_results):
                     res = True
                     break
-                is_partial = arena.implies(arena.true(), cur_item.source_guard) is not Proof.YES
+                is_partial = not arena.provably_implies(arena.true(), cur_item.source_guard)
                 if not is_partial and all(r is False for r in arm_results):
                     res = False
                     break
@@ -2640,7 +2640,7 @@ def _normalize_expanded_source_items(
                 output.append(item)
                 position += 1
                 continue
-            is_partial_choice = arena.implies(arena.true(), item.source_guard) is not Proof.YES
+            is_partial_choice = not arena.provably_implies(arena.true(), item.source_guard)
             if not boundary_decided:
                 if is_partial_choice:
                     state, pre_flushed = flush_complete_fixed_state(state, position)
@@ -2703,7 +2703,7 @@ def _normalize_expanded_source_items(
                     branch_state, arm_flushed = flush_complete_fixed_state(
                         branch_state, position + 1)
                     branch_items = (*branch_items, *arm_flushed)
-                if (arena.implies(entry_state.guard, item.source_guard) is not Proof.YES
+                if (not arena.provably_implies(entry_state.guard, item.source_guard)
                         and can_factor_choice_boundary(branch_state)):
                     branch_state, arm_boundary = factor_choice_boundary(branch_state)
                     branch_items = (*branch_items, *arm_boundary)
@@ -2717,7 +2717,7 @@ def _normalize_expanded_source_items(
             state = collapse(item.continuation_key, tuple(branches))
             if isinstance(state, _NormalizationCursor) and (
                 state_signature(state) == state_signature(entry_state)
-                or arena.implies(entry_state.guard, state.guard) is Proof.YES
+                or arena.provably_implies(entry_state.guard, state.guard)
             ):
                 state = replace(
                     state,

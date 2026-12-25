@@ -956,12 +956,11 @@ class GuardArena:
                 comp = self._comps.get(cid)
                 if comp is None:
                     continue
-                c_guard = (
-                    comp.guards[0]
-                    if len(comp.guards) == 1
-                    else self.and_(*comp.guards)
+                comp.sat = self._solve_formula_conj(
+                    tuple(comp.guards),
+                    comp.mask,
+                    any(g.has_unknown for g in comp.guards),
                 )
-                comp.sat = self._solve_formula(c_guard)
             self._unchecked_comps.clear()
         overall = Proof.YES
         for comp in self._comps.values():
@@ -1454,12 +1453,158 @@ class GuardArena:
                 else:
                     return Proof.NO
 
+    @staticmethod
+    def _has_structural_contradiction(conjuncts: tuple[GuardID, ...]) -> bool:
+        """Zero-allocation unit-propagation check for over-budget conjunctions.
+
+        Detects structural contradictions such as ``A & B & !(A & B)`` or
+        ``A & !B & (B | !A)`` without allocating any new ``GuardID`` nodes or
+        touching ``GuardArena`` intern caches. Sound: returns ``True`` only
+        when *conjuncts* is provably unsatisfiable (``Proof.NO``).
+        """
+        pos: set[GuardID] = set()
+        neg: set[GuardID] = set()
+        pending_true: list[GuardID] = list(conjuncts)
+        pending_false: list[GuardID] = []
+        neg_and_clauses: list[tuple[GuardID, ...]] = []
+        or_clauses: list[tuple[GuardID, ...]] = []
+
+        def _drain() -> bool:
+            while pending_true or pending_false:
+                while pending_true:
+                    g = pending_true.pop()
+                    if g is _TRUE or g == _TRUE:
+                        continue
+                    if g is _FALSE or g == _FALSE:
+                        return False
+                    tag = g.tag
+                    if tag == "and":
+                        pending_true.extend(g.children)
+                        continue
+                    if tag == "not" and g.children:
+                        pending_false.append(g.children[0])
+                        continue
+                    if g in neg:
+                        return False
+                    if g not in pos:
+                        pos.add(g)
+                        if tag == "or":
+                            or_clauses.append(g.children)
+                while pending_false:
+                    g = pending_false.pop()
+                    if g is _FALSE or g == _FALSE:
+                        continue
+                    if g is _TRUE or g == _TRUE:
+                        return False
+                    tag = g.tag
+                    if tag == "not" and g.children:
+                        pending_true.append(g.children[0])
+                        continue
+                    if tag == "or":
+                        pending_false.extend(g.children)
+                        continue
+                    if g in pos:
+                        return False
+                    if g not in neg:
+                        neg.add(g)
+                        if tag == "and":
+                            neg_and_clauses.append(g.children)
+            return True
+
+        if not _drain():
+            return True
+
+        while neg_and_clauses or or_clauses:
+            changed = False
+            if neg_and_clauses:
+                next_neg_and: list[tuple[GuardID, ...]] = []
+                for sub in neg_and_clauses:
+                    unknown_lit: GuardID | None = None
+                    unknown_count = 0
+                    satisfied = False
+                    for s in sub:
+                        if s is _FALSE or s == _FALSE or s in neg:
+                            satisfied = True
+                            break
+                        if s.tag == "not" and s.children:
+                            inner = s.children[0]
+                            if inner in pos:
+                                satisfied = True
+                                break
+                            if inner in neg:
+                                continue
+                        elif s is _TRUE or s == _TRUE or s in pos:
+                            continue
+                        unknown_count += 1
+                        if unknown_count == 1:
+                            unknown_lit = s
+                        else:
+                            break
+                    if satisfied:
+                        continue
+                    if unknown_count == 0:
+                        return True
+                    if unknown_count == 1 and unknown_lit is not None:
+                        pending_false.append(unknown_lit)
+                        if not _drain():
+                            return True
+                        changed = True
+                    else:
+                        next_neg_and.append(sub)
+                neg_and_clauses = next_neg_and
+
+            if or_clauses:
+                next_or: list[tuple[GuardID, ...]] = []
+                for sub in or_clauses:
+                    unknown_lit = None
+                    unknown_count = 0
+                    satisfied = False
+                    for s in sub:
+                        if s is _TRUE or s == _TRUE or s in pos:
+                            satisfied = True
+                            break
+                        if s.tag == "not" and s.children:
+                            inner = s.children[0]
+                            if inner in neg:
+                                satisfied = True
+                                break
+                            if inner in pos:
+                                continue
+                        elif s is _FALSE or s == _FALSE or s in neg:
+                            continue
+                        unknown_count += 1
+                        if unknown_count == 1:
+                            unknown_lit = s
+                        else:
+                            break
+                    if satisfied:
+                        continue
+                    if unknown_count == 0:
+                        return True
+                    if unknown_count == 1 and unknown_lit is not None:
+                        pending_true.append(unknown_lit)
+                        if not _drain():
+                            return True
+                        changed = True
+                    else:
+                        next_or.append(sub)
+                or_clauses = next_or
+
+            if not changed:
+                break
+
+        return False
+
     def _solve_propositional_conj(
         self, conjuncts: tuple[GuardID, ...], mask: int
     ) -> Proof:
         n_atoms = mask.bit_count()
         if n_atoms > self.max_atoms:
-            return Proof.UNKNOWN
+            return (
+                Proof.NO
+                if self._has_structural_contradiction(conjuncts)
+                else Proof.UNKNOWN
+            )
         if n_atoms <= _MAX_TRUTH_TABLE_ATOMS:
             tt, _full = self._eval_truth_table_conj(conjuncts, mask)
             return Proof.YES if tt != 0 else Proof.NO
@@ -1534,7 +1679,11 @@ class GuardArena:
     ) -> Proof:
         n_atoms = mask.bit_count()
         if n_atoms > self.max_atoms:
-            return Proof.UNKNOWN
+            return (
+                Proof.NO
+                if self._has_structural_contradiction(conjuncts)
+                else Proof.UNKNOWN
+            )
         if n_atoms <= _MAX_TRUTH_TABLE_ATOMS:
             tt, full_mask = self._eval_truth_table_conj(conjuncts, mask)
             if tt == 0:
@@ -1695,6 +1844,17 @@ class GuardArena:
         counterexample = self.satisfiable(self.and_(left, self.not_(right)))
         return {Proof.YES: Proof.NO, Proof.NO: Proof.YES,
                 Proof.UNKNOWN: Proof.UNKNOWN}[counterexample]
+
+    def provably_implies(self, left: GuardID, right: GuardID) -> bool:
+        """True iff ``self.implies(left, right) is Proof.YES``.
+
+        Avoids the second DPLL tautology solve on >8-atom formulas containing
+        ``unknown`` atoms because implication holds iff ``left & !right`` is
+        unsatisfiable.
+        """
+        if left == _FALSE or right == _TRUE or left == right:
+            return True
+        return not self.may_be_satisfiable(self.and_(left, self.not_(right)))
 
     def disjoint(self, left: GuardID, right: GuardID) -> Proof:
         if left == self.not_(right):

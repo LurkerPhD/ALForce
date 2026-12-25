@@ -470,7 +470,13 @@ def _subtree_pss_kb(root_pid: int) -> int:
 
 
 def _parse_conversion_output(text: str) -> dict[str, Any]:
-    """Extract HIR scale, file counts, and per-pass timing/RSS lines."""
+    """Extract HIR scale, file counts, and per-pass timing/RSS lines.
+
+    Multi-batch runs spawn parallel worker processes that each emit their own
+    ``Parsed`` / ``Generated`` / ``[HIR]`` summary lines; sum those counters
+    across batches while preserving raw per-invocation ``passes`` entries and
+    aggregating ``top_slow_passes`` / ``top_mem_passes`` by pass name.
+    """
     out: dict[str, Any] = {
         'parsed_ok': None,
         'parsed_total': None,
@@ -485,19 +491,19 @@ def _parse_conversion_output(text: str) -> dict[str, Any]:
         s = line.strip()
         m = _PARSED_RE.search(s)
         if m:
-            out['parsed_ok'] = int(m.group(1))
-            out['parsed_total'] = int(m.group(2))
+            out['parsed_ok'] = (out['parsed_ok'] or 0) + int(m.group(1))
+            out['parsed_total'] = (out['parsed_total'] or 0) + int(m.group(2))
             continue
         m = _GENERATED_RE.search(s)
         if m:
-            out['files_ok'] = int(m.group(1))
-            out['files_err'] = int(m.group(2))
+            out['files_ok'] = (out['files_ok'] or 0) + int(m.group(1))
+            out['files_err'] = (out['files_err'] or 0) + int(m.group(2))
             continue
         m = _HIR_RE.search(s)
         if m:
-            out['hir_entities'] = int(m.group(1))
-            out['hir_nodes'] = int(m.group(2))
-            out['hir_storage'] = int(m.group(3))
+            out['hir_entities'] = (out['hir_entities'] or 0) + int(m.group(1))
+            out['hir_nodes'] = (out['hir_nodes'] or 0) + int(m.group(2))
+            out['hir_storage'] = (out['hir_storage'] or 0) + int(m.group(3))
             continue
         m = _PASS_RE.search(s)
         if m:
@@ -507,9 +513,37 @@ def _parse_conversion_output(text: str) -> dict[str, Any]:
                 'rss_mb': float(m.group(3)),
                 'peak_mb': float(m.group(4)),
             })
-    passes = out['passes']
-    out['top_slow_passes'] = sorted(passes, key=lambda r: -r['seconds'])[:10]
-    out['top_mem_passes'] = sorted(passes, key=lambda r: -r['peak_mb'])[:5]
+    agg_map: dict[str, dict[str, Any]] = {}
+    for row in out['passes']:
+        pname = row['pass']
+        entry = agg_map.get(pname)
+        if entry is None:
+            agg_map[pname] = {
+                'pass': pname,
+                'seconds': row['seconds'],
+                'rss_mb': row['rss_mb'],
+                'peak_mb': row['peak_mb'],
+                'calls': 1,
+            }
+        else:
+            entry['seconds'] += row['seconds']
+            if row['rss_mb'] > entry['rss_mb']:
+                entry['rss_mb'] = row['rss_mb']
+            if row['peak_mb'] > entry['peak_mb']:
+                entry['peak_mb'] = row['peak_mb']
+            entry['calls'] += 1
+    agg_passes = [
+        {
+            'pass': e['pass'],
+            'seconds': round(e['seconds'], 4),
+            'rss_mb': e['rss_mb'],
+            'peak_mb': e['peak_mb'],
+            'calls': e['calls'],
+        }
+        for e in agg_map.values()
+    ]
+    out['top_slow_passes'] = sorted(agg_passes, key=lambda r: -r['seconds'])[:10]
+    out['top_mem_passes'] = sorted(agg_passes, key=lambda r: -r['peak_mb'])[:5]
     return out
 
 
@@ -564,8 +598,11 @@ def run_convert_one(config_path: str, mode: str, tier: str, timeout: int) -> dic
         out_dir = Path(tmp) / 'cpp_candidates'
         cmd = _conversion_command(ctx, sources, out_dir)
         cpu_count = os.cpu_count() or 1
-        step_starts: dict[str, float] = {}
-        steps: dict[str, float] = {}
+        step_active_count: dict[str, int] = {}
+        step_window_start: dict[str, float] = {}
+        step_wall_acc: dict[str, float] = {}
+        step_order: list[str] = []
+        active_step_stack: list[str] = []
         step_acc: dict[str, dict[str, float]] = {}
         state_lock = threading.Lock()
         active_step = 'startup'
@@ -650,15 +687,33 @@ def run_convert_one(config_path: str, mode: str, tier: str, timeout: int) -> dic
                 st_m = _STEP_RUN_RE.match(raw_line.strip())
                 if st_m:
                     sname = st_m.group(1)
-                    step_starts[sname] = now
+                    if sname not in step_order:
+                        step_order.append(sname)
+                    if step_active_count.get(sname, 0) == 0:
+                        step_window_start[sname] = now
+                    step_active_count[sname] = step_active_count.get(sname, 0) + 1
                     with state_lock:
+                        active_step_stack.append(sname)
                         active_step = sname
                     continue
                 dn_m = _STEP_DONE_RE.match(raw_line.strip())
                 if dn_m:
                     sname = dn_m.group(1)
-                    if sname in step_starts:
-                        steps[sname] = round(now - step_starts[sname], 3)
+                    prev_cnt = step_active_count.get(sname, 0)
+                    if prev_cnt > 0:
+                        new_cnt = prev_cnt - 1
+                        step_active_count[sname] = new_cnt
+                        if new_cnt == 0 and sname in step_window_start:
+                            step_wall_acc[sname] = (
+                                step_wall_acc.get(sname, 0.0)
+                                + (now - step_window_start.pop(sname))
+                            )
+                    with state_lock:
+                        for idx in range(len(active_step_stack) - 1, -1, -1):
+                            if active_step_stack[idx] == sname:
+                                active_step_stack.pop(idx)
+                                break
+                        active_step = active_step_stack[-1] if active_step_stack else 'idle'
             rc = proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -668,7 +723,12 @@ def run_convert_one(config_path: str, mode: str, tier: str, timeout: int) -> dic
             stop_evt.set()
             sampler.join(timeout=2.0)
 
-        wall = time.monotonic() - t0
+        t_end = time.monotonic()
+        for sname, w_start in list(step_window_start.items()):
+            step_wall_acc[sname] = step_wall_acc.get(sname, 0.0) + max(0.0, t_end - w_start)
+        step_window_start.clear()
+        steps = {s: round(step_wall_acc.get(s, 0.0), 3) for s in step_order}
+        wall = t_end - t0
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         user_s = after.ru_utime - before.ru_utime
         sys_s = after.ru_stime - before.ru_stime
@@ -687,7 +747,7 @@ def run_convert_one(config_path: str, mode: str, tier: str, timeout: int) -> dic
     for sname, s_wall in steps.items():
         sa = step_acc.get(sname) or {}
         s_cpu = float(sa.get('cpu_s') or 0.0)
-        s_eff = (s_cpu / s_wall) if s_wall > 0.0 else None
+        s_eff = (s_cpu / s_wall) if s_wall >= 0.05 else None
         step_stats[sname] = {
             'wall_s': s_wall,
             'cpu_s': round(s_cpu, 3),

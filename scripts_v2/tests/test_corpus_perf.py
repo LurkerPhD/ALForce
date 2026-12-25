@@ -515,3 +515,80 @@ def test_perf_profiles_migrates_old_table_and_records_conversion(tmp_path: Path)
     assert 'convert_passes.tsv' in written
     assert 'convert_timeline.tsv' in written
 
+
+def test_parse_conversion_output_sums_multi_batch_counts_and_aggregates_passes() -> None:
+    sample = (
+        'Parsed 100/102 file(s) successfully\n'
+        '  [pass] ScopeCollectPass 0.40s rss=300MB peak=320MB\n'
+        '  [pass] BoundLoweringPass 1.50s rss=600MB peak=700MB\n'
+        '  [HIR] 1000 entities, 20000 nodes, 500 storage plans\n'
+        'Generated 100 file(s), 2 error(s), 200 output(s)\n'
+        'Parsed 50/50 file(s) successfully\n'
+        '  [pass] ScopeCollectPass 0.25s rss=280MB peak=350MB\n'
+        '  [pass] BoundLoweringPass 2.25s rss=650MB peak=900MB\n'
+        '  [HIR] 500 entities, 12000 nodes, 300 storage plans\n'
+        'Generated 50 file(s), 0 error(s), 100 output(s)\n'
+        'Parsed 15/16 file(s) successfully\n'
+        '  [pass] ScopeCollectPass 0.15s rss=210MB peak=250MB\n'
+        '  [pass] BoundLoweringPass 0.75s rss=400MB peak=550MB\n'
+        '  [HIR] 200 entities, 4000 nodes, 100 storage plans\n'
+        'Generated 15 file(s), 1 error(s), 30 output(s)\n'
+    )
+    parsed = corpus_perf._parse_conversion_output(sample)
+    assert parsed['parsed_ok'] == 165
+    assert parsed['parsed_total'] == 168
+    assert parsed['files_ok'] == 165
+    assert parsed['files_err'] == 3
+    assert parsed['hir_entities'] == 1700
+    assert parsed['hir_nodes'] == 36000
+    assert parsed['hir_storage'] == 900
+    assert len(parsed['passes']) == 6
+
+    top_slow = parsed['top_slow_passes']
+    assert top_slow[0]['pass'] == 'BoundLoweringPass'
+    assert top_slow[0]['seconds'] == 4.5
+    assert top_slow[0]['rss_mb'] == 650.0
+    assert top_slow[0]['peak_mb'] == 900.0
+    assert top_slow[0]['calls'] == 3
+    assert top_slow[1]['pass'] == 'ScopeCollectPass'
+    assert top_slow[1]['seconds'] == 0.8
+    assert top_slow[1]['peak_mb'] == 350.0
+    assert top_slow[1]['calls'] == 3
+
+    top_mem = parsed['top_mem_passes']
+    assert top_mem[0]['pass'] == 'BoundLoweringPass'
+    assert top_mem[0]['peak_mb'] == 900.0
+    assert top_mem[0]['calls'] == 3
+
+
+def test_render_markdown_handles_none_effective_cores_for_short_step() -> None:
+    fort = [_rich_run(FORT, wall=10.0, user=9.0, sys_s=1.0)]
+    cpp = [_rich_run(CPP, wall=12.0, user=11.0, sys_s=1.0)]
+    summary = bench_metrics.compute_paired_perf_summary(fort, cpp)
+    meta = {
+        'corpus': 'demo', 'mode': 'release', 'tier': 'simple',
+        'fflags': '-O2 -falign-functions=64', 'cxxflags': '-O2 -falign-functions=64',
+        'parity_problems': [], 'omp_threads': 1, 'pairs': 1, 'warmup': 0, 'cpu_pin': '',
+        'convert': {
+            'ok': True, 'cpu_count': 8, 'files_total': 10, 'files_ok': 10, 'files_err': 0,
+            'wall_seconds': 5.0, 'user_seconds': 5.0, 'sys_seconds': 0.5, 'cpu_seconds': 5.5,
+            'sys_pct': 0.09, 'effective_cores': 1.1, 'parallel_efficiency': 0.1375,
+            'peak_procs': 2, 'avg_procs': 1.0, 'peak_rss_kb': 102400,
+            'peak_tree_pss_kb': 102400, 'avg_tree_pss_kb': 80000, 'peak_tree_rss_kb': 110000,
+            'pss_per_kloc_kb': 10240.0, 'fort_loc': 1000, 'cpp_loc': 2000,
+            'loc_expansion_ratio': 2.0, 'loc_per_sec': 200.0, 'files_per_sec': 2.0,
+            'step_stats': {
+                'fallback': {
+                    'wall_s': 0.002, 'cpu_s': 1.73, 'effective_cores': None,
+                    'parallel_efficiency': None, 'peak_procs': 11,
+                    'peak_tree_pss_kb': 3072000, 'peak_tree_rss_kb': 3100000,
+                },
+            },
+        },
+    }
+    report = corpus_perf.render_markdown(summary, meta)
+    assert 'fallback' in report
+    assert '1730' not in report
+    assert '|     - |' in report
+
+

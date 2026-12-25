@@ -135,8 +135,15 @@ def _is_trivially_falsifiable(guard: GuardID) -> bool:
 class _ConstraintComponent:
     mask: int
     guards: list[GuardID]
+    extra_clauses: list[GuardID]
     sat: Proof | None
     version: int
+
+
+def _unwrap_neg_lit(guard: GuardID) -> tuple[GuardID, bool]:
+    if guard._tag == "not" and len(guard._children) == 1:
+        return guard._children[0], False
+    return guard, True
 
 
 def _is_unknown_lit(guard: GuardID) -> bool:
@@ -175,6 +182,8 @@ class GuardArena:
         self._bit_to_comp: dict[int, int] = {}
         self._comp_parent: dict[int, int] = {}
         self._comps: dict[int, _ConstraintComponent] = {}
+        self._bin_imp_pos: dict[GuardID, list[tuple[GuardID, bool]]] = {}
+        self._bin_imp_neg: dict[GuardID, list[tuple[GuardID, bool]]] = {}
         self._next_comp_id: int = 0
         self._next_comp_version: int = 0
         self._unchecked_comps: set[int] = set()
@@ -497,200 +506,211 @@ class GuardArena:
             if all(g is _TRUE or g == _TRUE for g in guards):
                 return _TRUE
         items: set[GuardID] = set()
-        negated_in_items: set[GuardID] = set()
-        neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-        neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-        unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-
-        def _insert_fact(
-            fact: GuardID,
-            out_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]],
-            out_neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]],
-            out_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]],
-        ) -> bool | None:
-            """Insert *fact* into items/negated_in_items.
-
-            Returns ``None`` on contradiction, ``True`` if any new conjunct
-            was added, or ``False`` if already implied by ``items``.
-            """
-            added_any = False
-            work: list[GuardID] = [fact]
-            while work:
-                f = work.pop()
-                if f is _FALSE or f == _FALSE:
-                    return None
-                if f is _TRUE or f == _TRUE:
-                    continue
-                ftag = f._tag
-                if ftag == "and":
-                    work.extend(f._children)
-                    continue
-                if ftag == "not" and f._children:
-                    finner = f._children[0]
-                    if finner in items:
-                        return None
-                    if f not in items:
-                        items.add(f)
-                        negated_in_items.add(finner)
-                        added_any = True
-                        finner_tag = finner._tag
-                        if finner_tag == "and":
-                            out_neg_ands.append((f, finner._children))
-                        elif finner_tag == "or":
-                            out_neg_ors.append((f, finner._children))
-                else:
-                    if f in negated_in_items:
-                        return None
-                    if f not in items:
-                        items.add(f)
-                        added_any = True
-                        if ftag == "or":
-                            out_unions.append((f, f._children))
-            return added_any
-
         for guard in guards:
-            if _insert_fact(guard, neg_ands, neg_ors, unions) is None:
+            if guard is _FALSE or guard == _FALSE:
                 return _FALSE
+            if guard is _TRUE or guard == _TRUE:
+                continue
+            if guard._tag == "and":
+                items.update(guard._children)
+            else:
+                items.add(guard)
         if not items:
             return _TRUE
+        if len(items) == 1:
+            res = next(iter(items))
+            if n == 2:
+                self._and2_cache[(guards[0], guards[1])] = res
+            return res
+
+        negated_in_items: set[GuardID] = set()
+        neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] | None = None
+        neg_ors: list[tuple[GuardID, tuple[GuardID, ...]]] | None = None
+        unions: list[tuple[GuardID, tuple[GuardID, ...]]] | None = None
+        for item in items:
+            tag = item._tag
+            if tag == "not" and item._children:
+                inner = item._children[0]
+                if inner in items:
+                    return _FALSE
+                negated_in_items.add(inner)
+                inner_tag = inner._tag
+                if inner_tag == "and":
+                    if neg_ands is None:
+                        neg_ands = [(item, inner._children)]
+                    else:
+                        neg_ands.append((item, inner._children))
+                elif inner_tag == "or":
+                    if neg_ors is None:
+                        neg_ors = [(item, inner._children)]
+                    else:
+                        neg_ors.append((item, inner._children))
+            elif tag == "or":
+                if unions is None:
+                    unions = [(item, item._children)]
+                else:
+                    unions.append((item, item._children))
 
         # Joint unit-propagation fixpoint over disjunctions, negated
         # disjunctions, and negated conjunctions:
-        #   - A & ((A & B) | (!A & C)) -> A & B
+        #   - A & ((A & B) | (!A & C)) -> A & B (drops subsumed unions,
+        #     propagates when <=1 live arm remains, and avoids allocating new
+        #     fragmented multi-arm or() nodes when >=2 arms remain live)
         #   - A & B & !((A & B) | C) -> FALSE; A & !((!A & B) | C) -> A & !C
         #     (keeps unrelated not(or(...)) compact instead of shattering it
         #     into K separate not(and(...)) conjuncts)
         #   - A & !(A & B) -> A & !B, !A & !(A & B) -> !A
-        if (unions or neg_ors or neg_ands) and len(items) > 1:
-            pending_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-            pending_neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-            pending_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+        if unions is not None or neg_ors is not None or neg_ands is not None:
+            neg_isdisjoint = negated_in_items.isdisjoint
+            derived: list[GuardID] | None = None
 
-            def _arm_status(arm: GuardID) -> int:
-                if arm in items:
-                    return 1
-                if (
-                    arm in negated_in_items
-                    or (arm._tag == "not" and arm._children and arm._children[0] in items)
-                ):
-                    return -1
-                if arm._tag == "and":
-                    all_true = True
-                    for part in arm._children:
-                        if part in items:
-                            continue
-                        if (
-                            part in negated_in_items
-                            or (
-                                part._tag == "not"
-                                and part._children
-                                and part._children[0] in items
-                            )
-                        ):
-                            return -1
-                        all_true = False
-                    if all_true:
-                        return 1
-                return 0
-
-            while unions or neg_ors or neg_ands:
+            while True:
                 added_fact = False
+
                 if unions:
-                    next_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-                    for orig_u, arms in unions:
-                        if orig_u is not None and orig_u not in items:
+                    w = 0
+                    for entry_u in unions:
+                        orig_u, arms = entry_u
+                        if orig_u not in items:
                             continue
                         satisfied = False
-                        dropped = False
-                        rem_arms: list[GuardID] = []
+                        live_arm: GuardID | None = None
+                        live_count = 0
                         for arm in arms:
-                            st = _arm_status(arm)
-                            if st == 1:
+                            if arm in items:
                                 satisfied = True
                                 break
-                            if st == -1:
-                                dropped = True
-                            else:
-                                rem_arms.append(arm)
+                            if live_count >= 2:
+                                if arm._tag == "and":
+                                    for part in arm._children:
+                                        if part not in items:
+                                            break
+                                    else:
+                                        satisfied = True
+                                        break
+                                continue
+                            if arm in negated_in_items or (
+                                arm._tag == "not"
+                                and arm._children
+                                and arm._children[0] in items
+                            ):
+                                continue
+                            if arm._tag == "and":
+                                all_true = True
+                                arm_false = False
+                                for part in arm._children:
+                                    if part in items:
+                                        continue
+                                    if part in negated_in_items or (
+                                        part._tag == "not"
+                                        and part._children
+                                        and part._children[0] in items
+                                    ):
+                                        arm_false = True
+                                        break
+                                    all_true = False
+                                if arm_false:
+                                    continue
+                                if all_true:
+                                    satisfied = True
+                                    break
+                            live_count += 1
+                            live_arm = arm
                         if satisfied:
-                            if orig_u is not None:
-                                items.discard(orig_u)
-                            continue
-                        if not rem_arms:
-                            return _FALSE
-                        if not dropped:
-                            next_unions.append((orig_u, arms))
-                            continue
-                        if orig_u is not None:
                             items.discard(orig_u)
-                        if len(rem_arms) == 1:
-                            ins_u = _insert_fact(
-                                rem_arms[0], pending_neg_ands, pending_neg_ors, pending_unions
-                            )
-                            if ins_u is None:
-                                return _FALSE
-                            if ins_u:
-                                added_fact = True
                             continue
-                        next_unions.append((None, tuple(rem_arms)))
-                    unions = next_unions
+                        if live_count == 0:
+                            return _FALSE
+                        if live_count == 1 and live_arm is not None:
+                            items.discard(orig_u)
+                            if derived is None:
+                                derived = [live_arm]
+                            else:
+                                derived.append(live_arm)
+                            continue
+                        unions[w] = entry_u
+                        w += 1
+                    del unions[w:]
 
                 if neg_ors:
-                    next_neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-                    for orig_no, arms in neg_ors:
-                        if orig_no is not None and orig_no not in items:
+                    w = 0
+                    for entry_no in neg_ors:
+                        orig_no, arms = entry_no
+                        if orig_no not in items:
                             continue
-                        dropped = False
-                        rem_no: list[GuardID] = []
+                        live_arm_no: GuardID | None = None
+                        live_count_no = 0
                         for arm in arms:
-                            st = _arm_status(arm)
-                            if st == 1:
+                            if arm in items:
                                 return _FALSE
-                            if st == -1:
-                                dropped = True
-                            else:
-                                rem_no.append(arm)
-                        if not rem_no:
-                            if orig_no is not None:
-                                items.discard(orig_no)
-                                negated_in_items.discard(orig_no._children[0])
-                            continue
-                        if not dropped:
-                            next_neg_ors.append((orig_no, arms))
-                            continue
-                        if orig_no is not None:
+                            if live_count_no >= 2:
+                                if arm._tag == "and":
+                                    for part in arm._children:
+                                        if part not in items:
+                                            break
+                                    else:
+                                        return _FALSE
+                                continue
+                            if arm in negated_in_items or (
+                                arm._tag == "not"
+                                and arm._children
+                                and arm._children[0] in items
+                            ):
+                                continue
+                            if arm._tag == "and":
+                                all_true = True
+                                arm_false = False
+                                for part in arm._children:
+                                    if part in items:
+                                        continue
+                                    if part in negated_in_items or (
+                                        part._tag == "not"
+                                        and part._children
+                                        and part._children[0] in items
+                                    ):
+                                        arm_false = True
+                                        break
+                                    all_true = False
+                                if arm_false:
+                                    continue
+                                if all_true:
+                                    return _FALSE
+                            live_count_no += 1
+                            live_arm_no = arm
+                        if live_count_no == 0:
                             items.discard(orig_no)
                             negated_in_items.discard(orig_no._children[0])
-                        if len(rem_no) == 1:
-                            ins_no = _insert_fact(
-                                self.not_(rem_no[0]),
-                                pending_neg_ands,
-                                pending_neg_ors,
-                                pending_unions,
-                            )
-                            if ins_no is None:
-                                return _FALSE
-                            if ins_no:
-                                added_fact = True
                             continue
-                        next_neg_ors.append((None, tuple(rem_no)))
-                    neg_ors = next_neg_ors
+                        if live_count_no == 1 and live_arm_no is not None:
+                            items.discard(orig_no)
+                            negated_in_items.discard(orig_no._children[0])
+                            ng = self.not_(live_arm_no)
+                            if derived is None:
+                                derived = [ng]
+                            else:
+                                derived.append(ng)
+                            continue
+                        neg_ors[w] = entry_no
+                        w += 1
+                    del neg_ors[w:]
 
                 if neg_ands:
-                    next_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-                    for orig_g, sub in neg_ands:
+                    w = 0
+                    for entry_na in neg_ands:
+                        orig_g, sub = entry_na
                         if orig_g is not None and orig_g not in items:
+                            continue
+                        if not neg_isdisjoint(sub):
+                            if orig_g is not None:
+                                items.discard(orig_g)
+                                negated_in_items.discard(orig_g._children[0])
                             continue
                         falsified = False
                         has_present = False
                         for s in sub:
                             if s in items:
                                 has_present = True
-                            elif s._tag == "not" and s._children:
-                                if s._children[0] in items:
-                                    falsified = True
-                                    break
-                            elif s in negated_in_items:
+                            elif s._tag == "not" and s._children and s._children[0] in items:
                                 falsified = True
                                 break
                         if falsified:
@@ -699,7 +719,8 @@ class GuardArena:
                                 negated_in_items.discard(orig_g._children[0])
                             continue
                         if not has_present:
-                            next_neg_ands.append((orig_g, sub))
+                            neg_ands[w] = entry_na
+                            w += 1
                             continue
                         rem = tuple(s for s in sub if s not in items)
                         if not rem:
@@ -708,59 +729,68 @@ class GuardArena:
                             items.discard(orig_g)
                             negated_in_items.discard(orig_g._children[0])
                         if len(rem) == 1:
-                            ins_n = _insert_fact(
-                                self.not_(rem[0]),
-                                pending_neg_ands,
-                                pending_neg_ors,
-                                pending_unions,
-                            )
-                            if ins_n is None:
-                                return _FALSE
-                            if ins_n:
-                                added_fact = True
+                            ng_na = self.not_(rem[0])
+                            if derived is None:
+                                derived = [ng_na]
+                            else:
+                                derived.append(ng_na)
                             continue
-                        next_neg_ands.append((None, rem))
-                    neg_ands = next_neg_ands
+                        neg_ands[w] = (None, rem)
+                        w += 1
+                    del neg_ands[w:]
 
-                if pending_neg_ands:
-                    neg_ands.extend(pending_neg_ands)
-                    pending_neg_ands.clear()
-                    added_fact = True
-                if pending_neg_ors:
-                    neg_ors.extend(pending_neg_ors)
-                    pending_neg_ors.clear()
-                    added_fact = True
-                if pending_unions:
-                    unions.extend(pending_unions)
-                    pending_unions.clear()
-                    added_fact = True
+                if derived:
+                    while derived:
+                        f = derived.pop()
+                        if f is _FALSE or f == _FALSE:
+                            return _FALSE
+                        if f is _TRUE or f == _TRUE:
+                            continue
+                        ftag = f._tag
+                        if ftag == "and":
+                            derived.extend(f._children)
+                            continue
+                        if ftag == "not" and f._children:
+                            finner = f._children[0]
+                            if finner in items:
+                                return _FALSE
+                            if f not in items:
+                                items.add(f)
+                                negated_in_items.add(finner)
+                                added_fact = True
+                                finner_tag = finner._tag
+                                if finner_tag == "and":
+                                    if neg_ands is None:
+                                        neg_ands = [(f, finner._children)]
+                                    else:
+                                        neg_ands.append((f, finner._children))
+                                elif finner_tag == "or":
+                                    if neg_ors is None:
+                                        neg_ors = [(f, finner._children)]
+                                    else:
+                                        neg_ors.append((f, finner._children))
+                        else:
+                            if f in negated_in_items:
+                                return _FALSE
+                            if f not in items:
+                                items.add(f)
+                                added_fact = True
+                                if ftag == "or":
+                                    if unions is None:
+                                        unions = [(f, f._children)]
+                                    else:
+                                        unions.append((f, f._children))
+
                 if not added_fact:
                     break
 
-            for orig_u, arms in unions:
-                if orig_u is None:
-                    mat_u = self.or_(*arms)
-                    if mat_u is _FALSE or mat_u == _FALSE:
-                        return _FALSE
-                    if mat_u is not _TRUE and mat_u != _TRUE:
-                        if mat_u in negated_in_items:
+            if neg_ands:
+                for orig_g, sub in neg_ands:
+                    if orig_g is None:
+                        mat = self.not_(self._make_and(sub))
+                        if mat._children[0] in items:
                             return _FALSE
-                        items.add(mat_u)
-            for orig_no, arms in neg_ors:
-                if orig_no is None:
-                    mat_o = self.or_(*arms)
-                    if mat_o is _TRUE or mat_o == _TRUE:
-                        return _FALSE
-                    if mat_o is not _FALSE and mat_o != _FALSE:
-                        if mat_o in items:
-                            return _FALSE
-                        items.add(self.not_(mat_o))
-            for orig_g, sub in neg_ands:
-                if orig_g is None:
-                    mat = self.not_(self._make_and(sub))
-                    if mat._children[0] in items:
-                        return _FALSE
-                    items.add(mat)
+                        items.add(mat)
             if not items:
                 return _TRUE
 
@@ -1054,6 +1084,7 @@ class GuardArena:
                 self._has_false_constraint = True
                 self._constraints_sat = Proof.NO
             return
+        is_binary = self._index_binary_implication(constraint)
         overlap = c_mask & self._all_constraints_mask
         if overlap == 0:
             cid = self._next_comp_id
@@ -1061,7 +1092,11 @@ class GuardArena:
             self._next_comp_version += 1
             self._comp_parent[cid] = cid
             self._comps[cid] = _ConstraintComponent(
-                c_mask, [constraint], None, self._next_comp_version
+                c_mask,
+                [constraint],
+                [] if is_binary else [constraint],
+                None,
+                self._next_comp_version,
             )
             m = c_mask
             while m:
@@ -1093,6 +1128,8 @@ class GuardArena:
             self._unchecked_comps.discard(r)
             target_comp.mask |= other.mask
             target_comp.guards.extend(other.guards)
+            if other.extra_clauses:
+                target_comp.extra_clauses.extend(other.extra_clauses)
         new_bits = c_mask & ~self._all_constraints_mask
         m = new_bits
         while m:
@@ -1101,6 +1138,8 @@ class GuardArena:
             m ^= lsb
         target_comp.mask |= c_mask
         target_comp.guards.append(constraint)
+        if not is_binary:
+            target_comp.extra_clauses.append(constraint)
         target_comp.sat = None
         self._next_comp_version += 1
         target_comp.version = self._next_comp_version
@@ -1108,6 +1147,40 @@ class GuardArena:
         self._unchecked_comps.add(target)
         if self._constraints_sat is not Proof.NO:
             self._constraints_sat = None
+
+    def _add_bin_imp(
+        self, src: GuardID, src_pol: bool, dst: GuardID, dst_pol: bool
+    ) -> None:
+        table = self._bin_imp_pos if src_pol else self._bin_imp_neg
+        edges = table.get(src)
+        if edges is None:
+            table[src] = [(dst, dst_pol)]
+        else:
+            edges.append((dst, dst_pol))
+
+    def _index_binary_implication(self, constraint: GuardID) -> bool:
+        """Index binary ``or(a, b)`` or ``not(and(a, b))`` into implication maps."""
+        tag = constraint._tag
+        ch = constraint._children
+        if tag == "or" and len(ch) == 2:
+            g1, p1 = _unwrap_neg_lit(ch[0])
+            g2, p2 = _unwrap_neg_lit(ch[1])
+            self._add_bin_imp(g1, not p1, g2, p2)
+            self._add_bin_imp(g2, not p2, g1, p1)
+            return True
+        if (
+            tag == "not"
+            and len(ch) == 1
+            and ch[0]._tag == "and"
+            and len(ch[0]._children) == 2
+        ):
+            sub = ch[0]._children
+            g1, p1 = _unwrap_neg_lit(sub[0])
+            g2, p2 = _unwrap_neg_lit(sub[1])
+            self._add_bin_imp(g1, p1, g2, not p2)
+            self._add_bin_imp(g2, p2, g1, not p1)
+            return True
+        return False
 
     def _ensure_constraints_checked(self) -> Proof:
         if self._indexed_constraints != len(self._constraints):
@@ -1635,71 +1708,76 @@ class GuardArena:
         neg_and_clauses: list[tuple[GuardID, ...]] = []
         or_clauses: list[tuple[GuardID, ...]] = []
 
-        def _drain() -> bool:
+        while True:
             while pending_true or pending_false:
                 while pending_true:
                     g = pending_true.pop()
-                    if g is _TRUE or g == _TRUE:
+                    if g is _TRUE:
                         continue
-                    if g is _FALSE or g == _FALSE:
-                        return False
-                    tag = g.tag
+                    if g is _FALSE:
+                        return True
+                    tag = g._tag
                     if tag == "and":
-                        pending_true.extend(g.children)
+                        pending_true.extend(g._children)
                         continue
-                    if tag == "not" and g.children:
-                        pending_false.append(g.children[0])
+                    if tag == "not" and g._children:
+                        pending_false.append(g._children[0])
                         continue
+                    if tag == "bool":
+                        if g.expression_key[1]:
+                            continue
+                        return True
                     if g in neg:
-                        return False
+                        return True
                     if g not in pos:
                         pos.add(g)
                         if tag == "or":
-                            or_clauses.append(g.children)
+                            or_clauses.append(g._children)
                 while pending_false:
                     g = pending_false.pop()
-                    if g is _FALSE or g == _FALSE:
+                    if g is _FALSE:
                         continue
-                    if g is _TRUE or g == _TRUE:
-                        return False
-                    tag = g.tag
-                    if tag == "not" and g.children:
-                        pending_true.append(g.children[0])
+                    if g is _TRUE:
+                        return True
+                    tag = g._tag
+                    if tag == "not" and g._children:
+                        pending_true.append(g._children[0])
                         continue
                     if tag == "or":
-                        pending_false.extend(g.children)
+                        pending_false.extend(g._children)
                         continue
+                    if tag == "bool":
+                        if not g.expression_key[1]:
+                            continue
+                        return True
                     if g in pos:
-                        return False
+                        return True
                     if g not in neg:
                         neg.add(g)
                         if tag == "and":
-                            neg_and_clauses.append(g.children)
-            return True
+                            neg_and_clauses.append(g._children)
 
-        if not _drain():
-            return True
-
-        while neg_and_clauses or or_clauses:
             changed = False
             if neg_and_clauses:
-                next_neg_and: list[tuple[GuardID, ...]] = []
+                w = 0
                 for sub in neg_and_clauses:
                     unknown_lit: GuardID | None = None
                     unknown_count = 0
                     satisfied = False
                     for s in sub:
-                        if s is _FALSE or s == _FALSE or s in neg:
+                        if s in pos:
+                            continue
+                        if s in neg or s is _FALSE:
                             satisfied = True
                             break
-                        if s.tag == "not" and s.children:
-                            inner = s.children[0]
+                        if s._tag == "not" and s._children:
+                            inner = s._children[0]
                             if inner in pos:
                                 satisfied = True
                                 break
                             if inner in neg:
                                 continue
-                        elif s is _TRUE or s == _TRUE or s in pos:
+                        elif s is _TRUE:
                             continue
                         unknown_count += 1
                         if unknown_count == 1:
@@ -1712,32 +1790,31 @@ class GuardArena:
                         return True
                     if unknown_count == 1 and unknown_lit is not None:
                         pending_false.append(unknown_lit)
-                        if not _drain():
-                            return True
                         changed = True
                     else:
-                        next_neg_and.append(sub)
-                neg_and_clauses = next_neg_and
+                        neg_and_clauses[w] = sub
+                        w += 1
+                del neg_and_clauses[w:]
 
             if or_clauses:
-                next_or: list[tuple[GuardID, ...]] = []
+                w = 0
                 for sub in or_clauses:
                     unknown_lit = None
                     unknown_count = 0
                     satisfied = False
                     for s in sub:
-                        if s is _TRUE or s == _TRUE or s in pos:
+                        if s in pos or s is _TRUE:
                             satisfied = True
                             break
-                        if s.tag == "not" and s.children:
-                            inner = s.children[0]
+                        if s in neg or s is _FALSE:
+                            continue
+                        if s._tag == "not" and s._children:
+                            inner = s._children[0]
                             if inner in neg:
                                 satisfied = True
                                 break
                             if inner in pos:
                                 continue
-                        elif s is _FALSE or s == _FALSE or s in neg:
-                            continue
                         unknown_count += 1
                         if unknown_count == 1:
                             unknown_lit = s
@@ -1749,17 +1826,180 @@ class GuardArena:
                         return True
                     if unknown_count == 1 and unknown_lit is not None:
                         pending_true.append(unknown_lit)
-                        if not _drain():
-                            return True
                         changed = True
                     else:
-                        next_or.append(sub)
-                or_clauses = next_or
+                        or_clauses[w] = sub
+                        w += 1
+                del or_clauses[w:]
 
             if not changed:
-                break
+                return False
 
-        return False
+    def _has_structural_contradiction_indexed(
+        self, guard: GuardID, roots: list[int] | None
+    ) -> bool:
+        """Unit-propagation over *guard* plus indexed binary constraint edges.
+
+        Avoids copying and scanning all O(C) binary constraints in overlapping
+        components on every over-budget query; only binary constraints adjacent
+        to assigned literals and non-binary ``extra_clauses`` are visited.
+        """
+        pos: set[GuardID] = set()
+        neg: set[GuardID] = set()
+        pending_true: list[GuardID] = [guard]
+        if roots is not None:
+            for r in roots:
+                extra = self._comps[r].extra_clauses
+                if extra:
+                    pending_true.extend(extra)
+        pending_false: list[GuardID] = []
+        neg_and_clauses: list[tuple[GuardID, ...]] = []
+        or_clauses: list[tuple[GuardID, ...]] = []
+        imp_pos = self._bin_imp_pos if roots is not None else None
+        imp_neg = self._bin_imp_neg if roots is not None else None
+
+        while True:
+            while pending_true or pending_false:
+                while pending_true:
+                    g = pending_true.pop()
+                    if g is _TRUE:
+                        continue
+                    if g is _FALSE:
+                        return True
+                    tag = g._tag
+                    if tag == "and":
+                        pending_true.extend(g._children)
+                        continue
+                    if tag == "not" and g._children:
+                        pending_false.append(g._children[0])
+                        continue
+                    if tag == "bool":
+                        if g.expression_key[1]:
+                            continue
+                        return True
+                    if g in neg:
+                        return True
+                    if g not in pos:
+                        pos.add(g)
+                        if tag == "or":
+                            or_clauses.append(g._children)
+                        if imp_pos is not None:
+                            imps = imp_pos.get(g)
+                            if imps is not None:
+                                for tgt, pol in imps:
+                                    if pol:
+                                        pending_true.append(tgt)
+                                    else:
+                                        pending_false.append(tgt)
+                while pending_false:
+                    g = pending_false.pop()
+                    if g is _FALSE:
+                        continue
+                    if g is _TRUE:
+                        return True
+                    tag = g._tag
+                    if tag == "not" and g._children:
+                        pending_true.append(g._children[0])
+                        continue
+                    if tag == "or":
+                        pending_false.extend(g._children)
+                        continue
+                    if tag == "bool":
+                        if not g.expression_key[1]:
+                            continue
+                        return True
+                    if g in pos:
+                        return True
+                    if g not in neg:
+                        neg.add(g)
+                        if tag == "and":
+                            neg_and_clauses.append(g._children)
+                        if imp_neg is not None:
+                            imps = imp_neg.get(g)
+                            if imps is not None:
+                                for tgt, pol in imps:
+                                    if pol:
+                                        pending_true.append(tgt)
+                                    else:
+                                        pending_false.append(tgt)
+
+            changed = False
+            if neg_and_clauses:
+                w = 0
+                for sub in neg_and_clauses:
+                    unknown_lit: GuardID | None = None
+                    unknown_count = 0
+                    satisfied = False
+                    for s in sub:
+                        if s in pos:
+                            continue
+                        if s in neg or s is _FALSE:
+                            satisfied = True
+                            break
+                        if s._tag == "not" and s._children:
+                            inner = s._children[0]
+                            if inner in pos:
+                                satisfied = True
+                                break
+                            if inner in neg:
+                                continue
+                        elif s is _TRUE:
+                            continue
+                        unknown_count += 1
+                        if unknown_count == 1:
+                            unknown_lit = s
+                        else:
+                            break
+                    if satisfied:
+                        continue
+                    if unknown_count == 0:
+                        return True
+                    if unknown_count == 1 and unknown_lit is not None:
+                        pending_false.append(unknown_lit)
+                        changed = True
+                    else:
+                        neg_and_clauses[w] = sub
+                        w += 1
+                del neg_and_clauses[w:]
+
+            if or_clauses:
+                w = 0
+                for sub in or_clauses:
+                    unknown_lit = None
+                    unknown_count = 0
+                    satisfied = False
+                    for s in sub:
+                        if s in pos or s is _TRUE:
+                            satisfied = True
+                            break
+                        if s in neg or s is _FALSE:
+                            continue
+                        if s._tag == "not" and s._children:
+                            inner = s._children[0]
+                            if inner in neg:
+                                satisfied = True
+                                break
+                            if inner in pos:
+                                continue
+                        unknown_count += 1
+                        if unknown_count == 1:
+                            unknown_lit = s
+                        else:
+                            break
+                    if satisfied:
+                        continue
+                    if unknown_count == 0:
+                        return True
+                    if unknown_count == 1 and unknown_lit is not None:
+                        pending_true.append(unknown_lit)
+                        changed = True
+                    else:
+                        or_clauses[w] = sub
+                        w += 1
+                del or_clauses[w:]
+
+            if not changed:
+                return False
 
     def _solve_propositional_conj(
         self, conjuncts: tuple[GuardID, ...], mask: int
@@ -1913,7 +2153,14 @@ class GuardArena:
         if overlap == 0:
             res = self._unconstrained_sat_cache.get(guard)
             if res is None:
-                res = self._solve_formula_conj((guard,), g_mask, guard.has_unknown)
+                if g_mask.bit_count() > self.max_atoms:
+                    res = (
+                        Proof.NO
+                        if self._has_structural_contradiction_indexed(guard, None)
+                        else Proof.UNKNOWN
+                    )
+                else:
+                    res = self._solve_formula_conj((guard,), g_mask, guard.has_unknown)
                 self._unconstrained_sat_cache[guard] = res
         else:
             roots, sig = self._overlapping_components(overlap)
@@ -1921,19 +2168,26 @@ class GuardArena:
             if cached_entry is not None and cached_entry[0] == sig:
                 res = cached_entry[1]
             else:
-                conjuncts_list: list[GuardID] = [guard]
                 total_mask = g_mask
-                has_unk = guard.has_unknown
                 for r in roots:
-                    comp = self._comps[r]
-                    total_mask |= comp.mask
-                    for cg in comp.guards:
-                        conjuncts_list.append(cg)
-                        if cg.has_unknown:
-                            has_unk = True
-                res = self._solve_formula_conj(
-                    tuple(conjuncts_list), total_mask, has_unk
-                )
+                    total_mask |= self._comps[r].mask
+                if total_mask.bit_count() > self.max_atoms:
+                    res = (
+                        Proof.NO
+                        if self._has_structural_contradiction_indexed(guard, roots)
+                        else Proof.UNKNOWN
+                    )
+                else:
+                    conjuncts_list: list[GuardID] = [guard]
+                    has_unk = guard.has_unknown
+                    for r in roots:
+                        for cg in self._comps[r].guards:
+                            conjuncts_list.append(cg)
+                            if cg.has_unknown:
+                                has_unk = True
+                    res = self._solve_formula_conj(
+                        tuple(conjuncts_list), total_mask, has_unk
+                    )
                 self._constrained_sat_cache[guard] = (sig, res)
         if res is Proof.YES and constraints_sat is Proof.UNKNOWN:
             return Proof.UNKNOWN
@@ -1963,6 +2217,12 @@ class GuardArena:
                 return cached is not Proof.NO
             if guard in self._unconstrained_may_sat:
                 return True
+            if g_mask.bit_count() > self.max_atoms:
+                if self._has_structural_contradiction_indexed(guard, None):
+                    self._unconstrained_sat_cache[guard] = Proof.NO
+                    return False
+                self._unconstrained_may_sat.add(guard)
+                return True
             if (
                 not guard.has_unknown
                 or g_mask.bit_count() <= _MAX_TRUTH_TABLE_ATOMS
@@ -1982,13 +2242,19 @@ class GuardArena:
             return cached_entry[1] is not Proof.NO
         if self._constrained_may_sat.get(guard) == sig:
             return True
-        conjuncts_list: list[GuardID] = [guard]
         total_mask = g_mask
+        for r in roots:
+            total_mask |= self._comps[r].mask
+        if total_mask.bit_count() > self.max_atoms:
+            if self._has_structural_contradiction_indexed(guard, roots):
+                self._constrained_sat_cache[guard] = (sig, Proof.NO)
+                return False
+            self._constrained_may_sat[guard] = sig
+            return True
+        conjuncts_list: list[GuardID] = [guard]
         has_unk = guard.has_unknown
         for r in roots:
-            comp = self._comps[r]
-            total_mask |= comp.mask
-            for cg in comp.guards:
+            for cg in self._comps[r].guards:
                 conjuncts_list.append(cg)
                 if cg.has_unknown:
                     has_unk = True

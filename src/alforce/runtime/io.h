@@ -1980,6 +1980,7 @@ inline int read_complex_pair(FILE* fp, double& re, double& im,
 // ═══════════════════════════════════════════════════════════════
 struct read_builder {
     FILE* fp;
+    UnitInfo* _info = nullptr;  // non-null only for non-adopted, open units
     bool owns_fp = false;
     const char* fmt = nullptr;           // nullptr → list-directed
     std::string _owned_fmt;
@@ -2314,24 +2315,39 @@ struct read_builder {
         return list_stream(fp);
     }
 
+    UnitInfo* _unit_info() const {
+        if (__builtin_expect(_info != nullptr, 1)) return _info;
+        return (unit_num != 0) ? units().find_info(unit_num) : nullptr;
+    }
+
     bool _is_stream() const {
         if (unit_num <= 0) return false;
-        try { return units().get_info(unit_num).is_stream; }
-        catch (...) { return false; }
+        UnitInfo* inf = _unit_info();
+        return inf && inf->is_stream;
     }
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _mark_transfer(); _init_pread_base(); }
-    read_builder(FILE* f, std::string&& fm, int u = 0)
-        : fp(f), fmt(nullptr), _owned_fmt(std::move(fm)), _fmt_owned(true),
+    read_builder(FILE* f, const char* fm, int u = 0, UnitInfo* inf = nullptr)
+        : fp(f), _info(inf), fmt(fm), unit_num(u) {
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0;
+        if (!inf) { _mark_transfer(); _init_pread_base(); }
+    }
+    read_builder(FILE* f, std::string&& fm, int u = 0, UnitInfo* inf = nullptr)
+        : fp(f), _info(inf), fmt(nullptr), _owned_fmt(std::move(fm)), _fmt_owned(true),
           unit_num(u) {
         fmt = _owned_fmt.c_str();
         _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
-        _blank_mode = 0; _scale_factor = 0; _mark_transfer(); _init_pread_base();
+        _blank_mode = 0; _scale_factor = 0;
+        if (!inf) { _mark_transfer(); _init_pread_base(); }
     }
 
     // ── List-directed constructor ──
-    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _mark_transfer(); _init_pread_base(); }
+    explicit read_builder(FILE* f, int u = 0, UnitInfo* inf = nullptr)
+        : fp(f), _info(inf), unit_num(u) {
+        _record_buf[0] = '\0'; _record_len = 0;
+        if (!inf) { _mark_transfer(); _init_pread_base(); }
+    }
 
     // A READ is a data transfer: it ends the "just rewound, still at BOF"
     // state that INQUIRE(POS=) reports as character 1 (round-26 audit O3).
@@ -2420,7 +2436,7 @@ struct read_builder {
     read_builder(const read_builder&) = delete;
     read_builder& operator=(const read_builder&) = delete;
     read_builder(read_builder&& other) noexcept
-        : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
+        : fp(other.fp), _info(other._info), owns_fp(other.owns_fp), fmt(other.fmt),
           _owned_fmt(std::move(other._owned_fmt)), _fmt_owned(other._fmt_owned),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
@@ -2472,6 +2488,7 @@ struct read_builder {
         _spec_tab_col = std::move(other._spec_tab_col);
         other.n_specs = 0;  // source is moved-from: spec vectors are empty
         other._cached_rfmt = nullptr;
+        other._info = nullptr;
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
@@ -2489,7 +2506,7 @@ struct read_builder {
         if (this != &other) {
             if (owns_fp && fp) fclose(fp);
             if (_fmem_buf) { delete[] _fmem_buf; _fmem_buf = nullptr; }
-            fp = other.fp; owns_fp = other.owns_fp; fmt = other.fmt;
+            fp = other.fp; _info = other._info; other._info = nullptr; owns_fp = other.owns_fp; fmt = other.fmt;
             _owned_fmt = std::move(other._owned_fmt);
             _fmt_owned = other._fmt_owned;
             if (_fmt_owned) fmt = _owned_fmt.c_str();
@@ -2926,7 +2943,7 @@ struct read_builder {
             if (n == 0 && !saw_nl && _src_pos >= _src_len) end_of_file = true;
             return n;
         }
-        if (unit_num != 0 && units().is_adopted_unit(unit_num)) {
+        if (!_info && unit_num != 0 && units().is_adopted_unit(unit_num)) {
             // Adopted Fortran-runtime stream (dup+fdopen of the runtime's
             // fd): read via pread at a tracked offset WITHOUT moving the
             // shared kernel file offset.  The gfortran runtime tracks its
@@ -2985,7 +3002,9 @@ struct read_builder {
         // it, whether libc retained read-ahead (rdptr < rdend) tells the two
         // stream regimes apart and the faster reader is cached for the rest.
         int* mode_ptr = nullptr;
-        if (unit_num != 0 && units().is_connected(unit_num)) {
+        if (__builtin_expect(_info != nullptr, 1)) {
+            mode_ptr = &_info->rd_fgets_mode;
+        } else if (unit_num != 0 && units().is_connected(unit_num)) {
             try { mode_ptr = &units().get_info(unit_num).rd_fgets_mode; }
             catch (...) { mode_ptr = nullptr; }
         }
@@ -3245,8 +3264,8 @@ struct read_builder {
     // compiler).
     bool _rec_on_sequential_connection() const {
         if (rec_num == 0 || unit_num <= 0) return false;
-        try { return units().get_info(unit_num).is_sequential; }
-        catch (...) { return false; }
+        UnitInfo* inf = _unit_info();
+        return inf && inf->is_sequential;
     }
     // The one statement of the rule, called at the head of every transfer
     // path (no-item, scalar item, array item, record advance).  Rejecting
@@ -3313,7 +3332,7 @@ struct read_builder {
             // Record position for boundary tracking
             long _pos = ftell(fp);
             if (_pos >= 0) {
-                try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                if (UnitInfo* _inf = _unit_info()) _inf->unformatted_rec_end = _pos;
             }
         }
     }
@@ -4833,7 +4852,7 @@ struct read_builder {
                 // on the unbuffered adopted stream uses a stale SEEK_CUR
                 // base and mis-rewinds (observed lseek to the record start
                 // instead of -1 — gap_mixed_io_rewind).
-                if (unit_num != 0 && units().is_adopted_unit(unit_num)) {
+                if (!_info && unit_num != 0 && units().is_adopted_unit(unit_num)) {
                     clearerr(fp);
                     // Publish the post-record offset to the Fortran runtime
                     // (see the destructor tail): the pread path advanced past
@@ -5028,10 +5047,15 @@ struct read_builder {
                 // connections only (a DIRECT/STREAM read past the end is an
                 // error, and an adopted stream's record bookkeeping belongs
                 // to the Fortran runtime, whose own BACKSPACE is delegated).
-                if (unit_num != 0 && rec_num == 0 && units().is_connected(unit_num)) {
-                    auto& _eof_info = units().get_info(unit_num);
-                    if (!_eof_info.is_stream && !_eof_info.is_adopted)
-                        _eof_info.eof_read_pending = true;
+                if (unit_num != 0 && rec_num == 0) {
+                    if (UnitInfo* _eof_info = _unit_info()) {
+                        if (!_eof_info->is_stream && !_eof_info->is_adopted)
+                            _eof_info->eof_read_pending = true;
+                    } else if (units().is_connected(unit_num)) {
+                        auto& _eof_info = units().get_info(unit_num);
+                        if (!_eof_info.is_stream && !_eof_info.is_adopted)
+                            _eof_info.eof_read_pending = true;
+                    }
                 }
                 // End-of-file: iostat < 0
                 // gfortran internal files: EOF after successful FORMATTED
@@ -5049,9 +5073,13 @@ struct read_builder {
                     // Leave the unit in the "an EOF read was the last
                     // transfer" state: the BACKSPACE that follows does not
                     // move (see UnitInfo::eof_read_pending).
-                    if (unit_num != 0 && units().is_connected(unit_num)) {
-                        try { units().get_info(unit_num).eof_read_pending = true; }
-                        catch (...) {}
+                    if (unit_num != 0) {
+                        if (UnitInfo* _eof_info = _unit_info()) {
+                            _eof_info->eof_read_pending = true;
+                        } else if (units().is_connected(unit_num)) {
+                            try { units().get_info(unit_num).eof_read_pending = true; }
+                            catch (...) {}
+                        }
                     }
                 }
                 // No handler at all — no END=, no ERR=, no IOSTAT= — means
@@ -5095,7 +5123,7 @@ struct read_builder {
             // the unit (the formatted path updates it inline; unformatted and
             // list-directed paths advance _pread_base directly via pread
             // without touching the shared kernel fd offset).
-            if (unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num)) {
+            if (!_info && unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num)) {
                 if (!fmt && !is_unformatted && rec_num == 0) {
                     units().set_adopted_read_offset(unit_num, _pread_base);
                 }
@@ -5113,8 +5141,11 @@ struct read_builder {
             // pread offset — their kernel offset is a prefetch position
             // and never authoritative.  The record-boundary fixup above
             // ran first, so ftell() is exactly the next record start.
-            if (unit_num != 0 && fp && !units().is_adopted_unit(unit_num)
-                    && units().registered_with_fortran(unit_num)) {
+            const bool _reg_fort = __builtin_expect(_info != nullptr, 1)
+                ? _info->registered_with_fortran
+                : (unit_num != 0 && !units().is_adopted_unit(unit_num)
+                   && units().registered_with_fortran(unit_num));
+            if (unit_num != 0 && fp && _reg_fort) {
                 long _read_end = ftell(fp);
                 // Read-path position push (sync_read_position_to_fortran):
                 // FLUSH (discard the runtime's stale read-ahead) + FSEEK
@@ -5147,48 +5178,31 @@ struct read_builder {
 
 // ── Factory functions ──
 inline read_builder read(int unit, const char* fmt) {
-    // C++-buffered unformatted records must land before a read of the same
-    // unit (the read stream cannot see user-space buffered bytes).
-    units().flush_unf_buf(unit);
-    // Mixed build: pull the Fortran runtime's logical position into the
-    // C++ stream before the read — a native Fortran READ/WRITE on this
-    // unit since the last converted statement advanced the runtime's
-    // connection, not the C++ FILE*.  Mirror of the list-directed read
-    // below and the C++-write-side f2c_sync_position_from_fortran() in
-    // write.h (weak symbol: pure-C++ programs skip the pull).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit, true), fmt, unit);
+    FILE* _fp = nullptr;
+    UnitInfo* _ip = units().resolve_read_unit(unit, _fp);
+    return read_builder(_fp, fmt, unit, _ip);
 }
 
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline read_builder read(int unit, const Fmt& fmt) {
-    units().flush_unf_buf(unit);
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit, true),
-                        _materialize_char_fmt(fmt), unit);
+    FILE* _fp = nullptr;
+    UnitInfo* _ip = units().resolve_read_unit(unit, _fp);
+    return read_builder(_fp, _materialize_char_fmt(fmt), unit, _ip);
 }
 
 inline read_builder read(int unit) {
-    // C++-buffered unformatted records must land before a read of the same
-    // unit (the read stream cannot see user-space buffered bytes).
-    units().flush_unf_buf(unit);
-    // Mixed build: a Fortran WRITE/READ on this unit may still hold data in
-    // the gfortran runtime's own stdio buffer (DIRECT UNFORMATTED writes
-    // are buffered and only flushed to disk on FLUSH/CLOSE/overflow —
-    // NASTRAN dsopff→dswrit→dsread).  The C++ UnitManager owns an
-    // independent FILE*, so buffered Fortran data would be invisible
-    // (EOF → IOSTAT=-1).  Flush the gfortran connection first and pull
-    // its logical position into the C++ stream, mirroring the
-    // C++-write-side f2c_sync_position_from_fortran() in write.h.  Weak
-    // symbol: pure-C++ programs (no gfortran runtime) skip the flush.
     f2c::f2c_sync_position_from_fortran(unit);
-    auto r = read_builder(units().get_transfer_fp(unit, true), unit);
+    UnitManager& U = units();
+    FILE* _fp = nullptr;
+    UnitInfo* _ip = U.resolve_read_unit(unit, _fp);
+    auto r = read_builder(_fp, unit, _ip);
     // Auto-detect unformatted mode from unit info
-    try {
-        if (units().get_info(unit).is_unformatted)
-            r.is_unformatted = true;
-    } catch (...) {}
+    UnitInfo* _chk = _ip ? _ip : U.find_info(unit);
+    if (_chk && _chk->is_unformatted)
+        r.is_unformatted = true;
     return r;
 }
 

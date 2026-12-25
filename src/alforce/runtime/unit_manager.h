@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <atomic>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -575,6 +576,85 @@ inline FILE* internal_io_transfer_fp(int unit) {
     return internal_io_top->fp;
 }
 
+// ── Lightweight unformatted record buffer ─────────────────────────
+// Replaces std::vector<unsigned char> on UnitInfo::unf_buf so the hot
+// sequential-unformatted append path compiles to a single length check +
+// memcpy instead of libstdc++'s _M_range_insert (which showed as 1.10% of
+// MYSTRAN C++ cycles).  `clear()` retains the allocated capacity across
+// flushes, and `_grow()` allocates uninitialized bytes (no zero-fill).
+struct UnfBuf {
+    unsigned char* _data = nullptr;
+    size_t _len = 0;
+    size_t _cap = 0;
+
+    UnfBuf() = default;
+    UnfBuf(const UnfBuf& o) {
+        if (o._len > 0) {
+            _data = new unsigned char[o._len];
+            std::memcpy(_data, o._data, o._len);
+            _len = o._len;
+            _cap = o._len;
+        }
+    }
+    UnfBuf& operator=(const UnfBuf& o) {
+        if (this == &o) return *this;
+        if (o._len > _cap) {
+            unsigned char* nd = new unsigned char[o._len];
+            delete[] _data;
+            _data = nd;
+            _cap = o._len;
+        }
+        if (o._len > 0) std::memcpy(_data, o._data, o._len);
+        _len = o._len;
+        return *this;
+    }
+    UnfBuf(UnfBuf&& o) noexcept : _data(o._data), _len(o._len), _cap(o._cap) {
+        o._data = nullptr;
+        o._len = 0;
+        o._cap = 0;
+    }
+    UnfBuf& operator=(UnfBuf&& o) noexcept {
+        if (this == &o) return *this;
+        delete[] _data;
+        _data = o._data;
+        _len = o._len;
+        _cap = o._cap;
+        o._data = nullptr;
+        o._len = 0;
+        o._cap = 0;
+        return *this;
+    }
+    ~UnfBuf() { delete[] _data; }
+
+    bool empty() const { return _len == 0; }
+    size_t size() const { return _len; }
+    unsigned char* data() { return _data; }
+    const unsigned char* data() const { return _data; }
+    void clear() { _len = 0; }
+    void resize(size_t n) {
+        if (n > _cap) _grow(n);
+        _len = n;
+    }
+    void append(const void* src, size_t n) {
+        if (n == 0) return;
+        if (__builtin_expect(_len + n > _cap, 0)) _grow(_len + n);
+        std::memcpy(_data + _len, src, n);
+        _len += n;
+    }
+
+private:
+    __attribute__((noinline)) void _grow(size_t need) {
+        size_t ncap = _cap * 2;
+        if (ncap < (size_t(1) << 16)) ncap = size_t(1) << 16;
+        if (ncap < need) ncap = need;
+        unsigned char* nd = new unsigned char[ncap];
+        if (_len > 0) std::memcpy(nd, _data, _len);
+        delete[] _data;
+        _data = nd;
+        _cap = ncap;
+    }
+};
+
 struct UnitInfo {
     FILE* fp = nullptr;
     std::string filename;
@@ -601,6 +681,7 @@ struct UnitInfo {
     char* internal_buf = nullptr;
     int internal_len = 0;
     std::string action;  // READ / WRITE / READWRITE
+    bool can_write_flag = true;  // cached !(action == "READ", case-insensitive)
     std::string delim;   // NONE / APOSTROPHE / QUOTE
     // True when fp was adopted from the Fortran runtime (dup+fdopen of the
     // runtime's fd).  The C++ side must not advance the shared kernel file
@@ -720,7 +801,7 @@ struct UnitInfo {
     // Without it every unformatted record forced an fflush (a write(2)
     // syscall per record), a ~100x regression on record-heavy sequential
     // output (gap_unformatted_write).
-    std::vector<unsigned char> unf_buf;
+    UnfBuf unf_buf;
     long unf_buf_file_pos = -1;  // real file offset of unf_buf[0]; -1 = unknown
     // True while an unformatted record is mid-assembly in unf_buf (between
     // a write_builder's begin_record and its destructor finalize).  While
@@ -809,6 +890,26 @@ struct UnitInfo {
     // the strings (a test guard rejects assignment sites that bypass
     // these).  Case-insensitive on purpose: callers pass user/open-time
     // spellings.
+    void set_action(const char* a) {
+        action = a ? a : "";
+        if (!a || !*a) {
+            can_write_flag = true;
+            return;
+        }
+        if (action.size() != 4) {
+            can_write_flag = true;
+            return;
+        }
+        const char* p = action.c_str();
+        for (int i = 0; i < 4; ++i, ++p) {
+            char c = (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : *p;
+            if (c != "READ"[i]) {
+                can_write_flag = true;
+                return;
+            }
+        }
+        can_write_flag = false;
+    }
     void set_form(const std::string& f) {
         form = f;
         is_unformatted = (strcasecmp(f.c_str(), "UNFORMATTED") == 0);
@@ -833,12 +934,10 @@ class UnitManager {
 public:
     static UnitManager& instance() {
         // Guard-free fast path: `_singleton` below is constant-initialized, so
-        // reading it costs a load with no dynamic-init check.  The obvious
-        // spelling (`static UnitManager* mgr = new UnitManager();`) makes the
-        // accessor DYNAMICALLY initialized, so every call had to test the
-        // guard variable first — measured as instance() 0.53% of total CPU on
-        // the MYSTRAN suite, and it is called ~4x per WRITE through units().
-        if (_singleton) return *_singleton;
+        // reading it costs a plain atomic acquire load (plain mov on x86-64)
+        // with no dynamic-init check or data race on concurrent first use.
+        UnitManager* p = _singleton.load(std::memory_order_acquire);
+        if (__builtin_expect(p != nullptr, 1)) return *p;
         return _create();
     }
 
@@ -1104,6 +1203,8 @@ public:
     static void _reset_unit_lifecycle_state(UnitInfo& u) {
         u.is_open = false;
         u.fp = nullptr;
+        u.action.clear();
+        u.can_write_flag = true;
         u.is_adopted = false;
         u.is_adopted_named = false;
         u.adopted_src_fd = -1;
@@ -1366,6 +1467,7 @@ public:
             return;
         }
 
+        _clear_fast_slot(unit);
         // Land any buffered unformatted records before the stream closes —
         // fclose alone cannot see data still sitting in the user-space
         // record buffer.
@@ -1414,9 +1516,8 @@ public:
     // buffer overflow, CLOSE/REWIND/BACKSPACE/ENDFILE/FLUSH, a following
     // READ or formatted WRITE on the same unit — calls this so no record
     // is stranded in user memory.
-    void flush_unf_buf(int unit) {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
-        UnitInfo* _inf = _find_info_ptr(unit);
+    void _flush_unf_buf_unlocked(int unit) {
+        UnitInfo* _inf = _find_info_ptr_unlocked(unit);
         if (!_inf || !_inf->is_open) return;
         UnitInfo& info = *_inf;
         if (info.unf_buf.empty()) return;
@@ -1448,6 +1549,14 @@ public:
         info.unf_buf_file_pos = -1;
     }
 
+    void flush_unf_buf(int unit) {
+        if (UnitInfo* inf = _fast_lookup(unit)) {
+            if (inf->unf_buf.empty()) return;
+        }
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
+        _flush_unf_buf_unlocked(unit);
+    }
+
     // ── Flush every open unit's buffered unformatted records ──
     // Fortran runtimes flush all open units at program termination; the
     // user-space unformatted buffer must land too, or records written
@@ -1456,7 +1565,7 @@ public:
     void flush_all_unf_bufs() {
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         for (auto& kv : units_) {
-            if (kv.second.is_open) flush_unf_buf(kv.first);
+            if (kv.second.is_open) _flush_unf_buf_unlocked(kv.first);
         }
     }
 
@@ -1481,9 +1590,8 @@ public:
     // BACKSPACE and FLUSH read, and connecting a unit on those would turn an
     // error into a no-op on a freshly created empty file.  Only a transfer
     // makes the connection, which is exactly what the standard says.
-    FILE* get_transfer_fp(int unit, bool for_read = false) {
+    FILE* _get_transfer_fp_unlocked(int unit, bool for_read = false) {
         (void)for_read;
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
         // The DEFINED-I/O internal unit has no connection in this registry:
         // when a thread-local frame is active, its stream belongs to that
         // frame (see the internal_io_frame block above) — never implicitly
@@ -1491,7 +1599,7 @@ public:
         // be a native Fortran NEWUNIT= connection (libgfortran assigns -10
         // first), so fall through to get_fp(unit) to adopt it.
         if (is_active_internal_unit(unit)) return internal_io_top->fp;
-        FILE* fp = get_fp(unit);
+        FILE* fp = _get_fp_unlocked(unit);
         if (fp) return fp;
 #ifdef F2C_COMPILER_IFORT
         // A NEGATIVE unit that is not the defined-I/O frame is not a
@@ -1540,8 +1648,44 @@ public:
 #endif
         open_unit(unit, nullptr, "SEQUENTIAL", "FORMATTED", "UNKNOWN",
                   _imp_action);
-        UnitInfo* _inf = _find_info_ptr(unit);
+        UnitInfo* _inf = _find_info_ptr_unlocked(unit);
         return (_inf && _inf->is_open) ? _inf->fp : nullptr;
+    }
+
+    FILE* get_transfer_fp(int unit, bool for_read = false) {
+        if (UnitInfo* inf = _fast_lookup(unit)) return inf->fp;
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
+        return _get_transfer_fp_unlocked(unit, for_read);
+    }
+
+    // Combined statement-entry resolvers: on the lock-free fast path
+    // (non-adopted, non-registered pure-C++ units in [0, _FAST_UNIT_CAP)),
+    // they return both the stream and the stable UnitInfo* with zero mutex
+    // acquisitions.  Slow path acquires mu_ once.  Returns nullptr for
+    // adopted / negative / unconnected units so builders keep their slow path.
+    UnitInfo* _resolve_write_unit_slow(int unit, FILE*& out_fp);
+    UnitInfo* _resolve_read_unit_slow(int unit, FILE*& out_fp);
+
+    UnitInfo* resolve_write_unit(int unit, FILE*& out_fp) {
+        if (UnitInfo* inf = _fast_lookup(unit)) {
+            if (__builtin_expect(inf->bof_after_rewind, 0))
+                inf->bof_after_rewind = false;
+            out_fp = inf->fp;
+            return inf;
+        }
+        return _resolve_write_unit_slow(unit, out_fp);
+    }
+
+    UnitInfo* resolve_read_unit(int unit, FILE*& out_fp) {
+        if (UnitInfo* inf = _fast_lookup(unit)) {
+            if (__builtin_expect(!inf->unf_buf.empty(), 0))
+                flush_unf_buf(unit);
+            if (__builtin_expect(inf->bof_after_rewind, 0))
+                inf->bof_after_rewind = false;
+            out_fp = inf->fp;
+            return inf;
+        }
+        return _resolve_read_unit_slow(unit, out_fp);
     }
 
     // ── Sync unit 5 with the Fortran runtime ──
@@ -2053,14 +2197,19 @@ public:
     // otherwise (the write factory get_fp, the ctor flush_unf_buf).  The
     // map is never mutated without _mru_clear() first, so _mru_ptr stays
     // valid between calls.
-    UnitInfo* _find_info_ptr(int unit) {
-        std::lock_guard<std::recursive_mutex> _lk(mu_);
+    UnitInfo* _find_info_ptr_unlocked(int unit) {
         if (unit == _mru_unit && _mru_ptr) return _mru_ptr;
         auto it = units_.find(unit);
         if (it == units_.end()) return nullptr;
         _mru_unit = unit;
         _mru_ptr = &it->second;
         return _mru_ptr;
+    }
+
+    UnitInfo* _find_info_ptr(int unit) {
+        if (UnitInfo* inf = _fast_lookup(unit)) return inf;
+        std::lock_guard<std::recursive_mutex> _lk(mu_);
+        return _find_info_ptr_unlocked(unit);
     }
 
     bool is_adopted_unit(int unit) {
@@ -2095,6 +2244,11 @@ public:
     }
 
     void clear_rewind_pos(int unit) {
+        if (UnitInfo* inf = _fast_lookup(unit)) {
+            if (__builtin_expect(inf->bof_after_rewind, 0))
+                inf->bof_after_rewind = false;
+            return;
+        }
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         if (it != units_.end()) it->second.bof_after_rewind = false;
@@ -2142,6 +2296,7 @@ public:
 
     // ── Is unit connected? ──
     bool is_connected(int unit) {
+        if (_fast_lookup(unit)) return true;
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         auto it = units_.find(unit);
         return it != units_.end() && it->second.is_open;
@@ -2166,24 +2321,11 @@ public:
     // can_write calls on the same unit share one unit lookup with the rest
     // of the write path, instead of each doing its own unordered_map find.
     bool can_write(int unit) {
+        if (UnitInfo* inf = _fast_lookup(unit)) return inf->can_write_flag;
         std::lock_guard<std::recursive_mutex> _lk(mu_);
-        UnitInfo& inf = get_info(unit);
-        if (!inf.is_open) return false;  // unknown / closed unit
-        const std::string& act = inf.action;
-        if (act.empty()) return true;  // no action set → assume writable
-        // Case-insensitive "is the action READ-only?" — the only case that
-        // forbids writing.  Compare in place without building an uppercase
-        // std::string copy (can_write runs on every WRITE statement's
-        // ctor AND dtor; the old `std::string a; for ... a += ...` built
-        // and heap-allocated a string per call — to_upper_/string churn on
-        // hot F06 output paths).
-        if (act.size() != 4) return true;  // not exactly "READ" → writable
-        const char* p = act.c_str();
-        for (int i = 0; i < 4; ++i, ++p) {
-            char c = (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : *p;
-            if (c != "READ"[i]) return true;  // differs from "READ" → writable
-        }
-        return false;  // action is exactly "READ" (case-insensitive) → read-only
+        UnitInfo* inf = _find_info_ptr_unlocked(unit);
+        if (!inf || !inf->is_open) return false;  // unknown / closed unit
+        return inf->can_write_flag;
     }
 
     // ── Access all units (for INQUIRE by filename) ──
@@ -2479,12 +2621,32 @@ private:
     // Invalidated on any units_ mutation (open_unit / close_unit / adopt),
     // where rehash could move the UnitInfo object the pointer names.
     mutable std::recursive_mutex mu_;
+    static constexpr int _FAST_UNIT_CAP = 1024;
+    std::atomic<UnitInfo*> _fast_units[_FAST_UNIT_CAP]{};
+    void _sync_fast_slot(int unit, UnitInfo* ptr) {
+        if (unit < 0 || unit >= _FAST_UNIT_CAP) return;
+        bool ok = ptr && ptr->is_open && !ptr->is_adopted
+                  && !ptr->registered_with_fortran
+                  && (!is_preconnected(unit, ptr->fp)
+                      || (!_gfortran_st_inquire && !_ifort_runtime_present()));
+        _fast_units[unit].store(ok ? ptr : nullptr, std::memory_order_release);
+    }
+    void _clear_fast_slot(int unit) {
+        if (unit >= 0 && unit < _FAST_UNIT_CAP)
+            _fast_units[unit].store(nullptr, std::memory_order_release);
+    }
+    UnitInfo* _fast_lookup(int unit) const {
+        if (unit >= 0 && unit < _FAST_UNIT_CAP)
+            return _fast_units[unit].load(std::memory_order_acquire);
+        return nullptr;
+    }
+    FILE* _get_fp_unlocked(int unit);
     int _mru_unit = -1;
     UnitInfo* _mru_ptr = nullptr;
     void _mru_clear() { _mru_unit = -1; _mru_ptr = nullptr; }
-    // The instance() fast-path pointer: constant-initialized, so reading it
-    // costs a plain load and no dynamic-init guard test (see instance()).
-    inline static UnitManager* _singleton = nullptr;
+    // The instance() fast-path pointer: constant-initialized atomic so
+    // reading it costs a plain load on x86-64 with release/acquire safety.
+    inline static std::atomic<UnitManager*> _singleton{nullptr};
     // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
     // has SETTLED — the connection was adopted, or the gfortran INQUIRE
     // named a real file that could not be adopted, or the ifort fd-table
@@ -2512,18 +2674,21 @@ F2C_RT_INLINE void UnitManager::init_defaults() {
     u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
     u5.is_open = true;
     units_[5] = std::move(u5);
+    _sync_fast_slot(5, &units_[5]);
     // Unit 6 = stdout (Fortran default)
     UnitInfo u6;
     u6.fp = stdout; u6.filename = "stdout";
     u6.set_access("SEQUENTIAL"); u6.set_form("FORMATTED"); u6.status = "OLD";
     u6.is_open = true;
     units_[6] = std::move(u6);
+    _sync_fast_slot(6, &units_[6]);
     // Unit 0 = stderr (common extension)
     UnitInfo u0;
     u0.fp = stderr; u0.filename = "stderr";
     u0.set_access("SEQUENTIAL"); u0.set_form("FORMATTED"); u0.status = "OLD";
     u0.is_open = true;
     units_[0] = std::move(u0);
+    _sync_fast_slot(0, &units_[0]);
 }
 
 F2C_RT_INLINE void UnitManager::sync_position_from_fortran(int unit) {
@@ -2675,6 +2840,7 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
                     existing.bof_after_rewind = false;
                 }
             }
+            _sync_fast_slot(unit, &existing);
             return true;
         }
         close_unit(unit);
@@ -2737,7 +2903,7 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
     // in characters and is stored as-is.
     info.recl = recl * (strcasecmp(form, "UNFORMATTED") == 0
                             ? f2c_unformatted_recl_unit() : 1);
-    if (action) info.action = action;
+    if (action) info.set_action(action);
     if (delim) info.delim = delim;
     if (pad) info.pad = pad;
     if (sign) info.sign = sign;
@@ -2780,6 +2946,7 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
                 if (_exists) {
                     info.is_open = false;
                     _mru_clear();
+                    _clear_fast_slot(unit);
                     units_[unit] = info;
                     return false;
                 }
@@ -2832,6 +2999,7 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
             if (_exists) {
                 info.is_open = false;
                 _mru_clear();
+                _clear_fast_slot(unit);
                 units_[unit] = info;
                 return false;
             }
@@ -2874,6 +3042,7 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
         } else if (write_status_new && errno == EEXIST) {
             info.is_open = false;
             _mru_clear();
+            _clear_fast_slot(unit);
             units_[unit] = info;
             return false;
         }
@@ -2928,12 +3097,47 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
 #else
     units_[unit].registered_with_fortran = false;
 #endif
+    _sync_fast_slot(unit, &units_[unit]);
     return true;
 }
 
-F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
+F2C_RT_INLINE UnitInfo* UnitManager::_resolve_write_unit_slow(int unit, FILE*& out_fp) {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
-    UnitInfo* _inf = _find_info_ptr(unit);
+    if (is_active_internal_unit(unit)) {
+        out_fp = internal_io_top->fp;
+        return nullptr;
+    }
+    if (unit > 0) {
+        if (UnitInfo* inf = _find_info_ptr_unlocked(unit)) {
+            if (inf->bof_after_rewind) inf->bof_after_rewind = false;
+        }
+    }
+    out_fp = _get_transfer_fp_unlocked(unit, false);
+    if (unit <= 0) return nullptr;
+    UnitInfo* inf = _find_info_ptr_unlocked(unit);
+    return (inf && inf->is_open && !inf->is_adopted) ? inf : nullptr;
+}
+
+F2C_RT_INLINE UnitInfo* UnitManager::_resolve_read_unit_slow(int unit, FILE*& out_fp) {
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    if (is_active_internal_unit(unit)) {
+        out_fp = internal_io_top->fp;
+        return nullptr;
+    }
+    _flush_unf_buf_unlocked(unit);
+    out_fp = _get_transfer_fp_unlocked(unit, true);
+    if (unit != 0) {
+        if (UnitInfo* inf = _find_info_ptr_unlocked(unit)) {
+            if (inf->bof_after_rewind) inf->bof_after_rewind = false;
+        }
+    }
+    if (unit <= 0) return nullptr;
+    UnitInfo* inf = _find_info_ptr_unlocked(unit);
+    return (inf && inf->is_open && !inf->is_adopted) ? inf : nullptr;
+}
+
+F2C_RT_INLINE FILE* UnitManager::_get_fp_unlocked(int unit) {
+    UnitInfo* _inf = _find_info_ptr_unlocked(unit);
     if (_inf && _inf->is_open) {
         if (_inf->is_adopted) {
             // An adopted unit is owned by the Fortran runtime, which may
@@ -2942,7 +3146,7 @@ F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
             // against the runtime before reusing the cached dup'd FILE*.
             if (!_revalidate_adopted_unit(unit, *_inf)) {
                 _sync_fortran_unit(unit);
-                _inf = _find_info_ptr(unit);
+                _inf = _find_info_ptr_unlocked(unit);
                 return (_inf && _inf->is_open) ? _inf->fp : nullptr;
             }
             return _inf->fp;
@@ -2961,7 +3165,7 @@ F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
             else
                 _sync_fortran_unit(unit);
             // Re-check after sync
-            _inf = _find_info_ptr(unit);
+            _inf = _find_info_ptr_unlocked(unit);
             if (_inf && _inf->is_open)
                 return _inf->fp;
         }
@@ -2974,10 +3178,16 @@ F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
     // f2c::write(7, ...) reaches the same file the Fortran side owns.
     // Returns nullptr when the unit is genuinely not connected.
     _sync_fortran_unit(unit);
-    _inf = _find_info_ptr(unit);
+    _inf = _find_info_ptr_unlocked(unit);
     if (_inf && _inf->is_open)
         return _inf->fp;
     return nullptr;
+}
+
+F2C_RT_INLINE FILE* UnitManager::get_fp(int unit) {
+    if (UnitInfo* inf = _fast_lookup(unit)) return inf->fp;
+    std::lock_guard<std::recursive_mutex> _lk(mu_);
+    return _get_fp_unlocked(unit);
 }
 
 F2C_RT_INLINE void UnitManager::_sync_fortran_stdin() {
@@ -2999,6 +3209,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_stdin() {
         FILE* fp = _adopt_fortran_fd(nm);
         if (fp) {
             _mru_clear();
+            _clear_fast_slot(5);
             UnitInfo u5;
             u5.fp = fp; u5.filename = nm;
             u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
@@ -3029,6 +3240,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_stdin() {
             FILE* fp = _adopt_fortran_fd_fd(cand_fd);
             if (fp) {
                 _mru_clear();
+                _clear_fast_slot(5);
                 UnitInfo u5i;
                 u5i.fp = fp; u5i.filename = _fd_path(cand_fd);
                 u5i.set_access("SEQUENTIAL"); u5i.set_form("FORMATTED"); u5i.status = "OLD";
@@ -3218,6 +3430,7 @@ F2C_RT_INLINE void UnitManager::_drop_adopted_unit(int unit) {
                 fclose(it->second.fp);
         }
         _mru_clear();
+        _clear_fast_slot(unit);
         if (it != units_.end())
             units_.erase(it);
     }
@@ -3325,6 +3538,7 @@ F2C_RT_INLINE void UnitManager::_record_adopted_unit(int unit, FILE* fp, const s
                                                      int adopted_src_fd) {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
     _mru_clear();
+    _clear_fast_slot(unit);
     UnitInfo u;
     u.fp = fp; u.filename = name;
     u.set_access("SEQUENTIAL"); u.set_form(form); u.status = "OLD";
@@ -3359,7 +3573,7 @@ F2C_RT_INLINE UnitManager& UnitManager::_create() {
     // main-program static teardown would have destroyed a stack/Meyers
     // singleton, so the manager must outlive every exit hook.
     static UnitManager* mgr = new UnitManager();
-    _singleton = mgr;
+    _singleton.store(mgr, std::memory_order_release);
     return *mgr;
 }
 

@@ -497,139 +497,210 @@ class GuardArena:
             if all(g is _TRUE or g == _TRUE for g in guards):
                 return _TRUE
         items: set[GuardID] = set()
-        stack: list[GuardID] = list(guards)
-        while stack:
-            guard = stack.pop()
-            if guard is _FALSE or guard == _FALSE:
-                return _FALSE
-            if guard is _TRUE or guard == _TRUE:
-                continue
-            tag = guard.tag
-            if tag == "and":
-                stack.extend(guard.children)
-            elif tag == "not" and guard.children and guard.children[0].tag == "or":
-                for disj in guard.children[0].children:
-                    stack.append(self.not_(disj))
-            else:
-                items.add(guard)
-        if not items:
-            return _TRUE
         negated_in_items: set[GuardID] = set()
         neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-        unions: list[GuardID] = []
-        for item in items:
-            tag = item.tag
-            if tag == "not" and item.children:
-                inner = item.children[0]
-                if inner in items:
-                    return _FALSE
-                negated_in_items.add(inner)
-                if inner.tag == "and":
-                    neg_ands.append((item, inner.children))
-            elif tag == "or":
-                unions.append(item)
+        unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
 
-        # A selected arm already implies a union containing that arm.
-        # Conjunctions were flattened above, so match all factors of an arm:
-        # A & B & ((A & B) | C) -> A & B.
-        if unions and len(items) > 1:
-            for union in unions:
-                for arm in union.children:
-                    if arm in items or (
-                        arm.tag == "and"
-                        and all(part in items for part in arm.children)
-                    ):
-                        items.remove(union)
-                        break
+        def _insert_fact(
+            fact: GuardID,
+            out_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]],
+            out_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]],
+        ) -> bool | None:
+            """Insert *fact* into items/negated_in_items.
 
-        # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
-        # Track shrinking negated conjunctions as raw factor tuples during the
-        # fixpoint loop and materialize ``not(_make_and(rem))`` only after the
-        # loop terminates without contradiction.
-        if neg_ands:
-            pending_add: list[GuardID] = []
-
-            def _insert_fact(fact: GuardID) -> bool:
-                """Add a derived conjunct into items/negated_in_items; False on contradiction."""
-                work: list[GuardID] = [fact]
-                while work:
-                    f = work.pop()
-                    if f is _FALSE or f == _FALSE:
-                        return False
-                    if f is _TRUE or f == _TRUE:
+            Returns ``None`` on contradiction, ``True`` if any new conjunct
+            was added, or ``False`` if already implied by ``items``.
+            """
+            added_any = False
+            work: list[GuardID] = [fact]
+            while work:
+                f = work.pop()
+                if f is _FALSE or f == _FALSE:
+                    return None
+                if f is _TRUE or f == _TRUE:
+                    continue
+                ftag = f._tag
+                if ftag == "and":
+                    work.extend(f._children)
+                    continue
+                if ftag == "not" and f._children:
+                    finner = f._children[0]
+                    if finner in items:
+                        return None
+                    if finner._tag == "or":
+                        for disj in finner._children:
+                            work.append(self.not_(disj))
                         continue
-                    ftag = f.tag
-                    if ftag == "and":
-                        work.extend(f.children)
-                        continue
-                    if ftag == "not" and f.children:
-                        finner = f.children[0]
-                        if finner in items:
-                            return False
-                        if finner.tag == "or":
-                            for d in finner.children:
-                                work.append(self.not_(d))
-                            continue
-                        if f not in items:
-                            items.add(f)
-                            negated_in_items.add(finner)
-                            if finner.tag == "and":
-                                pending_add.append(f)
-                    else:
-                        if f in negated_in_items:
-                            return False
+                    if f not in items:
                         items.add(f)
-                return True
+                        negated_in_items.add(finner)
+                        added_any = True
+                        if finner._tag == "and":
+                            out_neg_ands.append((f, finner._children))
+                else:
+                    if f in negated_in_items:
+                        return None
+                    if f not in items:
+                        items.add(f)
+                        added_any = True
+                        if ftag == "or":
+                            out_unions.append((f, f._children))
+            return added_any
 
-            while neg_ands:
-                changed = False
-                next_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-                for orig_g, sub in neg_ands:
-                    falsified = False
-                    has_present = False
-                    for s in sub:
-                        if s in items:
-                            has_present = True
-                        elif s.tag == "not" and s.children:
-                            if s.children[0] in items:
+        for guard in guards:
+            if _insert_fact(guard, neg_ands, unions) is None:
+                return _FALSE
+        if not items:
+            return _TRUE
+
+        # Joint unit-propagation fixpoint over disjunctions and negated
+        # conjunctions:
+        #   - A & ((A & B) | (!A & C)) -> A & B (prunes falsified union arms
+        #     and drops subsumed unions)
+        #   - A & !(A & B) -> A & !B, !A & !(A & B) -> !A
+        # Track shrinking disjunctions/negated conjunctions as raw tuples
+        # during the fixpoint loop and materialize only after termination.
+        if (unions or neg_ands) and len(items) > 1:
+            pending_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+            pending_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+            while unions or neg_ands:
+                added_fact = False
+                if unions:
+                    next_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+                    for orig_u, arms in unions:
+                        if orig_u is not None and orig_u not in items:
+                            continue
+                        satisfied = False
+                        dropped = False
+                        rem_arms: list[GuardID] = []
+                        for arm in arms:
+                            if arm in items:
+                                satisfied = True
+                                break
+                            if (
+                                arm in negated_in_items
+                                or (arm._tag == "not" and arm._children and arm._children[0] in items)
+                            ):
+                                dropped = True
+                                continue
+                            if arm._tag == "and":
+                                all_true = True
+                                arm_false = False
+                                for part in arm._children:
+                                    if part in items:
+                                        continue
+                                    if (
+                                        part in negated_in_items
+                                        or (
+                                            part._tag == "not"
+                                            and part._children
+                                            and part._children[0] in items
+                                        )
+                                    ):
+                                        arm_false = True
+                                        break
+                                    all_true = False
+                                if arm_false:
+                                    dropped = True
+                                    continue
+                                if all_true:
+                                    satisfied = True
+                                    break
+                            rem_arms.append(arm)
+                        if satisfied:
+                            if orig_u is not None:
+                                items.discard(orig_u)
+                            continue
+                        if not rem_arms:
+                            return _FALSE
+                        if not dropped:
+                            next_unions.append((orig_u, arms))
+                            continue
+                        if orig_u is not None:
+                            items.discard(orig_u)
+                        if len(rem_arms) == 1:
+                            ins_u = _insert_fact(rem_arms[0], pending_neg_ands, pending_unions)
+                            if ins_u is None:
+                                return _FALSE
+                            if ins_u:
+                                added_fact = True
+                            continue
+                        next_unions.append((None, tuple(rem_arms)))
+                    if pending_unions:
+                        next_unions.extend(pending_unions)
+                        pending_unions.clear()
+                    if pending_neg_ands:
+                        neg_ands.extend(pending_neg_ands)
+                        pending_neg_ands.clear()
+                    unions = next_unions
+
+                if neg_ands:
+                    next_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+                    for orig_g, sub in neg_ands:
+                        if orig_g is not None and orig_g not in items:
+                            continue
+                        falsified = False
+                        has_present = False
+                        for s in sub:
+                            if s in items:
+                                has_present = True
+                            elif s._tag == "not" and s._children:
+                                if s._children[0] in items:
+                                    falsified = True
+                                    break
+                            elif s in negated_in_items:
                                 falsified = True
                                 break
-                        elif s in negated_in_items:
-                            falsified = True
-                            break
-                    if falsified:
+                        if falsified:
+                            if orig_g is not None:
+                                items.discard(orig_g)
+                                negated_in_items.discard(orig_g._children[0])
+                            continue
+                        if not has_present:
+                            next_neg_ands.append((orig_g, sub))
+                            continue
+                        rem = tuple(s for s in sub if s not in items)
+                        if not rem:
+                            return _FALSE
                         if orig_g is not None:
                             items.discard(orig_g)
-                            negated_in_items.discard(orig_g.children[0])
-                        changed = True
-                        continue
-                    if not has_present:
-                        next_neg_ands.append((orig_g, sub))
-                        continue
-                    rem = tuple(s for s in sub if s not in items)
-                    if not rem:
-                        return _FALSE
-                    if orig_g is not None:
-                        items.discard(orig_g)
-                        negated_in_items.discard(orig_g.children[0])
-                    if len(rem) == 1:
-                        if not _insert_fact(self.not_(rem[0])):
-                            return _FALSE
-                        changed = True
-                        continue
-                    next_neg_ands.append((None, rem))
-                    changed = True
-                if pending_add:
-                    for added in pending_add:
-                        next_neg_ands.append((added, added.children[0].children))
-                    pending_add.clear()
-                neg_ands = next_neg_ands
-                if not changed:
+                            negated_in_items.discard(orig_g._children[0])
+                        if len(rem) == 1:
+                            ins_n = _insert_fact(
+                                self.not_(rem[0]), pending_neg_ands, pending_unions
+                            )
+                            if ins_n is None:
+                                return _FALSE
+                            if ins_n:
+                                added_fact = True
+                            continue
+                        next_neg_ands.append((None, rem))
+                    if pending_neg_ands:
+                        next_neg_ands.extend(pending_neg_ands)
+                        pending_neg_ands.clear()
+                        added_fact = True
+                    if pending_unions:
+                        unions.extend(pending_unions)
+                        pending_unions.clear()
+                        added_fact = True
+                    neg_ands = next_neg_ands
+
+                if not added_fact:
                     break
+
+            for orig_u, arms in unions:
+                if orig_u is None:
+                    mat_u = self.or_(*arms)
+                    if mat_u is _FALSE or mat_u == _FALSE:
+                        return _FALSE
+                    if mat_u is not _TRUE and mat_u != _TRUE:
+                        if mat_u in negated_in_items:
+                            return _FALSE
+                        items.add(mat_u)
             for orig_g, sub in neg_ands:
                 if orig_g is None:
                     mat = self.not_(self._make_and(sub))
-                    if mat.children[0] in items:
+                    if mat._children[0] in items:
                         return _FALSE
                     items.add(mat)
             if not items:

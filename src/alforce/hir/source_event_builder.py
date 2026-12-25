@@ -650,7 +650,7 @@ def initial_macro_slots(
         covered = arena.or_(*(binding.guard for binding in bindings))
         missing = arena.not_(covered)
         slot_bindings = list(bindings)
-        if arena.satisfiable(missing) is not Proof.NO:
+        if arena.may_be_satisfiable(missing):
             slot_bindings.append(GuardedMacroBinding(
                 missing, UnknownMacroValue(environment_origin, name)))
         slots[name] = tuple(slot_bindings)
@@ -663,16 +663,29 @@ def updated_macro_slot(
     value: MacroBindingValue, arena: GuardArena,
 ) -> tuple[GuardedMacroBinding, ...]:
     """Apply one define/undef only in its activity domain, preserving ordinals."""
+    true_guard = arena.true()
+    false_guard = arena.false()
+    if guard == true_guard:
+        if arena.may_be_satisfiable(true_guard):
+            return (GuardedMacroBinding(guard, value),)
+        return ()
+    if guard == false_guard:
+        if old_bindings is None:
+            if arena.may_be_satisfiable(true_guard):
+                return (GuardedMacroBinding(
+                    true_guard, UnknownMacroValue(environment_origin, name)),)
+            return ()
+        return old_bindings
     if old_bindings is None:
         old_bindings = (GuardedMacroBinding(
-            arena.true(), UnknownMacroValue(environment_origin, name)),)
+            true_guard, UnknownMacroValue(environment_origin, name)),)
     outside_guard = arena.not_(guard)
     remaining: list[GuardedMacroBinding] = []
     for binding in old_bindings:
         residual = arena.and_(binding.guard, outside_guard)
-        if arena.satisfiable(residual) is not Proof.NO:
+        if residual != false_guard and arena.may_be_satisfiable(residual):
             remaining.append(GuardedMacroBinding(residual, binding.value))
-    if arena.satisfiable(guard) is not Proof.NO:
+    if arena.may_be_satisfiable(guard):
         remaining.append(GuardedMacroBinding(guard, value))
     return tuple(remaining)
 
@@ -2621,7 +2634,7 @@ def _normalize_expanded_source_items(
                     sequence, position + 1, fc, following_continues,
                     state_pending_omp(state))
                 for branch in state.alternatives:
-                    if arena.satisfiable(branch.guard) is Proof.NO:
+                    if not arena.may_be_satisfiable(branch.guard):
                         continue
                     child_items, child_state = normalize_sequence(
                         (item,), branch.state, widths[position + 1],
@@ -2652,7 +2665,7 @@ def _normalize_expanded_source_items(
             branches = []
             for alternative in item.alternatives:
                 branch_guard = arena.and_(state.guard, alternative.guard)
-                if state.guard != arena.true() and arena.satisfiable(branch_guard) is Proof.NO:
+                if state.guard != arena.true() and not arena.may_be_satisfiable(branch_guard):
                     continue
                 branch_state = fork(state, alternative.guard)
                 branch_items, branch_state = normalize_sequence(
@@ -3131,7 +3144,7 @@ def _expand_macro_tokens_rec(
         alternatives: list[tuple[SourceAlternative, int]] = []
         for ordinal, binding in enumerate(bindings):
             branch_guard = arena.and_(active_guard, binding.guard)
-            if arena.satisfiable(branch_guard) is Proof.NO:
+            if not arena.may_be_satisfiable(branch_guard):
                 continue
             value = binding.value
             projected = macro_binding_replacement(items, index, value, ordinal)

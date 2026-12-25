@@ -4274,6 +4274,19 @@ class UnitKernel:
                 if wu == "FINAL":
                     return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.FINAL_LIST))
                 if wu in ("PROCEDURE", "GENERIC"):
+                    if not frame.single_binding:
+                        ident = machine.child_identity(
+                            item, ProductionID.PARSE_TYPE_DECL, CallSiteID.TYPE_BINDING_STMT, obs)
+                        bind_child = TypeDeclFrame(
+                            ident,
+                            TypeDeclPhase.BINDING_SPEC,
+                            in_contains=True,
+                            single_binding=True,
+                            cur_is_generic=(wu == "GENERIC"),
+                        )
+                        return CallProductionEffect(
+                            bind_child, ident.return_port,
+                            frame.evolve(phase=TypeDeclPhase.AFTER_CONTAINS_SEGMENT))
                     return ContinueProductionEffect(frame.evolve(
                         phase=TypeDeclPhase.BINDING_SPEC,
                         cur_nopass=False, cur_pass_arg="", cur_deferred=False,
@@ -4395,6 +4408,11 @@ class UnitKernel:
                     SyntaxField("iface", SyntaxScalar(frame.cur_iface)),
                 ),
             )
+            if frame.single_binding:
+                return ReturnValueEffect(StatementProductionResult(
+                    StatementResultKind.STATEMENT_SEGMENT,
+                    SyntaxSequence((*frame.bindings, bnode)),
+                ))
             return ContinueProductionEffect(frame.evolve(
                 phase=TypeDeclPhase.CONTAINS_LOOP,
                 bindings=(*frame.bindings, bnode),

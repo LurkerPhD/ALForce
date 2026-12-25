@@ -616,13 +616,13 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             dt_inner = _derived_type_name_from_var_type(ent_arm.var_type)
                             if not dt_inner:
                                 continue
-                            dt_ent = builder.resolve_derived_type_in_scope(
+                            dt_matches = builder.resolve_derived_types_in_scope(
                                 ent_scope, dt_inner, arena.and_(cur_guard, ent_arm.guard)
                             )
-                            if dt_ent is None:
-                                dt_ent = builder.resolve_derived_type_in_scope(cur_scope, dt_inner, cur_guard)
-                            if dt_ent is not None:
-                                _enqueue_derived_type(dt_ent, arena.and_(cur_guard, ent_arm.guard))
+                            if not dt_matches:
+                                dt_matches = builder.resolve_derived_types_in_scope(cur_scope, dt_inner, cur_guard)
+                            for dt_g, dt_ent in dt_matches:
+                                _enqueue_derived_type(dt_ent, dt_g)
             while pending_types:
                 dt, dt_guard = pending_types.pop()
                 dt_chain: list[tuple[GuardID, CollectedDerivedTypeRecord]] = [(dt_guard, dt)]
@@ -648,9 +648,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             )
                         mem_dt_inner = _derived_type_name_from_var_type(mem.var_type)
                         if mem_dt_inner:
-                            nested_dt = builder.resolve_derived_type_in_scope(rec.scope_id, mem_dt_inner, mem_guard)
-                            if nested_dt is not None:
-                                _enqueue_derived_type(nested_dt, mem_guard)
+                            for nested_g, nested_dt in builder.resolve_derived_types_in_scope(rec.scope_id, mem_dt_inner, mem_guard):
+                                _enqueue_derived_type(nested_dt, nested_g)
 
     block_assoc_types: dict[ScopeID, dict[str, IntrinsicTypeExpr]] = {}
     dynamic_rank_locals: set[str] = set()
@@ -1321,19 +1320,21 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
         for _dname, _dentity in zip(_sf.dummy_names, _sf.dummy_entities):
             stmt_func_dummy_by_scope_name.setdefault((_dentity.scope, _dname), _dentity)
 
-    def _resolve_derived_type_expr(
+    def _resolve_derived_type_expr_cases(
         scope_id: ScopeID,
         var_type: str,
         guard: GuardID,
         node_id: NodeID,
-    ) -> TypeExpr | None:
+    ) -> list[tuple[GuardID, TypeExpr]]:
         norm = normalize_derived_type_spelling(var_type)
         upper = norm.upper()
         if upper == "TYPE(*)":
-            return AssumedTypeExpr()
+            return [(guard, AssumedTypeExpr())]
         if upper == "CLASS(*)":
-            return UnlimitedPolymorphicTypeExpr()
+            return [(guard, UnlimitedPolymorphicTypeExpr())]
         is_poly = upper.startswith("CLASS(")
+        cases: list[tuple[GuardID, TypeExpr]] = []
+        covered = arena.false()
         if (upper.startswith("TYPE(") or is_poly) and norm.endswith(")"):
             inner = norm[5:-1].strip() if upper.startswith("TYPE(") else norm[6:-1].strip()
             if not is_poly:
@@ -1341,28 +1342,39 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 for rc in res_ct.cases:
                     im_ct = builder.intrinsic_module_entity(rc.entity_id)
                     if im_ct is not None and im_ct.kind_category == "intrinsic_type":
-                        return DerivedTypeExpr(
-                            type_id=TypeID(defining_entity=rc.entity_id, declaration_node=rc.entity_id.declaration_node),
-                            polymorphic=False,
+                        cg = arena.and_(guard, rc.guard)
+                        if arena.satisfiable(cg) is not Proof.NO:
+                            cases.append((
+                                cg,
+                                DerivedTypeExpr(
+                                    type_id=TypeID(defining_entity=rc.entity_id, declaration_node=rc.entity_id.declaration_node),
+                                    polymorphic=False,
+                                    parameters=(),
+                                ),
+                            ))
+                            covered = arena.or_(covered, cg)
+            rem_dt = arena.and_(guard, arena.not_(covered)) if covered != arena.false() else guard
+            if arena.satisfiable(rem_dt) is not Proof.NO:
+                for dt_g, dt_rec in builder.resolve_derived_types_in_scope(scope_id, inner, rem_dt):
+                    cases.append((
+                        dt_g,
+                        DerivedTypeExpr(
+                            type_id=dt_rec.type_id,
+                            polymorphic=is_poly,
                             parameters=(),
-                        )
-            dt_rec = builder.resolve_derived_type_in_scope(scope_id, inner, guard)
-            if dt_rec is not None:
-                return DerivedTypeExpr(
-                    type_id=dt_rec.type_id,
-                    polymorphic=is_poly,
-                    parameters=(),
-                )
-        if _guard_in_input_missing_subdomain(scope_id, guard):
-            return None
-        _emit_conf(
-            CellKey(node_id, "R2", "derived_type"),
-            "E_UNBOUND",
-            f"derived type '{var_type}' could not be resolved",
-            guard=guard,
-            node_id=node_id,
-        )
-        return None
+                        ),
+                    ))
+                    covered = arena.or_(covered, dt_g)
+        rem = arena.and_(guard, arena.not_(covered)) if covered != arena.false() else guard
+        if arena.satisfiable(rem) is not Proof.NO and not _guard_in_input_missing_subdomain(scope_id, rem):
+            _emit_conf(
+                CellKey(node_id, "R2", "derived_type"),
+                "E_UNBOUND",
+                f"derived type '{var_type}' could not be resolved",
+                guard=rem,
+                node_id=node_id,
+            )
+        return cases
 
     def _spec_expr_is_resolvable(expr_nid: NodeID, scope_id: ScopeID, guard: GuardID) -> bool:
         if not builder.has_source_node(expr_nid):
@@ -1451,11 +1463,16 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             is_arm_poly = getattr(arm, "is_polymorphic", False)
             if is_arm_poly and norm_vt.upper() in ("TYPE(*)", "CLASS(*)"):
                 return [GuardedCase(arm.guard, UnlimitedPolymorphicTypeExpr(), (arm.origin,))]
-            dt_expr = _resolve_derived_type_expr(scope_id, norm_vt, arm.guard, arm.decl_node_id)
-            if dt_expr is not None:
-                if is_arm_poly and isinstance(dt_expr, DerivedTypeExpr) and not dt_expr.polymorphic:
-                    dt_expr = replace(dt_expr, polymorphic=True)
-                return [GuardedCase(arm.guard, dt_expr, (arm.origin,))]
+            dt_cases = _resolve_derived_type_expr_cases(scope_id, norm_vt, arm.guard, arm.decl_node_id)
+            if dt_cases:
+                return [
+                    GuardedCase(
+                        cg,
+                        (replace(dt_e, polymorphic=True) if is_arm_poly and isinstance(dt_e, DerivedTypeExpr) and not dt_e.polymorphic else dt_e),
+                        (arm.origin,),
+                    )
+                    for cg, dt_e in dt_cases
+                ]
             return []
         cat = intrinsic_category(arm.var_type)
         kind_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = []

@@ -50,6 +50,7 @@ from alforce.lowering.bound_guards import (
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_function,
+    guarded_struct_bindings,
     guarded_struct_members,
 )
 from alforce.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
@@ -1744,9 +1745,30 @@ def _lower_bound_program_impl(
                             binding_eids_by_name.setdefault(decl_fname, bnp.module_name)
 
             if ly.binding_specs:
+                spec_groups: dict[tuple[Any, ...], tuple[Any, list[GuardID]]] = {}
                 for bsgv in ly.binding_specs:
-                    bspec = guarded_case_value_or_none(bsgv, ly.guard, program.guard_arena())
-                    if bspec is None:
+                    for bsc in bsgv.cases:
+                        bspec = bsc.value
+                        bkey = (
+                            bspec.name,
+                            bspec.target,
+                            bspec.nopass,
+                            bspec.pass_arg,
+                            bspec.generics,
+                            bspec.iface,
+                            bspec.deferred,
+                            bspec.non_overridable,
+                        )
+                        if bkey not in spec_groups:
+                            spec_groups[bkey] = (bspec, [bsc.guard])
+                        else:
+                            spec_groups[bkey][1].append(bsc.guard)
+                for bspec, bguards in spec_groups.values():
+                    eff_bg = arena.and_(
+                        eff_ly_guard,
+                        bguards[0] if len(bguards) == 1 else arena.or_(*bguards),
+                    )
+                    if arena.satisfiable(eff_bg) is Proof.NO:
                         continue
                     tmod = binding_eids_by_name.get(bspec.target, mod_name_str) if bspec.target else ""
                     tabsym = (
@@ -1754,20 +1776,32 @@ def _lower_bound_program_impl(
                         if (bspec.target and not bspec.deferred and not bspec.generics)
                         else ""
                     )
-                    cpp_bindings.append(
-                        CppStructBinding(
-                            name=bspec.name,
-                            target=bspec.target,
-                            nopass=bspec.nopass,
-                            pass_arg=bspec.pass_arg,
-                            generics=list(bspec.generics),
-                            iface=bspec.iface,
-                            deferred=bspec.deferred,
-                            non_overridable=bspec.non_overridable,
-                            target_module=tmod,
-                            target_abi_symbol=tabsym,
-                        )
+                    binding = CppStructBinding(
+                        name=bspec.name,
+                        target=bspec.target,
+                        nopass=bspec.nopass,
+                        pass_arg=bspec.pass_arg,
+                        generics=list(bspec.generics),
+                        iface=bspec.iface,
+                        deferred=bspec.deferred,
+                        non_overridable=bspec.non_overridable,
+                        target_module=tmod,
+                        target_abi_symbol=tabsym,
                     )
+                    if arena.implies(eff_ly_guard, eff_bg) is Proof.YES:
+                        cpp_bindings.append(binding)
+                    else:
+                        cpp_bindings.extend(
+                            guarded_struct_bindings(
+                                program,
+                                arena,
+                                eff_ly_guard,
+                                [
+                                    (eff_bg, [binding]),
+                                    (arena.and_(eff_ly_guard, arena.not_(eff_bg)), []),
+                                ],
+                            )
+                        )
             else:
                 saw_empty_tbp = False
 
@@ -2003,8 +2037,12 @@ def _lower_bound_program_impl(
             if prepended_structs:
                 tu.struct_defs = [*prepended_structs, *tu.struct_defs]
             header_proc_names: set[str] = set()
-            for sd in tu.struct_defs:
-                for b in sd.bindings:
+            def _collect_header_binding_procs(bindings_seq: Sequence[CppStructBinding]) -> None:
+                for b in bindings_seq:
+                    if b.guarded_arms is not None:
+                        for _dir, arm_bs in b.guarded_arms:
+                            _collect_header_binding_procs(arm_bs)
+                        continue
                     if b.name and b.target and not getattr(b, "deferred", False):
                         header_proc_names.add(b.target.lower())
                         header_proc_names.add(
@@ -2012,6 +2050,9 @@ def _lower_bound_program_impl(
                             if (b.target_module or "")
                             else DEFAULT_TARGET.mangle(b.target)
                         )
+
+            for sd in tu.struct_defs:
+                _collect_header_binding_procs(sd.bindings)
                 if sd.scalar_final:
                     header_proc_names.add(
                         DEFAULT_TARGET.module_symbol(sd.scalar_final_module or "", sd.scalar_final)

@@ -155,6 +155,7 @@ class CppStructBinding:
     #: is: the emitter states the answer, it does not look one up.
     target_module: str = ""
     target_abi_symbol: str = ""
+    guarded_arms: Optional[List[Tuple[str, List['CppStructBinding']]]] = None
 
 
 @dataclass

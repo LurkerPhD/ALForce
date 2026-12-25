@@ -397,3 +397,89 @@ end program
 """
     cfg = _write_source(tmp_path, 'allguarded', only_guarded)
     assert openmp_sources(cfg) == []
+
+
+def _write_multi_sources(
+    tmp_path: Path,
+    name: str,
+    files: dict[str, str],
+    *,
+    extra_fflags: str = '',
+) -> dict:
+    root = tmp_path / name
+    tree = root / 'tree'
+    src = tree / 'src'
+    src.mkdir(parents=True)
+    entries = []
+    stems = []
+    for fname, content in files.items():
+        (src / fname).write_text(content)
+        stem = f'src/{Path(fname).stem}'
+        stems.append(stem)
+        flags = f'{extra_fflags} ' if extra_fflags else ''
+        entries.append({
+            'directory': f'{TREE}/src',
+            'command': f'gfortran {flags}-c {TREE}/src/{fname} -o {Path(fname).stem}.o',
+            'file': f'{TREE}/src/{fname}',
+            'output': f'{Path(fname).stem}.o',
+            'stem': stem,
+            'variant': 'fortran',
+        })
+    proto = {
+        'protocol_version': 1,
+        'comment': name,
+        'compile_commands': entries,
+        'products': [
+            {'output': f'{TREE}/bin/app', 'kind': 'exe', 'driver': 'gfortran',
+             'members': stems},
+        ],
+        'generated_inputs': [],
+    }
+    proto_path = root / 'protocol.json'
+    proto_path.write_text(json.dumps(proto))
+    return {'protocol': {'fortran': str(proto_path)}, 'tree_root': str(tree),
+            'target_dir': str(root / 'build'), 'corpus_root': str(root),
+            '_config_dir': str(root)}
+
+
+def test_conditional_openmp_use_of_missing_module_suppresses_synthesized_openmp(tmp_path):
+    from scripts_v2.edd.builder_seam import layout_from_config, openmp_sources
+    cfg = _write_multi_sources(
+        tmp_path,
+        'missing_cond_mod',
+        {
+            'a.f90': 'subroutine a()\n!$omp critical\n!$omp end critical\nend subroutine\n',
+            'b.f90': 'program b\n!$ use MissingOmpMod, only: s\nend program\n',
+        },
+    )
+    assert openmp_sources(cfg) == []
+    assert layout_from_config(cfg, target_dir=Path(cfg['target_dir'])).openmp is False
+
+
+def test_conditional_openmp_use_of_standard_or_provided_module_keeps_openmp(tmp_path):
+    from scripts_v2.edd.builder_seam import layout_from_config, openmp_sources
+    cfg = _write_multi_sources(
+        tmp_path,
+        'provided_cond_mod',
+        {
+            'a.f90': 'subroutine a()\n!$omp critical\n!$omp end critical\nend subroutine\n',
+            'p.f90': 'module ProvidedOmpMod\nend module ProvidedOmpMod\n',
+            'b.f90': 'program b\n!$ use omp_lib\n!$ use ProvidedOmpMod\nend program\n',
+        },
+    )
+    assert openmp_sources(cfg) == [f'{TREE}/src/a.f90']
+    assert layout_from_config(cfg, target_dir=Path(cfg['target_dir'])).openmp is True
+
+
+def test_protocol_with_explicit_openmp_flag_not_suppressed(tmp_path):
+    from scripts_v2.edd.builder_seam import openmp_sources
+    cfg = _write_multi_sources(
+        tmp_path,
+        'explicit_omp_flag',
+        {
+            'a.f90': 'subroutine a()\n!$omp critical\n!$omp end critical\nend subroutine\n',
+            'b.f90': 'program b\n!$ use MissingOmpMod, only: s\nend program\n',
+        },
+        extra_fflags='-fopenmp',
+    )
+    assert openmp_sources(cfg) == [f'{TREE}/src/a.f90']

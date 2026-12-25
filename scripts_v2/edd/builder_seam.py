@@ -36,6 +36,21 @@ def declares_protocol(cfg: dict | None) -> bool:
     return bool((cfg or {}).get('protocol'))
 
 
+_MOD_DEF_RE = re.compile(
+    r'^\s*module\s+(?!procedure\b|subroutine\b|function\b)([a-zA-Z]\w*)',
+    re.IGNORECASE,
+)
+_OMP_COND_USE_RE = re.compile(
+    r'^(?:\s*!\$|[cC*]\$)\s+use\s+(?:,\s*(?:non_intrinsic|intrinsic)\s*::\s*|::\s*)?([a-zA-Z]\w*)',
+    re.IGNORECASE,
+)
+_OPENMP_STD_MODULES = frozenset({
+    'omp_lib', 'omp_lib_kinds',
+    'iso_fortran_env', 'iso_c_binding',
+    'ieee_arithmetic', 'ieee_exceptions', 'ieee_features',
+})
+
+
 def openmp_sources(cfg: dict) -> list[str]:
     """The COMPILED sources of this corpus that carry an OpenMP sentinel.
 
@@ -77,8 +92,17 @@ def openmp_sources(cfg: dict) -> list[str]:
 
     tree = protocol_tree(cfg)
     corpus = corpus_root(cfg)
+    proto = Protocol.load(path)
     hits: list[str] = []
-    for entry in Protocol.load(path).compilation:
+    has_protocol_openmp = False
+    defined_mods: set[str] = set(_OPENMP_STD_MODULES)
+    cond_uses: set[str] = set()
+    for entry in proto.compilation:
+        cmd = entry.command_line()
+        if '-fopenmp' in cmd or '-qopenmp' in cmd:
+            has_protocol_openmp = True
+        for provided in getattr(entry, 'provides', ()) or ():
+            defined_mods.add(str(provided).lower())
         spelled = entry.file
         if not spelled:
             continue
@@ -94,6 +118,22 @@ def openmp_sources(cfg: dict) -> list[str]:
             continue
         if _states_an_unconditional_sentinel(text, is_omp_directive):
             hits.append(spelled)
+        for line in text.splitlines():
+            m = _MOD_DEF_RE.match(line)
+            if m:
+                defined_mods.add(m.group(1).lower())
+            u = _OMP_COND_USE_RE.match(line)
+            if u:
+                cond_uses.add(u.group(1).lower())
+    if hits and not has_protocol_openmp:
+        missing = sorted(mod for mod in cond_uses if mod not in defined_mods)
+        if missing:
+            log.action(
+                'skipping synthesized OpenMP flags: conditional OpenMP USE '
+                f"references module(s) absent from protocol: {', '.join(missing[:5])}",
+                action=Action.INFO,
+            )
+            return []
     return sorted(hits)
 
 

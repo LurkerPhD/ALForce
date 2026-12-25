@@ -5089,18 +5089,23 @@ class ProductionMachine:
                 if recovered is None:
                     raise
                 batch = _fast_batch_one(recovered)
+            added_return = False
             for updated in batch.work_items:
                 if updated.completed:
                     completed.append(updated)
                 else:
                     pending.append(updated)
-            if len(pending) > 1 or (
-                    len(pending) == 1
-                    and pending[0].last_return is not None
-                    and pending[0].last_return.caller is not None
-                    and pending[0].source_paths != ((),)
-                    and isinstance(pending[0].last_return.value, StatementProductionResult)
-                    and pending[0].last_return.value.kind is StatementResultKind.STATEMENT_SEGMENT):
+                    if (updated.last_return is not None
+                            and updated.last_return.caller is not None):
+                        added_return = True
+            if added_return and (
+                    len(pending) > 1 or (
+                        len(pending) == 1
+                        and pending[0].source_paths != ((),)
+                        and isinstance(pending[0].last_return, ProductionResume)
+                        and isinstance(pending[0].last_return.value, StatementProductionResult)
+                        and pending[0].last_return.value.kind is StatementResultKind.STATEMENT_SEGMENT
+                    )):
                 pending = deque(self._join_return_port_choices(tuple(pending)))
         return tuple(completed)
 

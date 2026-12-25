@@ -226,3 +226,59 @@ report JSON 里的 `timestamp` 字段会被归一掉，避免**假**非确定性
 
 **当前的余量在哪**：MYSTRAN 的额外开销在 **MITC4 族**（`docs/reference/mystran-perf-baseline.md`
 与 memory 系列）。整矩阵表达式是下一个杠杆（`mitc4-whole-matrix-expression-is-the-next-lever`）。
+
+---
+
+## 8. 语料性能的标准测法：`scripts_v2/corpus_perf.py`
+
+一个总耗时比值不是性能测量：它把一个慢 30 倍的用例藏在五十个持平的用例后面，
+不涉及内存，而且当 Fortran 一侧只是复用了旧会话的数据时，它甚至不是"同一个量"的比值。
+实测过的三种失真（均来自 `bench_runs`）：
+
+| 现象 | 原因 |
+|---|---|
+| MYSTRAN 比值 138.8x | Fortran 基线行只记了"准备 origin"的墙钟 0.04s，把 CPU 总时间除了上去 |
+| dftd4 比值 0.021x | Fortran 8 个用例、C++ 9 个用例，用例集不同却直接相除 |
+| bspline 比值 0.83x | C++ 只跑了 3/9 且中止，仍然算了比值 |
+
+`corpus_perf.py` 对同一语料的 **同一套 suite**，在 **同一会话** 里 **交替**（F→C、C→F、…，先丢弃
+`--warmup` 对）运行 `origin_<mode>` 与 `curr` 两个构建，不转换、不构建，只测量。
+
+### 8.1 有效性（不满足则不给比值，`valid: false`）
+
+| 条件 | 检查 |
+|---|---|
+| 构建等价 | 两侧 `-O` 级别相同（取最后一个 `-O*`），且两侧都带 `-falign-functions=64`（见 §3）；否则拒绝，除非 `--allow-flag-mismatch` |
+| 全部通过 | 每一次运行 `ok` 且 `failed == 0` |
+| 用例集一致 | 两侧所有运行执行的用例名集合完全相同 |
+| 同量比较 | 比值只用 suite 自报的 CPU 秒（`Benchmark Total CPU time`，`RUSAGE_CHILDREN` 增量），不使用墙钟 |
+
+执行环境：`OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` 默认 1；`--cpu-pin` 经 `taskset`
+绑核；并行度由语料 plan 自己决定，CPU 秒对并行度不敏感。
+
+### 8.2 四个视图
+
+| 视图 | 指标 | 回答什么 |
+|---|---|---|
+| A. 时间 | 总 CPU 比；各侧 min/median/max 与 RSD；范围是否重叠、是否在 2% 噪声内；逐用例 geomean / P50 / P90 / max；最慢 3 个用例 | 整体慢多少、慢在哪、是否可信 |
+| B. 计数器（`--perf-stat`） | instructions、cycles、IPC、branch-misses、cache-misses 的比值 | 慢是"指令多"还是"微架构差"；instructions 比值几乎不受负载影响 |
+| C. 内存 | 每侧最重的单个进程的峰值 RSS，及比值 | 内存膨胀/泄漏（tblite `xtb-param` 曾涨到 30 GiB，Fortran 17 MiB，总时间比值只有 3.7x，看不出） |
+| D. 构建 | 两侧实际构建参数、是否等价 | 防止 `-O0` 对 `-O2` |
+
+逐用例比值只统计 Fortran 侧不短于 `--min-case-ms`（默认 50 ms）的用例；更短的用例由进程启动与 I/O 主导，
+单独计数（`n_short_cases`），不进入 geomean / 分位数。
+
+### 8.3 与接受线的关系
+
+- 版本回归：仍按 §1 对 `all_pass` 做同会话 ABAB（`current / all_pass <= 1.02`）。
+- 对原生 Fortran：本节的四个视图，长期追踪离原生还有多远。
+
+### 8.4 `bench_runs` 的比值规则
+
+`bench_runs.ratio` 只在**同一个量**上计算：两侧用例集相同时用逐用例总和；否则两侧都有 suite 自报 CPU 时用 CPU；
+**从不使用墙钟**，失败的运行不记比值。`ensure_origin` 发现 origin 已存在而直接复用时，不再写入 Fortran 基线行。
+
+```bash
+python3 scripts_v2/corpus_perf.py -c configs/f2c_mystran.json
+python3 scripts_v2/corpus_perf.py -c configs/f2c_lapack.json --pairs 5 --cpu-pin 2-5 --perf-stat --json-out /tmp/lapack.json
+```

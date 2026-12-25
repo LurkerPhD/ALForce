@@ -983,13 +983,47 @@ class _BenchRunsRepo:
     def __init__(self, store: 'Store'):
         self._s = store
 
-    def _effective_seconds(self, row: dict[str, Any] | None) -> float | None:
-        if not row:
+    @staticmethod
+    def _matched_seconds(
+        *,
+        cases: dict[str, float] | None,
+        case_sum_seconds: float | None,
+        cpu_seconds: float | None,
+        orig: dict[str, Any] | None,
+    ) -> tuple[float, float] | None:
+        """Return ``(current, origin)`` seconds measured on the SAME quantity, or None.
+
+        A ratio is only meaningful when numerator and denominator are the same
+        measurement of the same workload:
+
+        * per-case sums, and only when both sides ran exactly the same cases;
+        * else the suite-reported total CPU time on both sides.
+
+        Wall-clock is never used: the origin row's wall time is the cost of
+        preparing the reference (often a directory check), not of running the
+        suite, and dividing a CPU or per-case total by it produced ratios of
+        138x for MYSTRAN.
+        """
+        if not orig:
             return None
-        for key in ('case_sum_seconds', 'cpu_seconds', 'wall_seconds'):
-            val = row.get(key)
-            if val is not None and float(val) > 0.0:
-                return float(val)
+        o_cases = orig.get('cases') or {}
+        if cases and o_cases and set(cases) == set(o_cases):
+            o_sum = orig.get('case_sum_seconds')
+            if o_sum is None:
+                o_sum = sum(float(v) for v in o_cases.values())
+            c_sum = case_sum_seconds
+            if c_sum is None:
+                c_sum = sum(float(v) for v in cases.values())
+            if float(o_sum) > 0.0 and float(c_sum) > 0.0:
+                return float(c_sum), float(o_sum)
+        o_cpu = orig.get('cpu_seconds')
+        if (
+            cpu_seconds is not None
+            and float(cpu_seconds) > 0.0
+            and o_cpu is not None
+            and float(o_cpu) > 0.0
+        ):
+            return float(cpu_seconds), float(o_cpu)
         return None
 
     def latest(
@@ -1045,21 +1079,17 @@ class _BenchRunsRepo:
     ) -> int:
         cname = canonical_corpus_name(corpus)
         stamp = ts or log.now_str()
-        if origin_cpu_seconds is None and side != 'fortran':
+        if side != 'fortran' and ok and origin_cpu_seconds is None and ratio is None:
             orig = self.latest(cname, stage='origin', side='fortran')
-            origin_cpu_seconds = self._effective_seconds(orig)
-        if ratio is None and origin_cpu_seconds and origin_cpu_seconds > 0.0:
-            cur_s = (
-                case_sum_seconds
-                if (case_sum_seconds is not None and case_sum_seconds > 0.0)
-                else (
-                    cpu_seconds
-                    if (cpu_seconds is not None and cpu_seconds > 0.0)
-                    else wall_seconds
-                )
+            matched = self._matched_seconds(
+                cases=cases,
+                case_sum_seconds=case_sum_seconds,
+                cpu_seconds=cpu_seconds,
+                orig=orig,
             )
-            if cur_s is not None and cur_s > 0.0:
-                ratio = round(float(cur_s) / float(origin_cpu_seconds), 4)
+            if matched is not None:
+                cur_s, origin_cpu_seconds = matched
+                ratio = round(cur_s / origin_cpu_seconds, 4)
         cases_str = json.dumps(cases or {}, sort_keys=True)
         with self._s.tx():
             cur = self._s.conn.execute(

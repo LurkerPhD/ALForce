@@ -3329,5 +3329,235 @@ def test_unit_events_do_not_bleed_across_workflows_reusing_unit_key(tmp_path):
     assert trace_wf1['heartbeat']['tool_calls'] == 7
 
 
+def test_generic_intra_workflow_parent_unit_key_tree(tmp_path):
+    """Generic intra-workflow parent_unit_key nests units without bisect logic."""
+    from util import check_tree_monotonic
+
+    db_path = tmp_path / 'intra_wf.db'
+    wf = 'EDD主流程-demo-1226_030000'
+    with store.Store(db_path) as s:
+        for ukey, puk, kind, st_ts, fin_ts, dur_ms in (
+            ('demo:step:a', '', 'step_a', '2026-12-26 03:00:00', '2026-12-26 03:00:10', 1000),
+            ('demo:step:b', 'demo:step:a', 'step_b', '2026-12-26 03:00:01', '2026-12-26 03:00:05', 2000),
+            ('demo:step:c', 'demo:step:b', 'step_c', '2026-12-26 03:00:02', '2026-12-26 03:00:04', 3000),
+            ('demo:step:d', 'demo:step:a', 'step_d', '2026-12-26 03:00:06', '2026-12-26 03:00:09', 4000),
+        ):
+            s.units.start(
+                ukey,
+                workflow_id=wf,
+                parent_unit_key=puk,
+                corpus='demo',
+                stage='runtime',
+                kind=kind,
+                started=st_ts,
+            )
+            s.units.finish(
+                ukey,
+                status='completed',
+                outcome='ok',
+                result={'duration_ms': dur_ms},
+                finished=fin_ts,
+            )
+
+    snap = projection.collect_snapshot(db_path, recent_units=50)
+    tree = projection.build_workflow_tree_data(
+        snap['recent_units'], active_keys=set(), corpora=snap.get('corpora'),
+    )
+    assert len(tree) == 1
+    wf_node = tree[0]['stages'][0]['workflows'][0]
+    assert len(wf_node['entries']) == 1
+    a = wf_node['entries'][0]
+    assert a['unit']['unit_key'] == 'demo:step:a'
+    assert [e['unit']['unit_key'] for e in a['entries']] == ['demo:step:b', 'demo:step:d']
+    assert [e['unit']['unit_key'] for e in a['entries'][0]['entries']] == ['demo:step:c']
+    # Workflow stats include every nested unit (no dropped children).
+    assert wf_node['stats']['unit_count'] == 4
+    check_tree_monotonic.assert_tree_monotonic(tree)
+
+
+def test_bisect_native_db_tree_render_collapse_and_hover(tmp_path):
+    """DB-native bisect units render slice/depth labels, collapse PASS leaves, keep toggles, and pass monotonicity."""
+    from typing import Any
+    from textual.widgets import Tree
+    from util import check_tree_monotonic
+
+    db_path = tmp_path / 'bisect_native.db'
+    wf = 'EDD↳二分-demo-030000'
+    fix_wf = 'EDD↳提取-demo-二分定位-f04-第1轮-030000'
+    parent_edd = 'EDD主流程-demo-1226_030000'
+
+    def _add_batch(
+        s,
+        seq: int,
+        *,
+        parent_uk: str,
+        stems: list[str],
+        lo: int,
+        hi: int,
+        total: int,
+        depth: int,
+        layer: int = 0,
+        is_retest: bool = False,
+        outcome: str = 'PASS',
+        ts_base: int,
+        running_only: bool = False,
+    ) -> tuple[str, str]:
+        build_uk = f'bisect:batch_build:demo:{seq}:h1'
+        bench_uk = f'bisect:batch_bench:demo:{seq}:h1'
+        st = f'2026-12-26 03:{ts_base // 60:02d}:{ts_base % 60:02d}'
+        fin = f'2026-12-26 03:{(ts_base + 2) // 60:02d}:{(ts_base + 2) % 60:02d}'
+        meta = {
+            'cur_seq': seq,
+            'cur_layer': layer,
+            'layer_total': total,
+            'slice_start': lo,
+            'slice_end': hi,
+            'split_depth': depth,
+            'is_retest': is_retest,
+            'batch': stems,
+            'cur_parent': None if not parent_uk else int(parent_uk.split(':')[3]),
+        }
+        s.units.start(
+            build_uk, workflow_id=wf, parent_workflow_id=parent_edd,
+            parent_unit_key=parent_uk, corpus='demo', stage='runtime',
+            kind='u_bisect_batch_build', started=st,
+        )
+        if running_only:
+            events.EventSink(store=s, workflow_id=wf, run_id='r', unit_key=build_uk).emit(
+                'unit.heartbeat',
+                {
+                    'phase': 'batch_build',
+                    'seq': seq,
+                    'layer': layer,
+                    'layer_total': total,
+                    'slice_start': lo,
+                    'slice_end': hi,
+                    'split_depth': depth,
+                    'is_retest': is_retest,
+                    'batch': stems,
+                },
+            )
+            return build_uk, bench_uk
+        s.units.finish(build_uk, status='completed', outcome='ok', result=meta, finished=fin)
+        s.units.start(
+            bench_uk, workflow_id=wf, parent_workflow_id=parent_edd,
+            parent_unit_key=build_uk, corpus='demo', stage='runtime',
+            kind='u_bisect_batch_bench_classify', started=fin,
+        )
+        fin2 = f'2026-12-26 03:{(ts_base + 4) // 60:02d}:{(ts_base + 4) % 60:02d}'
+        s.units.finish(
+            bench_uk, status='completed', outcome='ok',
+            result={'outcome': outcome}, finished=fin2,
+        )
+        return build_uk, bench_uk
+
+    with store.Store(db_path) as s:
+        b1, _ = _add_batch(
+            s, 1, parent_uk='', stems=[f'src/f{i:02d}.f90' for i in range(1, 6)],
+            lo=1, hi=5, total=10, depth=1, outcome='SPLIT', ts_base=0,
+        )
+        b2, _ = _add_batch(
+            s, 2, parent_uk=b1, stems=[f'src/f{i:02d}.f90' for i in range(1, 4)],
+            lo=1, hi=3, total=10, depth=2, outcome='PASS', ts_base=10,
+        )
+        b3, _ = _add_batch(
+            s, 3, parent_uk=b1, stems=['src/f04.f90', 'src/f05.f90'],
+            lo=4, hi=5, total=10, depth=2, outcome='SPLIT', ts_base=20,
+        )
+        b4, bench4 = _add_batch(
+            s, 4, parent_uk=b3, stems=['src/f04.f90'],
+            lo=4, hi=4, total=10, depth=3, outcome='NEEDS_FIX', ts_base=30,
+        )
+        s.units.start(
+            'fix:begin:demo:src/f04.f90:1', workflow_id=fix_wf,
+            parent_workflow_id=wf, parent_unit_key=bench4,
+            corpus='demo', stage='runtime', kind='fix_begin',
+            started='2026-12-26 03:00:35',
+        )
+        s.units.finish(
+            'fix:begin:demo:src/f04.f90:1', status='completed', outcome='ok',
+            finished='2026-12-26 03:00:36',
+        )
+        _add_batch(
+            s, 5, parent_uk=b4, stems=['src/f04.f90'],
+            lo=4, hi=4, total=10, depth=3, is_retest=True, outcome='PASS', ts_base=40,
+        )
+        _add_batch(
+            s, 6, parent_uk='', stems=[f'src/f{i:02d}.f90' for i in range(6, 11)],
+            lo=6, hi=10, total=10, depth=1, ts_base=50, running_only=True,
+        )
+
+    snap = projection.collect_snapshot(db_path, recent_units=100)
+    merged, active = watch._merge_tree_units(snap, include_active=True)
+    tree_data = projection.build_workflow_tree_data(
+        merged, active_keys=active, corpora=snap.get('corpora'),
+    )
+    check_tree_monotonic.assert_tree_monotonic(tree_data)
+
+    tree_widget: Tree = Tree('')
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    check_tree_monotonic.assert_rendered_tree_monotonic(tree_widget)
+
+    # Render full tree including collapsed nodes to verify text and markup escaping.
+    all_lines: list[tuple[int, str, Any]] = []
+
+    def _collect(node: Any, depth: int = 0) -> None:
+        all_lines.append((depth, node.label.plain, node))
+        for ch in node.children:
+            _collect(ch, depth + 1)
+
+    _collect(tree_widget.root)
+    joined = '\n'.join(lbl for _, lbl, _ in all_lines)
+    assert '[1-5/10]' in joined
+    assert '[1-3/10]' in joined
+    assert '[4-5/10]' in joined
+    assert '[4/10]' in joined
+    assert '[6-10/10]' in joined
+    assert '复验批次 #5 L0 [4/10] (f04.f90)' in joined
+    assert '拆分' in joined and '需修复' in joined and '通过' in joined
+
+    # Faithful translation: every expandable node starts expanded (no hidden collapse heuristics).
+    by_ukey = {
+        n.data['data']['unit_key']: n
+        for _, _, n in all_lines
+        if isinstance(n.data, dict) and n.data.get('kind') == 'unit'
+    }
+    assert by_ukey[b1].is_expanded is True
+    assert by_ukey[b2].is_expanded is True
+    assert by_ukey[b3].is_expanded is True
+    assert by_ukey[b4].is_expanded is True
+    # Node #6 is a leaf while running (no children yet), so Textual marks it non-expandable.
+    assert list(by_ukey['bisect:batch_build:demo:6:h1'].children) == []
+    assert by_ukey['bisect:batch_build:demo:6:h1'].is_expanded is False
+
+    # Manual collapse state persists across refresh.
+    by_ukey[b2].collapse()
+    by_ukey[b1].collapse()
+    watch._populate_workflow_tree(tree_widget, snap, lang='zh')
+    by_ukey_after: dict[str, Any] = {}
+
+    def _map_units(node: Any) -> None:
+        if isinstance(node.data, dict) and node.data.get('kind') == 'unit':
+            by_ukey_after[node.data['data']['unit_key']] = node
+        for ch in node.children:
+            _map_units(ch)
+
+    _map_units(tree_widget.root)
+    assert by_ukey_after[b2].is_expanded is False
+    assert by_ukey_after[b1].is_expanded is False
+
+    # Hover panel shows bisect slice metadata cleanly.
+    hover_b4 = watch._build_hover_text({'kind': 'unit', 'data': by_ukey_after[b4].data['data']}, lang='zh').plain
+    assert '依赖层: L0' in hover_b4
+    assert '二分深度: 第3层' in hover_b4
+    assert '切片区间: 4/10' in hover_b4
+    assert '父批次: #3' in hover_b4
+    assert 'f04.f90' in hover_b4
+    hover_b6 = watch._build_hover_text(
+        {'kind': 'unit', 'data': by_ukey_after['bisect:batch_build:demo:6:h1'].data['data']}, lang='zh',
+    ).plain
+    assert '切片区间: 6-10/10' in hover_b6
+
+
 
 

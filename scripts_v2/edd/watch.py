@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from rich.markup import escape as _markup_escape
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -412,6 +413,34 @@ def _format_unit_key_display(unit_key: str) -> str:
     return ':'.join(kept) if kept else unit_key
 
 
+_BISECT_OUTCOME_META = {
+    'PASS': ('通过', 'PASS', 'green'),
+    'SPLIT': ('拆分', 'SPLIT', 'bold yellow'),
+    'NEEDS_FIX': ('需修复', 'NEEDS_FIX', 'bold red'),
+    'FALLBACK': ('回退Fortran', 'FALLBACK', 'magenta'),
+    'TIMEOUT_RETRY': ('超时重试', 'RETRY', 'yellow'),
+    'GLOBAL_FAIL': ('全局失败', 'GLOBAL_FAIL', 'bold red'),
+    'FALSE_CLEAN': ('伪通过', 'FALSE_CLEAN', 'bold red'),
+}
+
+
+def _fmt_slice_range(data: dict[str, Any]) -> str:
+    lo = data.get('slice_start')
+    hi = data.get('slice_end')
+    tot = data.get('layer_total')
+    if lo is None or tot is None:
+        return ''
+    try:
+        lo_i = int(lo)
+        tot_i = int(tot)
+        hi_i = int(hi) if hi is not None else lo_i
+    except (TypeError, ValueError):
+        return ''
+    if lo_i <= 0 or tot_i <= 0:
+        return ''
+    return f'{lo_i}/{tot_i}' if lo_i == hi_i else f'{lo_i}-{hi_i}/{tot_i}'
+
+
 def _format_unit_action(
     unit_key: str,
     kind: str,
@@ -503,10 +532,49 @@ def _format_unit_action(
         return '二分干净集基线验证' if zh else 'Bisect clean-set baseline'
     if k == 'u_bisect_batch_build' or unit_key.startswith('bisect:batch_build:'):
         seq = parts[3] if len(parts) >= 4 else ''
+        slice_txt = _fmt_slice_range(res_data)
+        if slice_txt:
+            raw_layer = res_data.get('cur_layer')
+            if raw_layer is None:
+                raw_layer = res_data.get('layer')
+            layer_tag = f' L{raw_layer}' if raw_layer is not None else ''
+            stems = res_data.get('batch') if isinstance(res_data.get('batch'), list) else []
+            if len(stems) == 1:
+                stem_info = _stem_short(str(stems[0]))
+            elif stems:
+                stem_info = f'{len(stems)}个文件' if zh else f'{len(stems)} stems'
+            elif res_data.get('batch_size'):
+                cnt = res_data['batch_size']
+                stem_info = f'{cnt}个文件' if zh else f'{cnt} stems'
+            else:
+                stem_info = ''
+            info_sfx = f' ({stem_info})' if stem_info else ''
+            if res_data.get('is_retest'):
+                return (
+                    f'复验批次 #{seq}{layer_tag} [{slice_txt}]{info_sfx}'
+                    if zh
+                    else f'Retest batch #{seq}{layer_tag} [{slice_txt}]{info_sfx}'
+                )
+            depth = res_data.get('split_depth')
+            depth_tag = (
+                (f' 第{depth}层' if zh else f' D{depth}')
+                if depth is not None
+                else ''
+            )
+            return (
+                f'二分批次构建 #{seq}{layer_tag}{depth_tag} [{slice_txt}]{info_sfx}'
+                if zh
+                else f'Bisect batch build #{seq}{layer_tag}{depth_tag} [{slice_txt}]{info_sfx}'
+            )
         return f'二分批次构建 #{seq}' if zh else f'Bisect batch build #{seq}'
     if k == 'u_bisect_batch_bench_classify' or unit_key.startswith('bisect:batch_bench:'):
         seq = parts[3] if len(parts) >= 4 else ''
-        return f'二分批次运行判别 #{seq}' if zh else f'Bisect batch bench #{seq}'
+        base = f'二分批次运行判别 #{seq}' if zh else f'Bisect batch bench #{seq}'
+        outcome = str(res_data.get('outcome') or '')
+        if outcome:
+            o_zh, o_en, _ = _BISECT_OUTCOME_META.get(outcome, (outcome, outcome, 'yellow'))
+            return f"{base} {o_zh if zh else o_en}"
+        return base
     if k == 'u_bisect_final_probe' or unit_key.startswith('bisect:final_probe:'):
         return '二分终验探测' if zh else 'Bisect final probe'
 
@@ -556,6 +624,8 @@ def _format_unit_action(
 def _format_unit_leaf(u: dict[str, Any], *, is_active: bool, lang: str = 'zh') -> str:
     st = u.get('status') or ('running' if is_active else '-')
     res_data = u.get('result') if isinstance(u.get('result'), dict) else {}
+    hb = u.get('heartbeat') if isinstance(u.get('heartbeat'), dict) else {}
+    eff_data = {**hb, **res_data}
     if not is_active and u.get('outcome') == 'not_passed':
         st_disp = '未通过' if lang == 'zh' else 'not passed'
         s_style = 'bold red'
@@ -570,7 +640,7 @@ def _format_unit_leaf(u: dict[str, Any], *, is_active: bool, lang: str = 'zh') -
     commit = f" [dim]{u['git_commit'][:8]}[/dim]" if u.get('git_commit') else ''
     kind = u.get('kind') or 'unit'
     raw_ukey = str(u['unit_key'])
-    action_text = _format_unit_action(raw_ukey, str(kind), res_data, lang)
+    action_text = _markup_escape(_format_unit_action(raw_ukey, str(kind), eff_data, lang))
     badge, k_style = _unit_category_meta(raw_ukey, str(kind), lang)
     key_style = f'bold {k_style}' if is_active and 'bold' not in k_style else k_style
     return (
@@ -1069,13 +1139,39 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
                 _add_pair('失败文件', 'Failed stems', _fmt_kv_value(res_data['failed_stems']), style='yellow')
             shown_keys.update({'n_pass', 'passed', 'n_total', 'total', 'n_fail', 'failed', 'failed_stems'})
         elif 'stem_build' in kl or 'sweep_build' in kl or 'baseline_build' in kl or 'bisect' in kl or 'bench' in kl:
+            hb_data = data.get('heartbeat') if isinstance(data.get('heartbeat'), dict) else {}
+            bdata = {**hb_data, **res_data}
+            if bdata.get('cur_layer') is not None or bdata.get('layer') is not None:
+                lval = bdata.get('cur_layer') if bdata.get('cur_layer') is not None else bdata.get('layer')
+                _add_pair('依赖层', 'Layer', f'L{lval}', style='bright_magenta')
+            if bdata.get('split_depth') is not None:
+                sd = bdata['split_depth']
+                _add_pair('二分深度', 'Split depth', f'第{sd}层' if zh else f'D{sd}', style='bright_cyan')
+            slice_txt = _fmt_slice_range(bdata)
+            if slice_txt:
+                _add_pair('切片区间', 'Slice', slice_txt, style='bold bright_yellow')
+            if bdata.get('is_retest'):
+                _add_pair('复验', 'Retest', '是' if zh else 'Yes', style='bright_green')
+            if bdata.get('cur_parent') is not None or bdata.get('parent_seq') is not None:
+                pval = bdata.get('cur_parent') if bdata.get('cur_parent') is not None else bdata.get('parent_seq')
+                _add_pair('父批次', 'Parent', f'#{pval}', style='cyan')
+            if res_data.get('outcome'):
+                ov = str(res_data['outcome'])
+                _, _, o_style = _BISECT_OUTCOME_META.get(ov, (ov, ov, 'yellow'))
+                _add_pair('判定', 'Classify', ov, style=o_style)
+            if isinstance(bdata.get('batch'), list) and bdata['batch']:
+                _add_pair('批次文件', 'Batch', f"({len(bdata['batch'])}) {_fmt_kv_value(bdata['batch'], max_len=240)}", style='white')
             if res_data.get('n_total') is not None:
                 _add_pair('通过/总数', 'Pass/Total', f"{res_data.get('n_pass', 0)}/{res_data.get('n_total')}", style='bright_cyan')
             _add_pair('配置', 'Config', _fmt_kv_value(res_data.get('config') or res_data.get('configs')) if (res_data.get('config') or res_data.get('configs')) else None, style='white')
             _add_pair('当前文件', 'Stem', res_data.get('latest_key') or res_data.get('stem'), style='yellow')
             if res_data.get('failed') or res_data.get('bad_stems'):
                 _add_pair('异常项', 'Failed', _fmt_kv_value(res_data.get('failed') or res_data.get('bad_stems')), style='red')
-            shown_keys.update({'n_pass', 'n_total', 'config', 'configs', 'latest_key', 'stem', 'failed', 'bad_stems'})
+            shown_keys.update({
+                'n_pass', 'n_total', 'config', 'configs', 'latest_key', 'stem', 'failed', 'bad_stems',
+                'cur_layer', 'layer', 'split_depth', 'slice_start', 'slice_end', 'layer_total',
+                'is_retest', 'cur_parent', 'parent_seq', 'outcome', 'batch',
+            })
         elif 'regression' in kl or 'tdd_' in kl or raw_ukey.startswith(('fix:regression:', 'tdd:regression:', 'tdd:fullreg:', 'tdd:targeted:')):
             is_reg_test = (
                 'regression' in kl
@@ -1517,6 +1613,59 @@ def _populate_workflow_tree(
         )
         return
 
+    def _add_entries(
+        parent_node: Any,
+        entries: list[dict[str, Any]],
+        *,
+        wf_id: str,
+        wf_key: str,
+        depth: int,
+    ) -> None:
+        child_depth = min(3, depth + 1)
+        for idx, entry in enumerate(entries):
+            if entry.get('type') == 'unit':
+                u = entry['unit']
+                is_act = u.get('status') in ('running', '', None) and u['unit_key'] in active_keys
+                uid = u.get('id')
+                u_key = (
+                    f'unit:{uid}'
+                    if uid is not None
+                    else f'unit:{wf_id}:{idx}:{u["unit_key"]}:{u.get("attempt", 1)}'
+                )
+                u_payload = {
+                    '_node_key': u_key,
+                    'kind': 'unit',
+                    'data': u,
+                }
+                u_label = Text.from_markup(_format_unit_leaf(u, is_active=is_act, lang=lang))
+                children_wfs = list(entry.get('children') or ())
+                child_entries = list(entry.get('entries') or ())
+                if children_wfs or child_entries:
+                    u_node = parent_node.add(
+                        u_label,
+                        data=u_payload,
+                        expand=(u_key not in collapsed),
+                    )
+                    for c_wf in children_wfs:
+                        _add_wf(u_node, c_wf, depth=child_depth, key_prefix=u_key)
+                    if child_entries:
+                        _add_entries(
+                            u_node,
+                            child_entries,
+                            wf_id=wf_id,
+                            wf_key=u_key,
+                            depth=depth,
+                        )
+                else:
+                    parent_node.add_leaf(u_label, data=u_payload)
+            else:
+                _add_wf(
+                    parent_node,
+                    entry['workflow'],
+                    depth=child_depth,
+                    key_prefix=f'{wf_key}/{idx}',
+                )
+
     def _add_wf(
         parent_node: Any,
         wf_node: dict[str, Any],
@@ -1545,41 +1694,13 @@ def _populate_workflow_tree(
             },
             expand=(wf_key not in collapsed),
         )
-        child_depth = min(3, depth + 1)
-        for idx, entry in enumerate(wf_node.get('entries') or ()):
-            if entry.get('type') == 'unit':
-                u = entry['unit']
-                is_act = u.get('status') in ('running', '', None) and u['unit_key'] in active_keys
-                uid = u.get('id')
-                u_key = (
-                    f'unit:{uid}'
-                    if uid is not None
-                    else f'unit:{wf_id}:{idx}:{u["unit_key"]}:{u.get("attempt", 1)}'
-                )
-                u_payload = {
-                    '_node_key': u_key,
-                    'kind': 'unit',
-                    'data': u,
-                }
-                u_label = Text.from_markup(_format_unit_leaf(u, is_active=is_act, lang=lang))
-                children_wfs = list(entry.get('children') or ())
-                if children_wfs:
-                    u_node = branch.add(
-                        u_label,
-                        data=u_payload,
-                        expand=(u_key not in collapsed),
-                    )
-                    for c_wf in children_wfs:
-                        _add_wf(u_node, c_wf, depth=child_depth, key_prefix=u_key)
-                else:
-                    branch.add_leaf(u_label, data=u_payload)
-            else:
-                _add_wf(
-                    branch,
-                    entry['workflow'],
-                    depth=child_depth,
-                    key_prefix=f'{wf_key}/{idx}',
-                )
+        _add_entries(
+            branch,
+            list(wf_node.get('entries') or ()),
+            wf_id=wf_id,
+            wf_key=wf_key,
+            depth=depth,
+        )
 
     for g_idx, grp in enumerate(groups):
         g_stats = grp.get('stats') or {}

@@ -250,6 +250,14 @@ class BisectBatchBuildResult:
     fail_details: str = ''
     log_path: str = ''
     reason: str = ''
+    unit_key: str = ''
+    parent_unit_key: str = ''
+    retest_anchor_uk: str = ''
+    layer_total: int = 0
+    slice_start: int = 0
+    slice_end: int = 0
+    split_depth: int = 0
+    is_retest: bool = False
     skipped: bool = False
 
 
@@ -277,6 +285,14 @@ class BisectBatchBenchClassifyInput:
     dry_run: bool = False
     parent_workflow_id: str = ''
     embedded_in_edd: bool = False
+    build_unit_key: str = ''
+    batch_parent_unit_key: str = ''
+    retest_anchor_uk: str = ''
+    layer_total: int = 0
+    slice_start: int = 0
+    slice_end: int = 0
+    split_depth: int = 0
+    is_retest: bool = False
 
 
 @dataclass
@@ -298,6 +314,7 @@ class BisectBatchBenchClassifyResult:
     suspect_count: int = 0
     bad_count: int = 0
     reason: str = ''
+    unit_key: str = ''
     skipped: bool = False
 
 
@@ -319,6 +336,12 @@ class BisectAfterFixInput:
     cur_parent: int | None = None
     fix_outcome: str = 'giveup'  # 'done' | 'retry' | 'giveup' | 'agent_failed'
     fail_details: str = ''
+    build_unit_key: str = ''
+    retest_anchor_uk: str = ''
+    layer_total: int = 0
+    slice_start: int = 0
+    slice_end: int = 0
+    split_depth: int = 0
 
 
 @dataclass

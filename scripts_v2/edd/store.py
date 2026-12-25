@@ -857,6 +857,14 @@ class _BisectRepo:
             )
             for item in raw_bq
         ]
+        batch_meta: list[dict[str, Any]] = [
+            (
+                dict(item[3])
+                if len(item) >= 4 and isinstance(item[3], dict)
+                else {}
+            )
+            for item in raw_bq
+        ]
 
         raw_lq = json.loads(row['layer_queue_json']) if row['layer_queue_json'] else []
         layer_queue: list[tuple[int, list[str]]] = [
@@ -886,6 +894,7 @@ class _BisectRepo:
             'bad': set(json.loads(row['bad_json']) if row['bad_json'] else []),
             'pending': list(json.loads(row['pending_json']) if row['pending_json'] else []),
             'batch_queue': batch_queue,
+            'batch_meta': batch_meta,
             'layer_queue': layer_queue,
             'timeout_retried': timeout_retried,
             'cur_converted': cur_converted,
@@ -908,10 +917,15 @@ class _BisectRepo:
         bad_list = sorted(state_dict.get('bad') or ())
         pending_list = list(state_dict.get('pending') or ())
 
-        bq_serial = [
-            [list(b), int(lvl), (None if parent is None else int(parent))]
-            for b, lvl, parent in (state_dict.get('batch_queue') or ())
-        ]
+        bq_items = list(state_dict.get('batch_queue') or ())
+        bm_raw = list(state_dict.get('batch_meta') or ())
+        bq_serial: list[list[Any]] = []
+        for idx, (b, lvl, parent) in enumerate(bq_items):
+            entry: list[Any] = [list(b), int(lvl), (None if parent is None else int(parent))]
+            meta = bm_raw[idx] if idx < len(bm_raw) and isinstance(bm_raw[idx], dict) else {}
+            if meta:
+                entry.append(dict(meta))
+            bq_serial.append(entry)
         lq_serial = [
             [int(layer_idx), list(keys)]
             for layer_idx, keys in (state_dict.get('layer_queue') or ())

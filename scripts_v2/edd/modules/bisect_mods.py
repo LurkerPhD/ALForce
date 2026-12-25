@@ -283,6 +283,7 @@ def bisect_prepare(ctx) -> str:
             # incremental object cleanup resumes from iteration 2 on.
             ctx.cur_converted = None
             ctx.batch_queue = []
+            ctx.batch_meta = []
             ctx.timeout_retried = set()
             ctx.layer_queue = _build_layer_queue(ctx)
             ctx.all_cpp_probe_passed = False
@@ -308,6 +309,7 @@ def bisect_prepare(ctx) -> str:
     ctx.pending = []
     ctx.all_cpp_probe_passed = False
     ctx.batch_queue = []
+    ctx.batch_meta = []
     ctx.timeout_retried = set()
     ctx.layer_queue = _build_layer_queue(ctx)
     if ctx.bisect_log_dir.exists():
@@ -382,6 +384,7 @@ def bisect_all_cpp_probe(ctx) -> str:
         ctx.suspect = []
         ctx.bad = set()
         ctx.batch_queue = []
+        ctx.batch_meta = []
         ctx.layer_queue = []
         ctx.all_cpp_probe_passed = True
         for key in ctx.stem_status:
@@ -823,10 +826,29 @@ def bisect_layer_start(ctx) -> str:
             continue
 
         batches = _split(ready, getattr(ctx.args, 'batches', 4))
+        layer_total = len(ready)
+        base_depth = 1 if len(batches) > 1 else 0
+        pos = 1
+        meta_forward: list[dict] = []
+        for b in batches:
+            lo = pos
+            hi = pos + len(b) - 1
+            pos = hi + 1
+            meta_forward.append({
+                'parent_unit_key': '',
+                'retest_anchor_uk': '',
+                'layer': layer_idx,
+                'layer_total': layer_total,
+                'slice_start': lo,
+                'slice_end': hi,
+                'split_depth': base_depth,
+                'is_retest': False,
+            })
         # reversed so pop() yields batches in the layer's dependency order.
         ctx.batch_queue = [
             (b, layer_idx + 1, None) for b in reversed(batches)
         ]
+        ctx.batch_meta = list(reversed(meta_forward))
         _emit_event(ctx, {'type': 'layer', 'layer': layer_idx,
                           'ready': sorted(ready),
                           'deferred': sorted(deferred)})

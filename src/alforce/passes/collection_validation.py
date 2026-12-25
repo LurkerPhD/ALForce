@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import SemanticBuilder
-from alforce.hir.semantic_values import ConfigDomainStatus, GuardID, InvalidSubdomainRecord, ScopeID
+from alforce.hir.semantic_values import (
+    ConfigDomainStatus,
+    GuardID,
+    InvalidSubdomainRecord,
+    NodeID,
+    ScopeID,
+)
 from alforce.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -47,9 +53,11 @@ class CollectionValidationPass(Pass):
         }
         arena: GuardArena = builder.guard_arena()
         input_missing_by_scope: dict[ScopeID, list[GuardID]] = {}
+        input_missing_nodes_by_scope: dict[ScopeID, set[NodeID]] = {}
         for rec in builder.invalid_subdomains():
             if rec.status is ConfigDomainStatus.INPUT_MISSING:
                 input_missing_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
+                input_missing_nodes_by_scope.setdefault(rec.scope_id, set()).add(rec.node_id)
 
         def _scope_has_missing_use(sc: ScopeID) -> bool:
             cur: ScopeID | None = sc
@@ -65,8 +73,9 @@ class CollectionValidationPass(Pass):
         def _scope_has_guarded_missing_use(sc: ScopeID) -> bool:
             cur: ScopeID | None = sc
             while cur is not None:
-                if cur in input_missing_by_scope and any(
-                    ur.node_id in missing_use_nodes
+                im_nodes = input_missing_nodes_by_scope.get(cur)
+                if im_nodes and any(
+                    ur.node_id in im_nodes
                     for ur in builder.use_records(cur)
                 ):
                     return True

@@ -927,7 +927,7 @@ def source_field_value_choice_path(
 ) -> tuple[str | int, ...]:
     """Return a stable identity path for one guard-local choice projection."""
     guard_digest = hashlib.sha256(
-        repr(source_guard.expression_key).encode("utf-8")
+        source_guard.digest.encode("utf-8")
     ).hexdigest()
     return ("source-field-value-choice", *continuation_key,
             "source-guard", guard_digest)
@@ -937,7 +937,7 @@ def source_dummy_argument_path(
     ordinal: int, source_guard: GuardID,
 ) -> tuple[str | int, ...]:
     guard_digest = hashlib.sha256(
-        repr(source_guard.expression_key).encode("utf-8")
+        source_guard.digest.encode("utf-8")
     ).hexdigest()
     return ("dummy-argument", ordinal, "source-guard", guard_digest)
 

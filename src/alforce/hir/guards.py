@@ -7,10 +7,10 @@ import hashlib
 import itertools
 import operator
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from alforce.hir.semantic_values import GuardExpressionPart, GuardedValue, GuardID
 from alforce.hir.source_model import (
@@ -89,13 +89,15 @@ _UNKNOWN_VAR_PREFIX = "unknown:"
 #: Expression tags whose guard is a single opaque literal: ``and_``/``or_``
 #: flattening and the post-flatten complement scan already treat them
 #: correctly, so the pre-flatten complement scan skips them.
-_ATOMIC_TAGS = frozenset({("atom",), ("bool",), ("unknown",)})
+_ATOMIC_TAGS = frozenset({"atom", "bool", "unknown"})
+_GUARD_SORT_KEY = operator.attrgetter("digest")
 
 
-def _nested_guard(value: GuardExpressionPart) -> GuardID:
-    if not isinstance(value, tuple):
-        raise ValueError("compound guard child must be a nested expression tuple")
-    return GuardID(value)
+def _is_unknown_lit(guard: GuardID) -> bool:
+    return guard.tag == "unknown" or (
+        guard.tag == "not" and len(guard.children) == 1
+        and guard.children[0].tag == "unknown"
+    )
 
 
 def _digest(value: object) -> str:
@@ -121,17 +123,32 @@ class GuardArena:
         self._sat_cache: dict[GuardID, Proof] = {}
         self._sat_cache_n: int = 0
         self._constraints_sat: Proof | None = None
-        self._repr_cache: dict[GuardExpressionPart, str] = {}
+        self._not_cache: dict[GuardID, GuardID] = {}
+        self._and_nodes: dict[tuple[GuardID, ...], GuardID] = {}
+        self._or_nodes: dict[tuple[GuardID, ...], GuardID] = {}
+        self._atoms_cache: dict[GuardID, frozenset[str]] = {}
         self._and2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
         self._or2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
 
-    def _expr_sort_key(self, ek: GuardExpressionPart) -> str:
-        cached = self._repr_cache.get(ek)
+    def _make_and(self, items: Iterable[GuardID]) -> GuardID:
+        ordered = tuple(sorted(items, key=_GUARD_SORT_KEY))
+        cached = self._and_nodes.get(ordered)
         if cached is not None:
             return cached
-        s = repr(ek)
-        self._repr_cache[ek] = s
-        return s
+        ek: tuple[GuardExpressionPart, ...] = ("and", *(g.expression_key for g in ordered))
+        node = GuardID.make("and", ordered, ek)
+        self._and_nodes[ordered] = node
+        return node
+
+    def _make_or(self, items: Iterable[GuardID]) -> GuardID:
+        ordered = tuple(sorted(items, key=_GUARD_SORT_KEY))
+        cached = self._or_nodes.get(ordered)
+        if cached is not None:
+            return cached
+        ek: tuple[GuardExpressionPart, ...] = ("or", *(g.expression_key for g in ordered))
+        node = GuardID.make("or", ordered, ek)
+        self._or_nodes[ordered] = node
+        return node
 
     @classmethod
     def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
@@ -157,7 +174,7 @@ class GuardArena:
                   for _key, atom in sorted(self._atoms.items())),
             tuple(GuardGroupRecord(group.key, group.arm_guards, group.complete)
                   for _key, group in sorted(self._groups.items())),
-            tuple(sorted(set(self._constraints), key=repr)),
+            tuple(sorted(set(self._constraints), key=_GUARD_SORT_KEY)),
             tuple(sorted(self._unknowns)),
         )
 
@@ -175,7 +192,7 @@ class GuardArena:
         atom_key = _digest((source_key, epoch_key, tokens))
         self._atoms.setdefault(
             atom_key, GuardAtom(atom_key, source_key, epoch_key, tokens))
-        return GuardID(("atom", atom_key))
+        return GuardID.make("atom", (), ("atom", atom_key))
 
     def exclusive_selectors(
         self, source_key: tuple[str | int, ...],
@@ -291,7 +308,7 @@ class GuardArena:
         del source_key
         key = _digest(("unknown", epoch_key, tokens))
         self._unknowns.add(key)
-        return GuardID(("unknown", key))
+        return GuardID.make("unknown", (), ("unknown", key))
 
     def defined(self, source_key: tuple[str | int, ...],
                 epoch_key: tuple[str | int, ...], name: str,
@@ -378,7 +395,7 @@ class GuardArena:
         ``not``), so the scan only needs the non-atomic operands and an
         all-atom call pays no set allocation.
         """
-        non_atomic = [g for g in guards if g.expression_key[:1] not in _ATOMIC_TAGS]
+        non_atomic = [g for g in guards if g.tag not in _ATOMIC_TAGS]
         if not non_atomic:
             return False
         present = set(guards)
@@ -418,8 +435,8 @@ class GuardArena:
                 return _FALSE
             if guard == _TRUE:
                 continue
-            if guard.expression_key[:1] == ("and",):
-                items.update(_nested_guard(item) for item in guard.expression_key[1:])
+            if guard.tag == "and":
+                items.update(guard.children)
             else:
                 items.add(guard)
         if not items:
@@ -431,58 +448,44 @@ class GuardArena:
         # A selected arm already implies a union containing that arm.
         # Conjunctions were flattened above, so match all factors of an arm:
         # A & B & ((A & B) | C) -> A & B.
-        unions = [g for g in items if g.expression_key[0] == "or"]
+        unions = [g for g in items if g.tag == "or"]
         if unions and len(items) > 1:
-            factors = {g.expression_key for g in items}
             for union in unions:
-                for arm in union.expression_key[1:]:
-                    if arm in factors or (
-                        isinstance(arm, tuple) and arm[0] == "and"
-                        and all(part in factors for part in arm[1:])
+                for arm in union.children:
+                    if arm in items or (
+                        arm.tag == "and"
+                        and all(part in items for part in arm.children)
                     ):
                         items.remove(union)
                         break
 
         # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
         if any(
-            g.expression_key[:1] == ("not",)
-            and isinstance(g.expression_key[1], tuple)
-            and g.expression_key[1][:1] == ("and",)
+            g.tag == "not" and g.children and g.children[0].tag == "and"
             for g in items
         ):
-            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
-                if isinstance(k, tuple) and k[:1] == ("not",):
-                    return k[1]
-                return ("not", k)
-
             changed = True
             while changed:
                 changed = False
-                item_keys = {g.expression_key for g in items}
                 next_items: set[GuardID] = set()
                 for g in items:
-                    ek = g.expression_key
-                    if (
-                        ek[:1] == ("not",)
-                        and isinstance(ek[1], tuple)
-                        and ek[1][:1] == ("and",)
-                    ):
-                        sub = ek[1][1:]
-                        if any(_neg_key(s) in item_keys for s in sub):
+                    if g.tag == "not" and g.children and g.children[0].tag == "and":
+                        sub = g.children[0].children
+                        if any(self.not_(s) in items for s in sub):
                             changed = True
                             continue
-                        rem = [s for s in sub if s not in item_keys]
+                        rem = [s for s in sub if s not in items]
                         if not rem:
                             return _FALSE
                         if len(rem) == 1:
-                            ng = self.not_(_nested_guard(rem[0]))
+                            ng = self.not_(rem[0])
                             if self.not_(ng) in next_items or self.not_(ng) in items:
                                 return _FALSE
                             next_items.add(ng)
                             changed = True
                             continue
                         if len(rem) < len(sub):
-                            next_items.add(GuardID(("not", ("and", *rem))))
+                            next_items.add(self.not_(self._make_and(rem)))
                             changed = True
                             continue
                     next_items.add(g)
@@ -496,7 +499,7 @@ class GuardArena:
         if len(items) == 1:
             res = next(iter(items))
         else:
-            res = GuardID(("and", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+            res = self._make_and(items)
         if n == 2:
             self._and2_cache[(guards[0], guards[1])] = res
         return res
@@ -536,8 +539,8 @@ class GuardArena:
                 return _TRUE
             if guard == _FALSE:
                 continue
-            if guard.expression_key[:1] == ("or",):
-                items.update(_nested_guard(item) for item in guard.expression_key[1:])
+            if guard.tag == "or":
+                items.update(guard.children)
             else:
                 items.add(guard)
         if not items:
@@ -548,16 +551,10 @@ class GuardArena:
         if len(items) == 1:
             return next(iter(items))
         if 2 <= len(items) <= 32:
-            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
-                if isinstance(k, tuple) and k[:1] == ("not",):
-                    return k[1]
-                return ("not", k)
-
-            clauses: list[frozenset[GuardExpressionPart]] = []
-            seen_clauses: set[frozenset[GuardExpressionPart]] = set()
+            clauses: list[frozenset[GuardID]] = []
+            seen_clauses: set[frozenset[GuardID]] = set()
             for g in items:
-                ek = g.expression_key
-                cl = frozenset(ek[1:] if ek[:1] == ("and",) else (ek,))
+                cl = frozenset(g.children if g.tag == "and" else (g,))
                 if cl not in seen_clauses:
                     seen_clauses.add(cl)
                     clauses.append(cl)
@@ -574,8 +571,35 @@ class GuardArena:
                     clauses = filtered
                     changed = True
                     continue
-                # Complementary pair resolution: (X & A) | (X & !A) -> X.
+                # Unit complement reduction: A | (!A & X) -> A | X.
                 n_cl = len(clauses)
+                for i in range(n_cl):
+                    ci = clauses[i]
+                    if len(ci) != 1:
+                        continue
+                    lit = next(iter(ci))
+                    if _is_unknown_lit(lit):
+                        continue
+                    neg_lit = self.not_(lit)
+                    for j in range(n_cl):
+                        if j == i or neg_lit not in clauses[j]:
+                            continue
+                        reduced = clauses[j] - {neg_lit}
+                        if not reduced:
+                            return _TRUE
+                        next_clauses = [
+                            c for idx, c in enumerate(clauses) if idx != j
+                        ]
+                        if reduced not in next_clauses:
+                            next_clauses.append(reduced)
+                        clauses = next_clauses
+                        changed = True
+                        break
+                    if changed:
+                        break
+                if changed:
+                    continue
+                # Complementary pair resolution: (X & A) | (X & !A) -> X.
                 for i in range(n_cl):
                     ci = clauses[i]
                     for j in range(i + 1, n_cl):
@@ -587,15 +611,7 @@ class GuardArena:
                         if len(d1) == 1 and len(d2) == 1:
                             k1 = next(iter(d1))
                             k2 = next(iter(d2))
-                            is_unknown_lit = isinstance(k1, tuple) and (
-                                k1[:1] == ("unknown",)
-                                or (
-                                    k1[:1] == ("not",)
-                                    and isinstance(k1[1], tuple)
-                                    and k1[1][:1] == ("unknown",)
-                                )
-                            )
-                            if not is_unknown_lit and _neg_key(k1) == k2:
+                            if not _is_unknown_lit(k1) and self.not_(k1) == k2:
                                 merged = ci & cj
                                 if not merged:
                                     return _TRUE
@@ -614,17 +630,17 @@ class GuardArena:
             simplified: list[GuardID] = []
             for cl in clauses:
                 if len(cl) == 1:
-                    simplified.append(_nested_guard(next(iter(cl))))
+                    simplified.append(next(iter(cl)))
                 else:
-                    simplified.append(self.and_(*(_nested_guard(k) for k in cl)))
+                    simplified.append(self.and_(*cl))
             if len(simplified) == 1:
                 res = simplified[0]
             else:
-                res = GuardID(("or", *sorted((g.expression_key for g in simplified), key=self._expr_sort_key)))
+                res = self._make_or(simplified)
             if n == 2:
                 self._or2_cache[(guards[0], guards[1])] = res
             return res
-        res = GuardID(("or", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+        res = self._make_or(items)
         if n == 2:
             self._or2_cache[(guards[0], guards[1])] = res
         return res
@@ -634,97 +650,151 @@ class GuardArena:
             return _FALSE
         if guard is _FALSE or guard == _FALSE:
             return _TRUE
-        if guard.expression_key[:1] == ("not",):
-            return _nested_guard(guard.expression_key[1])
-        return GuardID(("not", guard.expression_key))
+        if guard.tag == "not" and guard.children:
+            return guard.children[0]
+        cached = self._not_cache.get(guard)
+        if cached is not None:
+            return cached
+        res = GuardID.make("not", (guard,), ("not", guard.expression_key))
+        self._not_cache[guard] = res
+        self._not_cache[res] = guard
+        return res
 
     def restrict(self, guard: GuardID,
                  assignments: Mapping[GuardID, bool]) -> GuardID:
-        if guard in assignments:
-            return self.true() if assignments[guard] else self.false()
-        tag = guard.expression_key[0]
-        if tag == "not":
-            return self.not_(self.restrict(_nested_guard(guard.expression_key[1]), assignments))
-        if tag == "and":
-            return self.and_(*(self.restrict(_nested_guard(x), assignments)
-                               for x in guard.expression_key[1:]))
-        if tag == "or":
-            return self.or_(*(self.restrict(_nested_guard(x), assignments)
-                              for x in guard.expression_key[1:]))
-        return guard
+        memo: dict[GuardID, GuardID] = {}
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            if node in memo:
+                continue
+            if node in assignments:
+                memo[node] = _TRUE if assignments[node] else _FALSE
+                continue
+            tag = node.tag
+            if tag not in ("not", "and", "or"):
+                memo[node] = node
+                continue
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    if child not in memo:
+                        stack.append((child, False))
+                continue
+            if tag == "not":
+                memo[node] = self.not_(memo[node.children[0]])
+            elif tag == "and":
+                memo[node] = self.and_(*(memo[c] for c in node.children))
+            else:
+                memo[node] = self.or_(*(memo[c] for c in node.children))
+        return memo[guard]
 
-    def _atoms_in(self, guard: GuardID) -> set[str]:
-        out: set[str] = set()
-
-        def _walk(key: tuple[Any, ...]) -> None:
-            tag = key[0]
+    def _atoms_in(self, guard: GuardID) -> frozenset[str]:
+        cached = self._atoms_cache.get(guard)
+        if cached is not None:
+            return cached
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            if node in self._atoms_cache:
+                continue
+            tag = node.tag
             if tag == "atom":
-                out.add(str(key[1]))
-            elif tag == "unknown":
-                out.add(_UNKNOWN_VAR_PREFIX + str(key[1]))
-            elif tag in {"and", "or"}:
-                for sub in key[1:]:
-                    _walk(sub)
-            elif tag == "not":
-                _walk(key[1])
-
-        _walk(guard.expression_key)
-        return out
+                self._atoms_cache[node] = frozenset((str(node.expression_key[1]),))
+                continue
+            if tag == "unknown":
+                self._atoms_cache[node] = frozenset(
+                    (_UNKNOWN_VAR_PREFIX + str(node.expression_key[1]),)
+                )
+                continue
+            if tag not in ("not", "and", "or"):
+                self._atoms_cache[node] = frozenset()
+                continue
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    if child not in self._atoms_cache:
+                        stack.append((child, False))
+                continue
+            if tag == "not":
+                self._atoms_cache[node] = self._atoms_cache[node.children[0]]
+            else:
+                merged_atoms: set[str] = set()
+                for child in node.children:
+                    merged_atoms.update(self._atoms_cache[child])
+                self._atoms_cache[node] = frozenset(merged_atoms)
+        return self._atoms_cache[guard]
 
     def _contains_unknown(self, guard: GuardID) -> bool:
-        def _walk(key: tuple[Any, ...]) -> bool:
-            tag = key[0]
-            if tag == "unknown":
-                return True
-            if tag in {"and", "or"}:
-                return any(_walk(sub) for sub in key[1:])
-            if tag == "not":
-                return _walk(key[1])
-            return False
-
-        return _walk(guard.expression_key)
+        return guard.has_unknown
 
     def _evaluate(self, guard: GuardID, assignment: Mapping[str, bool]) -> bool:
-        key = guard.expression_key
-        if key == _TRUE.expression_key:
-            return True
-        if key == _FALSE.expression_key:
-            return False
-        if key[0] == "atom":
-            return assignment[str(key[1])]
-        if key[0] == "unknown":
-            return assignment[_UNKNOWN_VAR_PREFIX + str(key[1])]
-        if key[0] == "not":
-            return not self._evaluate(_nested_guard(key[1]), assignment)
-        if key[0] == "and":
-            return all(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
-        if key[0] == "or":
-            return any(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
-        raise ValueError(f"unknown guard expression tag: {key[0]!r}")
+        memo: dict[GuardID, bool] = {}
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            if node in memo:
+                continue
+            tag = node.tag
+            if tag == "bool":
+                memo[node] = bool(node.expression_key[1])
+                continue
+            if tag == "atom":
+                memo[node] = assignment[str(node.expression_key[1])]
+                continue
+            if tag == "unknown":
+                memo[node] = assignment[_UNKNOWN_VAR_PREFIX + str(node.expression_key[1])]
+                continue
+            if tag not in ("not", "and", "or"):
+                raise ValueError(f"unknown guard expression tag: {tag!r}")
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    if child not in memo:
+                        stack.append((child, False))
+                continue
+            if tag == "not":
+                memo[node] = not memo[node.children[0]]
+            elif tag == "and":
+                memo[node] = all(memo[c] for c in node.children)
+            else:
+                memo[node] = any(memo[c] for c in node.children)
+        return memo[guard]
 
     def _dpll_satisfiable(self, guard: GuardID, atoms: list[str], *, max_branches: int = 8192) -> Proof:
         atom_var = {atom: idx + 1 for idx, atom in enumerate(atoms)}
         next_var = len(atoms) + 2  # 1..len(atoms) are atoms; len(atoms)+1 is TRUE const
         true_lit = len(atoms) + 1
         clauses: list[list[int]] = [[true_lit]]
-        memo: dict[tuple[Any, ...], int] = {}
+        memo: dict[GuardID, int] = {}
 
-        def encode(key: tuple[Any, ...]) -> int:
-            nonlocal next_var
-            cached_lit = memo.get(key)
-            if cached_lit is not None:
-                return cached_lit
-            tag = key[0]
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            if node in memo:
+                continue
+            tag = node.tag
             if tag == "bool":
-                lit = true_lit if key[1] else -true_lit
-            elif tag == "atom":
-                lit = atom_var[str(key[1])]
-            elif tag == "unknown":
-                lit = atom_var[_UNKNOWN_VAR_PREFIX + str(key[1])]
-            elif tag == "not":
-                lit = -encode(key[1])
+                memo[node] = true_lit if node.expression_key[1] else -true_lit
+                continue
+            if tag == "atom":
+                memo[node] = atom_var[str(node.expression_key[1])]
+                continue
+            if tag == "unknown":
+                memo[node] = atom_var[_UNKNOWN_VAR_PREFIX + str(node.expression_key[1])]
+                continue
+            if tag not in ("not", "and", "or"):
+                raise ValueError(f"unknown guard expression tag: {tag!r}")
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    if child not in memo:
+                        stack.append((child, False))
+                continue
+            if tag == "not":
+                memo[node] = -memo[node.children[0]]
             elif tag == "and":
-                subs = [encode(sub) for sub in key[1:]]
+                subs = [memo[c] for c in node.children]
                 if not subs:
                     lit = true_lit
                 elif len(subs) == 1:
@@ -735,8 +805,9 @@ class GuardArena:
                     for c in subs:
                         clauses.append([-lit, c])
                     clauses.append([lit, *(-c for c in subs)])
-            elif tag == "or":
-                subs = [encode(sub) for sub in key[1:]]
+                memo[node] = lit
+            else:
+                subs = [memo[c] for c in node.children]
                 if not subs:
                     lit = -true_lit
                 elif len(subs) == 1:
@@ -747,12 +818,9 @@ class GuardArena:
                     for c in subs:
                         clauses.append([lit, -c])
                     clauses.append([-lit, *subs])
-            else:
-                raise ValueError(f"unknown guard expression tag: {tag!r}")
-            memo[key] = lit
-            return lit
+                memo[node] = lit
 
-        root_lit = encode(guard.expression_key)
+        root_lit = memo[guard]
         clauses.append([root_lit])
 
         n_vars = next_var - 1
@@ -1154,18 +1222,18 @@ def evaluate_guard_in_build(
     def _eval(g: GuardID) -> bool | None:
         if g in memo:
             return memo[g]
+        tag = g.tag
         key = g.expression_key
-        tag = key[0] if key else None
         res: bool | None = None
         if tag == "bool":
             res = bool(key[1])
-        elif tag == "not":
-            sub = _eval(_nested_guard(key[1]))
+        elif tag == "not" and g.children:
+            sub = _eval(g.children[0])
             res = None if sub is None else (not sub)
         elif tag == "and":
             all_true = True
-            for part in key[1:]:
-                sub = _eval(_nested_guard(part))
+            for child in g.children:
+                sub = _eval(child)
                 if sub is False:
                     res = False
                     all_true = False
@@ -1176,8 +1244,8 @@ def evaluate_guard_in_build(
                 res = True if all_true else None
         elif tag == "or":
             all_false = True
-            for part in key[1:]:
-                sub = _eval(_nested_guard(part))
+            for child in g.children:
+                sub = _eval(child)
                 if sub is True:
                     res = True
                     all_false = False

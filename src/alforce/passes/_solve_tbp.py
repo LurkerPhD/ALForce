@@ -285,19 +285,43 @@ def _resolve_tbp_target(
     _entity_rank_under_guard = state.entity_rank_under_guard
     lookup_tid = receiver_type_id or dt_rec.type_id
     if binding.generics:
+        _default_true_memo: dict[GuardID, bool] = {}
+
         def _guard_default_true(gid: GuardID) -> bool:
-            ek = gid.expression_key
-            if ek[0] == "bool":
-                return bool(ek[1])
-            if ek[0] == "atom":
-                return False
-            if ek[0] == "not":
-                return isinstance(ek[1], tuple) and not _guard_default_true(GuardID(ek[1]))
-            if ek[0] == "and":
-                return all(isinstance(x, tuple) and _guard_default_true(GuardID(x)) for x in ek[1:])
-            if ek[0] == "or":
-                return any(isinstance(x, tuple) and _guard_default_true(GuardID(x)) for x in ek[1:])
-            return True
+            stack: list[tuple[GuardID, bool]] = [(gid, False)]
+            while stack:
+                node, ready = stack.pop()
+                if node in _default_true_memo:
+                    continue
+                tag = node.tag
+                if tag == "bool":
+                    _default_true_memo[node] = bool(node.expression_key[1])
+                    continue
+                if tag == "atom":
+                    _default_true_memo[node] = False
+                    continue
+                if tag not in ("not", "and", "or"):
+                    _default_true_memo[node] = True
+                    continue
+                if not ready:
+                    stack.append((node, True))
+                    for child in node.children:
+                        if child not in _default_true_memo:
+                            stack.append((child, False))
+                    continue
+                if tag == "not":
+                    _default_true_memo[node] = (
+                        bool(node.children) and not _default_true_memo[node.children[0]]
+                    )
+                elif tag == "and":
+                    _default_true_memo[node] = all(
+                        _default_true_memo[c] for c in node.children
+                    )
+                else:
+                    _default_true_memo[node] = any(
+                        _default_true_memo[c] for c in node.children
+                    )
+            return _default_true_memo[gid]
 
         best_tbp: tuple[
             tuple[int, int, int],

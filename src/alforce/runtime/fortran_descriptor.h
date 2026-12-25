@@ -1718,6 +1718,7 @@ public:
 
         // The per-dimension element count of this SECTION (F2018 9.5.3.2).
         static ptrdiff_t _triplet_count(int start, int end, int step) noexcept {
+            if (step == 1) return end >= start ? static_cast<ptrdiff_t>(end - start) + 1 : 0;
             if (step > 0) return end >= start ? (end - start) / step + 1 : 0;
             if (step < 0) return start >= end ? (start - end) / (-step) + 1 : 0;
             return 0;
@@ -1787,12 +1788,7 @@ public:
         }
 
         // ── This SECTION, stated as an ASSOCIATION ──
-        T* assoc_base() const noexcept {
-            if (_empty()) {
-                return _arr->is_allocated()
-                    ? _arr->base()
-                    : fortran_array::_zero_size_sentinel();
-            }
+        T* assoc_base_nonempty() const noexcept {
             ptrdiff_t byte_off = _base_byte_off;
             for (int k = 0; k < R; ++k) {
                 const int d = _dim[k];
@@ -1800,6 +1796,14 @@ public:
                             * _arr->_stride_bytes(d);
             }
             return _arr->_elem_ptr_bytes(byte_off);
+        }
+        T* assoc_base() const noexcept {
+            if (_empty()) {
+                return _arr->is_allocated()
+                    ? _arr->base()
+                    : fortran_array::_zero_size_sentinel();
+            }
+            return assoc_base_nonempty();
         }
         static constexpr int assoc_rank() { return R; }
         // The section's own index space is (1 : count) per dimension
@@ -4429,8 +4433,9 @@ public:
 // The constraint that actually distinguishes the two is the descriptor the
 // view walks (``_arr``), which only a ``fortran_array`` section has.
 template <int PtrRank, typename SV, typename = decltype(std::declval<SV&>()._arr)>
+__attribute__((always_inline))
 inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& p,
-                                   SV s) {
+                                   const SV& s) {
     using T = typename SV::value_type;
     constexpr int R = SV::_f2c_rank;
     static_assert(R > 0, "a section view states its rank");
@@ -4455,7 +4460,7 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& 
             run *= e;
         }
     }
-    p.data_ = const_cast<T*>(s.assoc_base());
+    p.data_ = const_cast<T*>(total > 0 ? s.assoc_base_nonempty() : s.assoc_base());
     p.size_ = total;
     p.owns_ = false;
     // A SECTION is an ASSOCIATION — see the arr overload in array_v2.h.

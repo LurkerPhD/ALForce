@@ -280,31 +280,49 @@ def _remap_guard_tree(
     guard_map: Mapping[tuple[str, int], GuardID],
     arena: GuardArena,
 ) -> GuardID:
-    cached = guard_map.get((repr(guard.expression_key), program_index))
+    cached = guard_map.get((guard.digest, program_index))
     if cached is not None:
         return cached
-    key = guard.expression_key
-    if not key:
-        return guard
-    tag = key[0]
-    if tag == "bool" and len(key) == 2:
-        return arena.true() if key[1] == 1 else arena.false()
-    if tag in ("atom", "unknown") and len(key) == 2:
-        mapped = guard_map.get((str(key[1]), program_index))
-        if mapped is None:
-            raise KeyError(
-                f"missing merged guard mapping for {tag} {key[1]!r} in program {program_index}")
-        return mapped
-    if tag == "not" and len(key) == 2 and isinstance(key[1], tuple):
-        return arena.not_(_remap_guard_tree(GuardID(key[1]), program_index, guard_map, arena))
-    if tag in ("and", "or"):
-        children = tuple(
-            _remap_guard_tree(GuardID(part), program_index, guard_map, arena)
-            for part in key[1:]
-            if isinstance(part, tuple)
-        )
-        return arena.and_(*children) if tag == "and" else arena.or_(*children)
-    raise ValueError(f"unsupported guard expression tag during domain merge: {key!r}")
+    memo: dict[GuardID, GuardID] = {}
+    stack: list[tuple[GuardID, bool]] = [(guard, False)]
+    while stack:
+        node, ready = stack.pop()
+        if node in memo:
+            continue
+        hit = guard_map.get((node.digest, program_index))
+        if hit is not None:
+            memo[node] = hit
+            continue
+        key = node.expression_key
+        if not key:
+            memo[node] = node
+            continue
+        tag = node.tag
+        if tag == "bool" and len(key) == 2:
+            memo[node] = arena.true() if key[1] == 1 else arena.false()
+            continue
+        if tag in ("atom", "unknown") and len(key) == 2:
+            mapped = guard_map.get((str(key[1]), program_index))
+            if mapped is None:
+                raise KeyError(
+                    f"missing merged guard mapping for {tag} {key[1]!r} in program {program_index}")
+            memo[node] = mapped
+            continue
+        if tag not in ("not", "and", "or"):
+            raise ValueError(f"unsupported guard expression tag during domain merge: {key!r}")
+        if not ready:
+            stack.append((node, True))
+            for child in node.children:
+                if child not in memo:
+                    stack.append((child, False))
+            continue
+        if tag == "not":
+            memo[node] = arena.not_(memo[node.children[0]])
+        elif tag == "and":
+            memo[node] = arena.and_(*(memo[c] for c in node.children))
+        else:
+            memo[node] = arena.or_(*(memo[c] for c in node.children))
+    return memo[guard]
 
 
 def _map_external_macro_atom(
@@ -391,7 +409,7 @@ def merge_source_guard_domains(
                 mapped = merged_arena.atom(scoped_source, scoped_epoch, atom.tokens)
 
             guard_map[(atom.key, program_index)] = mapped
-            guard_map[(repr(orig_guard.expression_key), program_index)] = mapped
+            guard_map[(orig_guard.digest, program_index)] = mapped
 
         for unknown_key in snapshot.unknowns:
             orig_unknown = GuardID(("unknown", unknown_key))
@@ -401,7 +419,7 @@ def merge_source_guard_domains(
                 (unknown_key,),
             )
             guard_map[(unknown_key, program_index)] = mapped_unknown
-            guard_map[(repr(orig_unknown.expression_key), program_index)] = mapped_unknown
+            guard_map[(orig_unknown.digest, program_index)] = mapped_unknown
 
         for constraint in snapshot.constraints:
             mapped_constraint = _remap_guard_tree(
@@ -425,7 +443,7 @@ def merge_source_guard_domains(
             node_guard = _remap_guard_tree(
                 node.source_guard, program_index, guard_map, merged_arena
             )
-            guard_map[(repr(node.source_guard.expression_key), program_index)] = node_guard
+            guard_map[(node.source_guard.digest, program_index)] = node_guard
 
     return merged_arena.snapshot(), guard_map
 

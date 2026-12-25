@@ -2576,12 +2576,78 @@ struct _mm_ops<T, true> {
 // 1 where gfortran answers 7 (measured: gap_dg_intrinsic_intkinds_1, STOP 5).
 // The caller that KNOWS the semantic type states it (``matmul_logical``).
 template<typename T, bool LOGICAL = false>
+__attribute__((noinline))
+inline void _mm_portable_large(T* __restrict c, const T* __restrict a,
+                               const T* __restrict b, int m, int k, int n) {
+    using O = _mm_ops<T, LOGICAL>;
+    for (int i = 0; i < m * n; ++i) c[i] = T(0);
+    for (int l = 0; l < k; ++l) {
+        const T* __restrict ap = a + (size_t)l * m;
+        for (int j = 0; j < n; ++j) {
+            const T bv = b[(size_t)l + (size_t)j * k];
+            T* __restrict cp = c + (size_t)j * m;
+            for (int i = 0; i < m; ++i)
+                cp[i] = O::add(cp[i], O::mul(ap[i], bv));
+        }
+    }
+}
+
+template<int M, int K, int N, typename T>
+inline void _mm_fixed(T* __restrict c, const T* __restrict a,
+                      const T* __restrict b) {
+    for (int j = 0; j < N; ++j) {
+        const T* __restrict bp = b + j * K;
+        T* __restrict cp = c + j * M;
+        for (int i = 0; i < M; ++i) {
+            T s = a[i] * bp[0];
+            for (int l = 1; l < K; ++l)
+                s += a[i + l * M] * bp[l];
+            cp[i] = s;
+        }
+    }
+}
+
+template<typename T, bool LOGICAL = false>
 inline void _mm_portable(T* __restrict c, const T* __restrict a,
                          const T* __restrict b, int m, int k, int n) {
-    using O = _mm_ops<T, LOGICAL>;
     if constexpr (!LOGICAL && std::is_floating_point_v<T>) {
+        if (m == 4 && k == 4 && n == 4) { _mm_fixed<4, 4, 4>(c, a, b); return; }
+        if (m == 3 && k == 3 && n == 3) { _mm_fixed<3, 3, 3>(c, a, b); return; }
+        if (m == 2 && k == 2 && n == 2) { _mm_fixed<2, 2, 2>(c, a, b); return; }
         if (m > 0 && k > 0 && n > 0 && m <= 16 && k <= 16 && n <= 16) {
-            for (int j = 0; j < n; ++j) {
+            int j = 0;
+            for (; j + 2 <= n; j += 2) {
+                const T* __restrict bp0 = b + static_cast<size_t>(j) * k;
+                const T* __restrict bp1 = bp0 + k;
+                T* __restrict cp0 = c + static_cast<size_t>(j) * m;
+                T* __restrict cp1 = cp0 + m;
+                int i = 0;
+                for (; i + 4 <= m; i += 4) {
+                    T c00 = T(0), c10 = T(0), c20 = T(0), c30 = T(0);
+                    T c01 = T(0), c11 = T(0), c21 = T(0), c31 = T(0);
+                    for (int l = 0; l < k; ++l) {
+                        const T b0 = bp0[l];
+                        const T b1 = bp1[l];
+                        const T* __restrict ap = a + static_cast<size_t>(l) * m + i;
+                        const T a0 = ap[0], a1 = ap[1], a2 = ap[2], a3 = ap[3];
+                        c00 += a0 * b0; c10 += a1 * b0; c20 += a2 * b0; c30 += a3 * b0;
+                        c01 += a0 * b1; c11 += a1 * b1; c21 += a2 * b1; c31 += a3 * b1;
+                    }
+                    cp0[i] = c00; cp0[i + 1] = c10; cp0[i + 2] = c20; cp0[i + 3] = c30;
+                    cp1[i] = c01; cp1[i + 1] = c11; cp1[i + 2] = c21; cp1[i + 3] = c31;
+                }
+                for (; i < m; ++i) {
+                    T s0 = T(0), s1 = T(0);
+                    for (int l = 0; l < k; ++l) {
+                        const T av = a[i + static_cast<size_t>(l) * m];
+                        s0 += av * bp0[l];
+                        s1 += av * bp1[l];
+                    }
+                    cp0[i] = s0;
+                    cp1[i] = s1;
+                }
+            }
+            for (; j < n; ++j) {
                 const T* __restrict bp = b + static_cast<size_t>(j) * k;
                 T* __restrict cp = c + static_cast<size_t>(j) * m;
                 int i = 0;
@@ -2610,16 +2676,7 @@ inline void _mm_portable(T* __restrict c, const T* __restrict a,
             return;
         }
     }
-    for (int i = 0; i < m * n; ++i) c[i] = T(0);
-    for (int l = 0; l < k; ++l) {
-        const T* __restrict ap = a + (size_t)l * m;
-        for (int j = 0; j < n; ++j) {
-            const T bv = b[(size_t)l + (size_t)j * k];
-            T* __restrict cp = c + (size_t)j * m;
-            for (int i = 0; i < m; ++i)
-                cp[i] = O::add(cp[i], O::mul(ap[i], bv));
-        }
-    }
+    _mm_portable_large<T, LOGICAL>(c, a, b, m, k, n);
 }
 
 #if F2C_HAS_CBLAS
@@ -2889,11 +2946,9 @@ constexpr bool _is_mm_unranked_ptr_v<ptr_array<T, R>> = (R == 0);
 
 template<typename T>
 inline bool _mm_ptr2_is_contig(const ptr_array<T, 2>& p) noexcept {
-    if (p.stride_ != 1 || p.data_ == nullptr) return false;
-    for (int k = 0; k < 7; ++k) {
-        if (p.steps_[k] != 0) return false;
-    }
-    return true;
+    return p.stride_ == 1 && p.data_ != nullptr
+        && (p.steps_[0] | p.steps_[1] | p.steps_[2] | p.steps_[3]
+            | p.steps_[4] | p.steps_[5] | p.steps_[6]) == 0;
 }
 
 template<typename T>

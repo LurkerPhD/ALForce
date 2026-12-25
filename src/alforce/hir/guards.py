@@ -497,13 +497,19 @@ class GuardArena:
             if all(g is _TRUE or g == _TRUE for g in guards):
                 return _TRUE
         items: set[GuardID] = set()
-        for guard in guards:
+        stack: list[GuardID] = list(guards)
+        while stack:
+            guard = stack.pop()
             if guard is _FALSE or guard == _FALSE:
                 return _FALSE
             if guard is _TRUE or guard == _TRUE:
                 continue
-            if guard.tag == "and":
-                items.update(guard.children)
+            tag = guard.tag
+            if tag == "and":
+                stack.extend(guard.children)
+            elif tag == "not" and guard.children and guard.children[0].tag == "or":
+                for disj in guard.children[0].children:
+                    stack.append(self.not_(disj))
             else:
                 items.add(guard)
         if not items:
@@ -1920,6 +1926,10 @@ def _fold_cpp_condition(tokens: tuple[str, ...],
     )
     text = text.replace("&&", " and ").replace("||", " or ")
     text = re.sub(r"!(?!=)", " not ", text)
+    # Translate C octal integer literals (e.g. ``07``, ``010``) to Python's
+    # ``0o`` prefix without touching bare ``0``, hex/binary/octal prefixes,
+    # or fractional digits.
+    text = re.sub(r"(?<![.\w])0([0-7]+)\b", r"0o\1", text)
     try:
         tree = ast.parse(text, mode="eval")
         value = _eval_cpp_ast(tree.body)

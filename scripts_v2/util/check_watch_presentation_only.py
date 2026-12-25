@@ -27,6 +27,8 @@ _FORBIDDEN_IMPORTS = frozenset({
 
 _FORBIDDEN_EXACT_STRINGS = frozenset({
     'build_',
+    'bisect_batch',
+    'bisect_layer',
 })
 
 _FORBIDDEN_STRINGS = (
@@ -48,6 +50,13 @@ _FORBIDDEN_NAMES = frozenset({
     '_is_unit_business_failed',
     '_translate_legacy_wf_id',
 })
+
+_FORBIDDEN_FUNC_PREFIXES = (
+    '_nest_',
+    '_reparent_',
+    '_group_bisect',
+    '_synthesize_',
+)
 
 
 def _docstring_node_ids(tree: ast.AST) -> set[int]:
@@ -100,6 +109,10 @@ def check_source(source: str, filename: str = 'watch.py') -> list[str]:
             if node.name in _FORBIDDEN_NAMES:
                 errors.append(
                     f'{filename}:{node.lineno}: forbidden function def {node.name!r}'
+                )
+            elif node.name.startswith(_FORBIDDEN_FUNC_PREFIXES):
+                errors.append(
+                    f'{filename}:{node.lineno}: forbidden structural helper {node.name!r}'
                 )
         elif isinstance(node, ast.Name):
             if node.id in _FORBIDDEN_NAMES:

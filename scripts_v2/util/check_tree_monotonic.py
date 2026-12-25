@@ -28,9 +28,9 @@ def validate_tree_monotonic(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
     prev_ts = ''
     prev_unit: dict[str, Any] | None = None
 
-    def _walk_wf(wf_node: dict[str, Any]) -> None:
+    def _walk_entries(entries: list[dict[str, Any]]) -> None:
         nonlocal prev_ts, prev_unit
-        for entry in wf_node.get('entries') or ():
+        for entry in entries:
             if entry.get('type') == 'unit':
                 u = entry['unit']
                 ts = str(u.get('started') or u.get('finished') or '').strip()
@@ -48,8 +48,12 @@ def validate_tree_monotonic(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     prev_unit = u
                 for c_wf in entry.get('children') or ():
                     _walk_wf(c_wf)
+                _walk_entries(entry.get('entries') or ())
             else:
                 _walk_wf(entry['workflow'])
+
+    def _walk_wf(wf_node: dict[str, Any]) -> None:
+        _walk_entries(wf_node.get('entries') or ())
 
     for grp in tree:
         for st_grp in grp.get('stages') or ():

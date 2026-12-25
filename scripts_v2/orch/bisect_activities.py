@@ -77,7 +77,7 @@ from .bisect_types import (
     BisectReportResult,
 )
 from .ctx_shim import CtxShim, WorkflowConfig
-from .unit import UnitHandle, run_unit, src_tree_hash
+from .unit import UnitHandle, _activity_meta, run_unit, src_tree_hash
 
 _MAX_DETAIL_LEN = 2000
 
@@ -108,6 +108,34 @@ def _origin_fingerprint(config_path: str, mode: str) -> str:
     return h.hexdigest()[:16]
 
 
+def _align_batch_meta(
+    batch_queue: list[Any],
+    raw_meta: list[Any] | None,
+) -> list[dict[str, Any]]:
+    """Return a ``batch_meta`` list aligned 1:1 with *batch_queue*."""
+    n = len(batch_queue)
+    items = list(raw_meta or ())
+    aligned = [
+        dict(items[i]) if i < len(items) and isinstance(items[i], dict) else {}
+        for i in range(n)
+    ]
+    return aligned
+
+
+def _ensure_batch_meta(ctx: Any) -> list[dict[str, Any]]:
+    """Normalize ``ctx.batch_meta`` to match ``len(ctx.batch_queue)``."""
+    bq = list(getattr(ctx, 'batch_queue', None) or ())
+    bm = _align_batch_meta(bq, getattr(ctx, 'batch_meta', None))
+    ctx.batch_meta = bm
+    return bm
+
+
+def _peek_batch_meta(ctx: Any) -> dict[str, Any]:
+    """Peek top metadata dict aligned with ``ctx.batch_queue[-1]``."""
+    bm = _ensure_batch_meta(ctx)
+    return dict(bm[-1]) if bm else {}
+
+
 def _hydrate_bisect_state(ctx: Any, state: dict[str, Any] | None) -> None:
     """Attach persisted bisect DFS fields from ``Store.bisect`` onto *ctx*."""
     if state is None:
@@ -116,6 +144,7 @@ def _hydrate_bisect_state(ctx: Any, state: dict[str, Any] | None) -> None:
         ctx.bad = set()
         ctx.pending = []
         ctx.batch_queue = []
+        ctx.batch_meta = []
         ctx.layer_queue = []
         ctx.timeout_retried = set()
         ctx.cur_converted = None
@@ -127,6 +156,7 @@ def _hydrate_bisect_state(ctx: Any, state: dict[str, Any] | None) -> None:
     ctx.bad = set(state.get('bad') or ())
     ctx.pending = list(state.get('pending') or ())
     ctx.batch_queue = list(state.get('batch_queue') or ())
+    ctx.batch_meta = _align_batch_meta(ctx.batch_queue, state.get('batch_meta'))
     ctx.layer_queue = list(state.get('layer_queue') or ())
     ctx.timeout_retried = set(state.get('timeout_retried') or ())
     cur_conv = state.get('cur_converted', None)
@@ -137,12 +167,14 @@ def _hydrate_bisect_state(ctx: Any, state: dict[str, Any] | None) -> None:
 
 def _extract_bisect_state(ctx: Any) -> dict[str, Any]:
     """Snapshot bisect DFS fields from *ctx* for ``Store.bisect.save``."""
+    bq = list(getattr(ctx, 'batch_queue', []) or ())
     return {
         'clean': set(getattr(ctx, 'clean', set()) or ()),
         'suspect': list(getattr(ctx, 'suspect', []) or ()),
         'bad': set(getattr(ctx, 'bad', set()) or ()),
         'pending': list(getattr(ctx, 'pending', []) or ()),
-        'batch_queue': list(getattr(ctx, 'batch_queue', []) or ()),
+        'batch_queue': bq,
+        'batch_meta': _align_batch_meta(bq, getattr(ctx, 'batch_meta', None)),
         'layer_queue': list(getattr(ctx, 'layer_queue', []) or ()),
         'timeout_retried': set(getattr(ctx, 'timeout_retried', set()) or ()),
         'cur_converted': getattr(ctx, 'cur_converted', None),
@@ -465,6 +497,7 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
                 not ctx.batch_queue and not ctx.layer_queue and ctx.suspect
             ):
                 ctx.batch_queue = []
+                ctx.batch_meta = []
                 ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
             _persist_bisect_state(s, corpus, ctx)
             return BisectPrepareResult(
@@ -528,6 +561,7 @@ def u_bisect_prepare(inp: BisectPrepareInput) -> BisectPrepareResult:
             ctx.pending = []
             ctx.all_cpp_probe_passed = False
             ctx.batch_queue = []
+            ctx.batch_meta = []
             ctx.timeout_retried = set()
             ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
             if ctx.bisect_log_dir.exists():
@@ -717,6 +751,7 @@ def u_bisect_all_cpp_probe_bench(
             ctx.suspect = []
             ctx.bad = set()
             ctx.batch_queue = []
+            ctx.batch_meta = []
             ctx.layer_queue = []
             ctx.all_cpp_probe_passed = True
             for key in ctx.stem_status:
@@ -867,13 +902,39 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
     next_seq = ctx.bisect_log_seq + 1
     unit_key = f'bisect:batch_build:{corpus}:{next_seq}:{src_hash}'
 
+    # Peek (do not pop) so a crash or request_stop between build and
+    # bench_classify never loses the batch; bench_classify pops it
+    # atomically when persisting the classification.
+    batch, level, parent_seq = ctx.batch_queue[-1]
+    meta = _peek_batch_meta(ctx)
+    batch_parent_uk = str(meta.get('parent_unit_key') or '')
+    retest_anchor_uk = str(meta.get('retest_anchor_uk') or '')
+    raw_layer = meta.get('layer')
+    layer_idx = int(raw_layer) if raw_layer is not None else getattr(ctx, 'cur_layer', None)
+    layer_total = int(meta.get('layer_total') or 0) or len(batch)
+    slice_start = int(meta.get('slice_start') or 0) or 1
+    slice_end = int(meta.get('slice_end') or 0) or (slice_start + len(batch) - 1)
+    split_depth = int(meta.get('split_depth') or 0)
+    is_retest = bool(meta.get('is_retest', False))
+
+    # Cross-workflow --resume guard: never link a resumed batch to a parent unit
+    # that belonged to a different Temporal workflow execution.
+    effective_parent_uk = batch_parent_uk
+    if batch_parent_uk:
+        cur_wf_id = _activity_meta()[0]
+        with store_mod.Store(db_p) as s:
+            prow = s.conn.execute(
+                'SELECT workflow_id FROM units WHERE unit_key = ? ORDER BY id DESC LIMIT 1',
+                (batch_parent_uk,),
+            ).fetchone()
+        if prow is not None and str(prow['workflow_id'] or '') != cur_wf_id:
+            effective_parent_uk = ''
+            retest_anchor_uk = ''
+
     def _body(handle: UnitHandle) -> dict[str, Any]:
-        # Peek (do not pop) so a crash or request_stop between build and
-        # bench_classify never loses the batch; bench_classify pops it
-        # atomically when persisting the classification.
-        batch, level, parent_seq = ctx.batch_queue[-1]
         ctx.batch = batch
         ctx.batch_level = level
+        ctx.cur_layer = layer_idx
         ctx.cur_parent = parent_seq
         ctx.bisect_log_seq = next_seq
         ctx.cur_seq = next_seq
@@ -882,8 +943,16 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         handle.heartbeat({
             'phase': 'batch_build',
             'seq': next_seq,
+            'parent_seq': parent_seq,
             'batch_size': len(batch),
             'level': level,
+            'layer': layer_idx,
+            'layer_total': layer_total,
+            'slice_start': slice_start,
+            'slice_end': slice_end,
+            'split_depth': split_depth,
+            'is_retest': is_retest,
+            'batch': list(batch),
         })
         log.raw(f"  {'─' * 50}")
         log.action(
@@ -920,12 +989,20 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
             'has_batch': True,
             'batch': list(batch),
             'batch_level': int(level),
-            'cur_layer': getattr(ctx, 'cur_layer', None),
+            'cur_layer': layer_idx,
             'cur_seq': int(next_seq),
             'cur_parent': parent_seq,
             'build_ok': bool(build_ok),
             'fail_details': '',
             'log_path': str(batch_log),
+            'unit_key': unit_key,
+            'parent_unit_key': effective_parent_uk,
+            'retest_anchor_uk': retest_anchor_uk,
+            'layer_total': layer_total,
+            'slice_start': slice_start,
+            'slice_end': slice_end,
+            'split_depth': split_depth,
+            'is_retest': is_retest,
         }
 
     res = run_unit(
@@ -937,6 +1014,7 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         corpus=corpus,
         stage='runtime',
         parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=effective_parent_uk,
     )
     d = res.data
     return BisectBatchBuildResult(
@@ -949,6 +1027,14 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         build_ok=bool(d.get('build_ok', False)),
         fail_details=str(d.get('fail_details', '')),
         log_path=str(d.get('log_path', '')),
+        unit_key=str(d.get('unit_key') or unit_key),
+        parent_unit_key=str(d.get('parent_unit_key') or effective_parent_uk),
+        retest_anchor_uk=str(d.get('retest_anchor_uk') or retest_anchor_uk),
+        layer_total=int(d.get('layer_total', layer_total) or 0),
+        slice_start=int(d.get('slice_start', slice_start) or 0),
+        slice_end=int(d.get('slice_end', slice_end) or 0),
+        split_depth=int(d.get('split_depth', split_depth) or 0),
+        is_retest=bool(d.get('is_retest', is_retest)),
         skipped=res.skipped,
     )
 
@@ -1040,9 +1126,27 @@ def u_bisect_batch_bench_classify(
             return ev
 
         with store_mod.Store(db_p) as s:
+            bm = _ensure_batch_meta(ctx)
+            popped_meta: dict[str, Any] = {}
             # Pop the peeked batch now that we are committing its classification.
             if ctx.batch_queue and list(ctx.batch_queue[-1][0]) == batch:
                 ctx.batch_queue.pop()
+                if bm:
+                    popped_meta = bm.pop()
+            cur_meta: dict[str, Any] = {
+                'parent_unit_key': inp.batch_parent_unit_key or str(popped_meta.get('parent_unit_key') or ''),
+                'retest_anchor_uk': inp.retest_anchor_uk or str(popped_meta.get('retest_anchor_uk') or ''),
+                'layer': inp.cur_layer if inp.cur_layer is not None else popped_meta.get('layer'),
+                'layer_total': int(inp.layer_total or popped_meta.get('layer_total') or len(batch)),
+                'slice_start': int(inp.slice_start or popped_meta.get('slice_start') or 1),
+                'slice_end': int(
+                    inp.slice_end
+                    or popped_meta.get('slice_end')
+                    or ((int(inp.slice_start or popped_meta.get('slice_start') or 1)) + len(batch) - 1)
+                ),
+                'split_depth': int(inp.split_depth if inp.split_depth else (popped_meta.get('split_depth') or 0)),
+                'is_retest': bool(inp.is_retest or popped_meta.get('is_retest', False)),
+            }
 
             # 1. Pure-TIMEOUT retry guard (retry once before splitting / blaming)
             timeout_only = (
@@ -1060,6 +1164,7 @@ def u_bisect_batch_bench_classify(
             if timeout_only and retry_key not in ctx.timeout_retried:
                 ctx.timeout_retried.add(retry_key)
                 ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
+                bm.append(dict(cur_meta))
                 bisect_mods._emit_event(ctx, _batch_event('timeout_retry'))
                 log.action(
                     f'— {len(batch)} stems failed by TIMEOUT only — retrying once '
@@ -1093,6 +1198,7 @@ def u_bisect_batch_bench_classify(
                         action=Action.ERROR,
                     )
                     ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
+                    bm.append(dict(cur_meta))
                     _persist_bisect_state(s, corpus, ctx)
                     return asdict(
                         BisectBatchBenchClassifyResult(
@@ -1122,6 +1228,7 @@ def u_bisect_batch_bench_classify(
                     )
                     log.action(msg, action=Action.ERROR)
                     ctx.batch_queue.append((batch, inp.batch_level, inp.cur_parent))
+                    bm.append(dict(cur_meta))
                     _persist_bisect_state(s, corpus, ctx)
                     return asdict(
                         BisectBatchBenchClassifyResult(
@@ -1230,10 +1337,30 @@ def u_bisect_batch_bench_classify(
 
             # 5. Multi-stem failure -> depth-first split
             sub_batches = bisect_mods._split(batch, inp.batch_size)
+            pos = int(cur_meta['slice_start'])
+            child_depth = int(cur_meta['split_depth']) + 1
+            layer_idx = cur_meta['layer']
+            layer_total = int(cur_meta['layer_total'])
+            child_meta_forward: list[dict[str, Any]] = []
+            for sb in sub_batches:
+                lo = pos
+                hi = pos + len(sb) - 1
+                pos = hi + 1
+                child_meta_forward.append({
+                    'parent_unit_key': inp.build_unit_key,
+                    'retest_anchor_uk': '',
+                    'layer': layer_idx,
+                    'layer_total': layer_total,
+                    'slice_start': lo,
+                    'slice_end': hi,
+                    'split_depth': child_depth,
+                    'is_retest': False,
+                })
             ctx.batch_queue.extend(
                 (sb, inp.batch_level + 1, inp.cur_seq)
                 for sb in reversed(sub_batches)
             )
+            bm.extend(reversed(child_meta_forward))
             bisect_mods._emit_event(ctx, _batch_event('split', sub=len(sub_batches)))
             log.action(
                 f'— {len(batch)} stems → {len(sub_batches)} sub-batches '
@@ -1263,6 +1390,7 @@ def u_bisect_batch_bench_classify(
         corpus=corpus,
         stage='runtime',
         parent_workflow_id=inp.parent_workflow_id,
+        parent_unit_key=inp.build_unit_key,
     )
     payload = dict(res.data or {})
     return BisectBatchBenchClassifyResult(
@@ -1281,6 +1409,7 @@ def u_bisect_batch_bench_classify(
         suspect_count=int(payload.get('suspect_count', 0)),
         bad_count=int(payload.get('bad_count', 0)),
         reason=str(payload.get('reason', '')),
+        unit_key=unit_key,
         skipped=bool(res.skipped),
     )
 
@@ -1326,7 +1455,21 @@ def u_bisect_after_fix(inp: BisectAfterFixInput) -> BisectAfterFixResult:
             ctx.bad.discard(key)
             if key not in ctx.suspect:
                 ctx.suspect.append(key)
-            ctx.batch_queue.append(([key], inp.batch_level, None))
+            bm = _ensure_batch_meta(ctx)
+            anchor_uk = inp.retest_anchor_uk or inp.build_unit_key
+            s_lo = int(inp.slice_start or 0) or 1
+            s_hi = int(inp.slice_end or 0) or s_lo
+            ctx.batch_queue.append(([key], inp.batch_level, inp.cur_parent))
+            bm.append({
+                'parent_unit_key': anchor_uk,
+                'retest_anchor_uk': anchor_uk,
+                'layer': inp.cur_layer,
+                'layer_total': int(inp.layer_total or 0) or 1,
+                'slice_start': s_lo,
+                'slice_end': s_hi,
+                'split_depth': int(inp.split_depth or 0),
+                'is_retest': True,
+            })
             if getattr(ctx, 'deps', None) is not None:
                 ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
             log.action(

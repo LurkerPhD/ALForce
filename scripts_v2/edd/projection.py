@@ -239,6 +239,12 @@ def _collect_units_from_entries(entries: list[dict[str, Any]]) -> list[dict[str,
         children = entry.get('children')
         if isinstance(children, list):
             collected.extend(_collect_units_from_entries(children))
+        nested_entries = entry.get('entries')
+        if isinstance(nested_entries, list):
+            collected.extend(_collect_units_from_entries(nested_entries))
+        wf_obj = entry.get('workflow')
+        if isinstance(wf_obj, dict) and isinstance(wf_obj.get('entries'), list):
+            collected.extend(_collect_units_from_entries(wf_obj['entries']))
         workflows = entry.get('workflows')
         if isinstance(workflows, list):
             for wf in workflows:
@@ -1235,17 +1241,24 @@ def _build_wf_nodes(
     """Build nested workflow/unit nodes strictly from DB parent columns and insertion order."""
     key_fn = order_key_fn or _make_order_key_fn(items)
     wf_units: dict[str, list[dict[str, Any]]] = {}
+    ukeys_by_wf: dict[str, set[str]] = {}
     parent_by_wid: dict[str, str] = {}
     parent_unit_by_wid: dict[str, str] = {}
 
     for u in items:
         wid = str(u.get('workflow_id') or '-')
         wf_units.setdefault(wid, []).append(u)
+        ukey = str(u.get('unit_key') or '')
+        if ukey:
+            ukeys_by_wf.setdefault(wid, set()).add(ukey)
+
+    for u in items:
+        wid = str(u.get('workflow_id') or '-')
         pwid = str(u.get('parent_workflow_id') or '').strip()
         if pwid and pwid != wid and wid not in parent_by_wid:
             parent_by_wid[wid] = pwid
         puk = str(u.get('parent_unit_key') or '').strip()
-        if puk and wid not in parent_unit_by_wid:
+        if puk and puk not in ukeys_by_wf.get(wid, ()) and wid not in parent_unit_by_wid:
             parent_unit_by_wid[wid] = puk
 
     for w_items in wf_units.values():
@@ -1301,6 +1314,7 @@ def _build_wf_nodes(
         timeline.sort(key=lambda item: (item[0], item[1]))
 
         entries: list[dict[str, Any]] = []
+        spine: list[dict[str, Any]] = []
         for _, _, item_kind, payload in timeline:
             if item_kind == 'unit':
                 u = payload
@@ -1312,11 +1326,25 @@ def _build_wf_nodes(
                     cnode = _build_node(cwid)
                     if cnode is not None:
                         unit_children.append(cnode)
-                entries.append({
+                entry: dict[str, Any] = {
                     'type': 'unit',
                     'unit': u,
                     'children': unit_children,
-                })
+                    'entries': [],
+                }
+                puk = str(u.get('parent_unit_key') or '').strip()
+                attached_idx: int | None = None
+                if puk:
+                    for i in range(len(spine) - 1, -1, -1):
+                        if str(spine[i]['unit'].get('unit_key') or '') == puk:
+                            attached_idx = i
+                            break
+                if attached_idx is not None:
+                    spine[attached_idx]['entries'].append(entry)
+                    spine = spine[:attached_idx + 1] + [entry]
+                else:
+                    entries.append(entry)
+                    spine = [entry]
             else:
                 cnode = _build_node(str(payload))
                 if cnode is not None:
@@ -1324,6 +1352,7 @@ def _build_wf_nodes(
                         'type': 'workflow',
                         'workflow': cnode,
                     })
+                    spine = []
 
         return {
             'workflow_id': wid,
@@ -1354,21 +1383,28 @@ def build_workflow_tree_data(
 
     order_key_fn = _make_order_key_fn(units)
     wf_buckets: dict[str, list[dict[str, Any]]] = {}
+    ukeys_by_wf: dict[str, set[str]] = {}
     parent_by_wid: dict[str, str] = {}
     parent_unit_by_wid: dict[str, str] = {}
     unit_to_wf: dict[str, str] = {}
 
-    for u in sorted(units, key=order_key_fn):
+    ordered_units = sorted(units, key=order_key_fn)
+    for u in ordered_units:
         wid = str(u.get('workflow_id') or '-')
         ukey = str(u.get('unit_key') or '')
         wf_buckets.setdefault(wid, []).append(u)
-        if ukey and ukey not in unit_to_wf:
-            unit_to_wf[ukey] = wid
+        if ukey:
+            ukeys_by_wf.setdefault(wid, set()).add(ukey)
+            if ukey not in unit_to_wf:
+                unit_to_wf[ukey] = wid
+
+    for u in ordered_units:
+        wid = str(u.get('workflow_id') or '-')
         pwid = str(u.get('parent_workflow_id') or '').strip()
         if pwid and pwid != wid and wid not in parent_by_wid:
             parent_by_wid[wid] = pwid
         puk = str(u.get('parent_unit_key') or '').strip()
-        if puk and wid not in parent_unit_by_wid:
+        if puk and puk not in ukeys_by_wf.get(wid, ()) and wid not in parent_unit_by_wid:
             parent_unit_by_wid[wid] = puk
 
     root_cache: dict[str, str] = {}

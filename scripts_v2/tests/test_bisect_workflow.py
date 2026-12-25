@@ -1086,3 +1086,320 @@ def test_bisect_prepare_initial_fix_round_avoids_crashed_round_collision(
     )
     assert prep.ok is True
     assert prep.initial_fix_round == 2
+
+
+def test_store_bisect_batch_meta_roundtrip_and_legacy_decode(tmp_path):
+    """Store.bisect round-trips 4-element batch_meta and loads legacy 3-element rows."""
+    import json
+
+    db_path = tmp_path / 'state.db'
+    meta_0 = {
+        'parent_unit_key': 'bisect:batch_build:demo:1:h1',
+        'retest_anchor_uk': '',
+        'layer': 2,
+        'layer_total': 10,
+        'slice_start': 1,
+        'slice_end': 5,
+        'split_depth': 1,
+        'is_retest': False,
+    }
+    state = {
+        'clean': set(),
+        'suspect': ['src/a.f90', 'src/b.f90'],
+        'bad': set(),
+        'pending': [],
+        'batch_queue': [(['src/a.f90'], 3, 1), (['src/b.f90'], 3, None)],
+        'batch_meta': [meta_0, {}],
+        'layer_queue': [],
+        'timeout_retried': set(),
+        'cur_converted': None,
+        'bisect_log_seq': 1,
+        'all_cpp_probe_passed': False,
+    }
+    with Store(db_path) as s:
+        s.bisect.save('demo', state)
+        raw = json.loads(
+            s.conn.execute(
+                'SELECT batch_queue_json FROM bisect_state WHERE corpus = ?',
+                ('demo',),
+            ).fetchone()[0]
+        )
+        assert len(raw[0]) == 4 and raw[0][3] == meta_0
+        assert len(raw[1]) == 3  # empty meta stays compact 3-element tuple
+
+        loaded = s.bisect.load('demo')
+        assert loaded is not None
+        assert loaded['batch_queue'] == state['batch_queue']
+        assert loaded['batch_meta'] == [meta_0, {}]
+
+        # Simulate legacy 3-element row written before Option A.
+        s.conn.execute(
+            'UPDATE bisect_state SET batch_queue_json = ? WHERE corpus = ?',
+            (json.dumps([[['src/a.f90'], 1, None]]), 'demo'),
+        )
+        s.conn.commit()
+        legacy = s.bisect.load('demo')
+        assert legacy is not None
+        assert legacy['batch_queue'] == [(['src/a.f90'], 1, None)]
+        assert legacy['batch_meta'] == [{}]
+
+
+def test_bisect_10_files_native_parent_unit_key_and_slices(tmp_path, monkeypatch):
+    """10-file bisect with batch_size=2 persists native parent_unit_key and slice meta."""
+    from orch import bisect_activities
+    from orch.bisect_types import (
+        BisectAfterFixInput,
+        BisectBatchBenchClassifyInput,
+        BisectBatchBuildInput,
+        BisectPrepareInput,
+    )
+
+    stems = [f'src/f{i:02d}.f90' for i in range(1, 11)]
+    repo, cfg_path, db_path = _init_bisect_repo(tmp_path / 'repo', stems)
+    # f04 fails twice (testing multi-round retest siblings under original NEEDS_FIX);
+    # f09 fails once (testing second root slice [6-10/10] split).
+    remaining_fails = {'src/f04.f90': 2, 'src/f09.f90': 1}
+    builder = _FakeBuilder()
+    _patch_synthetic_corpus(
+        monkeypatch,
+        stems=stems,
+        builder=builder,
+        bad_bench_stems=set(),
+    )
+
+    def _fake_bench(ctx, keep_going=False):
+        hit = sorted(
+            k for k in ctx.batch
+            if remaining_fails.get(k, 0) > 0
+        )
+        if hit:
+            return f'DIFF {hit[0]}', f'DIFF {hit[0]}', 0.1
+        return 'PASS 10/10', '', 0.1
+
+    from orch import unit as orch_unit
+    monkeypatch.setattr(bisect_activities, '_run_bench_only', _fake_bench)
+    monkeypatch.setattr(
+        bisect_activities,
+        '_activity_meta',
+        lambda: ('wf-bisect-10', 'run-1', 1),
+    )
+    monkeypatch.setattr(
+        orch_unit,
+        '_activity_meta',
+        lambda: ('wf-bisect-10', 'run-1', 1),
+    )
+    monkeypatch.setattr(
+        bisect_mods,
+        '_batch_stems_verified',
+        lambda ctx, batch: True,
+    )
+
+    prep = bisect_activities.u_bisect_prepare(
+        BisectPrepareInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            fix=True,
+            batch_size=2,
+        )
+    )
+    assert prep.ok is True and prep.has_work is True
+
+    # Run full bisect loop via real activities (max 40 iterations guard).
+    for _ in range(40):
+        bbuild = bisect_activities.u_bisect_batch_build(
+            BisectBatchBuildInput(
+                config_path=str(cfg_path),
+                repo_root=str(repo),
+                db_path=str(db_path),
+                corpus='demo',
+                batch_size=2,
+            )
+        )
+        if not bbuild.has_batch:
+            break
+        cls_res = bisect_activities.u_bisect_batch_bench_classify(
+            BisectBatchBenchClassifyInput(
+                config_path=str(cfg_path),
+                repo_root=str(repo),
+                db_path=str(db_path),
+                corpus='demo',
+                fix=True,
+                batch_size=2,
+                batch=list(bbuild.batch),
+                batch_level=bbuild.batch_level,
+                cur_layer=bbuild.cur_layer,
+                cur_seq=bbuild.cur_seq,
+                cur_parent=bbuild.cur_parent,
+                build_ok=bbuild.build_ok,
+                fail_details=bbuild.fail_details,
+                log_path=bbuild.log_path,
+                build_unit_key=bbuild.unit_key,
+                batch_parent_unit_key=bbuild.parent_unit_key,
+                retest_anchor_uk=bbuild.retest_anchor_uk,
+                layer_total=bbuild.layer_total,
+                slice_start=bbuild.slice_start,
+                slice_end=bbuild.slice_end,
+                split_depth=bbuild.split_depth,
+                is_retest=bbuild.is_retest,
+            )
+        )
+        if cls_res.needs_fix:
+            remaining_fails[cls_res.key] = max(0, remaining_fails[cls_res.key] - 1)
+            bisect_activities.u_bisect_after_fix(
+                BisectAfterFixInput(
+                    config_path=str(cfg_path),
+                    repo_root=str(repo),
+                    db_path=str(db_path),
+                    corpus='demo',
+                    key=cls_res.key,
+                    batch_level=bbuild.batch_level,
+                    cur_layer=bbuild.cur_layer,
+                    cur_seq=bbuild.cur_seq,
+                    cur_parent=bbuild.cur_parent,
+                    fix_outcome='done',
+                    fail_details=cls_res.fail_details,
+                    build_unit_key=bbuild.unit_key,
+                    retest_anchor_uk=bbuild.retest_anchor_uk,
+                    layer_total=bbuild.layer_total,
+                    slice_start=bbuild.slice_start,
+                    slice_end=bbuild.slice_end,
+                    split_depth=bbuild.split_depth,
+                )
+            )
+    else:
+        raise AssertionError('bisect loop did not terminate')
+
+    import json
+    with Store(db_path) as s:
+        rows = [
+            dict(r)
+            for r in s.conn.execute(
+                'SELECT id, unit_key, parent_unit_key, kind, result_json '
+                'FROM units WHERE kind IN (?, ?) ORDER BY id',
+                ('u_bisect_batch_build', 'u_bisect_batch_bench_classify'),
+            ).fetchall()
+        ]
+    builds = []
+    benches_by_seq: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        rj = json.loads(r['result_json'] or '{}')
+        if r['kind'] == 'u_bisect_batch_build':
+            builds.append((r, rj))
+        else:
+            seq = int(r['unit_key'].split(':')[3])
+            benches_by_seq[seq] = {'row': r, 'res': rj}
+
+    # Verify exact [1-5/10] -> [1-3/10], [4-5/10] and [6-10/10] -> [6-8/10], [9-10/10] slices.
+    slices_seen = {
+        (rj['cur_seq'], rj['split_depth'], rj['slice_start'], rj['slice_end'], rj['layer_total'], rj['is_retest'], r['parent_unit_key'])
+        for r, rj in builds
+    }
+    by_seq = {rj['cur_seq']: (r, rj) for r, rj in builds}
+
+    # First root batch: [1-5/10] depth 1, empty parent_unit_key
+    r1, j1 = by_seq[1]
+    assert (j1['slice_start'], j1['slice_end'], j1['layer_total'], j1['split_depth']) == (1, 5, 10, 1)
+    assert r1['parent_unit_key'] == ''
+    assert benches_by_seq[1]['row']['parent_unit_key'] == r1['unit_key']
+    assert benches_by_seq[1]['res']['outcome'] == 'SPLIT'
+
+    # Children of [1-5/10] are [1-3/10] (PASS) and [4-5/10] (SPLIT) pointing directly to r1['unit_key'].
+    child_1 = [(r, j) for r, j in builds if r['parent_unit_key'] == r1['unit_key']]
+    assert [
+        (j['slice_start'], j['slice_end'], j['layer_total'], j['split_depth'])
+        for _, j in child_1
+    ] == [(1, 3, 10, 2), (4, 5, 10, 2)]
+
+    # Both f04 retests are siblings pointing directly to the original NEEDS_FIX build of f04.
+    f04_orig_builds = [
+        (r, j) for r, j in builds
+        if j['batch'] == ['src/f04.f90'] and not j['is_retest']
+    ]
+    assert len(f04_orig_builds) == 1
+    f04_orig_row, _ = f04_orig_builds[0]
+    f04_retests = [
+        (r, j) for r, j in builds
+        if j['batch'] == ['src/f04.f90'] and j['is_retest']
+    ]
+    assert len(f04_retests) == 2
+    assert all(r['parent_unit_key'] == f04_orig_row['unit_key'] for r, _ in f04_retests)
+    assert all(j['slice_start'] == 4 and j['slice_end'] == 4 for _, j in f04_retests)
+    assert [benches_by_seq[j['cur_seq']]['res']['outcome'] for _, j in f04_retests] == [
+        'NEEDS_FIX', 'PASS',
+    ]
+
+    # Second root slice [6-10/10] splits into [6-8/10] and [9-10/10]
+    second_roots = [
+        (r, j) for r, j in builds
+        if j['slice_start'] == 6 and j['slice_end'] == 10 and j['split_depth'] == 1
+    ]
+    assert len(second_roots) == 1
+    r_root2, _ = second_roots[0]
+    assert r_root2['parent_unit_key'] == ''
+    child_2 = [(r, j) for r, j in builds if r['parent_unit_key'] == r_root2['unit_key']]
+    assert [
+        (j['slice_start'], j['slice_end'], j['layer_total'], j['split_depth'])
+        for _, j in child_2
+    ] == [(6, 8, 10, 2), (9, 10, 10, 2)]
+
+    # Sanity: every bench links to its build.
+    for seq, info in benches_by_seq.items():
+        assert info['row']['parent_unit_key'] == by_seq[seq][0]['unit_key']
+    assert slices_seen
+
+    # Cross-workflow --resume guard clears parent_unit_key pointing to a prior workflow.
+    with Store(db_path) as s:
+        s.bisect.save(
+            'demo',
+            {
+                'clean': set(),
+                'suspect': ['src/f01.f90'],
+                'bad': set(),
+                'pending': [],
+                'batch_queue': [(['src/f01.f90'], 2, 1)],
+                'batch_meta': [{
+                    'parent_unit_key': r1['unit_key'],
+                    'retest_anchor_uk': r1['unit_key'],
+                    'layer': 0,
+                    'layer_total': 10,
+                    'slice_start': 1,
+                    'slice_end': 1,
+                    'split_depth': 2,
+                    'is_retest': True,
+                }],
+                'layer_queue': [],
+                'timeout_retried': set(),
+                'cur_converted': None,
+                'bisect_log_seq': 50,
+                'all_cpp_probe_passed': False,
+            },
+        )
+    monkeypatch.setattr(
+        bisect_activities,
+        '_activity_meta',
+        lambda: ('wf-bisect-resumed', 'run-2', 1),
+    )
+    monkeypatch.setattr(
+        orch_unit,
+        '_activity_meta',
+        lambda: ('wf-bisect-resumed', 'run-2', 1),
+    )
+    resumed_build = bisect_activities.u_bisect_batch_build(
+        BisectBatchBuildInput(
+            config_path=str(cfg_path),
+            repo_root=str(repo),
+            db_path=str(db_path),
+            corpus='demo',
+            batch_size=2,
+        )
+    )
+    assert resumed_build.parent_unit_key == ''
+    assert resumed_build.retest_anchor_uk == ''
+    with Store(db_path) as s:
+        row51 = s.conn.execute(
+            'SELECT parent_unit_key FROM units WHERE unit_key = ?',
+            (resumed_build.unit_key,),
+        ).fetchone()
+        assert row51[0] == ''

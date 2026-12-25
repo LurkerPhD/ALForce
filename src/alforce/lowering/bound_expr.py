@@ -348,7 +348,19 @@ def lower_bound_field_expr(
             program,
             arena,
             domain_guard,
-            [(cg, [CppReturn(value_expr=ce)]) for cg, ce in lowered],
+            [
+                (
+                    cg,
+                    [
+                        CppReturn(
+                            value_expr=CppParenExpr(inner=ce)
+                            if is_lhs and isinstance(ce, CppVariableRef)
+                            else ce
+                        )
+                    ],
+                )
+                for cg, ce in lowered
+            ],
         ),
         return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
     )
@@ -588,7 +600,19 @@ def lower_bound_expr(
                 program,
                 _arena_id,
                 effective_guard,
-                [(g, [CppReturn(value_expr=e)]) for g, e in active_exprs],
+                [
+                    (
+                        g,
+                        [
+                            CppReturn(
+                                value_expr=CppParenExpr(inner=e)
+                                if is_lhs and isinstance(e, CppVariableRef)
+                                else e
+                            )
+                        ],
+                    )
+                    for g, e in active_exprs
+                ],
             ),
             return_type=CppNamedType(name="decltype(auto)") if is_lhs else None,
         )

@@ -26,13 +26,14 @@ from alforce.cpp_ir.expressions import (
     CppVariableRef,
 )
 from alforce.hir.bound_program import BoundProgram
-from alforce.hir.guards import GuardArena
+from alforce.hir.guards import GuardArena, Proof
 from alforce.lowering.bound_guards import (
     expr_rank_in_domain,
     expr_type_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_comp_type_or_none,
+    guarded_statements,
 )
 from alforce.hir.semantic_builder import (
     source_array_subscripts,
@@ -81,16 +82,79 @@ def _lower_member_expr(
 ) -> CppExpression:
     """Lower MemberAccess / MemberArrayRef to CppExpression."""
     bound_node = program.node(node_id)
+    arena = get_arena()
+    eff_guard = (
+        arena.and_(bound_node.source_guard, active_guard)
+        if active_guard is not None
+        else bound_node.source_guard
+    )
     call_plan = program.call_plan_for_node(node_id)
     if call_plan is not None:
         from alforce.lowering.bound_call import lower_bound_user_func_call
-        sel_g = get_arena().and_(call_plan.guard, active_guard) if active_guard is not None else None
+        sel_g = arena.and_(call_plan.guard, active_guard) if active_guard is not None else None
         return lower_bound_user_func_call(
-            program, get_arena(), node_id, call_plan,
+            program, arena, node_id, call_plan,
             int_width, real_width, local_vars, optional_bindings,
             _selected_guard=sel_g, non_ptr_shadows=non_ptr_shadows)
     tgt_f = source_single_field(syntax, "target")
     assert isinstance(tgt_f, SourceChild)
+    tgt_gv = program.expr_guarded_type(tgt_f.node_id)
+    if tgt_gv is not None:
+        live_cases = [
+            (ag, c.value)
+            for c in tgt_gv.cases
+            if arena.satisfiable(ag := arena.and_(eff_guard, c.guard)) is not Proof.NO
+        ]
+        if len(live_cases) >= 2 and any(ag != eff_guard for ag, _ in live_cases):
+            arms = [
+                (
+                    arm_g,
+                    _lower_member_expr(
+                        program,
+                        node_id,
+                        syntax,
+                        tag,
+                        int_width,
+                        real_width,
+                        local_vars,
+                        is_lhs,
+                        optional_bindings,
+                        non_ptr_shadows,
+                        get_arena,
+                        lower_bound_expr,
+                        active_guard=arm_g,
+                    ),
+                )
+                for arm_g, _ in live_cases
+            ]
+            if all(e == arms[0][1] for _, e in arms[1:]):
+                return arms[0][1]
+            from alforce.cpp_ir.cpp_types import CppNamedType
+            from alforce.cpp_ir.expressions import CppIifeExpr
+            from alforce.cpp_ir.nodes import CppReturn
+
+            return CppIifeExpr(
+                stmts=guarded_statements(
+                    program,
+                    arena,
+                    eff_guard,
+                    [
+                        (
+                            ag,
+                            [
+                                CppReturn(
+                                    value_expr=CppParenExpr(inner=ae)
+                                    if is_lhs and isinstance(ae, CppVariableRef)
+                                    else ae
+                                )
+                            ],
+                        )
+                        for ag, ae in arms
+                    ],
+                ),
+                return_type=CppNamedType("decltype(auto)") if is_lhs else None,
+            )
+    tgt_type = expr_type_in_domain(program, tgt_f.node_id, eff_guard, arena)
     tgt_expr = lower_bound_expr(
         program,
         tgt_f.node_id,
@@ -102,8 +166,7 @@ def _lower_member_expr(
         non_ptr_shadows=non_ptr_shadows,
         active_guard=active_guard,
     )
-    tgt_type = expr_type_in_domain(program, tgt_f.node_id)
-    tgt_rank = expr_rank_in_domain(program, tgt_f.node_id)
+    tgt_rank = expr_rank_in_domain(program, tgt_f.node_id, eff_guard, arena)
     member_name = source_scalar_str(syntax, "member").strip().lower()
     if isinstance(tgt_type, IntrinsicTypeExpr):
         if member_name == "kind":
@@ -173,12 +236,12 @@ def _lower_member_expr(
             if tgt_ref_id is not None:
                 tgt_bref = program.reference(tgt_ref_id)
                 if tgt_bref.targets.cases:
-                    tgt_eid = guarded_case_value(tgt_bref.targets, bound_node.source_guard, program.guard_arena())
+                    tgt_eid = guarded_case_value(tgt_bref.targets, eff_guard, arena)
                     tgt_decls = program.entity(tgt_eid).declarations
                     if tgt_decls:
-                        tgt_role = guarded_case_value_or_none(tgt_decls[0].role, bound_node.source_guard, program.guard_arena())
-                        tgt_shape = guarded_case_value_or_none(tgt_decls[0].shape, bound_node.source_guard, program.guard_arena())
-                        tgt_storage = guarded_case_value_or_none(tgt_decls[0].storage, bound_node.source_guard, program.guard_arena())
+                        tgt_role = guarded_case_value_or_none(tgt_decls[0].role, eff_guard, arena)
+                        tgt_shape = guarded_case_value_or_none(tgt_decls[0].shape, eff_guard, arena)
+                        tgt_storage = guarded_case_value_or_none(tgt_decls[0].storage, eff_guard, arena)
                         if (
                             tgt_role is not None
                             and (tgt_role.allocatable or tgt_role.pointer)
@@ -226,7 +289,7 @@ def _lower_member_expr(
             outer_tgt = source_single_field(tgt_bnode.syntax.source, "target")
             outer_mname = source_scalar_str(tgt_bnode.syntax.source, "member").strip().lower()
             if isinstance(outer_tgt, SourceChild) and outer_mname:
-                outer_type = expr_type_in_domain(program, outer_tgt.node_id)
+                outer_type = expr_type_in_domain(program, outer_tgt.node_id, eff_guard, arena)
                 if isinstance(outer_type, DerivedTypeExpr):
                     o_layout = program.type_layout(outer_type.type_id)
                     o_comp = next(
@@ -244,7 +307,7 @@ def _lower_member_expr(
                         for p_gv in o_layout.parent_types:
                             if not p_gv.cases:
                                 continue
-                            p_layout = program.type_layout(guarded_case_value(p_gv, bound_node.source_guard, program.guard_arena()))
+                            p_layout = program.type_layout(guarded_case_value(p_gv, eff_guard, arena))
                             o_comp = next(
                                 (
                                     mc.value
@@ -261,7 +324,7 @@ def _lower_member_expr(
                     if o_comp is not None:
                         o_decls = program.entity(o_comp.entity).declarations
                         if o_decls:
-                            o_role = guarded_case_value_or_none(o_decls[0].role, bound_node.source_guard, program.guard_arena())
+                            o_role = guarded_case_value_or_none(o_decls[0].role, eff_guard, arena)
                             if o_role is not None and (o_role.allocatable or o_role.pointer or o_role.polymorphic):
                                 via_pointer = True
     layout = program.type_layout(tgt_type.type_id)
@@ -284,7 +347,7 @@ def _lower_member_expr(
         for p_gv in layout.parent_types:
             if not p_gv.cases:
                 continue
-            p_tid = guarded_case_value(p_gv, bound_node.source_guard, program.guard_arena())
+            p_tid = guarded_case_value(p_gv, eff_guard, arena)
             p_name = program.single_name_for(p_tid.defining_entity).emitted_name
             if p_name.lower() == member_name:
                 if tgt_rank > 0:
@@ -328,10 +391,10 @@ def _lower_member_expr(
     _comp_is_storage = False
     _comp_cpp_type = None
     if comp is not None and comp.type.cases:
-        _comp_te = guarded_comp_type_or_none(comp.type, bound_node.source_guard, program.guard_arena())
+        _comp_te = guarded_comp_type_or_none(comp.type, eff_guard, arena)
         _comp_decls = program.entity(comp.entity).declarations
         _comp_sh = (
-            guarded_case_value_or_none(_comp_decls[0].shape, bound_node.source_guard, program.guard_arena())
+            guarded_case_value_or_none(_comp_decls[0].shape, eff_guard, arena)
             if _comp_decls
             else None
         )
@@ -347,7 +410,7 @@ def _lower_member_expr(
         # component's resolved C++ type, the same authority the struct member
         # was typed from, so the access and the declaration cannot disagree.
         _comp_role_em = (
-            guarded_case_value_or_none(_comp_decls[0].role, bound_node.source_guard, program.guard_arena())
+            guarded_case_value_or_none(_comp_decls[0].role, eff_guard, arena)
             if _comp_decls else None
         )
         if isinstance(_comp_te, IntrinsicTypeExpr) and _comp_te.category is IntrinsicCategory.CHARACTER:

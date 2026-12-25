@@ -23,6 +23,8 @@ python3 scripts_v2/edd_loop.py resume -c <config>.json
 python3 scripts_v2/edd_loop.py stop -c <config>.json
 python3 scripts_v2/tdd_loop.py                    # backend from config.json["agent"]
 python3 scripts_v2/find_bad_apples.py -c <config>.json
+python3 scripts_v2/corpus_perf.py -c <config>.json [--profile simple|detailed]
+python3 scripts_v2/corpus_perf.py --history [--corpus <name>] [--limit N]
 python3 ALCorpora/bench.py plan <benchmark-dir>   # check the acceptance plan
 python3 ALCorpora/bench.py cases <benchmark-dir>  # list discovered case IDs
 

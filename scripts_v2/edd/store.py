@@ -983,13 +983,47 @@ class _BenchRunsRepo:
     def __init__(self, store: 'Store'):
         self._s = store
 
-    def _effective_seconds(self, row: dict[str, Any] | None) -> float | None:
-        if not row:
+    @staticmethod
+    def _matched_seconds(
+        *,
+        cases: dict[str, float] | None,
+        case_sum_seconds: float | None,
+        cpu_seconds: float | None,
+        orig: dict[str, Any] | None,
+    ) -> tuple[float, float] | None:
+        """Return ``(current, origin)`` seconds measured on the SAME quantity, or None.
+
+        A ratio is only meaningful when numerator and denominator are the same
+        measurement of the same workload:
+
+        * per-case sums, and only when both sides ran exactly the same cases;
+        * else the suite-reported total CPU time on both sides.
+
+        Wall-clock is never used: the origin row's wall time is the cost of
+        preparing the reference (often a directory check), not of running the
+        suite, and dividing a CPU or per-case total by it produced ratios of
+        138x for MYSTRAN.
+        """
+        if not orig:
             return None
-        for key in ('case_sum_seconds', 'cpu_seconds', 'wall_seconds'):
-            val = row.get(key)
-            if val is not None and float(val) > 0.0:
-                return float(val)
+        o_cases = orig.get('cases') or {}
+        if cases and o_cases and set(cases) == set(o_cases):
+            o_sum = orig.get('case_sum_seconds')
+            if o_sum is None:
+                o_sum = sum(float(v) for v in o_cases.values())
+            c_sum = case_sum_seconds
+            if c_sum is None:
+                c_sum = sum(float(v) for v in cases.values())
+            if float(o_sum) > 0.0 and float(c_sum) > 0.0:
+                return float(c_sum), float(o_sum)
+        o_cpu = orig.get('cpu_seconds')
+        if (
+            cpu_seconds is not None
+            and float(cpu_seconds) > 0.0
+            and o_cpu is not None
+            and float(o_cpu) > 0.0
+        ):
+            return float(cpu_seconds), float(o_cpu)
         return None
 
     def latest(
@@ -1045,21 +1079,17 @@ class _BenchRunsRepo:
     ) -> int:
         cname = canonical_corpus_name(corpus)
         stamp = ts or log.now_str()
-        if origin_cpu_seconds is None and side != 'fortran':
+        if side != 'fortran' and ok and origin_cpu_seconds is None and ratio is None:
             orig = self.latest(cname, stage='origin', side='fortran')
-            origin_cpu_seconds = self._effective_seconds(orig)
-        if ratio is None and origin_cpu_seconds and origin_cpu_seconds > 0.0:
-            cur_s = (
-                case_sum_seconds
-                if (case_sum_seconds is not None and case_sum_seconds > 0.0)
-                else (
-                    cpu_seconds
-                    if (cpu_seconds is not None and cpu_seconds > 0.0)
-                    else wall_seconds
-                )
+            matched = self._matched_seconds(
+                cases=cases,
+                case_sum_seconds=case_sum_seconds,
+                cpu_seconds=cpu_seconds,
+                orig=orig,
             )
-            if cur_s is not None and cur_s > 0.0:
-                ratio = round(float(cur_s) / float(origin_cpu_seconds), 4)
+            if matched is not None:
+                cur_s, origin_cpu_seconds = matched
+                ratio = round(cur_s / origin_cpu_seconds, 4)
         cases_str = json.dumps(cases or {}, sort_keys=True)
         with self._s.tx():
             cur = self._s.conn.execute(
@@ -1345,6 +1375,269 @@ class _AlertsRepo:
             return self._row_to_dict(updated) if updated is not None else None
 
 
+class _PerfProfilesRepo:
+    """Append-only archive of paired Fortran/C++ corpus performance profiles.
+
+    Rows are written by ``scripts_v2/corpus_perf.py``.  Invalid runs are kept
+    (with their reason and NULL ratios): the archive must show that a
+    measurement was attempted and why it could not be trusted.
+
+    The table is created on first use as well as by ``store_schema.sql``, so
+    an existing database gains it without a schema-version bump — a bump would
+    make every checkout that has not merged this table report a version
+    mismatch from ``db check``.
+    """
+
+    _JSON_COLUMNS = (
+        'env_json', 'hygiene_warnings_json', 'cases_json', 'top_slow_json',
+        'perf_stat_json', 'hotspots_json', 'convert_json', 'runs_raw_json',
+    )
+    _MIGRATED_COLUMNS: tuple[tuple[str, str], ...] = (
+        ('convert_ok', 'INTEGER'),
+        ('convert_files_total', 'INTEGER'),
+        ('convert_files_ok', 'INTEGER'),
+        ('convert_files_err', 'INTEGER'),
+        ('convert_wall_s', 'REAL'),
+        ('convert_user_s', 'REAL'),
+        ('convert_sys_s', 'REAL'),
+        ('convert_sys_pct', 'REAL'),
+        ('convert_cpu_util', 'REAL'),
+        ('convert_effective_cores', 'REAL'),
+        ('convert_parallel_efficiency', 'REAL'),
+        ('convert_peak_procs', 'INTEGER'),
+        ('convert_avg_procs', 'REAL'),
+        ('convert_peak_rss_kb', 'INTEGER'),
+        ('convert_peak_tree_pss_kb', 'INTEGER'),
+        ('convert_avg_tree_pss_kb', 'INTEGER'),
+        ('convert_peak_tree_rss_kb', 'INTEGER'),
+        ('convert_pss_per_kloc_kb', 'REAL'),
+        ('convert_minflt', 'INTEGER'),
+        ('convert_majflt', 'INTEGER'),
+        ('convert_nvcsw', 'INTEGER'),
+        ('convert_nivcsw', 'INTEGER'),
+        ('convert_loc_per_sec', 'REAL'),
+        ('loc_expansion_ratio', 'REAL'),
+        ('convert_hir_entities', 'INTEGER'),
+        ('convert_hir_nodes', 'INTEGER'),
+        ('convert_hir_storage', 'INTEGER'),
+        ('convert_json', "TEXT NOT NULL DEFAULT '{}'"),
+    )
+
+    def __init__(self, store: 'Store'):
+        self._s = store
+        self._ready = False
+
+    def _ensure_table(self) -> None:
+        if self._ready:
+            return
+        for stmt in _split_sql(_SCHEMA_PATH.read_text(encoding='utf-8')):
+            if 'perf_profiles' in stmt:
+                self._s.conn.execute(stmt)
+        existing = {
+            row[1]
+            for row in self._s.conn.execute('PRAGMA table_info(perf_profiles)').fetchall()
+        }
+        for col, col_def in self._MIGRATED_COLUMNS:
+            if col not in existing:
+                self._s.conn.execute(f'ALTER TABLE perf_profiles ADD COLUMN {col} {col_def}')
+        self._ready = True
+
+    @staticmethod
+    def _flatten(
+        profile_tier: str, summary: dict[str, Any], meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        valid = bool(summary.get('valid'))
+        res = (summary.get('resources') or {}) if valid else {}
+        f_res, c_res = res.get('fortran') or {}, res.get('cpp') or {}
+        perf = (summary.get('perf_stat') or {}) if valid else {}
+        f_cpu = (summary.get('fortran_cpu') or {}) if valid else {}
+        c_cpu = (summary.get('cpp_cpu') or {}) if valid else {}
+        binfo = meta.get('binaries') or {}
+        conv = meta.get('convert') or {}
+        env = meta.get('env') or {}
+        fort_loc = conv.get('fort_loc') if conv.get('fort_loc') is not None else binfo.get('fort_loc')
+        cpp_loc = conv.get('cpp_loc') if conv.get('cpp_loc') is not None else binfo.get('cpp_loc')
+        loc_ratio = conv.get('loc_expansion_ratio')
+        if loc_ratio is None and fort_loc and cpp_loc:
+            loc_ratio = float(cpp_loc) / float(fort_loc)
+        row: dict[str, Any] = {
+            'mode': str(meta.get('mode') or ''),
+            'profile_tier': profile_tier,
+            'git_commit': str(env.get('git_commit') or ''),
+            'git_branch': str(env.get('git_branch') or ''),
+            'git_dirty': 1 if env.get('git_dirty') else 0,
+            'valid': 1 if valid else 0,
+            'invalid_reason': '' if valid else str(summary.get('invalid_reason') or ''),
+            'parity_ok': 0 if meta.get('parity_problems') else 1,
+            'fflags': str(meta.get('fflags') or ''),
+            'cxxflags': str(meta.get('cxxflags') or ''),
+            'flags_hash': str(meta.get('flags_hash') or ''),
+            'omp_threads': meta.get('omp_threads'),
+            'cpu_pin': str(meta.get('cpu_pin') or ''),
+            'warmup': meta.get('warmup'),
+            'pairs': meta.get('pairs'),
+            'n_cases': summary.get('n_cases') if valid else None,
+            'n_effective_cases': summary.get('n_effective_cases') if valid else None,
+            'n_short_cases': summary.get('n_short_cases') if valid else None,
+            'fort_cpu_median_s': f_cpu.get('median'),
+            'cpp_cpu_median_s': c_cpu.get('median'),
+            'cpu_ratio': summary.get('weighted_cpu_ratio') if valid else None,
+            'fort_wall_median_s': f_res.get('wall_median'),
+            'cpp_wall_median_s': c_res.get('wall_median'),
+            'wall_ratio': res.get('wall_ratio'),
+            'fort_user_median_s': f_res.get('user_median'),
+            'cpp_user_median_s': c_res.get('user_median'),
+            'fort_sys_median_s': f_res.get('sys_median'),
+            'cpp_sys_median_s': c_res.get('sys_median'),
+            'fort_cpu_util': f_res.get('cpu_util'),
+            'cpp_cpu_util': c_res.get('cpu_util'),
+            'non_overlapping': (1 if summary.get('non_overlapping') else 0) if valid else None,
+            'within_noise': (1 if summary.get('within_noise') else 0) if valid else None,
+            'geomean_ratio': summary.get('geomean_ratio') if valid else None,
+            'p50_ratio': summary.get('p50_ratio') if valid else None,
+            'p90_ratio': summary.get('p90_ratio') if valid else None,
+            'max_ratio': summary.get('max_ratio') if valid else None,
+            'fort_peak_rss_kb': f_res.get('peak_rss_kb'),
+            'cpp_peak_rss_kb': c_res.get('peak_rss_kb'),
+            'peak_rss_ratio': summary.get('peak_rss_ratio') if valid else None,
+            'fort_minflt': f_res.get('minflt'),
+            'cpp_minflt': c_res.get('minflt'),
+            'fort_majflt': f_res.get('majflt'),
+            'cpp_majflt': c_res.get('majflt'),
+            'fort_nvcsw': f_res.get('nvcsw'),
+            'cpp_nvcsw': c_res.get('nvcsw'),
+            'fort_nivcsw': f_res.get('nivcsw'),
+            'cpp_nivcsw': c_res.get('nivcsw'),
+            'fort_binary_bytes': binfo.get('fort_binary_bytes'),
+            'cpp_binary_bytes': binfo.get('cpp_binary_bytes'),
+            'binary_size_ratio': binfo.get('binary_size_ratio'),
+            'fort_binary_sha256': str(binfo.get('fort_binary_sha256') or ''),
+            'cpp_binary_sha256': str(binfo.get('cpp_binary_sha256') or ''),
+            'fort_loc': fort_loc,
+            'cpp_loc': cpp_loc,
+            'convert_ok': (1 if conv.get('ok') else 0) if conv.get('ok') is not None else None,
+            'convert_files_total': conv.get('files_total'),
+            'convert_files_ok': conv.get('files_ok'),
+            'convert_files_err': conv.get('files_err'),
+            'convert_wall_s': conv.get('wall_seconds'),
+            'convert_user_s': conv.get('user_seconds'),
+            'convert_sys_s': conv.get('sys_seconds'),
+            'convert_sys_pct': conv.get('sys_pct'),
+            'convert_cpu_util': conv.get('cpu_util'),
+            'convert_effective_cores': conv.get('effective_cores'),
+            'convert_parallel_efficiency': conv.get('parallel_efficiency'),
+            'convert_peak_procs': conv.get('peak_procs'),
+            'convert_avg_procs': conv.get('avg_procs'),
+            'convert_peak_rss_kb': conv.get('peak_rss_kb'),
+            'convert_peak_tree_pss_kb': conv.get('peak_tree_pss_kb'),
+            'convert_avg_tree_pss_kb': conv.get('avg_tree_pss_kb'),
+            'convert_peak_tree_rss_kb': conv.get('peak_tree_rss_kb'),
+            'convert_pss_per_kloc_kb': conv.get('pss_per_kloc_kb'),
+            'convert_minflt': (conv.get('rusage') or {}).get('minflt'),
+            'convert_majflt': (conv.get('rusage') or {}).get('majflt'),
+            'convert_nvcsw': (conv.get('rusage') or {}).get('nvcsw'),
+            'convert_nivcsw': (conv.get('rusage') or {}).get('nivcsw'),
+            'convert_loc_per_sec': conv.get('loc_per_sec'),
+            'loc_expansion_ratio': loc_ratio,
+            'convert_hir_entities': conv.get('hir_entities'),
+            'convert_hir_nodes': conv.get('hir_nodes'),
+            'convert_hir_storage': conv.get('hir_storage'),
+            'instructions_ratio': perf.get('instructions_ratio'),
+            'cycles_ratio': perf.get('cycles_ratio'),
+            'ipc_fortran': perf.get('ipc_fortran'),
+            'ipc_cpp': perf.get('ipc_cpp'),
+            'branch_miss_ratio': perf.get('branch_miss_ratio'),
+            'cache_miss_ratio': perf.get('cache_miss_ratio'),
+            'l1d_miss_ratio': perf.get('l1d_miss_ratio'),
+            'dtlb_miss_ratio': perf.get('dtlb_miss_ratio'),
+            'frontend_stall_ratio': perf.get('frontend_stall_ratio'),
+        }
+        payloads = {
+            'env_json': env,
+            'hygiene_warnings_json': summary.get('hygiene_warnings') or [],
+            'cases_json': summary.get('cases_table') or [],
+            'top_slow_json': summary.get('top_slow_cases') or [],
+            'perf_stat_json': perf,
+            'hotspots_json': meta.get('hotspots') or {},
+            'convert_json': {k: v for k, v in conv.items() if k != 'timeline'},
+            'runs_raw_json': meta.get('runs') or {},
+        }
+        for key, value in payloads.items():
+            row[key] = json.dumps(value, sort_keys=True)
+        return row
+
+    def record(
+        self,
+        corpus: str,
+        mode: str,
+        profile_tier: str,
+        *,
+        summary: dict[str, Any],
+        meta: dict[str, Any],
+        artifact_dir: str = '',
+        ts: str | None = None,
+    ) -> int:
+        if profile_tier not in ('simple', 'detailed'):
+            raise ValueError(f'profile_tier must be simple or detailed, got {profile_tier!r}')
+        row = self._flatten(profile_tier, summary, {**meta, 'mode': mode})
+        row.update({
+            'ts': ts or log.now_str(),
+            'corpus': canonical_corpus_name(corpus),
+            'artifact_dir': artifact_dir,
+        })
+        cols = sorted(row)
+        with self._s.tx():
+            self._ensure_table()
+            cur = self._s.conn.execute(
+                f"INSERT INTO perf_profiles ({', '.join(cols)}) "
+                f"VALUES ({', '.join('?' for _ in cols)})",
+                [row[c] for c in cols],
+            )
+            return int(cur.lastrowid or 0)
+
+    def _decode(self, row: sqlite3.Row) -> dict[str, Any]:
+        out = dict(row)
+        for key in self._JSON_COLUMNS:
+            out[key[:-5]] = json.loads(out[key]) if out.get(key) else None
+        for key in ('valid', 'parity_ok', 'git_dirty'):
+            out[key] = bool(out[key])
+        return out
+
+    def query(
+        self,
+        *,
+        corpus: str | None = None,
+        profile_tier: str | None = None,
+        git_commit: str | None = None,
+        valid_only: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        with self._s.tx():
+            self._ensure_table()
+            rows = self._s.conn.execute(
+                'SELECT * FROM perf_profiles '
+                'WHERE (? IS NULL OR corpus = ?) '
+                '  AND (? IS NULL OR profile_tier = ?) '
+                '  AND (? IS NULL OR git_commit = ?) '
+                '  AND (? = 0 OR valid = 1) '
+                'ORDER BY id DESC LIMIT ?',
+                (
+                    canonical_corpus_name(corpus) if corpus else None,
+                    canonical_corpus_name(corpus) if corpus else None,
+                    profile_tier, profile_tier, git_commit, git_commit,
+                    1 if valid_only else 0, int(limit),
+                ),
+            ).fetchall()
+        return [self._decode(r) for r in rows]
+
+    def latest(
+        self, corpus: str, *, profile_tier: str | None = None, valid_only: bool = False,
+    ) -> dict[str, Any] | None:
+        rows = self.query(
+            corpus=corpus, profile_tier=profile_tier, valid_only=valid_only, limit=1)
+        return rows[0] if rows else None
+
+
 class Store:
     """SQLite domain store with WAL mode and explicit short transactions."""
 
@@ -1363,6 +1656,7 @@ class Store:
         self.events = _EventsRepo(self)
         self.bisect = _BisectRepo(self)
         self.bench_runs = _BenchRunsRepo(self)
+        self.perf_profiles = _PerfProfilesRepo(self)
         self.alerts = _AlertsRepo(self)
 
     def _connect_and_init(self) -> sqlite3.Connection:

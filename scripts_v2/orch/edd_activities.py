@@ -447,13 +447,19 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
 
     def _body(handle: UnitHandle) -> dict[str, Any]:
         handle.heartbeat({'phase': 'ensure_origin', 'corpus': corpus})
+        # ``ensure_origin`` returns at once when the reference already exists; in
+        # that case nothing was measured, and recording its (directory-check)
+        # wall time as the Fortran baseline would poison every later ratio.
+        origin_was_ready = (
+            not inp.dry_run and bool(bench.origin_ready(ctx.origin_dir, ctx.cfg))
+        )
         t0 = time.monotonic()
         if inp.dry_run:
             ok = True
         else:
             ok = bool(bench.ensure_origin(ctx, mode=inp.mode, timeout=int(inp.bench_timeout)))
         wall_s = time.monotonic() - t0
-        if not inp.dry_run:
+        if not inp.dry_run and not origin_was_ready:
             wf_id, r_id, _ = _activity_meta()
             bench_metrics.record_bench_run(
                 db_path,

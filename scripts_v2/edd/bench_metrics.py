@@ -243,13 +243,20 @@ def compute_paired_perf_summary(
     cpp_runs: list[dict[str, Any]],
     *,
     min_case_seconds: float = 0.05,
+    perf_fort: list[dict[str, float]] | None = None,
+    perf_cpp: list[dict[str, float]] | None = None,
+    env_info: dict[str, Any] | None = None,
+    omp_threads: int = 1,
 ) -> dict[str, Any]:
     """Summarize alternating Fortran / C++ suite runs of the same corpus.
 
     Each run is a dict with ``ok``, ``failed``, ``cpu_seconds`` (or
-    ``case_sum_seconds``), ``cases`` (``{name: seconds}``), optional
-    ``peak_rss_kb`` and optional ``perf`` (``instructions``, ``cycles``,
-    ``branch_misses``, ``cache_misses``).
+    ``case_sum_seconds``), ``cases`` (``{name: seconds}``) and optionally
+    ``wall_seconds``, ``user_seconds``, ``sys_seconds``, ``peak_rss_kb`` and
+    ``rusage`` (``minflt``, ``majflt``, ``nvcsw``, ``nivcsw``, ``inblock``,
+    ``oublock``).  Hardware counters come from *perf_fort* / *perf_cpp* (the
+    separate counter pass of the detailed profile) or, for older callers,
+    from a per-run ``perf`` dict.
 
     The summary is invalid — and carries no ratio — unless every run passed
     and every run, on both sides, executed exactly the same cases.
@@ -274,11 +281,17 @@ def compute_paired_perf_summary(
     non_overlapping = max(fort_secs) < min(cpp_secs) or max(cpp_secs) < min(fort_secs)
 
     effective: list[tuple[str, float, float, float]] = []
+    cases_table: list[dict[str, Any]] = []
     n_short = 0
     for name in case_names:
         f_t = _median([float(r['cases'][name]) for r in fort_runs])
         c_t = _median([float(r['cases'][name]) for r in cpp_runs])
-        if f_t < min_case_seconds or c_t <= 0.0:
+        is_effective = f_t >= min_case_seconds and c_t > 0.0
+        cases_table.append({
+            'case': name, 'fortran_s': f_t, 'cpp_s': c_t,
+            'ratio': (c_t / f_t) if f_t > 0.0 else None, 'effective': is_effective,
+        })
+        if not is_effective:
             n_short += 1
             continue
         effective.append((name, f_t, c_t, c_t / f_t))
@@ -298,6 +311,7 @@ def compute_paired_perf_summary(
         'min_case_seconds': min_case_seconds,
         'n_effective_cases': len(effective),
         'n_short_cases': n_short,
+        'cases_table': cases_table,
     }
     if case_ratios:
         summary.update({
@@ -316,36 +330,129 @@ def compute_paired_perf_summary(
             'max_ratio': None, 'top_slow_cases': [],
         })
 
-    f_rss = [int(r['peak_rss_kb']) for r in fort_runs if r.get('peak_rss_kb')]
-    c_rss = [int(r['peak_rss_kb']) for r in cpp_runs if r.get('peak_rss_kb')]
-    summary['peak_rss_kb_fortran'] = max(f_rss) if f_rss else None
-    summary['peak_rss_kb_cpp'] = max(c_rss) if c_rss else None
-    summary['peak_rss_ratio'] = (max(c_rss) / max(f_rss)) if (f_rss and c_rss) else None
+    f_res = _resources(fort_runs)
+    c_res = _resources(cpp_runs)
+    summary['resources'] = {
+        'fortran': f_res,
+        'cpp': c_res,
+        'wall_ratio': (
+            c_res['wall_median'] / f_res['wall_median']
+            if f_res.get('wall_median') and c_res.get('wall_median') else None
+        ),
+    }
+    summary['peak_rss_kb_fortran'] = f_res['peak_rss_kb']
+    summary['peak_rss_kb_cpp'] = c_res['peak_rss_kb']
+    summary['peak_rss_ratio'] = (
+        c_res['peak_rss_kb'] / f_res['peak_rss_kb']
+        if f_res['peak_rss_kb'] and c_res['peak_rss_kb'] else None
+    )
 
-    summary['perf_stat'] = _perf_ratios(fort_runs, cpp_runs)
+    f_perf = perf_fort if perf_fort is not None else [r['perf'] for r in fort_runs if r.get('perf')]
+    c_perf = perf_cpp if perf_cpp is not None else [r['perf'] for r in cpp_runs if r.get('perf')]
+    summary['perf_stat'] = perf_ratios(f_perf, c_perf)
+    summary['hygiene_warnings'] = _hygiene_warnings(
+        f_res, c_res, env_info or {}, omp_threads)
     return summary
 
 
-def _perf_ratios(
-    fort_runs: list[dict[str, Any]], cpp_runs: list[dict[str, Any]],
-) -> dict[str, float] | None:
-    def med(runs: list[dict[str, Any]], key: str) -> float | None:
-        vals = [float(r['perf'][key]) for r in runs if r.get('perf') and r['perf'].get(key)]
+_RUSAGE_COUNTERS = ('minflt', 'majflt', 'nvcsw', 'nivcsw', 'inblock', 'oublock')
+
+
+def _resources(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Reduce the OS-level resource usage of one side's runs."""
+    def med(key: str) -> float | None:
+        vals = [float(r[key]) for r in runs if r.get(key) is not None]
         return _median(vals) if vals else None
 
-    keys = ('instructions', 'cycles', 'branch_misses', 'cache_misses')
-    f = {k: med(fort_runs, k) for k in keys}
-    c = {k: med(cpp_runs, k) for k in keys}
+    user, sys_ = med('user_seconds'), med('sys_seconds')
+    wall = med('wall_seconds')
+    cpu = (user or 0.0) + (sys_ or 0.0)
+    rss = [int(r['peak_rss_kb']) for r in runs if r.get('peak_rss_kb')]
+    out: dict[str, Any] = {
+        'wall_median': wall,
+        'user_median': user,
+        'sys_median': sys_,
+        'cpu_util': (cpu / wall) if (wall and user is not None and sys_ is not None) else None,
+        'sys_pct': (sys_ / cpu) if (cpu > 0.0 and sys_ is not None) else None,
+        'peak_rss_kb': max(rss) if rss else None,
+    }
+    for key in _RUSAGE_COUNTERS:
+        vals = [float((r.get('rusage') or {})[key]) for r in runs
+                if (r.get('rusage') or {}).get(key) is not None]
+        out[key] = _median(vals) if vals else None
+        out[f'{key}_max'] = max(vals) if vals else None
+    return out
+
+
+def _hygiene_warnings(
+    f_res: dict[str, Any], c_res: dict[str, Any], env: dict[str, Any], omp_threads: int,
+) -> list[str]:
+    """Reasons to distrust the timing, stated as facts about the session."""
+    warnings: list[str] = []
+    governor = env.get('scaling_governor')
+    if governor and governor != 'performance':
+        warnings.append(f'cpu frequency governor is {governor!r}, not performance')
+    cpus = int(env.get('cpu_count') or 1)
+    load = env.get('loadavg_1m')
+    if load is not None and float(load) > 0.5 * cpus:
+        warnings.append(f'1-minute load average {float(load):.1f} exceeds half of {cpus} cpus')
+    if float(env.get('swap_used_mb') or 0.0) > 1024.0:
+        warnings.append(f"{float(env['swap_used_mb']):.0f} MB of swap in use")
+    for side, res in (('Fortran', f_res), ('C++', c_res)):
+        if (res.get('majflt_max') or 0.0) > 0.0:
+            warnings.append(f'{side} run took major page faults (swap or cold file cache)')
+        util, wall = res.get('cpu_util'), res.get('wall_median')
+        if omp_threads == 1 and util is not None and wall and wall >= 1.0 and util < 0.85:
+            warnings.append(
+                f'{side} CPU utilization {util:.0%} with one thread: waiting on I/O, '
+                'locks or other processes')
+    return warnings
+
+
+def perf_ratios(
+    fort_perf: list[dict[str, float]], cpp_perf: list[dict[str, float]],
+) -> dict[str, Any] | None:
+    """Ratios, rates and raw medians of the hardware counters (None if absent)."""
+    def med(runs: list[dict[str, float]], key: str) -> float | None:
+        vals = [float(r[key]) for r in runs if r.get(key)]
+        return _median(vals) if vals else None
+
+    keys = (
+        'instructions', 'cycles', 'branches', 'branch_misses', 'cache_references',
+        'cache_misses', 'l1d_loads', 'l1d_load_misses', 'dtlb_load_misses',
+        'stalled_cycles_frontend', 'task_clock_ms', 'context_switches',
+        'cpu_migrations', 'page_faults',
+    )
+    f = {k: med(fort_perf, k) for k in keys}
+    c = {k: med(cpp_perf, k) for k in keys}
     if not (f['instructions'] and c['instructions'] and f['cycles'] and c['cycles']):
         return None
-    out: dict[str, float] = {
-        'instructions_ratio': c['instructions'] / f['instructions'],
-        'cycles_ratio': c['cycles'] / f['cycles'],
+
+    def ratio(key: str) -> float | None:
+        return (c[key] / f[key]) if (f[key] and c[key]) else None
+
+    def rate(side: dict[str, float | None], num: str, den: str) -> float | None:
+        return (side[num] / side[den]) if (side[num] is not None and side[den]) else None
+
+    out: dict[str, Any] = {
+        'instructions_ratio': ratio('instructions'),
+        'cycles_ratio': ratio('cycles'),
         'ipc_fortran': f['instructions'] / f['cycles'],
         'ipc_cpp': c['instructions'] / c['cycles'],
+        'branch_miss_ratio': ratio('branch_misses'),
+        'cache_miss_ratio': ratio('cache_misses'),
+        'l1d_miss_ratio': ratio('l1d_load_misses'),
+        'dtlb_miss_ratio': ratio('dtlb_load_misses'),
+        'frontend_stall_ratio': ratio('stalled_cycles_frontend'),
+        'branch_miss_rate_fortran': rate(f, 'branch_misses', 'branches'),
+        'branch_miss_rate_cpp': rate(c, 'branch_misses', 'branches'),
+        'llc_miss_rate_fortran': rate(f, 'cache_misses', 'cache_references'),
+        'llc_miss_rate_cpp': rate(c, 'cache_misses', 'cache_references'),
+        'l1d_miss_rate_fortran': rate(f, 'l1d_load_misses', 'l1d_loads'),
+        'l1d_miss_rate_cpp': rate(c, 'l1d_load_misses', 'l1d_loads'),
+        'frontend_stall_share_fortran': rate(f, 'stalled_cycles_frontend', 'cycles'),
+        'frontend_stall_share_cpp': rate(c, 'stalled_cycles_frontend', 'cycles'),
+        'fortran': f,
+        'cpp': c,
     }
-    if f['branch_misses'] and c['branch_misses']:
-        out['branch_miss_ratio'] = c['branch_misses'] / f['branch_misses']
-    if f['cache_misses'] and c['cache_misses']:
-        out['cache_miss_ratio'] = c['cache_misses'] / f['cache_misses']
     return out

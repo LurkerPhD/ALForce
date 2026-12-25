@@ -229,7 +229,7 @@ report JSON 里的 `timestamp` 字段会被归一掉，避免**假**非确定性
 
 ---
 
-## 8. 语料性能的标准测法：`scripts_v2/corpus_perf.py`
+## 8. 语料性能的标准测法与自动归档：`scripts_v2/corpus_perf.py`
 
 一个总耗时比值不是性能测量：它把一个慢 30 倍的用例藏在五十个持平的用例后面，
 不涉及内存，而且当 Fortran 一侧只是复用了旧会话的数据时，它甚至不是"同一个量"的比值。
@@ -242,9 +242,19 @@ report JSON 里的 `timestamp` 字段会被归一掉，避免**假**非确定性
 | bspline 比值 0.83x | C++ 只跑了 3/9 且中止，仍然算了比值 |
 
 `corpus_perf.py` 对同一语料的 **同一套 suite**，在 **同一会话** 里 **交替**（F→C、C→F、…，先丢弃
-`--warmup` 对）运行 `origin_<mode>` 与 `curr` 两个构建，不转换、不构建，只测量。
+`--warmup` 对）运行 `origin_<mode>` 与 `curr` 两个构建，不转换、不构建，只测量，并**自动归档到
+`.alforce/state.db` 的 `perf_profiles` 表**与 `benchmarks/perf_profiles/` 目录。
 
-### 8.1 有效性（不满足则不给比值，`valid: false`）
+### 8.1 两档确定性 Profile（采样绝不混入测时）
+
+| 档位 | 包含阶段 | 适用场景 |
+|---|---|---|
+| `--profile simple`（默认） | **转译阶段**：独立临时目录全量 `run_pipeline.py`（`F2C_TIME_PASSES=0`），采集耗时 / CPU 占用率 / LOC/s / 步骤拆分 / Peak RSS / 整棵进程树 Peak PSS / LOC 膨胀比 / HIR 规模；**运行 Phase 1**：无扰动交替测时 + `wall/user/sys`/CPU 占用率 + `getrusage` 资源 + 环境卫生检查 + 产物指纹 + DB/产物归档 | 日常回归与 `regression_test.sh` 默认自动采集 |
+| `--profile detailed` | 上述全部 + 转译启用 `F2C_TIME_PASSES=1`（逐 Pass 耗时与 RSS/Peak 内存）+ 独立 **Phase 2**（3 组共 14 项 `perf stat` 硬件计数器，分组采集避免复用缩放）+ 独立 **Phase 3**（`perf record` Top-25 热点函数与 `.folded` 折叠调用栈） | 追查转译或运行性能回归、定位具体慢 Pass / 热点函数与微架构瓶颈 |
+
+> Phase 2 和 Phase 3 均为独立运行，绝不计入 Phase 1 的耗时比值。
+
+### 8.2 有效性（不满足则不给比值，`valid: false`，仍归档原因）
 
 | 条件 | 检查 |
 |---|---|
@@ -254,31 +264,42 @@ report JSON 里的 `timestamp` 字段会被归一掉，避免**假**非确定性
 | 同量比较 | 比值只用 suite 自报的 CPU 秒（`Benchmark Total CPU time`，`RUSAGE_CHILDREN` 增量），不使用墙钟 |
 
 执行环境：`OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` 默认 1；`--cpu-pin` 经 `taskset`
-绑核；并行度由语料 plan 自己决定，CPU 秒对并行度不敏感。
+绑核；并行度由语料 plan 自己决定。
 
-### 8.2 四个视图
+### 8.3 采集维度
 
 | 视图 | 指标 | 回答什么 |
 |---|---|---|
 | A. 时间 | 总 CPU 比；各侧 min/median/max 与 RSD；范围是否重叠、是否在 2% 噪声内；逐用例 geomean / P50 / P90 / max；最慢 3 个用例 | 整体慢多少、慢在哪、是否可信 |
-| B. 计数器（`--perf-stat`） | instructions、cycles、IPC、branch-misses、cache-misses 的比值 | 慢是"指令多"还是"微架构差"；instructions 比值几乎不受负载影响 |
-| C. 内存 | 每侧最重的单个进程的峰值 RSS，及比值 | 内存膨胀/泄漏（tblite `xtb-param` 曾涨到 30 GiB，Fortran 17 MiB，总时间比值只有 3.7x，看不出） |
-| D. 构建 | 两侧实际构建参数、是否等价 | 防止 `-O0` 对 `-O2` |
+| B. OS 资源 | `wall` / `user` / `sys`、CPU 占用率 `(user+sys)/wall`、`sys` 占比、`minflt/majflt`、`nvcsw/nivcsw`、最重单进程峰值 RSS 及比值 | 是计算受限还是 I/O/分配/swap 抖动；是否受抢核污染 |
+| C. 硬件计数器（`detailed` / `--perf-stat`） | 3 组 14 项：`instructions`、`cycles`、`IPC`、`branches`/`branch-misses`（失误率）、`cache-references`/`cache-misses`（LLC）、`L1-dcache-loads`/`misses`、`dTLB-load-misses`、`stalled-cycles-frontend`、`task-clock`、`context-switches`、`cpu-migrations`、`page-faults` | 慢是"指令多"还是分支/缓存/TLB/前端停顿 |
+| D. 热点（`detailed`） | 两侧独立 `perf record -F 499 -e cycles:u --call-graph dwarf,8192` → `profile_{fortran,cpp}_top.txt`（Top 热点）与 `profile_{fortran,cpp}.folded`（火焰图折叠栈） | 具体哪个函数贡献了额外耗时 |
+| E. 环境与产物指纹 | git commit/branch/dirty、CPU 型号、governor、loadavg、空闲内存/swap、编译 flags hash、二进制体积/SHA-256、Fortran/C++ LOC | 跨天可追溯、自动生成 `hygiene_warnings` |
+| F. 转译效率（`--skip-convert` 可跳过） | 临时目录隔离跑全量 `run_pipeline.py`：墙钟 / user / sys（`sys` 占比）、有效核数与并行效率（`effective_cores / cpu_count`）、并发进程数（peak / avg）、LOC/s 与 files/s、逐步骤 `step_stats`（wall / CPU / 有效核数 / 并发数 / 峰值 PSS）、Peak RSS 与整棵进程树 PSS（peak / avg / MiB/kLOC）、树 Peak RSS、`minflt/majflt/nvcsw/nivcsw`、LOC 膨胀比、HIR entities/nodes/storage；`detailed` 额外记录 `F2C_TIME_PASSES=1` 逐 Pass 耗时与内存（`convert_passes.tsv`）及采样时间线（`convert_timeline.tsv`） | 全面监控前端/中端/后端的转译速度、内存与多核并行度，拦截退化与 OOM（如 `031-pfunit`） |
 
 逐用例比值只统计 Fortran 侧不短于 `--min-case-ms`（默认 50 ms）的用例；更短的用例由进程启动与 I/O 主导，
 单独计数（`n_short_cases`），不进入 geomean / 分位数。
 
-### 8.3 与接受线的关系
+### 8.4 自动归档与门禁集成
+
+- **数据库**：每次运行（无论 `valid` 真假）自动写入 `.alforce/state.db` 的 `perf_profiles` 表；无效运行保留 `invalid_reason`，所有比值列为 `NULL`。用 `--no-db` 可跳过落库（仅供调试）。
+- **产物包**：默认写入 `benchmarks/perf_profiles/<YYYYMMDD-HHMMSS>_<corpus>_<tier>_<git_rev>/`，包含 `summary.json`、`report.md`、`cases.tsv`（有效时），`detailed` 另含 `profile_{fortran,cpp}_top.txt` 与 `profile_{fortran,cpp}.folded`。
+- **历史查询**：`python3 scripts_v2/corpus_perf.py --history [--corpus <name>] [--profile simple|detailed] [--limit N]`。
+- **全门禁集成**：`regression_test.sh` 在每个语料 `allcpp` 通过后自动以 status-only 方式运行 `corpus_perf.py`，通过 `PERF_PROFILE=simple|detailed|off`、`PERF_PAIRS`、`PERF_WARMUP` 控制（默认 `simple`、2 对、1 对 warmup）。
+
+### 8.5 与接受线的关系
 
 - 版本回归：仍按 §1 对 `all_pass` 做同会话 ABAB（`current / all_pass <= 1.02`）。
-- 对原生 Fortran：本节的四个视图，长期追踪离原生还有多远。
+- 对原生 Fortran：本节的多维指标，长期追踪离原生还有多远。
 
-### 8.4 `bench_runs` 的比值规则
+### 8.6 `bench_runs` 的比值规则
 
 `bench_runs.ratio` 只在**同一个量**上计算：两侧用例集相同时用逐用例总和；否则两侧都有 suite 自报 CPU 时用 CPU；
 **从不使用墙钟**，失败的运行不记比值。`ensure_origin` 发现 origin 已存在而直接复用时，不再写入 Fortran 基线行。
 
 ```bash
-python3 scripts_v2/corpus_perf.py -c configs/f2c_mystran.json
-python3 scripts_v2/corpus_perf.py -c configs/f2c_lapack.json --pairs 5 --cpu-pin 2-5 --perf-stat --json-out /tmp/lapack.json
+python3 scripts_v2/corpus_perf.py -c configs/f2c_mystran.json                      # simple（默认，自动入库）
+python3 scripts_v2/corpus_perf.py -c configs/f2c_mystran.json --profile detailed   # detailed（+ 计数器 + 热点，自动入库）
+python3 scripts_v2/corpus_perf.py --history --corpus mystran --limit 10            # 查询历史归档
+PERF_PROFILE=detailed ./regression_test.sh                                         # 门禁后自动跑 detailed 并入库
 ```

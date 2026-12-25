@@ -565,11 +565,20 @@ def _lower_func_call_expr(
             raise ValueError("PRESENT argument has no bound reference")
         eid = guarded_case_value(program.reference(ref_id).targets, bound_node.source_guard, program.guard_arena())
         if eid in optional_bindings.optional_value_flags:
-            return CppVariableRef(name=optional_bindings.optional_value_flags[eid])
-        if eid in optional_bindings.optional_ptr_names:
-            return CppFunctionCall(name=runtime_name("PRESENT"), args=[
+            pres_expr: CppExpression = CppVariableRef(name=optional_bindings.optional_value_flags[eid])
+        elif eid in optional_bindings.optional_ptr_names:
+            pres_expr = CppFunctionCall(name=runtime_name("PRESENT"), args=[
                 CppVariableRef(name=optional_bindings.optional_ptr_names[eid])], is_intrinsic=True)
-        raise ValueError("PRESENT argument is not an optional dummy")
+        else:
+            raise ValueError("PRESENT argument is not an optional dummy")
+        # F2018 16.9.152: PRESENT returns a default LOGICAL scalar (f2c_l4 under
+        # -i4, f2c_l8 under -i8), whereas internal presence flags and present_
+        # are 1-byte C++ bool predicates.
+        return CppFunctionCall(
+            name=default_logical_type_name(int_width),
+            args=[pres_expr],
+            is_intrinsic=True,
+        )
     arr_or_el = lower_array_or_elemental_call(
         program,
         node_id,

@@ -26,6 +26,7 @@ from alforce.hir.semantic_plans import NoTypeExpr, StatementFunctionPlan
 from alforce.hir.semantic_values import EntityID, EntityKind, IntentMode, NodeID
 from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
+from alforce.lowering.bound_guards import guarded_case_value_or_none
 
 
 from alforce.lowering._call_elemental import _lower_elemental_loop_call
@@ -182,6 +183,8 @@ def _build_abi_param_types_str(
         if variant.result.kind is ResultKind.CHARACTER_BUFFER:
             p_types.extend(["void*", f2c_len_type_name()])
         elif variant.result.kind is ResultKind.ARRAY_BUFFER:
+            p_types.append("void*")
+        elif variant.result.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
             p_types.append("void*")
         elif variant.result.kind is ResultKind.DESCRIPTOR:
             p_types.append(alloc_char_res_types_macro_name())
@@ -1263,7 +1266,12 @@ def lower_bound_call_stmt(
             continue
         if (not isinstance(case.value.continuation, AlternateReturnContinuation)
                 and isinstance(case.value.result, ResultProtocol)
-                and case.value.result.kind in (ResultKind.CHARACTER_BUFFER, ResultKind.ARRAY_BUFFER, ResultKind.DESCRIPTOR)):
+                and case.value.result.kind in (
+                    ResultKind.CHARACTER_BUFFER,
+                    ResultKind.ARRAY_BUFFER,
+                    ResultKind.DESCRIPTOR,
+                    ResultKind.ALLOC_ARRAY_DESCRIPTOR,
+                )):
             fn_expr = lower_bound_user_func_call(
                 program, arena, None, plan, int_width, real_width,
                 state.local_vars or None, state.optional_bindings,
@@ -1272,6 +1280,42 @@ def lower_bound_call_stmt(
             )
             alternatives.append((cg, [CppExprStmt(expr_obj=fn_expr)]))
             continue
+        from alforce.hir.semantic_plans import BoundProcedureTarget, NormalContinuation, ProcedurePlan
+        from alforce.hir.semantic_values import NodeID
+        if (
+            isinstance(case.value.target, BoundProcedureTarget)
+            and isinstance(case.value.continuation, NormalContinuation)
+            and not case.value.is_elemental_call
+        ):
+            t_proc_d = program.operation(case.value.target.procedure_plan)
+            if isinstance(t_proc_d, ProcedurePlan):
+                from alforce.lowering.bound_proc import direct_internal_subroutine_specs
+                direct_specs = direct_internal_subroutine_specs(
+                    program, arena, t_proc_d, int_width, real_width,
+                )
+                if direct_specs is not None:
+                    from alforce.cpp_ir.expressions import CppFunctionCall
+                    from alforce.lowering.bound_expr import lower_bound_expr
+                    direct_args = []
+                    for grp in plan.argument_slots:
+                        act = guarded_case_value_or_none(grp, cg, arena)
+                        if act is not None and isinstance(act.actual_binding.actual, NodeID):
+                            direct_args.append(
+                                lower_bound_expr(
+                                    program,
+                                    act.actual_binding.actual,
+                                    int_width,
+                                    real_width,
+                                    state.local_vars or None,
+                                )
+                            )
+                    if len(direct_args) == len(direct_specs):
+                        callee_name = program.single_name_for(t_proc_d.procedure).emitted_name
+                        alternatives.append((
+                            cg,
+                            [CppExprStmt(expr_obj=CppFunctionCall(name=callee_name, args=direct_args))],
+                        ))
+                        continue
         before, invocation, after = _call_parts(program, arena, plan, int_width, real_width,
             state.local_vars or None, state.optional_bindings, selected_variant=case.value, selected_guard=cg,
             non_ptr_shadows=state.non_ptr_shadows, is_subroutine_call=True)

@@ -508,8 +508,8 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
                         deref_lines: List[str]) -> None:
     """Phase 1: scalar derefs first (other params may depend on them)."""
     from alforce.cpp_ir.cpp_types import (
-        CppArrayType, is_poly_cpp_type, is_ptr_array_descriptor_type,
-        is_scalar_descriptor_type, is_void_cpp_type,
+        CppArrayType, CppTemplateType, is_poly_cpp_type,
+        is_ptr_array_descriptor_type, is_scalar_descriptor_type, is_void_cpp_type,
     )
     from alforce.abi.types import type_to_string as _emit_type_str
     for p in void_params:
@@ -634,6 +634,24 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
                 f"const {cpp_type_name} {safe_pname} "
                 f"= *static_cast<{cpp_type_name}*>({vname});")
         elif _is_descriptor:
+            if (
+                is_ptr_array_descriptor_type(p.type)
+                and isinstance(p.type, CppTemplateType)
+                and p.type.rank >= 0
+                and p.type.element_type is not None
+            ):
+                from alforce.abi.names import ptr_array_dummy_scope_type_name
+                _elem_s = _emit_type_str(p.type.element_type)
+                _scope_t = f"{ptr_array_dummy_scope_type_name()}<{_elem_s}, {p.type.rank}>"
+                _bind_name = f"_f2c_bind_{safe_pname}"
+                _i_out = "true" if p.is_intent_out else "false"
+                _i_in = "true" if p.is_const else "false"
+                const_q = "const " if p.is_const else ""
+                deref_lines.append(
+                    f"{_scope_t} {_bind_name}({vname}, {_i_out}, {_i_in});")
+                deref_lines.append(
+                    f"{const_q}{cpp_type_name}& {safe_pname} = {_bind_name}.ref();")
+                continue
             # A DESCRIPTOR-shaped dummy whose slot is null is not "absent":
             # ``CALL SUB(NULL())`` passes a NULL pointer actual, and Fortran
             # defines the dummy to be DISASSOCIATED — a state the body asks
@@ -970,7 +988,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                               used_void_names: Set[str],
                               deref_lines: List[str]) -> None:
     """Deref assumed-CHARACTER params with a hidden-length fixup."""
-    from alforce.cpp_ir.cpp_types import CppArrayType
+    from alforce.cpp_ir.cpp_types import CppArrayType, CppTemplateType
     from alforce.cpp_ir.cpp_types import CppStringType as _CppStrT
     from alforce.cpp_ir.cpp_types import is_ptr_array_descriptor_type
     from alforce.type_mapping import (
@@ -1196,8 +1214,24 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
             from alforce.abi.types import type_to_string as _pa_tts
             from alforce.type_mapping import ptr_array_carries_char_len as _pacl
             _pa_ty = _pa_tts(p.type)
-            deref_lines.append(
-                f"{_pa_ty}& {safe_pname} = {_src(_pa_ty)};")
+            if (
+                isinstance(p.type, CppTemplateType)
+                and p.type.rank >= 0
+                and p.type.element_type is not None
+            ):
+                from alforce.abi.names import ptr_array_dummy_scope_type_name
+                _elem_s = _pa_tts(p.type.element_type)
+                _scope_t = f"{ptr_array_dummy_scope_type_name()}<{_elem_s}, {p.type.rank}>"
+                _bind_name = f"_f2c_bind_{safe_pname}"
+                _i_out = "true" if p.is_intent_out else "false"
+                _i_in = "true" if p.is_const else "false"
+                deref_lines.append(
+                    f"{_scope_t} {_bind_name}({vname}, {_i_out}, {_i_in});")
+                deref_lines.append(
+                    f"{_pa_ty}& {safe_pname} = {_bind_name}.ref();")
+            else:
+                deref_lines.append(
+                    f"{_pa_ty}& {safe_pname} = {_src(_pa_ty)};")
             # The association's ELEMENT WIDTH, when the declaration fixes it.
             # A CHARACTER array pointer's LEN belongs to the ASSOCIATION, not
             # to any C++ element (F2018 7.4.4.2), so the container records it

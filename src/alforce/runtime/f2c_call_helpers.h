@@ -507,6 +507,319 @@ private:
     ptr_char_dummy_scope& operator=(ptr_char_dummy_scope&&) = delete;
 };
 
+namespace detail {
+
+inline int _clamp_ptr_rank(int r) noexcept {
+    return (r > 0 ? (r <= 7 ? r : 7) : 0);
+}
+
+template <int Rank>
+struct ptr_desc_snapshot {
+    static constexpr int _slots = (Rank > 0 ? Rank : 7);
+    int rank;
+    bool assoc;
+    const void* data;
+    std::size_t elem_len;
+    ptrdiff_t ext[_slots];
+    ptrdiff_t lbs[_slots];
+    ptrdiff_t steps[_slots];
+
+    ptr_desc_snapshot() noexcept : rank(Rank > 0 ? Rank : 0), assoc(false), data(nullptr), elem_len(0) {}
+
+    template <typename T>
+    void capture(const fortran_array<T, Rank>& desc) noexcept {
+        rank = (Rank > 0 ? Rank : _clamp_ptr_rank(desc.rank()));
+        assoc = desc.is_associated();
+        data = desc._data_ptr();
+        elem_len = desc.elem_storage_size();
+        for (int k = 0; k < rank; ++k) {
+            ext[k] = desc.extent(k);
+            lbs[k] = desc.lbound(k);
+            steps[k] = desc.elem_stride(k);
+        }
+    }
+
+    template <typename T>
+    bool matches_desc(const fortran_array<T, Rank>& desc) const noexcept {
+        const int r = (Rank > 0 ? Rank : _clamp_ptr_rank(desc.rank()));
+        if (rank != r || assoc != desc.is_associated()) return false;
+        if (!assoc) return true;
+        if (data != desc._data_ptr() || elem_len != desc.elem_storage_size()) return false;
+        for (int k = 0; k < r; ++k) {
+            if (ext[k] != desc.extent(k) || lbs[k] != desc.lbound(k) ||
+                steps[k] != desc.elem_stride(k)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template <typename T, int R2>
+    bool matches_ptr(const ptr_array<T, R2>& p) const noexcept {
+        if (assoc != p.assoc_) return false;
+        if (!assoc) return true;
+        const int r = (Rank > 0 ? Rank : _clamp_ptr_rank(p.rank()));
+        if (rank != r) return false;
+        if (data != static_cast<const void*>(p.data())) return false;
+        if constexpr (fortran_array<T, Rank>::_is_char_marker) {
+            if (elem_len != p.elem_len()) return false;
+        }
+        for (int k = 0; k < r; ++k) {
+            if (ext[k] != static_cast<ptrdiff_t>(p.extent(k)) ||
+                lbs[k] != static_cast<ptrdiff_t>(p.lbound(k)) ||
+                steps[k] != p.elem_stride(k)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+template <typename DescT>
+inline void clear_desc_with_rank(fortran_array<DescT, 0>& desc, int raw_rank) noexcept {
+    void* raw = static_cast<void*>(&desc);
+    switch (_clamp_ptr_rank(raw_rank)) {
+        case 1: static_cast<fortran_array<DescT, 1>*>(raw)->rebind_from(fortran_array<DescT, 1>{}); return;
+        case 2: static_cast<fortran_array<DescT, 2>*>(raw)->rebind_from(fortran_array<DescT, 2>{}); return;
+        case 3: static_cast<fortran_array<DescT, 3>*>(raw)->rebind_from(fortran_array<DescT, 3>{}); return;
+        case 4: static_cast<fortran_array<DescT, 4>*>(raw)->rebind_from(fortran_array<DescT, 4>{}); return;
+        case 5: static_cast<fortran_array<DescT, 5>*>(raw)->rebind_from(fortran_array<DescT, 5>{}); return;
+        case 6: static_cast<fortran_array<DescT, 6>*>(raw)->rebind_from(fortran_array<DescT, 6>{}); return;
+        case 7: static_cast<fortran_array<DescT, 7>*>(raw)->rebind_from(fortran_array<DescT, 7>{}); return;
+        default: desc.rebind_from(fortran_array<DescT, 0>{}); return;
+    }
+}
+
+template <typename DescT, int Rank, typename PtrT, int R2,
+          typename = std::enable_if_t<_ptr_elem_like_v<DescT, PtrT>>>
+inline void store_desc_from_ptr_array(fortran_array<DescT, Rank>& desc,
+                                      const ptr_array<PtrT, R2>& src) noexcept {
+    if constexpr (Rank == 0) {
+        void* raw = static_cast<void*>(&desc);
+        switch (_clamp_ptr_rank(src.rank())) {
+            case 1: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 1>*>(raw), src); return;
+            case 2: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 2>*>(raw), src); return;
+            case 3: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 3>*>(raw), src); return;
+            case 4: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 4>*>(raw), src); return;
+            case 5: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 5>*>(raw), src); return;
+            case 6: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 6>*>(raw), src); return;
+            case 7: store_desc_from_ptr_array(*static_cast<fortran_array<DescT, 7>*>(raw), src); return;
+            default: desc.rebind_from(fortran_array<DescT, 0>{}); return;
+        }
+    } else {
+        if (!src.assoc_) {
+            desc.rebind_from(fortran_array<DescT, Rank>{});
+            return;
+        }
+        ptrdiff_t extents[Rank] = {};
+        ptrdiff_t lbs[Rank] = {};
+        ptrdiff_t steps[Rank] = {};
+        bool has_steps = false;
+        for (int k = 0; k < 7; ++k) {
+            if (src.steps_[k] != 0) { has_steps = true; break; }
+        }
+        if (!has_steps) {
+            ptrdiff_t run = static_cast<ptrdiff_t>(src.stride_);
+            for (int k = 0; k < Rank; ++k) {
+                const ptrdiff_t e = src.extent(k);
+                extents[k] = e;
+                lbs[k] = src.lbound(k);
+                steps[k] = run;
+                run *= (e > 0 ? e : 0);
+            }
+        } else {
+            for (int k = 0; k < Rank; ++k) {
+                extents[k] = src.extent(k);
+                lbs[k] = src.lbound(k);
+                steps[k] = src.elem_stride(k);
+            }
+        }
+        DescT* base = _ptr_bind_base<DescT>(const_cast<PtrT*>(src.data()));
+        if constexpr (fortran_array<DescT, Rank>::_is_char_marker) {
+            desc.rebind_from(fortran_array<DescT, Rank>::from_strides(
+                base, extents, lbs, steps, src.elem_len()));
+        } else {
+            desc.rebind_from(fortran_array<DescT, Rank>::from_strides(
+                base, extents, lbs, steps));
+        }
+    }
+}
+
+template <typename PtrT, int R2, typename DescT, int Rank,
+          typename = std::enable_if_t<_ptr_elem_like_v<PtrT, DescT>>>
+inline void load_ptr_array_from_desc(ptr_array<PtrT, R2>& dst,
+                                     const fortran_array<DescT, Rank>& desc,
+                                     bool steps_cleared = false) noexcept {
+    const int r = (Rank > 0 ? Rank : _clamp_ptr_rank(desc.rank()));
+    if (!desc.is_associated()) {
+        dst.nullify();
+        if constexpr (R2 == 0) {
+            dst.decl_rank_ = r;
+        }
+        return;
+    }
+    int steps[7];
+    std::size_t total = (r > 0 ? 1 : 0);
+    bool is_contig = (r > 0);
+    std::size_t run = 1;
+    for (int k = 0; k < r && k < 7; ++k) {
+        const ptrdiff_t e = desc.extent(k);
+        dst.ext_[k] = static_cast<int>(e);
+        dst.lbs_[k] = static_cast<int>(desc.lbound(k));
+        steps[k] = static_cast<int>(desc.elem_stride(k));
+        const std::size_t ue = static_cast<std::size_t>(e > 0 ? e : 0);
+        if (e <= 0 || static_cast<ptrdiff_t>(steps[k]) != static_cast<ptrdiff_t>(run)) {
+            is_contig = false;
+        }
+        run *= ue;
+        total *= ue;
+    }
+    dst.data_ = _ptr_bind_base<PtrT>(const_cast<DescT*>(desc.base()));
+    dst.size_ = total;
+    dst.assoc_ = true;
+    dst.owns_ = false;
+    if constexpr (R2 == 0) {
+        dst.decl_rank_ = r;
+    }
+    if constexpr (_ptr_runtime_char_v<PtrT>) {
+        if (!dst.len_bound_) dst.elem_ = static_cast<std::size_t>(desc.elem_len_bytes());
+    }
+    if (r > 0) {
+        dst.lb_ = dst.lbs_[0];
+        dst.stride_ = (r == 1 ? steps[0] : 1);
+    } else {
+        dst.lb_ = 1;
+        dst.stride_ = 1;
+    }
+    dst.ndim_ = (r > 0 && r <= 7) ? r : 0;
+    if (!is_contig) {
+        for (int k = 0; k < r && k < 7; ++k) dst.steps_[k] = steps[k];
+        if (!steps_cleared) {
+            for (int k = r; k < 7; ++k) dst.steps_[k] = 0;
+        }
+    } else if (!steps_cleared) {
+        for (int k = 0; k < 7; ++k) dst.steps_[k] = 0;
+    }
+}
+
+}  // namespace detail
+
+// Caller-side RAII adapter passing a local f2c::ptr_array<T, Rank> through a
+// native Fortran array descriptor ABI slot.  Rank == 0 represents an
+// assumed-rank dummy slot whose descriptor storage holds up to 7 dimensions.
+template <typename T, int Rank>
+class ptr_array_dummy_arg {
+public:
+    using desc_type = fortran_array<T, Rank>;
+    using desc_storage_type = fortran_array<T, (Rank > 0 ? Rank : 7)>;
+
+    ptr_array_dummy_arg() noexcept = default;
+
+    template <typename ElemT, int R2,
+              typename = std::enable_if_t<_ptr_elem_like_v<T, ElemT>>>
+    void bind(ptr_array<ElemT, R2>& actual, bool intent_out = false) noexcept {
+        actual_ = &actual;
+        intent_out_ = intent_out;
+        writeback_ = [](void* target, const desc_type& desc) noexcept {
+            detail::load_ptr_array_from_desc(
+                *static_cast<ptr_array<ElemT, R2>*>(target), desc);
+        };
+        if (intent_out) {
+            if constexpr (Rank == 0) {
+                detail::clear_desc_with_rank(_desc_view(), actual.rank());
+            } else {
+                desc_.rebind_from(desc_type{});
+            }
+        } else {
+            detail::store_desc_from_ptr_array(_desc_view(), actual);
+            snap_.capture(_desc_view());
+        }
+    }
+
+    template <typename ElemT, int R2,
+              typename = std::enable_if_t<_ptr_elem_like_v<T, ElemT>>>
+    void bind_readonly(const ptr_array<ElemT, R2>& actual) noexcept {
+        actual_ = nullptr;
+        writeback_ = nullptr;
+        intent_out_ = false;
+        detail::store_desc_from_ptr_array(_desc_view(), actual);
+    }
+
+    ~ptr_array_dummy_arg() noexcept {
+        if (actual_ != nullptr && writeback_ != nullptr &&
+            (intent_out_ || !snap_.matches_desc(_desc_view()))) {
+            writeback_(actual_, _desc_view());
+        }
+    }
+
+    void* abi_desc() noexcept { return static_cast<void*>(&desc_); }
+
+private:
+    desc_type& _desc_view() noexcept {
+        return *static_cast<desc_type*>(static_cast<void*>(&desc_));
+    }
+    const desc_type& _desc_view() const noexcept {
+        return *static_cast<const desc_type*>(static_cast<const void*>(&desc_));
+    }
+
+    desc_storage_type desc_;
+    void* actual_ = nullptr;
+    void (*writeback_)(void*, const desc_type&) noexcept = nullptr;
+    detail::ptr_desc_snapshot<Rank> snap_{};
+    bool intent_out_ = false;
+
+    ptr_array_dummy_arg(const ptr_array_dummy_arg&) = delete;
+    ptr_array_dummy_arg& operator=(const ptr_array_dummy_arg&) = delete;
+    ptr_array_dummy_arg(ptr_array_dummy_arg&&) = delete;
+    ptr_array_dummy_arg& operator=(ptr_array_dummy_arg&&) = delete;
+};
+
+// Callee-side RAII scope binding a native Fortran array descriptor POINTER
+// dummy ABI slot to a local f2c::ptr_array<T, Rank>.
+template <typename T, int Rank>
+class ptr_array_dummy_scope {
+public:
+    using desc_type = fortran_array<T, Rank>;
+    using ptr_type = ptr_array<T, Rank>;
+
+    ptr_array_dummy_scope(void* desc_slot, bool intent_out, bool intent_in = false) noexcept
+        : desc_(intent_in ? nullptr : static_cast<desc_type*>(desc_slot)),
+          intent_out_(intent_out) {
+        auto* src = static_cast<desc_type*>(desc_slot);
+        if (src != nullptr && !intent_out) {
+            detail::load_ptr_array_from_desc(res_, *src, /*steps_cleared=*/true);
+            if (!intent_in) snap_.capture(*src);
+        } else {
+            res_.nullify();
+            if constexpr (Rank == 0) {
+                if (src != nullptr) {
+                    res_.decl_rank_ = detail::_clamp_ptr_rank(src->rank());
+                }
+            }
+        }
+    }
+
+    ~ptr_array_dummy_scope() noexcept {
+        if (desc_ == nullptr) return;
+        if (intent_out_ || !snap_.matches_ptr(res_)) {
+            detail::store_desc_from_ptr_array(*desc_, res_);
+        }
+    }
+
+    ptr_type& ref() noexcept { return res_; }
+
+private:
+    ptr_type res_{};
+    desc_type* desc_;
+    detail::ptr_desc_snapshot<Rank> snap_{};
+    bool intent_out_;
+
+    ptr_array_dummy_scope(const ptr_array_dummy_scope&) = delete;
+    ptr_array_dummy_scope& operator=(const ptr_array_dummy_scope&) = delete;
+    ptr_array_dummy_scope(ptr_array_dummy_scope&&) = delete;
+    ptr_array_dummy_scope& operator=(ptr_array_dummy_scope&&) = delete;
+};
+
 // Invoke an explicit-shape ARRAY-returning Fortran ABI procedure without an IIFE.
 template <typename T, int R, typename Fn, typename... Args>
 inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args) {
@@ -514,6 +827,78 @@ inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args
     fn(result_slot<T, R>(_res).abi_arg(), std::forward<Args>(args)...);
     return _res;
 }
+
+// Invoke an ALLOCATABLE array-returning Fortran ABI procedure with a
+// caller-initialized unallocated descriptor in the hidden first argument.
+template <typename T, int Rank, typename Fn, typename... Args>
+inline fortran_array<T, Rank> call_alloc_array_ret(Fn&& fn, Args&&... args) {
+    fortran_array<T, Rank> _res{};
+#ifdef F2C_ABI_IFORT
+    _res._flags = 0x40000080;
+#endif
+    std::forward<Fn>(fn)(static_cast<void*>(&_res), std::forward<Args>(args)...);
+    return _res;
+}
+
+// Callee-side RAII binder transferring a local fortran_array<T, Rank> result
+// into the hidden first-argument descriptor slot of an ALLOCATABLE array
+// function, ensuring entry deallocation per F2018 9.7.3.2.
+template <typename T, int Rank>
+class alloc_array_result_scope {
+public:
+    using desc_type = fortran_array<T, Rank>;
+
+    alloc_array_result_scope(desc_type& res, void* desc_slot) noexcept
+        : res_(res), desc_(static_cast<desc_type*>(desc_slot)) {
+        if (desc_ != nullptr) {
+#ifdef F2C_ABI_IFORT
+            if ((desc_->_flags & 1) != 0 && desc_->base_addr != nullptr) {
+                desc_->deallocate();
+            } else {
+                desc_->base_addr = nullptr;
+                desc_->elem_len = 0;
+                desc_->_reserved0 = 0;
+                desc_->_flags = 0x40000080;
+                desc_->_rank = Rank;
+                desc_->_type = 0;
+                for (int k = 0; k < Rank; ++k) {
+                    desc_->dim[k] = {};
+                }
+            }
+#else
+            desc_->deallocate();
+#endif
+        }
+    }
+
+    ~alloc_array_result_scope() noexcept {
+        if (desc_ != nullptr && res_.is_allocated()) {
+            desc_->rebind_from(res_);
+#ifdef F2C_ABI_IFORT
+            res_.base_addr = nullptr;
+            res_._flags = 0x40000080;
+#else
+            res_.data = nullptr;
+            res_.offset = 0;
+            res_.span = 0;
+#endif
+            for (int k = 0; k < Rank; ++k) {
+                res_.dim[k] = {};
+            }
+        } else {
+            res_.deallocate();
+        }
+    }
+
+    alloc_array_result_scope(const alloc_array_result_scope&) = delete;
+    alloc_array_result_scope& operator=(const alloc_array_result_scope&) = delete;
+    alloc_array_result_scope(alloc_array_result_scope&&) = delete;
+    alloc_array_result_scope& operator=(alloc_array_result_scope&&) = delete;
+
+private:
+    desc_type& res_;
+    desc_type* desc_;
+};
 
 // Tag an ALLOCATABLE, INTENT(OUT) actual argument so f2c::abi_call
 // deallocates it on entry after all call-site expressions are evaluated.

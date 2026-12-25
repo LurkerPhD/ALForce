@@ -1204,7 +1204,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                         continue
                     rk_e = classify_result_kind(
                         tc_e.value,
-                        is_array_res=ext_result.kind is ResultKind.ARRAY_BUFFER,
+                        is_array_res=ext_result.kind in (ResultKind.ARRAY_BUFFER, ResultKind.ALLOC_ARRAY_DESCRIPTOR),
                         res_is_alloc=ext_result.is_allocatable,
                         res_is_ptr=ext_result.is_pointer,
                     )

@@ -2595,13 +2595,78 @@ inline typename _ptr_to_arr_type<T, SR>::type ptr_array<T, Rank>::to_arr_ranked(
         }
         return r;
     } else {
-        arr<T, SR> r(dims);
+        int total_est = 1;
+        for (int k = 0; k < SR; ++k) {
+            if (dims[k] <= 0) { total_est = 0; break; }
+            total_est *= dims[k];
+        }
+        const bool full_fill =
+            (data_ != nullptr) && (static_cast<std::size_t>(total_est) <= size_);
+        arr<T, SR> r = full_fill
+            ? arr<T, SR>(typename arr<T, SR>::_uninit_tag{}, dims)
+            : arr<T, SR>(dims);
         const int total = r.capacity();
         const std::size_t n = static_cast<std::size_t>(total) < size_
                                   ? static_cast<std::size_t>(total) : size_;
-        if (data_ != nullptr)
-            for (std::size_t i = 0; i < n; ++i)
-                _assign_elem(r.data()[i], flat_elem(i));
+        if (data_ != nullptr && n > 0) {
+            bool has_steps = false;
+            for (int k = 0; k < 7; ++k) {
+                if (steps_[k] != 0) { has_steps = true; break; }
+            }
+            if (!has_steps && stride_ == 1) {
+                T* __restrict dst = r.data();
+                if constexpr (_is_array_elem_v<T> && !std::is_same_v<T, bool>
+                              && std::is_trivially_copyable_v<T>) {
+                    for (std::size_t i = 0; i < n; ++i) dst[i] = data_[i];
+                } else {
+                    for (std::size_t i = 0; i < n; ++i)
+                        _assign_elem(dst[i], data_[i]);
+                }
+            } else if (!has_steps) {
+                T* __restrict dst = r.data();
+                const ptrdiff_t st = static_cast<ptrdiff_t>(stride_);
+                for (std::size_t i = 0; i < n; ++i)
+                    _assign_elem(dst[i], data_[static_cast<ptrdiff_t>(i) * st]);
+            } else if constexpr (SR == 2) {
+                if (ndim_ == 2 && static_cast<std::size_t>(total) == size_) {
+                    const ptrdiff_t s0 = elem_stride(0);
+                    const ptrdiff_t s1 = elem_stride(1);
+                    const int e0 = dims[0];
+                    const int e1 = dims[1];
+                    T* __restrict dst = r.data();
+                    if (s0 == 1) {
+                        if constexpr (_is_array_elem_v<T> && !std::is_same_v<T, bool>
+                                      && std::is_trivially_copyable_v<T>) {
+                            for (int j = 0; j < e1; ++j) {
+                                const T* src = data_ + static_cast<ptrdiff_t>(j) * s1;
+                                for (int i = 0; i < e0; ++i) dst[i] = src[i];
+                                dst += e0;
+                            }
+                        } else {
+                            for (int j = 0; j < e1; ++j) {
+                                const T* src = data_ + static_cast<ptrdiff_t>(j) * s1;
+                                for (int i = 0; i < e0; ++i)
+                                    _assign_elem(dst[i], src[i]);
+                                dst += e0;
+                            }
+                        }
+                    } else {
+                        for (int j = 0; j < e1; ++j) {
+                            const T* src = data_ + static_cast<ptrdiff_t>(j) * s1;
+                            for (int i = 0; i < e0; ++i)
+                                _assign_elem(dst[i], src[static_cast<ptrdiff_t>(i) * s0]);
+                            dst += e0;
+                        }
+                    }
+                } else {
+                    for (std::size_t i = 0; i < n; ++i)
+                        _assign_elem(r.data()[i], flat_elem(i));
+                }
+            } else {
+                for (std::size_t i = 0; i < n; ++i)
+                    _assign_elem(r.data()[i], flat_elem(i));
+            }
+        }
         return r;
     }
 }
@@ -2611,6 +2676,33 @@ inline typename _ptr_to_arr_type<T, SR>::type ptr_array<T, Rank>::to_arr_ranked(
 template<typename T, int Rank>
 inline typename _ptr_to_arr_type<T, Rank>::type ptr_array<T, Rank>::to_arr() const {
     return to_arr_ranked<(Rank > 0 ? Rank : 1)>();
+}
+
+// 1-based read-only array view for non-escaping internal subroutines passed
+// direct C++ references (avoids a full native-descriptor round-trip while
+// preserving Fortran's default lower bound of 1 on assumed-/explicit-shape
+// INTENT(IN) dummies).
+template<typename T, int N>
+inline const arr<T, N>& direct_1based_view(const arr<T, N>& a) noexcept {
+    return a;
+}
+
+template<typename T, int Rank,
+         std::enable_if_t<(Rank > 0) && !_ptr_runtime_char_v<T>, int> = 0>
+inline arr<T, Rank> direct_1based_view(const ptr_array<T, Rank>& p) {
+    bool has_steps = false;
+    for (int k = 0; k < 7; ++k) {
+        if (p.steps_[k] != 0) { has_steps = true; break; }
+    }
+    if (!has_steps && p.stride_ == 1 && p.data_ != nullptr) {
+        std::array<int, Rank> dims{};
+        for (int k = 0; k < Rank; ++k) {
+            const int e = p.extent(k);
+            dims[k] = e > 0 ? e : 0;
+        }
+        return arr<T, Rank>(const_cast<T*>(p.data_), dims);
+    }
+    return p.template to_arr_ranked<Rank>();
 }
 
 // ``p => x`` where x is the assumed-length / assumed-shape CHARACTER array a

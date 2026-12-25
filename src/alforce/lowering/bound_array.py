@@ -11,6 +11,7 @@ from alforce.abi.names import (
     default_logical_type_name,
     default_real_type_name,
     int_cast_type_name,
+    matmul_operand_fn_name,
     open_section_arg,
     range_type_name,
     read_tuple_fn_name,
@@ -286,6 +287,47 @@ def shape_to_cpp_array_type(elem_cpp: CppType, shape: ShapeSpec) -> CppArrayType
     )
 
 
+def alloc_array_result_elem_and_rank(
+    type_expr: TypeExpr,
+    shape: ShapeState,
+    int_width: int,
+    real_width: int,
+    *,
+    program: BoundProgram | None = None,
+) -> tuple[CppType, str, int]:
+    """Return ``(elem_cpp_type, elem_cpp_name, rank)`` for an ALLOCATABLE array result descriptor."""
+    from alforce.cpp_ir.cpp_types import is_packed_char_array
+    from alforce.hir.semantic_values import IntentMode as _IM_aa
+    from alforce.type_mapping import fstring_type_name
+
+    syn_role = Role(
+        entity_kind=EntityKind.DATA,
+        parameter=False,
+        statement_function=False,
+        dummy=False,
+        result=True,
+        component=False,
+        optional=False,
+        value=False,
+        intent=_IM_aa.UNSPECIFIED,
+        allocatable=True,
+        pointer=False,
+        target=False,
+        polymorphic=False,
+        save=False,
+        external=False,
+        intrinsic=False,
+        contiguous=False,
+        volatile=False,
+        asynchronous=False,
+    )
+    arr_t = decl_cpp_type(type_expr, shape, syn_role, int_width, real_width, program=program)
+    if not isinstance(arr_t, CppArrayType) or not arr_t.owning_descriptor:
+        raise ValueError(f"expected owning descriptor array type for allocatable array result, got {arr_t!r}")
+    elem_name = fstring_type_name(0) if is_packed_char_array(arr_t) else type_to_string(arr_t.element_type)
+    return arr_t.element_type, elem_name, len(arr_t.extents)
+
+
 def decl_cpp_type(
     type_expr: TypeExpr,
     shape: ShapeState,
@@ -364,11 +406,13 @@ def decl_cpp_type(
                 )
             len_def = ptr_array_element_char_len_deferred(elem_cpp)
             p_elem = ptr_array_element_type(elem_cpp)
+            is_ar = any(c.value is ShapeForm.ASSUMED_RANK for c in shape.form.cases)
+            ptr_rank = 0 if is_ar else rank
             return CppTemplateType(
                 kind=KIND_PTR_ARRAY,
-                name=ptr_array_type_name(type_to_string(p_elem), rank=rank),
+                name=ptr_array_type_name(type_to_string(p_elem), rank=ptr_rank),
                 element_type=p_elem,
-                rank=rank,
+                rank=ptr_rank,
                 char_len_deferred=len_def,
             )
         if is_alloc:
@@ -1944,21 +1988,32 @@ def lower_array_or_elemental_call(
 
     if fn_name == "MATMUL":
         bound_mm = _bind_dummy_order(actuals, ("matrix_a", "matrix_b"))
-        mm_args = [
-            _materialize_rank_sensitive_arg(
-                program,
-                bound_mm[k],
-                lower_expr(program, bound_mm[k], int_width, real_width, local_vars),
-                argument_rank(bound_mm[k]),
-            )
-            for k in ("matrix_a", "matrix_b")
-            if k in bound_mm
-        ]
+        mm_keys = [k for k in ("matrix_a", "matrix_b") if k in bound_mm]
+        mm_ranks = [argument_rank(bound_mm[k]) for k in mm_keys]
         t0 = argument_type(bound_mm["matrix_a"]) if "matrix_a" in bound_mm else None
         if isinstance(t0, IntrinsicTypeExpr) and t0.category is IntrinsicCategory.LOGICAL:
             mm_name = type_directed_runtime_name("MATMUL", "logical") or runtime_name("MATMUL", int_width, real_width)
         else:
             mm_name = runtime_name("MATMUL", int_width, real_width)
+        if len(mm_keys) == 2 and all(r in (1, 2) for r in mm_ranks) and mm_ranks != [1, 1]:
+            mm_args: list[CppExpression] = []
+            for k, rk in zip(mm_keys, mm_ranks):
+                nid_mm = bound_mm[k]
+                arg_e = lower_expr(program, nid_mm, int_width, real_width, local_vars)
+                mat_e = _materialize_section_if_needed(program, nid_mm, arg_e, rk)
+                if mat_e is arg_e:
+                    mat_e = CppFunctionCall(name=matmul_operand_fn_name(rk), args=[arg_e])
+                mm_args.append(mat_e)
+            return CppFunctionCall(name=mm_name, args=mm_args, is_intrinsic=True)
+        mm_args = [
+            _materialize_rank_sensitive_arg(
+                program,
+                bound_mm[k],
+                lower_expr(program, bound_mm[k], int_width, real_width, local_vars),
+                rk,
+            )
+            for k, rk in zip(mm_keys, mm_ranks)
+        ]
         return CppFunctionCall(name=mm_name, args=mm_args, is_intrinsic=True)
 
     if fn_name in ("DOT_PRODUCT", "TRANSPOSE", "PACK", "UNPACK", "SPREAD", "MERGE", "PARITY", "NORM2"):

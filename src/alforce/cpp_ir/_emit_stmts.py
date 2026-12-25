@@ -877,7 +877,7 @@ def _lambda_params_text(stmt: CppLambda) -> str:
             return f"{alloc_char_dummy_params_macro_name()}({pname}, {p.alloc_char_dummy_len_name})"
         if p.is_void_ptr:
             return f"void* {param_void_ptr_name(p)}"
-        return f"{emit_type(p.type)} {p.name}"
+        return f"{emit_type(p.type, is_const=p.is_const)} {p.name}"
 
     return _render_guarded_params(stmt.params, _lambda_param_str)
 

@@ -98,20 +98,6 @@ inline arr<R, 1> _index_vector(R pos) {
     return r;
 }
 
-// Array-shaped operand for slice_view arithmetic: any type exposing data()
-// (element pointer) and capacity() (element count) — f2c::arr<T,N> (incl.
-// the FLAT arr<T,1> an f2c::arr multi-range slice returns) and
-// f2c::arr<T,N>::slice_proxy (the 1-D slice view).  All pack elements in
-// the same column-major order as slice_view::to_arr(), so slice_view's
-// array-operand operators can consume them with a single flat loop.
-template <typename A, typename = void>
-struct _is_arr_operand : std::false_type {};
-template <typename A>
-struct _is_arr_operand<A,
-                       std::void_t<decltype(std::declval<const A&>().data()),
-                                   decltype(std::declval<const A&>().capacity())>>
-    : std::true_type {};
-
 // Forward declaration of the fixed-length Fortran string element type — the
 // CHARACTER-array LEN overload below parameterizes fortran_array by
 // fstring<N> but needs only its (compile-time) length N, not its definition;
@@ -188,6 +174,57 @@ template <typename S> struct is_ac_char_scalar<substr_proxy<S>> : std::true_type
 // Only the ARRAY descriptors specialize it.
 template <typename T>
 struct is_array_descriptor : std::false_type {};
+
+template <typename X, typename = void>
+struct _is_desc_slice_view : std::false_type {};
+template <typename X>
+struct _is_desc_slice_view<
+    X, std::void_t<decltype(std::decay_t<X>::_f2c_is_desc_slice_view)>>
+    : std::true_type {};
+
+// Runtime array operand for slice_view arithmetic and fortran_array::fill:
+// keyed on the closed array_traits<A> registry rather than duck-typing
+// data()/capacity() (which falsely matches CHARACTER scalars and hides
+// non-contiguous sections whose data() is not a flat logical buffer).
+// Descriptor objects (fortran_array) and descriptor slice_views stay
+// excluded so fill() keeps its shape-taking _assign_arr(v.to_arr()) path
+// and slice_view keeps its own same-type / common-rank operators.
+template <typename A, typename = void>
+struct _is_arr_operand : std::false_type {};
+template <typename A>
+struct _is_arr_operand<
+    A,
+    std::enable_if_t<
+        is_f2c_array_v<A>
+        && !is_array_descriptor<std::decay_t<A>>::value
+        && !_is_desc_slice_view<std::decay_t<A>>::value
+        && !_is_ew_expr<std::decay_t<A>>::value
+        && (is_f2c_has_data_v<A>
+            || (is_f2c_section_v<A>
+                && !is_f2c_char_scalar_v<f2c_elem_t<A>>))>>
+    : std::true_type {};
+
+// Operand filter for slice_view's mixed array binary operators: excludes
+// character arrays, void polymorphic arrays, and pairs already claimed by
+// the lazy _ew_* operator templates (e.g. rank-1 slice_view + arithmetic
+// arrs_section) so overload resolution stays unambiguous.
+template <typename A, typename Slice, bool IsArr = _is_arr_operand<A>::value>
+struct _is_slice_arr_rhs : std::false_type {};
+template <typename A, typename Slice>
+struct _is_slice_arr_rhs<A, Slice, true>
+    : std::bool_constant<!std::is_void_v<f2c_elem_t<A>>
+                         && !is_f2c_char_scalar_v<f2c_elem_t<A>>
+                         && !_ew_pair_ok<A, Slice>::value> {};
+
+// Element result type for mixed slice_view binary arithmetic (F2018 10.1.5.2.1):
+// preserves identical element types without integer promotion, and delegates
+// distinct pairs to std::common_type (the runtime's single promotion table,
+// specialized for f2c_c8/f2c_c16 in array_v2.h).
+template <typename T, typename U,
+          bool Same = std::is_same_v<std::decay_t<T>, std::decay_t<U>>>
+struct _slice_binop_res : std::common_type<std::decay_t<T>, std::decay_t<U>> {};
+template <typename T, typename U>
+struct _slice_binop_res<T, U, true> { using type = std::decay_t<T>; };
 
 // An ARRAY whose ``data()``/``capacity()`` pair is NOT its element
 // pointer/count, so the generic accessors below cannot walk it: it must
@@ -669,20 +706,23 @@ public:
         return d;
     }
 
-    // Element kind → gfortran dtype.type code.  gfortran writes a type code
-    // into the descriptor's dtype.type slot on ALLOCATE (integer=1, logical=2,
-    // real=3, complex=4, derived=5, character=6 — verified empirically); native
-    // code reads it only for type-sensitive runtime checks.  allocated(),
-    // size(), element access and deallocate all use data/dims instead (verified
-    // with a type=0 descriptor), so an inexact code is benign for those paths.
+    // Element kind → gfortran dtype.type code (libgfortran BT_* enum:
+    // BT_UNKNOWN=0, BT_INTEGER=1, BT_LOGICAL=2, BT_REAL=3, BT_COMPLEX=4).
+    // gfortran writes this code into dtype.type on ALLOCATE, and libgfortran
+    // reads it in type-sensitive paths such as list_formatted_write().
+    // allocated(), size(), element access and deallocate use data/dims instead.
     // fstring<N> and derived structs are indistinguishable via traits here, so
-    // class types keep 0.  ifx does NOT use a type slot: _flags is the
+    // other class types keep 0.  ifx does NOT use a type slot: _flags is the
     // allocation marker (0x40000080 unallocated → 0x40000085 allocated,
     // independent of element type) and _type stays 0 — both verified.
     static ptrdiff_t _dtype_type_code() {
-        if constexpr (std::is_same<T, bool>::value) return 2;            // logical
-        else if constexpr (std::is_integral<T>::value) return 1;         // integer
-        else if constexpr (std::is_floating_point<T>::value) return 3;   // real
+        using U = std::remove_cv_t<T>;
+        if constexpr (std::is_same<U, bool>::value) return 2;            // logical
+        else if constexpr (std::is_integral<U>::value) return 1;         // integer
+        else if constexpr (std::is_floating_point<U>::value) return 3;   // real
+        else if constexpr (std::is_same<U, f2c_c8>::value
+                           || std::is_same<U, f2c_c16>::value
+                           || std::is_same<U, f2c_c32>::value) return 4; // complex
         else return 0;                                                   // fstring/derived
     }
 
@@ -825,8 +865,34 @@ public:
     static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
-        fortran_array d = from_contiguous(elems, extents, lbs);
-        d._write_dims(Rank, extents, lbs, steps, static_cast<size_t>(d._elem_span()));
+        if (elems == nullptr) {
+            if constexpr (Rank > 0) {
+                for (int k = 0; k < Rank; ++k) {
+                    if (extents[k] <= 0) {
+                        elems = _zero_size_sentinel();
+                        break;
+                    }
+                }
+            }
+        }
+        fortran_array d{};
+#ifdef F2C_ABI_IFORT
+        d.base_addr = elems;
+        d.elem_len = sizeof(T);
+        d._reserved0 = 0;
+        d._flags = 0x40000085;
+        d._rank = Rank;
+        d._type = 0;
+#else
+        d.data = elems;
+        d.dtype.elem_len = sizeof(T);
+        d.dtype.version = 0;
+        d.dtype.rank = static_cast<signed char>(Rank);
+        d.dtype.type = static_cast<signed char>(_dtype_type_code());
+        d.dtype.attribute = 0;
+        d.span = static_cast<ptrdiff_t>(sizeof(T));
+#endif
+        d._write_dims(Rank, extents, lbs, steps, sizeof(T));
         return d;
     }
     static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
@@ -957,15 +1023,14 @@ public:
 
     // Whole-array assignment from an ARRAY RHS: me(:,:) = arr → me.fill(arr).
     // Fortran whole-array assignment copies element-wise in column-major
-    // order; the RHS is any runtime array operand (_is_arr_operand —
-    // f2c::arr<T,N> owning or non-owning view, its 1-D slice_proxy, flat
-    // arr<T,1>), which packs element i at flat index i, the same flat
-    // addressing the scalar fill above uses.  The generated code guarantees
-    // shape conformance (both sides carry the same shape), so the copy runs
-    // over the target's own element count.
+    // order; the RHS is any registered non-descriptor runtime array operand
+    // (_is_arr_operand).  Only operands that are contiguous at runtime use
+    // data()[i]; strided views and sections walk array_traits::flat_elem(v, i)
+    // in column-major order.
     template <typename A,
               typename std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
     void fill(const A& v) {
+        using _AT = array_traits<std::decay_t<A>>;
         ptrdiff_t n = size();
         // The operand's OWN element type, not the target's: a whole-array
         // assignment CONVERTS element by element (Fortran intrinsic
@@ -973,8 +1038,21 @@ public:
         // an INTEGER constructor), so the source type is the operand's and
         // the conversion happens in the store below.  Naming ``const T*``
         // here instead refuses every operand whose element type differs.
-        const auto* src = v.data();
-        for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
+        if constexpr (_AT::is_contiguous_static && _AT::has_data) {
+            const auto* src = _AT::data(v);
+            for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
+        } else if constexpr (_AT::has_data) {
+            if (_AT::runtime_contiguous(v)) {
+                const auto* src = _AT::data(v);
+                for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
+            } else {
+                for (ptrdiff_t i = 0; i < n; ++i)
+                    *_flat_elem_ptr(i) = _AT::flat_elem(v, static_cast<std::size_t>(i));
+            }
+        } else {
+            for (ptrdiff_t i = 0; i < n; ++i)
+                *_flat_elem_ptr(i) = _AT::flat_elem(v, static_cast<std::size_t>(i));
+        }
     }
 
     // The same whole-array fill from an operand that is ITSELF a descriptor (a
@@ -1596,6 +1674,7 @@ public:
         // elementized call over it wrote one element per array
         // (gap_dg_maxloc_with_mask_1's ``CALL set(a(1,1,:), maxloc(...))``).
         static constexpr bool _f2c_is_array_section = true;
+        static constexpr bool _f2c_is_desc_slice_view = true;
         fortran_array* _arr;
         int _dim[R];              // descriptor dim index of each range dim
         ptrdiff_t _base_byte_off; // byte offset from fixed (scalar) subscripts
@@ -2164,6 +2243,23 @@ public:
             uintptr_t lo, hi;
             _byte_span(lo, hi);
             if (!_run_hits(lo, hi, src, cnt)) {
+                if constexpr (R == 1) {
+                    const ptrdiff_t sb = _arr->_stride_bytes(_dim[0]);
+                    if (_step[0] == 1 && sb == static_cast<ptrdiff_t>(sizeof(T))) {
+                        const ptrdiff_t off = _base_byte_off
+                            + (_start[0] - _arr->_lbound(_dim[0])) * sb;
+                        T* __restrict dst = _arr->_elem_ptr_bytes_unchecked(off);
+                        if constexpr (std::is_same_v<std::decay_t<S>, T>
+                                      && std::is_trivially_copyable_v<T>) {
+                            std::memcpy(static_cast<void*>(dst),
+                                        static_cast<const void*>(src),
+                                        static_cast<std::size_t>(cnt) * sizeof(T));
+                        } else {
+                            for (int i = 0; i < cnt; ++i) dst[i] = src[i];
+                        }
+                        return;
+                    }
+                }
                 int i = 0;
                 _each([&](T* p) { if (i < cnt) *p = src[i]; ++i; });
                 return;
@@ -2337,12 +2433,64 @@ public:
         // then required ``fstring_view::to_arr()``, which does not exist
         // (measured: gap_dg_alloc_comp_assign_6's
         // ``concat_string%chars(len+1:) = string_b``).
+        // Fused store of a lazy element-wise expression (``_ew_*`` family):
+        // one pass, no temporary, mirroring ``arr::_assign_ew`` and
+        // ``arrs_section::_assign_ew``.  Declines (false) when this section
+        // is not one arithmetic run or when an operand's storage may overlap
+        // it other than element-for-element, so the caller falls back to
+        // materializing the right-hand side first (F2018 10.2.1.3).
+        template <typename V>
+        __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+            if constexpr (_is_char_marker || std::is_void_v<T> || std::is_const_v<T>) {
+                (void)e0;
+                return false;
+            } else {
+                const T* p0 = nullptr;
+                std::ptrdiff_t dstep = 1;
+                int n = 0;
+                if (!_linear(p0, dstep, n)) return false;
+                if (n <= 0) return true;
+                // Local copy keeps expression geometry in registers across
+                // stores under -fno-strict-aliasing.
+                const V e = e0;
+                const int en = e._n();
+                const int m = n < en ? n : en;
+                if (m <= 0) return true;
+                T* d = const_cast<T*>(p0);
+                const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
+                const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(
+                    d + static_cast<std::ptrdiff_t>(m - 1) * dstep);
+                const std::uintptr_t lo = first < last ? first : last;
+                const std::uintptr_t hi = (first < last ? last : first)
+                                        + static_cast<std::uintptr_t>(sizeof(T) - 1);
+                if (e._clash(lo, hi, first, dstep)) return false;
+                if (e._lin()) {
+                    if (dstep == 1) {
+                        for (int i = 0; i < m; ++i)
+                            d[i] = static_cast<T>(e._at(i));
+                    } else {
+                        for (int i = 0; i < m; ++i)
+                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                static_cast<T>(e._at(i));
+                    }
+                } else {
+                    for (int i = 0; i < m; ++i)
+                        d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                            static_cast<T>(e._atg(i));
+                }
+                return true;
+            }
+        }
+
         template <typename SliceLike,
                   std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
                       && _has_to_arr<std::decay_t<SliceLike>>::value
                       && !std::is_same_v<std::decay_t<SliceLike>,
                                          std::initializer_list<T>>, int> = 0>
         slice_view& operator=(const SliceLike& src) {
+            if constexpr (_is_ew_expr<std::decay_t<SliceLike>>::value) {
+                if (_assign_ew(src)) return *this;
+            }
             // The source's OWN element type (``auto``), not ``arr<T, R>``:
             // the store below converts per element, which is what a
             // whole-array assignment of a different element type means (see
@@ -2494,67 +2642,104 @@ public:
 
         // ── Array-operand arithmetic (mixed slice expressions) ──
         // A whole-section expression mixing a native-Fortran descriptor
-        // array with a converted f2c::arr lowers to ``slice_view op arr``
-        // (either direction): f2c::arr's multi-range slice is a FLAT
-        // column-major arr<T,1> (and its 1-D slice a slice_proxy) while
-        // this view keeps its shape, so no single arr<T,N> overload
-        // matches.  Every array representation packs elements in the same
-        // column-major order as this view's to_arr(), so the flat
-        // element-wise loop below is shape-exact and the result keeps this
-        // view's shape (arr<T,R>) — the mirror of the
-        // slice_view op slice_view overloads.
+        // array with a converted f2c::arr (or section) lowers to
+        // ``slice_view op b`` (either direction).  The result keeps this
+        // view's shape (rank R) and promotes the element type through
+        // _slice_binop_res (std::common_type, F2018 10.1.5.2.1), converting
+        // both operands to the result type before applying op so e.g. a real
+        // slice_view paired with a complex array never truncates to real.
+        // Only operands that are contiguous at runtime use array_traits::data;
+        // strided views and sections walk array_traits::flat_elem in
+        // column-major order (never raw b.data(), which ignores strides).
         template <typename A, typename Op,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        arr<T, R> _arr_binop(const A& b, Op op) const {
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        arr<_Res, R> _arr_binop(const A& b, Op op) const {
+            using _AT = array_traits<std::decay_t<A>>;
             arr<T, R> av = to_arr();
-            arr<T, R> r(av.dims());
+            arr<_Res, R> r(av.dims());
+            const int n = av.capacity();
             const T* ap = av.data();
-            const auto* bp = b.data();
-            for (int i = 0; i < av.capacity(); ++i)
-                r.data()[i] = op(ap[i], static_cast<T>(bp[i]));
+            _Res* rp = r.data();
+            if constexpr (_AT::is_contiguous_static && _AT::has_data) {
+                const auto* bp = _AT::data(b);
+                for (int i = 0; i < n; ++i)
+                    rp[i] = op(static_cast<_Res>(ap[i]), static_cast<_Res>(bp[i]));
+            } else if constexpr (_AT::has_data) {
+                if (_AT::runtime_contiguous(b)) {
+                    const auto* bp = _AT::data(b);
+                    for (int i = 0; i < n; ++i)
+                        rp[i] = op(static_cast<_Res>(ap[i]), static_cast<_Res>(bp[i]));
+                } else {
+                    for (int i = 0; i < n; ++i)
+                        rp[i] = op(static_cast<_Res>(ap[i]),
+                                   static_cast<_Res>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
+                }
+            } else {
+                for (int i = 0; i < n; ++i)
+                    rp[i] = op(static_cast<_Res>(ap[i]),
+                               static_cast<_Res>(_AT::flat_elem(b, static_cast<std::size_t>(i))));
+            }
             return r;
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator+(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x + y; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator+(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x + y; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator-(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x - y; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator-(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x - y; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator*(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x * y; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator*(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x * y; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator/(const slice_view& a, const A& b) {
-            return a._arr_binop(b, [](T x, T y) { return x / y; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator/(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return x / y; });
         }
         // Reversed direction: the array operand is on the left of the
         // operator (``krot(:,:) - ke(:,:)`` → arr<T,1> - slice_view).
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator+(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y + x; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator+(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y + x; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator-(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y - x; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator-(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y - x; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator*(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y * x; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator*(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y * x; });
         }
         template <typename A,
-                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
-        friend arr<T, R> operator/(const A& b, const slice_view& a) {
-            return a._arr_binop(b, [](T x, T y) { return y / x; });
+                  std::enable_if_t<!_is_char_marker
+                                   && _is_slice_arr_rhs<A, slice_view>::value, int> = 0,
+                  typename _Res = typename _slice_binop_res<T, f2c_elem_t<A>>::type>
+        friend arr<_Res, R> operator/(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](_Res x, _Res y) { return y / x; });
         }
 
         struct _f2c_nested_array_traits {
@@ -4250,8 +4435,28 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& 
     constexpr int R = SV::_f2c_rank;
     static_assert(R > 0, "a section view states its rank");
     (void)sizeof(T);
+    std::size_t total = 1;
+    ptrdiff_t steps[R];
+    bool is_contig = true;
+    ptrdiff_t run = 1;
+    p.ndim_ = (R <= 7 ? R : 0);
+    for (int k = 0; k < R && k < 7; ++k) {
+        const ptrdiff_t e = s.assoc_extent(k);
+        const ptrdiff_t st = s.assoc_step(k);
+        p.ext_[k] = static_cast<int>(e);
+        p.lbs_[k] = 1;
+        steps[k] = st;
+        if (e <= 0) {
+            total = 0;
+            is_contig = false;
+        } else {
+            total *= static_cast<std::size_t>(e);
+            if (st != run) is_contig = false;
+            run *= e;
+        }
+    }
     p.data_ = const_cast<T*>(s.assoc_base());
-    p.size_ = static_cast<std::size_t>(s.size());
+    p.size_ = total;
     p.owns_ = false;
     // A SECTION is an ASSOCIATION — see the arr overload in array_v2.h.
     p.assoc_ = true;
@@ -4260,18 +4465,13 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& 
     // scale only a dense or rank-1-stepped association uses.
     p.stride_ = 1;
     p.lb_ = 1;
-    p.lbs_[0] = 1;
-    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
-    for (int k = 0; k < R && k < 7; ++k) {
-        _e[k] = static_cast<int>(s.assoc_extent(k));
-        p.lbs_[k] = 1;
+    if (is_contig) {
+        for (int k = 0; k < 7; ++k) p.steps_[k] = 0;
+    } else {
+        for (int k = 0; k < R && k < 7; ++k)
+            p.steps_[k] = static_cast<int>(steps[k]);
+        for (int k = R; k < 7; ++k) p.steps_[k] = 0;
     }
-    // ``set_shape`` first: it CLEARS the recorded steps (they belong to the
-    // association being replaced), so the steps of THIS one are written after
-    // it.  Every binder in this header follows that order.
-    p.set_shape(R, _e);
-    for (int k = 0; k < R && k < 7; ++k)
-        p.steps_[k] = static_cast<int>(s.assoc_step(k));
 }
 
 // Mirror of ptr_array_bind_section (array_v2.h) for a native-Fortran pointer
@@ -5538,6 +5738,274 @@ inline void move_alloc(F& from, arr<T, N>& to) {
     }
     to = from.to_arr();
     from.deallocate();
+}
+
+// ── Lightweight 1-D strided slice span for scalarized array-section loops ──
+// Extracts (base pointer, element stride, element count, ok) in one flat pass
+// without constructing slice_view / arrs_section / _ew_* objects.  Returns
+// ok == false when the descriptor is unallocated, has a mismatched element
+// span, is not rank-1 (rcnt != 1), or (under ifort ABI) has a non-multiple
+// byte stride so the caller can leave the assignment unscalarized.
+template <typename T>
+struct slice_span_1d_t {
+    T* p = nullptr;
+    std::ptrdiff_t step = 0;
+    std::ptrdiff_t n = 0;
+    bool ok = false;
+};
+
+__attribute__((always_inline)) inline std::ptrdiff_t _section_count_pd(
+    std::ptrdiff_t lo, std::ptrdiff_t hi, std::ptrdiff_t st) noexcept {
+    if (st == 0) return 0;
+    if (st > 0) return lo > hi ? 0 : (hi - lo) / st + 1;
+    return lo < hi ? 0 : (lo - hi) / (-st) + 1;
+}
+
+template <typename Arg>
+inline constexpr bool _is_span_range_arg_v =
+    std::is_same_v<std::decay_t<Arg>, all_bound>
+    || std::is_same_v<std::decay_t<Arg>, upto_bound>
+    || std::is_same_v<std::decay_t<Arg>, from_bound>
+    || std::is_same_v<std::decay_t<Arg>, range>;
+
+template <typename A>
+__attribute__((always_inline)) inline void _span1d_scan_desc(
+    const A&, int, std::ptrdiff_t&, std::ptrdiff_t&, std::ptrdiff_t&) noexcept {}
+
+template <typename A, typename Arg0, typename... Rest>
+__attribute__((always_inline)) inline void _span1d_scan_desc(
+    const A& a, int d, std::ptrdiff_t& off, std::ptrdiff_t& step,
+    std::ptrdiff_t& n, Arg0 a0, Rest... rest) noexcept {
+    using D = std::decay_t<Arg0>;
+    const std::ptrdiff_t lb = a._lbound(d);
+    const std::ptrdiff_t ext = a._extent(d);
+#ifdef F2C_ABI_IFORT
+    const std::ptrdiff_t sd = a._dims()[d].stride_bytes;
+#else
+    const std::ptrdiff_t sd = a._dims()[d].stride;
+#endif
+    if constexpr (std::is_same_v<D, all_bound>) {
+        step = sd;
+        n = ext;
+    } else if constexpr (std::is_same_v<D, upto_bound>) {
+        const std::ptrdiff_t hi = static_cast<std::ptrdiff_t>(a0.hi);
+        step = sd;
+        n = _section_count_pd(lb, hi, 1);
+    } else if constexpr (std::is_same_v<D, from_bound>) {
+        const std::ptrdiff_t lo = static_cast<std::ptrdiff_t>(a0.lo);
+        const std::ptrdiff_t ub = lb + ext - 1;
+        off += (lo - lb) * sd;
+        step = sd;
+        n = _section_count_pd(lo, ub, 1);
+    } else if constexpr (std::is_same_v<D, range>) {
+        const std::ptrdiff_t lo = (a0.start == sec_elided) ? lb : static_cast<std::ptrdiff_t>(a0.start);
+        const std::ptrdiff_t hi = (a0.end == sec_elided) ? (lb + ext - 1) : static_cast<std::ptrdiff_t>(a0.end);
+        const std::ptrdiff_t st = a0.step ? static_cast<std::ptrdiff_t>(a0.step) : 1;
+        off += (lo - lb) * sd;
+        step = st * sd;
+        n = _section_count_pd(lo, hi, st);
+    } else {
+        off += (static_cast<std::ptrdiff_t>(a0) - lb) * sd;
+    }
+    _span1d_scan_desc(a, d + 1, off, step, n, rest...);
+}
+
+template <typename T, int Rank, typename... Args,
+          std::enable_if_t<!std::is_void_v<T>
+                           && !fortran_array<T, Rank>::_is_char_marker
+                           && std::is_arithmetic_v<T>
+                           && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    fortran_array<T, Rank>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        constexpr std::ptrdiff_t es = static_cast<std::ptrdiff_t>(sizeof(T));
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_desc(a, 0, off, step, n, args...);
+        const bool ok = a.is_allocated() && a._elem_span() == es;
+#ifdef F2C_ABI_IFORT
+        if (!ok || (n > 1 && step % es != 0)) return {};
+        return {a._elem_ptr_bytes_unchecked(off), n > 1 ? step / es : 1, n, true};
+#else
+        return {ok ? (static_cast<T*>(a.data) + off) : nullptr, step, n, ok};
+#endif
+    }
+}
+
+template <typename T, int Rank, typename... Args,
+          std::enable_if_t<!std::is_void_v<T>
+                           && !fortran_array<T, Rank>::_is_char_marker
+                           && std::is_arithmetic_v<T>
+                           && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const fortran_array<T, Rank>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        constexpr std::ptrdiff_t es = static_cast<std::ptrdiff_t>(sizeof(T));
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_desc(a, 0, off, step, n, args...);
+        const bool ok = a.is_allocated() && a._elem_span() == es;
+#ifdef F2C_ABI_IFORT
+        if (!ok || (n > 1 && step % es != 0)) return {};
+        return {a._elem_ptr_bytes_unchecked(off), n > 1 ? step / es : 1, n, true};
+#else
+        return {ok ? (static_cast<const T*>(a.data) + off) : nullptr, step, n, ok};
+#endif
+    }
+}
+
+template <typename A>
+__attribute__((always_inline)) inline void _span1d_scan_shaped(
+    const A&, int, std::ptrdiff_t, std::ptrdiff_t&, std::ptrdiff_t&,
+    std::ptrdiff_t&) noexcept {}
+
+template <typename A, typename Arg0, typename... Rest>
+__attribute__((always_inline)) inline void _span1d_scan_shaped(
+    const A& a, int d, std::ptrdiff_t fs, std::ptrdiff_t& off,
+    std::ptrdiff_t& step, std::ptrdiff_t& n, Arg0 a0, Rest... rest) noexcept {
+    using D = std::decay_t<Arg0>;
+    const std::ptrdiff_t lb = static_cast<std::ptrdiff_t>(a.lbound(d));
+    const std::ptrdiff_t ext = static_cast<std::ptrdiff_t>(a.extent(d));
+    if constexpr (std::is_same_v<D, all_bound>) {
+        step = fs;
+        n = ext;
+    } else if constexpr (std::is_same_v<D, upto_bound>) {
+        const std::ptrdiff_t hi = static_cast<std::ptrdiff_t>(a0.hi);
+        step = fs;
+        n = _section_count_pd(lb, hi, 1);
+    } else if constexpr (std::is_same_v<D, from_bound>) {
+        const std::ptrdiff_t lo = static_cast<std::ptrdiff_t>(a0.lo);
+        const std::ptrdiff_t ub = lb + ext - 1;
+        off += (lo - lb) * fs;
+        step = fs;
+        n = _section_count_pd(lo, ub, 1);
+    } else if constexpr (std::is_same_v<D, range>) {
+        const std::ptrdiff_t lo = (a0.start == sec_elided) ? lb : static_cast<std::ptrdiff_t>(a0.start);
+        const std::ptrdiff_t hi = (a0.end == sec_elided) ? (lb + ext - 1) : static_cast<std::ptrdiff_t>(a0.end);
+        const std::ptrdiff_t st = a0.step ? static_cast<std::ptrdiff_t>(a0.step) : 1;
+        off += (lo - lb) * fs;
+        step = st * fs;
+        n = _section_count_pd(lo, hi, st);
+    } else {
+        off += (static_cast<std::ptrdiff_t>(a0) - lb) * fs;
+    }
+    _span1d_scan_shaped(a, d + 1, fs * ext, off, step, n, rest...);
+}
+
+template <typename T, int N, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    arr<T, N>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        const std::ptrdiff_t fs0 = static_cast<std::ptrdiff_t>(a.elem_step());
+        _span1d_scan_shaped(a, 0, fs0, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int N, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const arr<T, N>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        const T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        const std::ptrdiff_t fs0 = static_cast<std::ptrdiff_t>(a.elem_step());
+        _span1d_scan_shaped(a, 0, fs0, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    farrs<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        return {a.data() + off, step, n, true};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const farrs<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        return {a.data() + off, step, n, true};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    farrs_view<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int... Spec, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const farrs_view<T, Spec...>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        const T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+// Dispatch a 1-D element-wise loop with straight-line unrolling for extents
+// 0..4 so -funroll-all-loops avoids emitting an 8-way Duff's-device entry
+// ladder for short vectors (e.g. 2/3/4-component coordinates).
+template <typename Fn>
+__attribute__((always_inline)) inline void for_each_1d(
+    std::ptrdiff_t n, Fn&& fn) {
+    switch (n) {
+        case 0: break;
+        case 1: fn(0); break;
+        case 2: fn(0); fn(1); break;
+        case 3: fn(0); fn(1); fn(2); break;
+        case 4: fn(0); fn(1); fn(2); fn(3); break;
+        default:
+            for (std::ptrdiff_t i = 0; i < n; ++i) fn(i);
+            break;
+    }
 }
 
 } // namespace f2c

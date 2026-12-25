@@ -26,6 +26,7 @@
 #include "stop.h"          // f2c::stop — an unhandled EOF terminates (see ~read_builder)
 #include <cstring>
 #include <cstdlib>
+#include <cerrno>
 #include <string>
 #include <mutex>
 #include <unordered_map>
@@ -1318,11 +1319,14 @@ struct list_repeat {
 };
 
 // Split ``tok`` into (count, value-text) when it carries an ``r*c``/``r*``
-// repeat.  A token with no repeat answers count 1 and itself.  Only a
-// DECIMAL count is a repeat; a ``*`` anywhere else (the assumed-size marker
-// inside a dimension, a stray asterisk) is left in the value for the
-// ordinary parse to reject, which is what makes malformed input visible.
-inline void split_list_repeat(const char* tok, long& count,
+// repeat (F2008 10.10.2 / F2018 13.10.3.2).  Returns true iff a valid
+// positive repeat prefix ``r*`` (including ``1*``) was stripped; otherwise
+// returns false and leaves ``count = 1``, ``is_null = false``, ``value = tok``.
+// Only a positive DECIMAL count is a repeat; a ``*`` anywhere else (the
+// assumed-size marker inside a dimension, a stray asterisk) or a zero/negative
+// count is left in the value for the ordinary parse to reject, which is what
+// makes malformed input visible.
+inline bool split_list_repeat(const char* tok, long& count,
                               std::string& value, bool& is_null) {
     count = 1;
     is_null = false;
@@ -1331,12 +1335,12 @@ inline void split_list_repeat(const char* tok, long& count,
     for (const char* p = tok; *p; ++p) {
         if (*p == '*') { star = p; break; }
     }
-    if (star == nullptr || star == tok) return;
+    if (star == nullptr || star == tok) return false;
     for (const char* p = tok; p < star; ++p) {
-        if (*p < '0' || *p > '9') return;   // not a count: leave it alone
+        if (*p < '0' || *p > '9') return false;   // not a count: leave it alone
     }
     long n = std::strtol(std::string(tok, star - tok).c_str(), nullptr, 10);
-    if (n < 0) return;
+    if (n <= 0) return false;
     count = n;
     value.assign(star + 1);
     is_null = value.empty();
@@ -1344,6 +1348,7 @@ inline void split_list_repeat(const char* tok, long& count,
     // (the blank ends the token) but `2*4.0 ` tokenizes without the blank.
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
         value.pop_back();
+    return true;
 }
 
 // Skip blanks, then read one list-directed token into *tok*.  Returns
@@ -1380,10 +1385,114 @@ inline bool& list_decimal_comma() {
     return comma;
 }
 
-inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
+// Byte-stream adapter for list-directed input.  Plain stdio connections read
+// through FILE*; adopted Fortran-runtime connections read via pread() at a
+// tracked logical offset so the shared kernel file offset stays untouched
+// (same contract as _read_sequential_record / _unf_pread).
+struct list_stream {
+    FILE* fp = nullptr;
+    int fd = -1;
+    int64_t* pos = nullptr;
+    char* buf = nullptr;
+    size_t buf_cap = 0;
+    int64_t* buf_base = nullptr;
+    int* buf_pos = nullptr;
+    int* buf_len = nullptr;
+    int* push = nullptr;
+    bool* eof_flag = nullptr;
+    bool* err_flag = nullptr;
+
+    explicit list_stream(FILE* f) : fp(f) {}
+    list_stream(int fdesc, int64_t& p, char* b, size_t cap,
+                int64_t& bb, int& bp, int& bl, int& pb,
+                bool& ef, bool& errf)
+        : fd(fdesc), pos(&p), buf(b), buf_cap(cap),
+          buf_base(&bb), buf_pos(&bp), buf_len(&bl),
+          push(&pb), eof_flag(&ef), err_flag(&errf) {}
+
+    int get() {
+        if (fd < 0) return std::getc(fp);
+#ifndef _WIN32
+        if (*push >= 0) {
+            int c = *push;
+            *push = -1;
+            ++(*pos);
+            return c;
+        }
+        if (*buf_pos >= *buf_len) {
+            ssize_t r;
+            do {
+                r = pread(fd, buf, buf_cap, *pos);
+            } while (r < 0 && errno == EINTR);
+            if (r < 0) {
+                *err_flag = true;
+                return EOF;
+            }
+            if (r == 0) {
+                *eof_flag = true;
+                *buf_base = *pos;
+                *buf_pos = 0;
+                *buf_len = 0;
+                return EOF;
+            }
+            *buf_base = *pos;
+            *buf_pos = 0;
+            *buf_len = static_cast<int>(r);
+        }
+        unsigned char c = static_cast<unsigned char>(buf[(*buf_pos)++]);
+        ++(*pos);
+        return static_cast<int>(c);
+#else
+        return EOF;
+#endif
+    }
+
+    void unget(int c) {
+        if (c == EOF) return;
+        if (fd < 0) {
+            std::ungetc(c, fp);
+            return;
+        }
+        *push = static_cast<unsigned char>(c);
+        --(*pos);
+        *eof_flag = false;
+    }
+
+    int64_t tell() const {
+        if (fd < 0) return static_cast<int64_t>(ftell(fp));
+        return *pos;
+    }
+
+    void seek(int64_t p) {
+        if (p < 0) return;
+        if (fd < 0) {
+            fseek(fp, static_cast<long>(p), SEEK_SET);
+            return;
+        }
+        *push = -1;
+        *eof_flag = false;
+        *pos = p;
+        if (*buf_len > 0 && p >= *buf_base && p <= *buf_base + *buf_len) {
+            *buf_pos = static_cast<int>(p - *buf_base);
+        } else {
+            *buf_base = p;
+            *buf_pos = 0;
+            *buf_len = 0;
+        }
+    }
+
+    bool eof() const { return fd < 0 ? (feof(fp) != 0) : *eof_flag; }
+    bool err() const { return fd < 0 ? (ferror(fp) != 0) : *err_flag; }
+    void clear_err() {
+        if (fd < 0) clearerr(fp);
+        else { *eof_flag = false; *err_flag = false; }
+    }
+};
+
+inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
     int c;
     do {
-        c = std::getc(fp);
+        c = ls.get();
         if (c == EOF) return false;
     } while (c == ' ' || c == '\t' || c == '\n' || c == '\r');
     // A COMMA is a value SEPARATOR, not part of the token (F2018 13.10.2: a
@@ -1403,8 +1512,8 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     // A SLASH in the value position terminates the list-directed input list
     // (F2018 13.10.3.2); everything remaining on the record is ignored.
     if (c == '/') {
-        while ((c = std::getc(fp)) != EOF && c != '\n') {}
-        if (c == '\n') std::ungetc(c, fp);
+        while ((c = ls.get()) != EOF && c != '\n') {}
+        if (c == '\n') ls.unget(c);
         tok[0] = '/';
         tok[1] = '\0';
         return true;
@@ -1417,8 +1526,8 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     // continues on the following record — but nothing is read from that
     // record here, which a look-ahead (the complex reader) must not do.
     if (c == '!') {
-        while ((c = std::getc(fp)) != EOF && c != '\n') {}
-        if (c == '\n') std::ungetc(c, fp);
+        while ((c = ls.get()) != EOF && c != '\n') {}
+        if (c == '\n') ls.unget(c);
         tok[0] = '\0';
         return true;
     }
@@ -1431,19 +1540,19 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     // character value came back as `"'"`).
     if (c == '\'' || c == '"') {
         const char q = (char)c;
-        while ((c = std::getc(fp)) != EOF) {
+        while ((c = ls.get()) != EOF) {
             if (n + 1 < cap) tok[n++] = (char)c;
             if (c == q) {
-                int c2 = std::getc(fp);
+                int c2 = ls.get();
                 if (c2 == q) { if (n + 1 < cap) tok[n++] = (char)c2; continue; }
-                if (c2 != EOF) std::ungetc(c2, fp);
+                if (c2 != EOF) ls.unget(c2);
                 break;
             }
         }
         tok[n] = '\0';
         return true;
     }
-    while ((c = std::getc(fp)) != EOF) {
+    while ((c = ls.get()) != EOF) {
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
             // Blanks around a value are not part of it, and a COMMA after
             // them terminates THIS value rather than introducing the next
@@ -1459,14 +1568,14 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
             // following read by one byte — enough to change which token the
             // next read sees.  (LAPACK's `sec` driver spun on that shift.)
             int c2 = c;
-            while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = std::getc(fp);
+            while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = ls.get();
             // A separator AFTER blanks terminates THIS value rather than
             // introducing the next one.
             if ((c2 == ',' && !list_decimal_comma())
                     || (c2 == ';' && list_decimal_comma())) {
                 break;                        // consumed: this value's terminator
             }
-            if (c2 != EOF) std::ungetc(c2, fp);
+            if (c2 != EOF) ls.unget(c2);
             else c = EOF;
             break;
         }
@@ -1478,7 +1587,7 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
         // next item (or ~read_builder) observes the list-directed terminator
         // (F2018 13.10.3.2).
         if (c == '/') {
-            std::ungetc(c, fp);
+            ls.unget(c);
             break;
         }
         if (c == '!') {
@@ -1487,8 +1596,8 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
             // BOTH items unchanged.  Keeping it inside the token is what
             // makes the numeric parse reject it, which is the point.
             if (n + 1 < cap) tok[n++] = (char)c;
-            while ((c = std::getc(fp)) != EOF && c != '\n') {}
-            if (c == '\n') std::ungetc(c, fp);
+            while ((c = ls.get()) != EOF && c != '\n') {}
+            if (c == '\n') ls.unget(c);
             break;
         }
         if (n + 1 < cap) tok[n++] = (char)c;
@@ -1497,11 +1606,16 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     return n > 0;
 }
 
+inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
+    list_stream ls(fp);
+    return read_list_token(ls, tok, cap);
+}
+
 // The value of one list-directed item: the pending repeat's cached text when
 // one is outstanding, otherwise the next token.  Returns false when there is
 // no value at all (end of input); *is_null* marks a null item, which leaves
 // its target unchanged.
-inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
+inline bool next_list_value(list_stream& ls, list_repeat& rep, char* tok,
                             size_t cap, bool& is_null) {
     if (rep.ended) { is_null = true; tok[0] = '\0'; return true; }
     if (rep.remaining > 0) {
@@ -1511,7 +1625,7 @@ inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
         std::snprintf(tok, cap, "%s", rep.value.c_str());
         return true;
     }
-    if (!read_list_token(fp, tok, cap)) return false;
+    if (!read_list_token(ls, tok, cap)) return false;
     // A ``/`` TERMINATES the value list (F2018 13.10.3.2): it is not a
     // value, and every item still owing takes no value.  Reading it as a
     // value consumed one item and let the next item run into the FOLLOWING
@@ -1528,14 +1642,21 @@ inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
     if (tok[0] == '\0') { is_null = true; return true; }
     long count = 1;
     std::string value;
-    split_list_repeat(tok, count, value, is_null);
-    if (count > 1) {
-        rep.remaining = count - 1;
-        rep.is_null = is_null;
-        rep.value = value;
+    if (split_list_repeat(tok, count, value, is_null)) {
+        if (count > 1) {
+            rep.remaining = count - 1;
+            rep.is_null = is_null;
+            rep.value = value;
+        }
         std::snprintf(tok, cap, "%s", value.c_str());
     }
     return true;
+}
+
+inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
+                            size_t cap, bool& is_null) {
+    list_stream ls(fp);
+    return next_list_value(ls, rep, tok, cap, is_null);
 }
 
 // DECIMAL='COMMA' makes the comma the DECIMAL POINT of a numeric value
@@ -1616,7 +1737,7 @@ struct _cx_tok {
     bool comma_after_number = false;
 };
 
-inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
+inline bool _cx_take(list_stream& ls, _cx_tok& t, list_repeat& rep) {
     char tok[512];
     t = _cx_tok();
     // ``r*c`` repeats a COMPLEX value too (F2018 13.10.3.2 applies to every
@@ -1628,13 +1749,12 @@ inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
         if (rep.is_null) { t.empty = true; return true; }
         std::snprintf(tok, sizeof(tok), "%s", rep.value.c_str());
     } else {
-        if (!read_list_token(fp, tok, sizeof(tok))) return false;
+        if (!read_list_token(ls, tok, sizeof(tok))) return false;
         if (std::strchr(tok, '!') == nullptr) {
             long count = 1;
             std::string value;
             bool is_null = false;
-            split_list_repeat(tok, count, value, is_null);
-            if (count != 1) {
+            if (split_list_repeat(tok, count, value, is_null)) {
                 // A complex value may span a COMMA, and the tokenizer ends a
                 // token there, so ``4*(1.0,2.0)`` arrives as ``4*(1.0``.
                 // The repeat's value is therefore COMPLETED here: when the
@@ -1650,10 +1770,10 @@ inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
                     size_t m = 0;
                     int ch;
                     while (m + 1 < sizeof(more)) {
-                        ch = std::getc(fp);
+                        ch = ls.get();
                         if (ch == EOF) break;
                         if (ch == '\n' || ch == ' ' || ch == '\t') {
-                            std::ungetc(ch, fp);
+                            ls.unget(ch);
                             break;
                         }
                         more[m++] = (char)ch;
@@ -1666,9 +1786,11 @@ inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
                     if (m > 0) value += ',';
                     value += more;
                 }
-                rep.remaining = count - 1;
-                rep.is_null = is_null;
-                rep.value = value;
+                if (count > 1) {
+                    rep.remaining = count - 1;
+                    rep.is_null = is_null;
+                    rep.value = value;
+                }
                 if (is_null) { t.empty = true; return true; }
                 std::snprintf(tok, sizeof(tok), "%s", value.c_str());
             }
@@ -1751,14 +1873,19 @@ inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
     return true;
 }
 
-inline int read_complex_pair(FILE* fp, double& re, double& im,
+inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
+    list_stream ls(fp);
+    return _cx_take(ls, t, rep);
+}
+
+inline int read_complex_pair(list_stream& ls, double& re, double& im,
                              list_repeat& rep) {
     re = 0.0; im = 0.0;
     _cx_tok t;
-    if (!_cx_take(fp, t, rep)) return 0;         // nothing there at all
+    if (!_cx_take(ls, t, rep)) return 0;         // nothing there at all
     if (t.empty) {
         // A bare `(` (or `,`) — the value continues in the next token.
-        if (!_cx_take(fp, t, rep)) return -1;
+        if (!_cx_take(ls, t, rep)) return -1;
     }
     if (!t.number) return -1;                    // consumed junk
     re = t.value;
@@ -1775,10 +1902,10 @@ inline int read_complex_pair(FILE* fp, double& re, double& im,
     if (t.second) {
         im = t.second_value;
         if (t.closed) return 1;
-        long pos2 = ftell(fp);
+        int64_t pos2 = ls.tell();
         _cx_tok c2;
-        if (_cx_take(fp, c2, rep) && !c2.closed) {
-            if (pos2 >= 0) fseek(fp, pos2, SEEK_SET);
+        if (_cx_take(ls, c2, rep) && !c2.closed) {
+            if (pos2 >= 0) ls.seek(pos2);
         }
         return 1;
     }
@@ -1787,9 +1914,9 @@ inline int read_complex_pair(FILE* fp, double& re, double& im,
 
     if (!t.comma) {
         // `( 1.5` — the comma (and the imaginary part) is in the next token.
-        if (!_cx_take(fp, t, rep)) return -1;
+        if (!_cx_take(ls, t, rep)) return -1;
         if (t.empty) {
-            if (!_cx_take(fp, t, rep)) return -1;
+            if (!_cx_take(ls, t, rep)) return -1;
         }
         if (t.comma && !t.comma_after_number) {
             // `(3.0 ,4.0)` — the input used a blank before the comma, so the
@@ -1807,30 +1934,36 @@ inline int read_complex_pair(FILE* fp, double& re, double& im,
             // comma relative to the number tells them apart.
             im = t.value;
             if (t.closed) return 1;
-            long pos = ftell(fp);
+            int64_t pos = ls.tell();
             _cx_tok c;
-            if (_cx_take(fp, c, rep) && !c.closed) {
-                if (pos >= 0) fseek(fp, pos, SEEK_SET);
+            if (_cx_take(ls, c, rep) && !c.closed) {
+                if (pos >= 0) ls.seek(pos);
             }
             return 1;
         }
         if (t.comma) {
-            if (!_cx_take(fp, t, rep)) return -1;
+            if (!_cx_take(ls, t, rep)) return -1;
         }
     } else {
-        if (!_cx_take(fp, t, rep)) return -1;
+        if (!_cx_take(ls, t, rep)) return -1;
     }
     if (t.empty || !t.number) return -1;
     im = t.value;
     if (t.closed) return 1;
 
     // `( 1.5 , 2.5 )` — the ')' stands alone in a further token.
-    long pos = ftell(fp);
+    int64_t pos = ls.tell();
     _cx_tok c;
-    if (_cx_take(fp, c, rep) && !c.closed) {
-        if (pos >= 0) fseek(fp, pos, SEEK_SET);
+    if (_cx_take(ls, c, rep) && !c.closed) {
+        if (pos >= 0) ls.seek(pos);
     }
     return 1;
+}
+
+inline int read_complex_pair(FILE* fp, double& re, double& im,
+                             list_repeat& rep) {
+    list_stream ls(fp);
+    return read_complex_pair(ls, re, im, rep);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2024,7 +2157,11 @@ struct read_builder {
     // ERR=/EOR= class.  Called from the destructor so it runs once, after
     // every item of the statement has been transferred.
     void _finish_nonadv() {
-        if (!_adv_no || unit_num <= 0) return;
+        // unit_num == 0 marks an internal-file reader (ADVANCE='NO' is only
+        // for external units; F2018 C1221). Negative values are valid Fortran
+        // NEWUNIT= handles (F2018 12.5.6.12), except while a defined-I/O
+        // internal-file frame owns the same number (gfortran -10).
+        if (!_adv_no || unit_num == 0 || is_active_internal_unit(unit_num)) return;
         if (_nonadv_done) return;
         _nonadv_done = true;
         // A DT item's error condition is already the statement's answer; the
@@ -2055,14 +2192,16 @@ struct read_builder {
             read_error = false;
         }
         try {
-            auto& _na = units().get_info(unit_num);
-            if (_eor_cond || _record_len <= 0) {
-                _na.nonadv_pending = false;
-            } else {
-                _na.nonadv_pending = true;
-                _na.nonadv_len = _record_len;
-                std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
-                _na.nonadv_off = _record_offset;
+            if (units().is_connected(unit_num)) {
+                auto& _na = units().get_info(unit_num);
+                if (_eor_cond || _record_len <= 0) {
+                    _na.nonadv_pending = false;
+                } else {
+                    _na.nonadv_pending = true;
+                    _na.nonadv_len = _record_len;
+                    std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
+                    _na.nonadv_off = _record_offset;
+                }
             }
         } catch (...) {}
     }
@@ -2151,6 +2290,29 @@ struct read_builder {
     // (= the Fortran logical position after the FLUSH resync) and written
     // back by ~read_builder() after the record-boundary fixup.
     int64_t _pread_base = -1;
+    // Buffered pread cursor state for list-directed reads on adopted units
+    // (reuses _record_buf, which list-directed reads leave unused).
+    int64_t _list_buf_base = 0;
+    int _list_buf_pos = 0;
+    int _list_buf_len = 0;
+    int _list_push = -1;
+    bool _list_eof = false;
+    bool _list_err = false;
+
+    bool _list_pread_active() const {
+        return unit_num != 0 && !fmt && !is_unformatted && rec_num == 0
+               && _pread_base >= 0 && fp;
+    }
+
+    list_stream _make_list_stream() {
+        if (_list_pread_active()) {
+            return list_stream(fileno(fp), _pread_base,
+                               _record_buf, sizeof(_record_buf),
+                               _list_buf_base, _list_buf_pos, _list_buf_len,
+                               _list_push, _list_eof, _list_err);
+        }
+        return list_stream(fp);
+    }
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
@@ -2290,7 +2452,13 @@ struct read_builder {
           _eor_cond(other._eor_cond),
           _rejected(other._rejected), _reject_code(other._reject_code),
           _reject_msg(other._reject_msg), iomsg_ptr(other.iomsg_ptr),
-          _pread_base(other._pread_base) {
+          _pread_base(other._pread_base),
+          _list_buf_base(other._list_buf_base),
+          _list_buf_pos(other._list_buf_pos),
+          _list_buf_len(other._list_buf_len),
+          _list_push(other._list_push),
+          _list_eof(other._list_eof),
+          _list_err(other._list_err) {
         other._fmem_buf = nullptr;
         if (_fmt_owned) fmt = _owned_fmt.c_str();
         other._fmt_owned = false;
@@ -2367,6 +2535,12 @@ struct read_builder {
             _dt_spec = other._dt_spec;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
+            _list_buf_base = other._list_buf_base;
+            _list_buf_pos = other._list_buf_pos;
+            _list_buf_len = other._list_buf_len;
+            _list_push = other._list_push;
+            _list_eof = other._list_eof;
+            _list_err = other._list_err;
             _cached_rfmt = other._cached_rfmt;
             other._cached_rfmt = nullptr;
             _owned_src = std::move(other._owned_src);
@@ -4403,6 +4577,7 @@ struct read_builder {
                 } catch (...) {}
             }
             list_decimal_comma() = (_decimal_comma != 0);
+            list_stream ls = _make_list_stream();
             bool got_token = false;      // a token was read but not parsed
             // A NULL value was read (``c,,c`` or ``r*``).  It leaves its
             // item unchanged, which is a SUCCESSFUL read — without this the
@@ -4433,7 +4608,7 @@ struct read_builder {
                 // carry the SAME character is what distinguishes a delimited
                 // value from a value that merely starts or ends with a quote.
                 char tok[512];
-                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                if (next_list_value(ls, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
                     // Under DECIMAL='COMMA' the comma is the DECIMAL POINT,
                     // so it is neither a separator nor data in a CHARACTER
@@ -4472,7 +4647,7 @@ struct read_builder {
                 // the bare `fscanf("%s")` at the end of this chain and its raw
                 // bytes were written straight into the logical object.
                 char tok[256];
-                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                if (next_list_value(ls, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
                     const char* q = tok;
                     while (*q == ' ' || *q == '.') ++q;
@@ -4511,7 +4686,7 @@ struct read_builder {
                 // read side needs none, because strtoll already answers the
                 // value for any width.
                 char tok[256];
-                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                if (next_list_value(ls, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
                     if (!normalize_decimal_point(tok)) {
                         got_token = true;
@@ -4531,7 +4706,7 @@ struct read_builder {
                                  || std::is_same_v<T, double>) {
                 char tok[256];
                 double dv = 0.0;
-                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                if (next_list_value(ls, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
                     if (normalize_decimal_point(tok)
                             && parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
@@ -4546,13 +4721,13 @@ struct read_builder {
                 // the complex object, which both produced garbage values and
                 // left the stream short of the record boundary.
                 double cr = 0.0, ci = 0.0;
-                int r = read_complex_pair(fp, cr, ci, _list_rep);
+                int r = read_complex_pair(ls, cr, ci, _list_rep);
                 if (r > 0) { val = T((decltype(val.r))cr, (decltype(val.r))ci); n = 1; }
                 else if (r < 0) { got_token = true; _list_bad(LIE_COMPLEX); }
             } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
             if (n >= 1 || got_null) _list_item_ok = true;
-            if (n >= 1) clearerr(fp);
+            if (n >= 1) ls.clear_err();
             // A token that arrived but would not convert is an error on its
             // own account — the `!feof` test below must not excuse it.  It
             // would: reading the token consumed it, so a malformed LAST
@@ -4562,7 +4737,7 @@ struct read_builder {
             // the record "20. *" took the success branch).  The `!feof`
             // form remains right for the `fscanf` branches above, where a
             // failed conversion consumes nothing and so cannot reach EOF.
-            else if (got_token || (!got_null && !feof(fp))) read_error = true;
+            else if (got_token || (!got_null && !ls.eof())) read_error = true;
             // Nothing was available because the input is exhausted: that is
             // end-of-file, and `READ(u,*,END=n)` must be able to see it.
             // The formatted paths set `end_of_file` themselves (via
@@ -4572,10 +4747,10 @@ struct read_builder {
             // therefore never left the loop — `cdrvsx` spun until its `I3`
             // counter overflowed.
             else if (n == 0 && !got_token) {
-                if (feof(fp)) {
+                if (ls.eof()) {
                     end_of_file = true;
                     iostat_ptr.assign(iostat_end);
-                } else if (ferror(fp)) {
+                } else if (ls.err()) {
                     read_error = true;
                     iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
                 }
@@ -4642,7 +4817,7 @@ struct read_builder {
         if (fp) {
             // Capture EOF state BEFORE any fgetc/clearerr calls in the
             // destructor (those destroy the EOF flag).
-            bool was_eof = feof(fp) != 0;
+            bool was_eof = _list_pread_active() ? false : (feof(fp) != 0);
             if (rec_num != 0) {
                 // Direct access: position past record boundary
                 auto& _rd_info = units().get_info(unit_num);
@@ -4734,7 +4909,8 @@ struct read_builder {
                 // when the read already ended at its newline (or the record
                 // is exhausted, where the file is simply exhausted too).
                 if (!end_of_file) {
-                    int c = fgetc(fp);
+                    list_stream ls = _make_list_stream();
+                    int c = ls.get();
                     // Nothing was consumed by this statement AT ALL and the
                     // input is already exhausted: that is the end-of-file
                     // condition (F2018 12.11), which an empty list
@@ -4748,8 +4924,8 @@ struct read_builder {
                         end_of_file = true;
                     }
                     while (c != '\n' && c != EOF)
-                        c = fgetc(fp);
-                    clearerr(fp);
+                        c = ls.get();
+                    ls.clear_err();
                 }
             }
             // Unformatted sequential: handle record boundary (skip remaining bytes + end marker)
@@ -4894,7 +5070,7 @@ struct read_builder {
                 if (end_label == 0 && err_label == 0 && !iostat_ptr.is_bound()) {
                     f2c::runtime_error("End of file");
                 }
-            } else if (ferror(fp)) {
+            } else if (_list_pread_active() ? _list_err : (ferror(fp) != 0)) {
                 iostat_ptr.assign(5007);
             } else if (!_eor_cond) {
                 // A non-advancing statement that met its record's end has
@@ -4915,13 +5091,13 @@ struct read_builder {
             // READ on the same unit must continue at the next record
             // (gap_unf_fortran_read_after_cpp).  Covers unformatted,
             // list-directed and stream reads (the formatted path below
-            // returns early and syncs inline).  The tracked offset lives
-            // on the unit (the formatted/list-directed paths update it
-            // without touching the member _pread_base).
+            // returns early and syncs inline).  The tracked offset lives on
+            // the unit (the formatted path updates it inline; unformatted and
+            // list-directed paths advance _pread_base directly via pread
+            // without touching the shared kernel fd offset).
             if (unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num)) {
-                if (!fmt && !is_unformatted && fp) {
-                    long _ld_pos = ftell(fp);
-                    if (_ld_pos >= 0) units().set_adopted_read_offset(unit_num, _ld_pos);
+                if (!fmt && !is_unformatted && rec_num == 0) {
+                    units().set_adopted_read_offset(unit_num, _pread_base);
                 }
                 f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
             }
@@ -5923,12 +6099,15 @@ inline inquire_file_builder inquire_file(const fstring_view& filename) {
     return inquire_file_builder(filename);
 }
 
-// fstring<N> (space-padded, non-NUL-terminated) must take the length-aware
-// path — the const char* overload would lose the length via operator
-// const char* and read past the buffer.
-template<size_t N>
-inline inquire_file_builder inquire_file(const fstring<N>& s) {
-    return inquire_file_builder(fstring_view(s.data(), s.capacity()));
+// All runtime CHARACTER scalar types (fstring<N>, fstring_view, fstring_dyn,
+// substr_proxy<S>, fortran_char, char_component_ref) carry an explicit length
+// and may not be NUL-terminated.  Route them through the length-aware path so
+// implicit operator const char*() cannot fall through to inquire_file(const
+// char*) and read past the declared length.
+template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
+inline inquire_file_builder inquire_file(const S& s) {
+    return inquire_file_builder(
+        fstring_view(s.data(), detail::char_scalar_len(s)));
 }
 
 } // namespace f2c

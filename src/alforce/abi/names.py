@@ -470,6 +470,26 @@ def elem_extent_of_fn_name() -> str:
     return "f2c::elem_extent_of"
 
 
+def slice_span_1d_fn_name() -> str:
+    """Runtime helper returning a lightweight 1-D strided slice span."""
+    return "f2c::slice_span_1d"
+
+
+def for_each_1d_fn_name() -> str:
+    """Runtime helper dispatching a 1-D index loop with small-extent unrolling."""
+    return "f2c::for_each_1d"
+
+
+def sec_upto_fn_name() -> str:
+    """Runtime tag constructor for an open-lower section bound (:hi)."""
+    return "f2c::sec::upto"
+
+
+def sec_from_fn_name() -> str:
+    """Runtime tag constructor for an open-upper section bound (lo:)."""
+    return "f2c::sec::from"
+
+
 def char_array_pack_type_name() -> str:
     """Call-scoped contiguous byte storage for CHARACTER array actuals."""
     return "f2c::char_array_pack"
@@ -485,6 +505,11 @@ def value_of_fn_name(rank: int | None = None) -> str:
     if rank is not None and rank > 0:
         return f"f2c::value_of<{rank}>"
     return "f2c::value_of"
+
+
+def matmul_operand_fn_name(rank: int) -> str:
+    """Runtime adapter preserving compile-time rank for MATMUL operands."""
+    return f"f2c::matmul_operand<{rank}>"
 
 
 def null_descriptor_slot_fn_name() -> str:
@@ -1103,6 +1128,16 @@ def call_alloc_char_ret_fn_name() -> str:
     return "f2c::call_alloc_char_ret"
 
 
+def alloc_array_result_scope_type_name() -> str:
+    """Return the C++ RAII scope template binding an ALLOCATABLE array result descriptor."""
+    return "f2c::alloc_array_result_scope"
+
+
+def call_alloc_array_ret_fn_name() -> str:
+    """Return the C++ helper template invoking ALLOCATABLE array-returning Fortran ABI functions."""
+    return "f2c::call_alloc_array_ret"
+
+
 def alloc_char_dummy_params_macro_name() -> str:
     """Return the ABI macro declaring deferred-length ALLOCATABLE CHARACTER dummy params."""
     return "F2C_ABI_ALLOC_CHAR_DUMMY_PARAMS"
@@ -1151,3 +1186,18 @@ def alloc_char_dummy_scope_type_name() -> str:
 def ptr_char_dummy_scope_type_name() -> str:
     """Return the C++ RAII scope binding a deferred-length POINTER CHARACTER dummy."""
     return "f2c::ptr_char_dummy_scope"
+
+
+def ptr_array_dummy_arg_type_name() -> str:
+    """Return the C++ RAII adapter type passing a POINTER array actual via native descriptor ABI."""
+    return "f2c::ptr_array_dummy_arg"
+
+
+def ptr_array_dummy_scope_type_name() -> str:
+    """Return the C++ RAII scope binding a POINTER array dummy from a native descriptor ABI slot."""
+    return "f2c::ptr_array_dummy_scope"
+
+
+def direct_1based_view_fn_name() -> str:
+    """Return the C++ runtime helper producing a 1-based read-only array view."""
+    return "f2c::direct_1based_view"

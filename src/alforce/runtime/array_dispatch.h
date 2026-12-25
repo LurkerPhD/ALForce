@@ -186,11 +186,18 @@ inline array<T, static_cast<int>(N)> view_lb(void* p, std::array<int, N> extents
 // all four.  `view` rebuilds the original logical shape (extents and lower
 // bounds) over the packed buffer, so the body's subscripts name the same
 // elements as before; the buffer's column-major layout is the flat order.
+// The buffer always allocates at least one value-initialized element: OpenMP
+// C/C++ forbids zero-length array sections in reduction clauses, and GCC 15.2
+// lowers `reduction(op:p[0:len])` to a do-while loop bounded by `len - 1`,
+// which underflows and overwrites the stack when `len == 0` (even if `p` is
+// non-null and OMP_NUM_THREADS=1).  `view` keeps `proto`'s original shape and
+// `unpack` iterates `a.size()`, so the sentinel slot is never observed when
+// `a` is empty.
 template<typename A>
 inline auto omp_array_reduction_pack(const A& a) {
     using elem_t = std::decay_t<decltype(a.flat_elem(0))>;
     const long long n = static_cast<long long>(a.size());
-    std::vector<elem_t> buf(static_cast<std::size_t>(n));
+    std::vector<elem_t> buf(n > 0 ? static_cast<std::size_t>(n) : std::size_t{1});
     for (long long i = 0; i < n; ++i)
         buf[static_cast<std::size_t>(i)] = a.flat_elem(static_cast<int>(i));
     return buf;

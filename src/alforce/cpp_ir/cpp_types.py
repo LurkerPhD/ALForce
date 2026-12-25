@@ -619,6 +619,11 @@ KIND_POLY = "poly"
 # from ``KIND_POLY`` because the declared type is part of the entity.
 KIND_CLASS_DESC = "class_desc"
 KIND_DESC_ARRAY = "desc_array"
+# RAII ABI bridges converting between a local ``f2c::ptr_array<T, Rank>`` and
+# a native Fortran array descriptor slot at call sites / procedure entry.
+KIND_PTR_ARRAY_DUMMY_ARG = "ptr_array_dummy_arg"
+KIND_PTR_ARRAY_DUMMY_SCOPE = "ptr_array_dummy_scope"
+KIND_ALLOC_ARRAY_RESULT_SCOPE = "alloc_array_result_scope"
 
 
 @dataclass

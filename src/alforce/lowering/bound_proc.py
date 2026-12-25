@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from collections.abc import Mapping
 import re
 from typing import Any
 
-from alforce.lowering.bound_guards import uniform_guarded_value
+from alforce.lowering.bound_guards import guarded_case_value_or_none, uniform_guarded_value
 from alforce.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
 from alforce.abi.names import (alloc_char_dummy_args_macro_name, alloc_char_dummy_scope_type_name,
+                               ptr_array_dummy_scope_type_name,
                                ptr_char_dummy_scope_type_name,
+                           alloc_array_result_scope_type_name,
                            alloc_char_res_args_macro_name, alloc_char_result_scope_type_name,
                            array_dims_func_name, array_extent_type_name, array_view_func_name,
                            array_view_lb_func_name, as_char_array_fn_name, default_int_type_name,
                            desc_present_fn_name, farrs_view_type_name, poly_array_shaped_fn_name,
                            poly_array_type_name, proc_scope_type_name)
-from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType, CppPointerType, CppReferenceType, CppStringType, CppType
+from alforce.cpp_ir.cpp_types import (CppFundamentalType, CppNamedType, CppPointerType,
+                                      CppReferenceType, CppStringType, CppTemplateType, CppType,
+                                      KIND_ALLOC_ARRAY_RESULT_SCOPE, KIND_PTR_ARRAY, KIND_PTR_ARRAY_DUMMY_SCOPE,
+                                      is_ptr_array_descriptor_type)
 from alforce.cpp_ir.emitter import emit_type
 from alforce.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
@@ -29,15 +35,16 @@ from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (is_assignment_shaped_data_stmt, source_field, source_scalar_bool,
                                       source_scalar_int, source_scalar_str, source_single_field)
-from alforce.hir.semantic_plans import (AlternateReturnContinuation, BoundExpression, LinkageKind, NoResult, NoShape, PassingKind,
+from alforce.hir.semantic_plans import (AlternateReturnContinuation, BoundExpression, LinkageKind, NoBoundExpression, NoResult, NoShape, PassingKind,
                                     ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
                                     ShapeSpec, is_deferred_alloc_char_dummy)
 from alforce.hir.semantic_values import (AssumedCharacterLength, EntityID, EntityKind,
                                      ExplicitCharacterLength, GuardID, IntegerLiteral, IntentMode,
-                                     NodeID,
+                                     IntrinsicCategory, IntrinsicTypeExpr,
+                                     NodeID, ReferenceID, ScopeKind,
                                      SpecificationCharacterLength)
 from alforce.hir.source_model import SourceChild, SourceSyntaxClass, SourceUnitBodyPhase, SourceUnitBodySyntax
-from alforce.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
+from alforce.lowering.bound_array import alloc_array_result_elem_and_rank, decl_cpp_type, explicit_kind_width, type_expr_to_cpp
 from alforce.lowering.bound_context import OptionalBindings
 from alforce.lowering.bound_expr import lower_bound_expr
 from alforce.lowering.bound_stmt import (
@@ -314,6 +321,319 @@ def _order_dependent_bindings(stmts: list[CppStatement]) -> list[CppStatement]:
     return ordered
 
 
+@dataclass(frozen=True)
+class DirectInternalDummy:
+    """Direct C++ calling shape for one dummy of a non-escaping internal subroutine."""
+    kind: str  # "scalar" | "ptr_array" | "array"
+    is_const: bool
+    intent_out: bool
+    category: IntrinsicCategory
+    kind_width: int
+    rank: int
+    cpp_type: CppType
+
+
+def _resolved_intrinsic_kind_width(te: IntrinsicTypeExpr, int_width: int, real_width: int) -> int:
+    kw = explicit_kind_width(te)
+    if kw is not None:
+        return kw
+    if te.category is IntrinsicCategory.REAL:
+        return real_width
+    if te.category is IntrinsicCategory.COMPLEX:
+        return real_width
+    return int_width
+
+
+def _is_direct_1based_shape(shape: ShapeSpec, arena: GuardArena) -> bool:
+    for dim in shape.dimensions:
+        if len(dim.lower_value.cases) > 1:
+            return False
+        if len(dim.lower_value.cases) == 1:
+            lv = guarded_case_value_or_none(dim.lower_value, arena.true(), arena)
+            if lv != 1:
+                return False
+        elif not isinstance(dim.lower_expression, NoBoundExpression):
+            return False
+    return True
+
+
+def _actual_whole_entity(
+    program: BoundProgram,
+    arena: GuardArena,
+    node_id: NodeID,
+) -> tuple[EntityID, Any, Any, Any] | None:
+    bnode = program.node(node_id)
+    if not isinstance(bnode.records, tuple):
+        return None
+    if bnode.syntax.source.syntax_class is not SourceSyntaxClass.IDENTIFIER:
+        return None
+    ref_id = next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+    if ref_id is None:
+        return None
+    eid = guarded_case_value_or_none(program.reference(ref_id).targets, bnode.source_guard, arena)
+    if eid is None or not program.has_entity(eid):
+        return None
+    decls = program.entity(eid).declarations
+    if not decls:
+        return None
+    decl = decls[0]
+    role = guarded_case_value_or_none(decl.role, bnode.source_guard, arena)
+    shape = guarded_case_value_or_none(decl.shape, bnode.source_guard, arena)
+    te = guarded_case_value_or_none(decl.type, bnode.source_guard, arena)
+    return eid, role, shape, te
+
+
+def _host_body_node_ids(program: BoundProgram, host_node_id: NodeID) -> set[NodeID]:
+    """Return all NodeIDs in *host_node_id*'s own body (excluding CONTAINED_UNIT subtrees)."""
+    from alforce.hir.source_model import SourceChoice
+
+    body = source_single_field(program.node(host_node_id).syntax.source, "unit_body")
+    if not isinstance(body, SourceUnitBodySyntax):
+        return set()
+    found: set[NodeID] = set()
+    stack: list[object] = [
+        item.child for item in body.source_order
+        if item.phase is not SourceUnitBodyPhase.CONTAINED_UNIT
+    ]
+    while stack:
+        it = stack.pop()
+        if isinstance(it, SourceChild):
+            nid = it.node_id
+            if nid in found:
+                continue
+            found.add(nid)
+            syn = program.node(nid).syntax.source
+            for fld in syn.fields:
+                stack.extend(fld.items)
+        elif isinstance(it, SourceChoice):
+            for alt in it.alternatives:
+                stack.extend(alt.items)
+        elif hasattr(it, "value") and not isinstance(it, (str, int, float, bool, type(None))):
+            stack.append(getattr(it, "value"))
+        elif hasattr(it, "choice"):
+            stack.append(getattr(it, "choice"))
+        elif hasattr(it, "entries"):
+            stack.extend(entry.value for entry in getattr(it, "entries") if hasattr(entry, "value"))
+        elif hasattr(it, "items"):
+            stack.extend(getattr(it, "items"))
+        elif hasattr(it, "source_order"):
+            stack.extend(
+                bi.child for bi in getattr(it, "source_order")
+                if getattr(bi, "phase", None) is not SourceUnitBodyPhase.CONTAINED_UNIT
+            )
+    return found
+
+
+def direct_internal_subroutine_specs(
+    program: BoundProgram,
+    arena: GuardArena,
+    proc_plan: ProcedurePlan,
+    int_width: int,
+    real_width: int,
+) -> tuple[DirectInternalDummy, ...] | None:
+    """Return direct C++ dummy specs if *proc_plan* is a non-escaping internal subroutine."""
+    from alforce.hir.semantic_plans import (
+        AbsentActual,
+        BoundProcedureTarget,
+        NoProcedureActual,
+        NoResult,
+        NormalContinuation,
+        PresenceRule,
+        ShapeForm,
+        ShapeSpec,
+    )
+    from alforce.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr, NodeID, OperationID
+    from alforce.type_mapping import ptr_array_type_name
+
+    if (
+        proc_plan.guard != arena.true()
+        or proc_plan.is_recursive_internal
+        or proc_plan.is_elemental
+        or proc_plan.linkage is LinkageKind.BIND_C
+        or proc_plan.alternate_return_count != 0
+        or bool(proc_plan.entry_entities)
+        or not isinstance(guarded_case_value_or_none(proc_plan.result, arena.true(), arena), NoResult)
+        or proc_plan.procedure in program.internal_proc_actual_entities()
+    ):
+        return None
+    # Require a contained (nested) procedure whose owner scope is inside a host unit.
+    owner_scope = proc_plan.owner
+    parent_scope_id = owner_scope.parent
+    if parent_scope_id is None or parent_scope_id.kind not in (ScopeKind.PROGRAM, ScopeKind.PROCEDURE):
+        return None
+    # Ensure every reference to this procedure entity is a direct CallPlan target
+    # owned by the host unit (never a sibling contained unit, procedure pointer target, etc.).
+    call_plans = program.call_plans_for_target(proc_plan.procedure)
+    if not call_plans:
+        return None
+    call_plan_nodes: set[NodeID] = set()
+    for cp in call_plans:
+        if not isinstance(cp.plan_id.owner, OperationID):
+            return None
+        call_plan_nodes.add(cp.plan_id.owner.node_id)
+    host_nodes = _host_body_node_ids(program, parent_scope_id.owner_node)
+    if not call_plan_nodes.issubset(host_nodes):
+        return None
+    for ref_id, ref in program.references:
+        if any(tc.value == proc_plan.procedure for tc in ref.targets.cases):
+            # Reference to the callee inside its own CallStmt is allowed; anything else escapes.
+            if ref_id.node_id not in call_plan_nodes:
+                return None
+
+    specs: list[DirectInternalDummy] = []
+    for slot_group in proc_plan.formal_slots:
+        if len(slot_group.cases) != 1:
+            return None
+        (slot_case,) = slot_group.cases
+        if slot_case.guard != arena.true():
+            return None
+        slot = slot_case.value
+        if (
+            slot.optional
+            or slot.representation is PassingKind.BY_VALUE
+            or slot.value_mode
+        ):
+            return None
+        decls = program.entity(slot.dummy_entity).declarations
+        if not decls:
+            return None
+        decl = decls[0]
+        if len(decl.type.cases) != 1 or len(decl.shape.cases) != 1 or len(decl.role.cases) != 1:
+            return None
+        role = guarded_case_value_or_none(decl.role, arena.true(), arena)
+        te = guarded_case_value_or_none(decl.type, arena.true(), arena)
+        shape = guarded_case_value_or_none(decl.shape, arena.true(), arena)
+        if (
+            role is None
+            or role.entity_kind is EntityKind.PROCEDURE
+            or role.external
+            or role.allocatable
+            or role.polymorphic
+            or role.volatile
+            or role.asynchronous
+            or not isinstance(te, IntrinsicTypeExpr)
+            or te.category is IntrinsicCategory.CHARACTER
+        ):
+            return None
+        kw = _resolved_intrinsic_kind_width(te, int_width, real_width)
+        cpp_t = type_expr_to_cpp(te, int_width, real_width, program=program)
+        is_const = slot.intent is IntentMode.IN
+        intent_out = slot.intent is IntentMode.OUT
+        if not isinstance(shape, ShapeSpec):
+            if role.pointer:
+                return None
+            specs.append(DirectInternalDummy(
+                kind="scalar", is_const=is_const, intent_out=intent_out,
+                category=te.category, kind_width=kw, rank=0, cpp_type=cpp_t,
+            ))
+            continue
+        form = guarded_case_value_or_none(shape.form, arena.true(), arena)
+        rank = len(shape.dimensions)
+        if rank <= 0 or form in (ShapeForm.ASSUMED_RANK, ShapeForm.ASSUMED_SIZE):
+            return None
+        if role.pointer:
+            if form is not ShapeForm.DEFERRED_SHAPE:
+                return None
+            pa_name = ptr_array_type_name(emit_type(cpp_t), rank)
+            specs.append(DirectInternalDummy(
+                kind="ptr_array", is_const=is_const, intent_out=intent_out,
+                category=te.category, kind_width=kw, rank=rank,
+                cpp_type=CppTemplateType(
+                    kind=KIND_PTR_ARRAY, name=pa_name, element_type=cpp_t, rank=rank,
+                ),
+            ))
+        else:
+            if form not in (ShapeForm.EXPLICIT_SHAPE, ShapeForm.ASSUMED_SHAPE):
+                return None
+            if not _is_direct_1based_shape(shape, arena):
+                return None
+            specs.append(DirectInternalDummy(
+                kind="array", is_const=is_const, intent_out=intent_out,
+                category=te.category, kind_width=kw, rank=rank, cpp_type=cpp_t,
+            ))
+
+    # Verify every call site targets this exact plan from the host scope (not a sibling
+    # contained proc, which could require forward declaration) and passes direct-compatible actuals.
+    for cp in call_plans:
+        if cp.guard != arena.true() or len(cp.variant.cases) != 1:
+            return None
+        (variant_case,) = cp.variant.cases
+        if (
+            variant_case.guard != arena.true()
+            or not isinstance(variant_case.value.target, BoundProcedureTarget)
+            or variant_case.value.target.procedure_plan != proc_plan.plan_id
+            or variant_case.value.is_elemental_call
+            or not isinstance(variant_case.value.continuation, NormalContinuation)
+            or len(cp.argument_slots) != len(specs)
+        ):
+            return None
+        for grp, dspec in zip(cp.argument_slots, specs):
+            if len(grp.cases) != 1:
+                return None
+            (arg_case,) = grp.cases
+            if arg_case.guard != arena.true():
+                return None
+            act = arg_case.value
+            binding = act.actual_binding
+            if (
+                act.presence is not PresenceRule.REQUIRED
+                or not isinstance(act.procedure_actual, NoProcedureActual)
+                or isinstance(binding.actual, AbsentActual)
+                or not isinstance(binding.actual, NodeID)
+                or act.hidden_presence_needed
+                or act.hidden_char_len_needed
+                or act.needs_char_pad_temp
+                or act.actual_is_section
+                or act.actual_is_assumed_size
+                or act.actual_is_char_array
+                or act.actual_is_substring
+                or act.actual_is_noncontiguous
+            ):
+                return None
+            if not isinstance(act.actual_type, IntrinsicTypeExpr):
+                return None
+            if (
+                act.actual_type.category is not dspec.category
+                or _resolved_intrinsic_kind_width(act.actual_type, int_width, real_width) != dspec.kind_width
+            ):
+                return None
+            if dspec.kind == "scalar":
+                if act.actual_rank != 0:
+                    return None
+                if not dspec.is_const and not act.actual_is_definable:
+                    return None
+                continue
+            ent_info = _actual_whole_entity(program, arena, binding.actual)
+            if ent_info is None:
+                return None
+            _act_eid, act_role, act_shape, act_te = ent_info
+            if (
+                act_role is None
+                or act_role.allocatable
+                or act_role.component
+                or act_role.entity_kind is EntityKind.PROCEDURE
+                or not isinstance(act_te, IntrinsicTypeExpr)
+                or act_te.category is not dspec.category
+                or _resolved_intrinsic_kind_width(act_te, int_width, real_width) != dspec.kind_width
+                or not isinstance(act_shape, ShapeSpec)
+                or len(act_shape.dimensions) != dspec.rank
+            ):
+                return None
+            if dspec.kind == "ptr_array":
+                if not act_role.pointer:
+                    return None
+                if not dspec.is_const and not act.actual_is_definable:
+                    return None
+            else:
+                if act_role.pointer:
+                    if not dspec.is_const:
+                        return None
+                else:
+                    if act.actual_is_descriptor or not _is_direct_1based_shape(act_shape, arena):
+                        return None
+    return tuple(specs)
+
+
 def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id: NodeID,
                           proc_plan: ProcedurePlan, int_width: int, real_width: int,
                           source_path: str, *, _selected_result: object | None = None,
@@ -330,7 +650,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           entry_impl_name: str = '',
                           entry_extra_slot_groups: list[Any] | None = None,
                           entry_nullable_dummy_eids: set[EntityID] | None = None,
-                          entry_dispatch_indices: list[int] | None = None) -> CppFunction:
+                          entry_dispatch_indices: list[int] | None = None,
+                          direct_dummy_specs: tuple[DirectInternalDummy, ...] | None = None) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     from alforce.lowering.bound_call import retbuf_scope
 
@@ -358,6 +679,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             entry_extra_slot_groups=entry_extra_slot_groups,
             entry_nullable_dummy_eids=entry_nullable_dummy_eids,
             entry_dispatch_indices=entry_dispatch_indices,
+            direct_dummy_specs=direct_dummy_specs,
         )
 
 
@@ -377,7 +699,8 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 entry_impl_name: str = '',
                                 entry_extra_slot_groups: list[Any] | None = None,
                                 entry_nullable_dummy_eids: set[EntityID] | None = None,
-                                entry_dispatch_indices: list[int] | None = None) -> CppFunction:
+                                entry_dispatch_indices: list[int] | None = None,
+                                direct_dummy_specs: tuple[DirectInternalDummy, ...] | None = None) -> CppFunction:
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
     active_plan = entry_plan or proc_plan
@@ -781,6 +1104,51 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                     ),
                 )
             )
+        elif result_case.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+            params.append(CppParam(name=ARRAY_RESULT_PARAM_NAME, cpp_name=ARRAY_RESULT_PARAM_NAME,
+                                   type=CppFundamentalType('void', 0), is_void_ptr=True))
+            ptr = param_void_ptr_name(params[-1])
+            decl_aa = res_decls[0]
+            scope_t_aa = alloc_array_result_scope_type_name()
+            scope_var_aa = f"_f2c_res_scope_{result_name}"
+            aa_entries_stmts: list[tuple[GuardID, list[CppStatement]]] = []
+            for type_case in active_types:
+                for shape_case in decl_aa.shape.cases:
+                    guard_aa = arena.and_(domain, type_case.guard, shape_case.guard)
+                    if arena.satisfiable(guard_aa) is Proof.NO or not isinstance(shape_case.value, ShapeSpec):
+                        continue
+                    elem_t_aa, elem_aa, rank_aa = alloc_array_result_elem_and_rank(
+                        type_case.value, shape_case.value, int_width, real_width, program=program,
+                    )
+                    desc_type_aa = CppNamedType(name=fortran_descriptor_type_name(elem_aa, rank_aa))
+                    scope_name_aa = f"{scope_t_aa}<{elem_aa}, {rank_aa}>"
+                    aa_entries_stmts.append(
+                        (
+                            guard_aa,
+                            [
+                                CppVarDecl(
+                                    name=result_name,
+                                    type=desc_type_aa,
+                                    init_expr=CppInitializerList(elements=[]),
+                                ),
+                                CppVarDecl(
+                                    name=scope_var_aa,
+                                    type=CppTemplateType(
+                                        kind=KIND_ALLOC_ARRAY_RESULT_SCOPE,
+                                        name=scope_name_aa,
+                                        element_type=elem_t_aa,
+                                        rank=rank_aa,
+                                    ),
+                                    init_expr=CppFunctionCall(
+                                        name=scope_name_aa,
+                                        args=[CppVariableRef(name=result_name), CppVariableRef(name=ptr)],
+                                    ),
+                                    init_direct=True,
+                                ),
+                            ],
+                        )
+                    )
+            result_bindings.extend(guarded_statements(program, arena, domain, aa_entries_stmts))
         else:
             raise ValueError('unsupported procedure result protocol')
     elif not isinstance(result_case, NoResult):
@@ -796,9 +1164,78 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
     _nullable_entry_eids = entry_nullable_dummy_eids or set()
 
     def lower_formal(slot: FormalSlot, formal_guard: GuardID,
-                     type_choice: TypeExpr | None) -> tuple[CppParam, list[CppStatement], bool]:
+                     type_choice: TypeExpr | None,
+                     direct_spec: DirectInternalDummy | None = None) -> tuple[CppParam, list[CppStatement], bool]:
         is_entry_null = slot.dummy_entity in _nullable_entry_eids
         name = program.name_for(slot.dummy_entity, formal_guard, arena).emitted_name
+        if direct_spec is not None:
+            if direct_spec.kind == "scalar":
+                return (
+                    CppParam(
+                        name=name,
+                        cpp_name=name,
+                        type=CppReferenceType(pointee_type=direct_spec.cpp_type),
+                        is_void_ptr=False,
+                        is_const=direct_spec.is_const,
+                    ),
+                    [],
+                    False,
+                )
+            if direct_spec.kind == "ptr_array":
+                stmts_pa: list[CppStatement] = (
+                    [CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=name), method="nullify", args=[]))]
+                    if direct_spec.intent_out
+                    else []
+                )
+                # F2018 8.5.10 p2: INTENT(IN) on a POINTER dummy locks its association,
+                # not its target; ptr_array has deep constness, so match
+                # ptr_array_dummy_scope::ref() by binding a non-const reference.
+                return (
+                    CppParam(
+                        name=name,
+                        cpp_name=name,
+                        type=CppReferenceType(pointee_type=direct_spec.cpp_type),
+                        is_void_ptr=False,
+                        is_const=False,
+                    ),
+                    stmts_pa,
+                    True,
+                )
+            if direct_spec.is_const:
+                from alforce.abi.names import direct_1based_view_fn_name
+
+                pname = f"_p_{name}"
+                return (
+                    CppParam(
+                        name=pname,
+                        cpp_name=pname,
+                        type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                        is_void_ptr=False,
+                        is_const=True,
+                    ),
+                    [
+                        CppVarDecl(
+                            name=name,
+                            type=CppFundamentalType("decltype(auto)", 0),
+                            init_expr=CppFunctionCall(
+                                name=direct_1based_view_fn_name(),
+                                args=[CppVariableRef(name=pname)],
+                            ),
+                        )
+                    ],
+                    True,
+                )
+            return (
+                CppParam(
+                    name=name,
+                    cpp_name=name,
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    is_void_ptr=False,
+                    is_const=False,
+                ),
+                [],
+                True,
+            )
         declaration = program.entity(slot.dummy_entity).declarations[0]
         slot_bindings: list[CppStatement] = []
         post_cases: list[tuple[GuardID, list[CppStatement]]] = []
@@ -978,6 +1415,54 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                             desc_type = emit_type(dyn_cpp)
                         deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
                         if (
+                            not is_poly_case
+                            and is_ptr_array_descriptor_type(dyn_cpp)
+                            and isinstance(dyn_cpp, CppTemplateType)
+                            and dyn_cpp.rank >= 0
+                            and dyn_cpp.element_type is not None
+                        ):
+                            bind_name = f"_f2c_bind_{name}"
+                            pa_elem_s = emit_type(dyn_cpp.element_type)
+                            scope_type_name = f"{ptr_array_dummy_scope_type_name()}<{pa_elem_s}, {dyn_cpp.rank}>"
+                            intent_out = slot.intent is IntentMode.OUT
+                            intent_in = slot.intent is IntentMode.IN
+                            alloc_char_bind_cases.append(
+                                (
+                                    guard,
+                                    [
+                                        CppVarDecl(
+                                            name=bind_name,
+                                            type=CppTemplateType(
+                                                kind=KIND_PTR_ARRAY_DUMMY_SCOPE,
+                                                name=scope_type_name,
+                                                element_type=dyn_cpp.element_type,
+                                                rank=dyn_cpp.rank,
+                                            ),
+                                            init_expr=CppFunctionCall(
+                                                name=scope_type_name,
+                                                args=[
+                                                    CppVariableRef(name=ptr),
+                                                    CppLiteral(value="true" if intent_out else "false"),
+                                                    CppLiteral(value="true" if intent_in else "false"),
+                                                ],
+                                            ),
+                                            init_direct=True,
+                                        ),
+                                        CppVarDecl(
+                                            name=name,
+                                            type=CppReferenceType(
+                                                pointee_type=CppNamedType(name=desc_type)
+                                            ),
+                                            init_expr=CppMethodCall(
+                                                target=CppVariableRef(name=bind_name),
+                                                method="ref",
+                                                args=[],
+                                            ),
+                                        ),
+                                    ],
+                                )
+                            )
+                        elif (
                             is_poly_case
                             and isinstance(shape, ShapeSpec)
                             and shape.dimensions
@@ -1165,14 +1650,15 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                         elif desc:
                             desc_type = fortran_descriptor_type_name(elem, desc_rank)
                             deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
-                            has_lower = (not is_assumed_rank) and any(
-                                not dim.lower_value.cases or guarded_case_value(dim.lower_value, guard, arena) != 1
-                                for dim in shape.dimensions
-                            )
+                            # F2018 8.5.8.3: assumed-shape dummy lower bounds come
+                            # from the dummy declaration (default 1 when omitted),
+                            # never from the caller's descriptor, and rebasing must
+                            # not mutate the caller's descriptor.
+                            rebase_bounds = (not is_assumed_rank) and bool(shape.dimensions)
                             init = deref
                             pres_cond_name = ptr
-                            if slot.optional:
-                                if not is_dyn_dummy and not is_proc_dummy:
+                            if slot.optional or is_entry_null:
+                                if slot.optional and not is_dyn_dummy and not is_proc_dummy:
                                     flag_name = hidden_present_param_name(name)
                                     optional.optional_value_flags[slot.dummy_entity] = flag_name
                                     present_entries.append((guard, [CppVarDecl(
@@ -1190,14 +1676,14 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                                        CppInitializerList(elements=[]), False))
                                 init = CppConditional(condition=CppVariableRef(name=pres_cond_name), when_true=deref,
                                                       when_false=CppVariableRef(name=absent))
-                            typ = CppNamedType(name=desc_type) if has_lower else CppReferenceType(
+                            typ = CppNamedType(name=desc_type) if rebase_bounds else CppReferenceType(
                                 pointee_type=CppNamedType(name=desc_type))
                             entries.append((guard, typ, init, False))
-                            if has_lower:
+                            if rebase_bounds:
                                 rebase: list[CppStatement] = [CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=name),
                                            method='set_lbound', args=[CppLiteral(value=str(i)), lb]))
                                           for i, lb in enumerate(lbs)]
-                                if slot.optional:
+                                if slot.optional or is_entry_null:
                                     post_case.append(CppIf(cond_obj=CppVariableRef(name=pres_cond_name), then_body=rebase))
                                 else:
                                     post_case.extend(rebase)
@@ -1285,6 +1771,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                             ResultKind.ARRAY_BUFFER,
                                             ResultKind.CHARACTER_BUFFER,
                                             ResultKind.DESCRIPTOR,
+                                            ResultKind.ALLOC_ARRAY_DESCRIPTOR,
                                         ):
                                             is_buf_dummy = True
                             is_void_dummy_proc = isinstance(cpp_type, CppStringType) or is_buf_dummy or (is_sub_dummy and not has_alt_ret_dummy)
@@ -1437,7 +1924,12 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             program, arena, unit.node_id.origin.file_id
         )
 
-    for slot_group in all_formal_slots:
+    for slot_idx, slot_group in enumerate(all_formal_slots):
+        direct_spec = (
+            direct_dummy_specs[slot_idx]
+            if direct_dummy_specs is not None and slot_idx < len(direct_dummy_specs)
+            else None
+        )
         signature_cases: list[tuple[GuardID, CppParam | None]] = []
         body_cases: list[tuple[GuardID, list[CppStatement]]] = []
         is_array = False
@@ -1489,7 +1981,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                     eff_guard = arena.and_(guard, not_im_g)
                     if arena.satisfiable(eff_guard) is not Proof.NO:
                         formal_guard = eff_guard
-                param, body_stmts, slot_is_array = lower_formal(slot, formal_guard, type_choice)
+                param, body_stmts, slot_is_array = lower_formal(slot, formal_guard, type_choice, direct_spec)
                 signature_cases.append((guard, param))
                 body_cases.append((guard, body_stmts))
                 is_array = is_array or slot_is_array
@@ -1558,6 +2050,42 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                                 init_expr=CppVariableRef(name=desc_res_name),
                             )
                         )
+            elif isinstance(result_case, ResultProtocol) and result_case.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+                desc_res_name_aa = program.name_for(result_case.entity, domain, arena).emitted_name
+                res_decls_sib = program.entity(result_case.entity).declarations
+                if res_decls_sib:
+                    for res_case in sibling_plan.result.cases:
+                        if not isinstance(res_case.value, ResultProtocol):
+                            continue
+                        sib_reid = res_case.value.entity
+                        if sib_reid in emitted or sib_reid == result_case.entity:
+                            continue
+                        if res_case.value.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+                            sib_res_name = program.name_for(sib_reid, res_case.guard, arena).emitted_name
+                            emitted.add(sib_reid)
+                            sib_entries_stmts: list[tuple[GuardID, list[CppStatement]]] = []
+                            for type_case in active_types:
+                                for shape_case in res_decls_sib[0].shape.cases:
+                                    guard_sib = arena.and_(domain, res_case.guard, type_case.guard, shape_case.guard)
+                                    if arena.satisfiable(guard_sib) is Proof.NO or not isinstance(shape_case.value, ShapeSpec):
+                                        continue
+                                    _, elem_sib, rank_sib = alloc_array_result_elem_and_rank(
+                                        type_case.value, shape_case.value, int_width, real_width, program=program,
+                                    )
+                                    desc_ref_t_aa = CppNamedType(name=fortran_descriptor_type_name(elem_sib, rank_sib))
+                                    sib_entries_stmts.append(
+                                        (
+                                            guard_sib,
+                                            [
+                                                CppVarDecl(
+                                                    name=sib_res_name,
+                                                    type=CppReferenceType(pointee_type=desc_ref_t_aa),
+                                                    init_expr=CppVariableRef(name=desc_res_name_aa),
+                                                )
+                                            ],
+                                        )
+                                    )
+                            result_bindings.extend(guarded_statements(program, arena, domain, sib_entries_stmts))
             for slot_group in sibling_plan.formal_slots:
                 for slot_case in slot_group.cases:
                     s_slot = slot_case.value
@@ -2132,16 +2660,22 @@ def lower_bound_internal_lambdas(
     grouped_defs: dict[str, list[tuple[GuardID, CppStatement]]] = {}
     lam_order: list[str] = []
     for cid, proc in ordered_entries:
+        use_std_fn = bool(proc.is_recursive_internal or cid in need_fwd)
+        direct_specs = (
+            None
+            if use_std_fn
+            else direct_internal_subroutine_specs(program, arena, proc, int_width, real_width)
+        )
         fn = lower_bound_procedure(
             program, arena, cid, proc, int_width, real_width, source_path,
             parent_optional=parent_optional, finit_local_zero=finit_local_zero,
+            direct_dummy_specs=direct_specs,
         )
         lname = program.single_name_for(proc.procedure).emitted_name
         if lname not in grouped_defs:
             lam_order.append(lname)
             grouped_defs[lname] = []
             grouped_fwd[lname] = []
-        use_std_fn = bool(proc.is_recursive_internal or cid in need_fwd)
         if use_std_fn:
             fwd_lam = CppLambda(
                 name=lname,

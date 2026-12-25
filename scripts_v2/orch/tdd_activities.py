@@ -1507,7 +1507,8 @@ def u_tdd_commit_src(inp: TddCommitInput) -> TddCommitResult:
 
             if needs_commit and not committed:
                 if (commit_err.startswith('no dirty src/ files')
-                        or commit_err.startswith('no declared src/ files')):
+                        or commit_err.startswith('no declared src/ files')
+                        or commit_err.startswith('undeclared dirty src/')):
                     reason = f'git commit src/ failed: {commit_err[:1500]}'
                 else:
                     reason = (

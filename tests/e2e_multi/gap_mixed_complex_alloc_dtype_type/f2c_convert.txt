@@ -1,0 +1,6 @@
+# gap_mixed_complex_alloc_dtype_type — convert list
+# Mirrors the dftbplus mixed bisect build (bisect_logs/098.log):
+# producer.f90 (initprogram.f90) is converted to C++ and allocates the
+# complex(8) descriptor, while writer.f90 (sccinit.F90:886) stays native
+# Fortran and performs list-directed WRITE on it.
+producer.f90

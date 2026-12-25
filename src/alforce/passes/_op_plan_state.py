@@ -118,6 +118,13 @@ def classify_result_kind(
         and isinstance(typ_expr.character_length, DeferredCharacterLength)
     ):
         return ResultKind.DESCRIPTOR
+    if (
+        is_array_res
+        and res_is_alloc
+        and not res_is_ptr
+        and not eff_poly
+    ):
+        return ResultKind.ALLOC_ARRAY_DESCRIPTOR
     if res_is_alloc or res_is_ptr or eff_poly:
         return ResultKind.VALUE
     if is_array_res:
@@ -194,10 +201,10 @@ def _result_protocol_case(
     )
     hidden: tuple[HiddenSlot, ...] = ()
     hidden_slot: HiddenSlot | None = None
-    if kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER):
+    if kind in (ResultKind.ARRAY_BUFFER, ResultKind.CHARACTER_BUFFER, ResultKind.ALLOC_ARRAY_DESCRIPTOR):
         slot_kind = (
             HiddenSlotKind.ARRAY_RESULT
-            if kind is ResultKind.ARRAY_BUFFER
+            if kind in (ResultKind.ARRAY_BUFFER, ResultKind.ALLOC_ARRAY_DESCRIPTOR)
             else HiddenSlotKind.CHARACTER_LENGTH
         )
         hidden_slot = HiddenSlot(slot_kind, 0, decl.type, NoHiddenSource())

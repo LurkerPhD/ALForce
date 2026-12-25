@@ -2579,6 +2579,37 @@ template<typename T, bool LOGICAL = false>
 inline void _mm_portable(T* __restrict c, const T* __restrict a,
                          const T* __restrict b, int m, int k, int n) {
     using O = _mm_ops<T, LOGICAL>;
+    if constexpr (!LOGICAL && std::is_floating_point_v<T>) {
+        if (m > 0 && k > 0 && n > 0 && m <= 16 && k <= 16 && n <= 16) {
+            for (int j = 0; j < n; ++j) {
+                const T* __restrict bp = b + static_cast<size_t>(j) * k;
+                T* __restrict cp = c + static_cast<size_t>(j) * m;
+                int i = 0;
+                for (; i + 4 <= m; i += 4) {
+                    T c0 = T(0), c1 = T(0), c2 = T(0), c3 = T(0);
+                    for (int l = 0; l < k; ++l) {
+                        const T bv = bp[l];
+                        const T* __restrict ap = a + static_cast<size_t>(l) * m + i;
+                        c0 += ap[0] * bv;
+                        c1 += ap[1] * bv;
+                        c2 += ap[2] * bv;
+                        c3 += ap[3] * bv;
+                    }
+                    cp[i] = c0;
+                    cp[i + 1] = c1;
+                    cp[i + 2] = c2;
+                    cp[i + 3] = c3;
+                }
+                for (; i < m; ++i) {
+                    T s = T(0);
+                    for (int l = 0; l < k; ++l)
+                        s += a[i + static_cast<size_t>(l) * m] * bp[l];
+                    cp[i] = s;
+                }
+            }
+            return;
+        }
+    }
     for (int i = 0; i < m * n; ++i) c[i] = T(0);
     for (int l = 0; l < k; ++l) {
         const T* __restrict ap = a + (size_t)l * m;
@@ -2650,7 +2681,7 @@ static_assert(sizeof(f2c_c16) == 2 * sizeof(f2c_r8) &&
 template<typename T>
 inline arr<T, 2> _matmul_2d(const arr<T, 2>& a, const arr<T, 2>& b) {
     const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
-    arr<T, 2> r(std::array<int, 2>{m, n});
+    arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
     _mm_kernel(r._data.data(), a.data(), b.data(), m, k, n);
     return r;
 }
@@ -2659,7 +2690,7 @@ inline arr<T, 2> _matmul_2d(const arr<T, 2>& a, const arr<T, 2>& b) {
 template<typename T>
 inline arr<T, 1> _matmul_mv(const arr<T, 2>& a, const arr<T, 1>& b) {
     const int m = a.extent(0), n = a.extent(1);
-    arr<T, 1> r(std::array<int, 1>{m});
+    arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{m});
     // A * x is A * (x as an n x 1 matrix); the destination is m x 1, so the
     // same column-major kernel serves it with no copy of either operand.
     _mm_kernel(r._data.data(), a.data(), b.data(), m, n, 1);
@@ -2675,7 +2706,7 @@ template<typename T>
 inline arr<T, 1> _matmul_vm(const arr<T, 1>& a, const arr<T, 2>& b) {
     using O = _mm_ops<T>;
     const int n = a.extent(0), m = b.extent(1);
-    arr<T, 1> r(std::array<int, 1>{m});
+    arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{m});
     T* __restrict rp = r._data.data();
     for (int j = 0; j < m; ++j) {
         const T* __restrict bp = b.data() + (size_t)j * n;
@@ -2704,7 +2735,7 @@ inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) { return _matmul
 template<typename T>
 inline arr<T, 2> _matmul_2d_logical(const arr<T, 2>& a, const arr<T, 2>& b) {
     const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
-    arr<T, 2> r(std::array<int, 2>{m, n});
+    arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
     _mm_portable<T, true>(r._data.data(), a.data(), b.data(), m, k, n);
     return r;
 }
@@ -2712,7 +2743,7 @@ inline arr<T, 2> _matmul_2d_logical(const arr<T, 2>& a, const arr<T, 2>& b) {
 template<typename T>
 inline arr<T, 1> _matmul_mv_logical(const arr<T, 2>& a, const arr<T, 1>& b) {
     const int m = a.extent(0), n = a.extent(1);
-    arr<T, 1> r(std::array<int, 1>{m});
+    arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{m});
     _mm_portable<T, true>(r._data.data(), a.data(), b.data(), m, n, 1);
     return r;
 }
@@ -2721,7 +2752,7 @@ template<typename T>
 inline arr<T, 1> _matmul_vm_logical(const arr<T, 1>& a, const arr<T, 2>& b) {
     using O = _mm_ops<T, true>;
     const int n = a.extent(0), m = b.extent(1);
-    arr<T, 1> r(std::array<int, 1>{m});
+    arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{m});
     T* __restrict rp = r._data.data();
     for (int j = 0; j < m; ++j) {
         const T* __restrict bp = b.data() + (size_t)j * n;
@@ -2784,7 +2815,7 @@ _matmul_mixed(const arr<T, NA>& a, const arr<U, NB>& b) {
     // The shared kernel's shape, over two element types.
     if constexpr (NA == 2 && NB == 2) {
         const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
-        arr<R, 2> r(std::array<int, 2>{m, n});
+        arr<R, 2> r(typename arr<R, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
         R* __restrict c = r.data();
         for (int i = 0; i < m * n; ++i) c[i] = R(0);
         for (int l = 0; l < k; ++l) {
@@ -2798,7 +2829,7 @@ _matmul_mixed(const arr<T, NA>& a, const arr<U, NB>& b) {
         return r;
     } else if constexpr (NA == 2 && NB == 1) {
         const int m = a.extent(0), k = a.extent(1);
-        arr<R, 1> r(std::array<int, 1>{m});
+        arr<R, 1> r(typename arr<R, 1>::_uninit_tag{}, std::array<int, 1>{m});
         R* __restrict c = r.data();
         for (int i = 0; i < m; ++i) c[i] = R(0);
         for (int l = 0; l < k; ++l) {
@@ -2812,7 +2843,7 @@ _matmul_mixed(const arr<T, NA>& a, const arr<U, NB>& b) {
                       "MATMUL takes a matrix and a vector, a vector and a "
                       "matrix, or two matrices");
         const int k = a.extent(0), n = b.extent(1);
-        arr<R, 1> r(std::array<int, 1>{n});
+        arr<R, 1> r(typename arr<R, 1>::_uninit_tag{}, std::array<int, 1>{n});
         R* __restrict c = r.data();
         for (int j = 0; j < n; ++j) {
             R s = R(0);
@@ -2836,12 +2867,115 @@ inline auto matmul(const arr<T, NA>& a, const arr<U, NB>& b) {
 // do not match (gap_matmul_slice_view / MYSTRAN JAC3D).  Materialize every
 // operand through to_arr() — arr returns itself, slice views materialize
 // shape-preserving in column-major element order, the same layout the arr
-// overloads read — then dispatch to the arr overloads.  SFINAE-bound to
-// operands exposing to_arr(), so the arr overloads stay unambiguous.
-template <typename A, typename B>
+// overloads read — then dispatch to the arr overloads.
+//
+// Operands with array_value_policy::materialize_at_rank (arrs_section,
+// _ew_sec, _ew_bin, _ew_neg, slice_view::_ew_leaf_t) flatten to rank 1 in
+// to_arr(), which would silently turn a matrix operand into a vector and
+// dispatch to _matmul_mv / _matmul_vm (gap_matmul_section_scalar_expr).
+// Refuse them on the unranked fallback; callers pass compile-time Fortran
+// ranks through f2c::matmul_operand<Rank>(arg) while keeping the un-templated
+// f2c::matmul(a, b) / f2c::matmul_logical(a, b) call spelling.
+template<typename V>
+constexpr bool _is_mm_ranked_ptr2_v = false;
+template<typename T, int R>
+constexpr bool _is_mm_ranked_ptr2_v<ptr_array<T, R>> =
+    (R == 2) && _is_array_elem_v<T> && !_ptr_runtime_char_v<T>;
+
+template<typename V>
+constexpr bool _is_mm_unranked_ptr_v = false;
+template<typename T, int R>
+constexpr bool _is_mm_unranked_ptr_v<ptr_array<T, R>> = (R == 0);
+
+template<typename T>
+inline bool _mm_ptr2_is_contig(const ptr_array<T, 2>& p) noexcept {
+    if (p.stride_ != 1 || p.data_ == nullptr) return false;
+    for (int k = 0; k < 7; ++k) {
+        if (p.steps_[k] != 0) return false;
+    }
+    return true;
+}
+
+template<typename T>
+__attribute__((noinline))
+inline arr<T, 2> _mm_ptr2_copy_slow(const ptr_array<T, 2>& p) {
+    return p.template to_arr_ranked<2>();
+}
+
+template<typename T, std::enable_if_t<_is_array_elem_v<T> && !_ptr_runtime_char_v<T>, int> = 0>
+inline arr<T, 2> matmul(const ptr_array<T, 2>& a, const ptr_array<T, 2>& b) {
+    if (_mm_ptr2_is_contig(a) && _mm_ptr2_is_contig(b)) {
+        const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+        arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+        _mm_kernel(r._data.data(), a.data_, b.data_, m, k, n);
+        return r;
+    }
+    return matmul(_mm_ptr2_copy_slow(a), _mm_ptr2_copy_slow(b));
+}
+
+template<typename T, std::enable_if_t<_is_array_elem_v<T> && !_ptr_runtime_char_v<T>, int> = 0>
+inline arr<T, 2> matmul(const arr<T, 2>& a, const ptr_array<T, 2>& b) {
+    if (_mm_ptr2_is_contig(b)) {
+        const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+        arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+        _mm_kernel(r._data.data(), a.data(), b.data_, m, k, n);
+        return r;
+    }
+    return matmul(a, _mm_ptr2_copy_slow(b));
+}
+
+template<typename T, std::enable_if_t<_is_array_elem_v<T> && !_ptr_runtime_char_v<T>, int> = 0>
+inline arr<T, 2> matmul(const ptr_array<T, 2>& a, const arr<T, 2>& b) {
+    if (_mm_ptr2_is_contig(a)) {
+        const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+        arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+        _mm_kernel(r._data.data(), a.data_, b.data(), m, k, n);
+        return r;
+    }
+    return matmul(_mm_ptr2_copy_slow(a), b);
+}
+
+template<int Rank, typename V>
+inline decltype(auto) matmul_operand(V&& v) {
+    using DV = std::decay_t<V>;
+    constexpr auto policy = f2c_value_policy_v<V>;
+    if constexpr (Rank == 2 && _is_mm_ranked_ptr2_v<DV>) {
+        if constexpr (std::is_lvalue_reference_v<V>) {
+            return (v);
+        } else {
+            return DV(std::forward<V>(v));
+        }
+    } else if constexpr (_is_mm_unranked_ptr_v<DV> && Rank > 0) {
+        return v.template to_arr_ranked<Rank>();
+    } else if constexpr (policy == array_value_policy::materialize_at_rank && Rank > 0) {
+        return v.template to_arr_ranked<Rank>();
+    } else if constexpr (policy == array_value_policy::materialize_own_rank) {
+        return v.to_arr();
+    } else if constexpr (std::is_lvalue_reference_v<V>) {
+        return (v);
+    } else {
+        return static_cast<V&&>(v);
+    }
+}
+
+template <typename A, typename B,
+          std::enable_if_t<
+              f2c_value_policy_v<A> != array_value_policy::materialize_at_rank
+              && f2c_value_policy_v<B> != array_value_policy::materialize_at_rank,
+              int> = 0>
 inline auto matmul(const A& a, const B& b)
     -> decltype(f2c::matmul(a.to_arr(), b.to_arr())) {
     return f2c::matmul(a.to_arr(), b.to_arr());
+}
+
+template <typename A, typename B,
+          std::enable_if_t<
+              f2c_value_policy_v<A> != array_value_policy::materialize_at_rank
+              && f2c_value_policy_v<B> != array_value_policy::materialize_at_rank,
+              int> = 0>
+inline auto matmul_logical(const A& a, const B& b)
+    -> decltype(f2c::matmul_logical(a.to_arr(), b.to_arr())) {
+    return f2c::matmul_logical(a.to_arr(), b.to_arr());
 }
 
 // ── TRANSPOSE (unified over array_traits<A>) ────────────────────
@@ -2859,7 +2993,7 @@ inline arr<std::decay_t<f2c_elem_t<A>>, 2> transpose(const A& a) {
         using T = std::decay_t<f2c_elem_t<A>>;
         const int m = static_cast<int>(Traits::extent(a, 0));
         const int n = static_cast<int>(Traits::extent(a, 1));
-        arr<T, 2> r(std::array<int, 2>{n, m});
+        arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{n, m});
         T* __restrict rp = r._data.data();
         if constexpr (Traits::has_data) {
             if (Traits::runtime_contiguous(a)) {

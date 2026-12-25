@@ -123,6 +123,7 @@ class ResultKind(Enum):
     CHARACTER_BUFFER = "character_buffer"
     ARRAY_BUFFER = "array_buffer"
     DESCRIPTOR = "descriptor"
+    ALLOC_ARRAY_DESCRIPTOR = "alloc_array_descriptor"
 
 
 class LinkageKind(Enum):

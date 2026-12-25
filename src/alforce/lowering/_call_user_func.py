@@ -824,11 +824,11 @@ def lower_bound_user_func_call(
                                                 ac_cases.append((gd_s, stmts_cf))
                                             else:
                                                 desc_name = fortran_descriptor_type_name(elem_s, desc_rank_f)
-                                                has_lower_f = (not is_ar_f) and any(
-                                                    not dim.lower_value.cases
-                                                    or guarded_case_value(dim.lower_value, gd_s, arena) != 1
-                                                    for dim in formal_shape.dimensions
-                                                )
+                                                # F2018 8.5.8.3: assumed-shape dummy lower bounds come
+                                                # from the dummy declaration (default 1 when omitted),
+                                                # never from the caller's descriptor, and rebasing must
+                                                # not mutate the caller's descriptor.
+                                                rebase_bounds_f = (not is_ar_f) and bool(formal_shape.dimensions)
                                                 deref_f: CppExpression = CppPtrDeref(
                                                     ptr_name=sl_s, target_type=desc_name
                                                 )
@@ -851,11 +851,11 @@ def lower_bound_user_func_call(
                                                     init_arr = deref_f
                                                 var_t_f: CppType = (
                                                     CppNamedType(name=desc_name)
-                                                    if has_lower_f
+                                                    if rebase_bounds_f
                                                     else CppReferenceType(pointee_type=CppNamedType(name=desc_name))
                                                 )
                                                 stmts_f.append(CppVarDecl(name=al_s, type=var_t_f, init_expr=init_arr))
-                                                if has_lower_f:
+                                                if rebase_bounds_f:
                                                     rebase_f: list[CppStatement] = [
                                                         CppExprStmt(
                                                             expr_obj=CppMethodCall(
@@ -1510,6 +1510,64 @@ def lower_bound_user_func_call(
                 CppReturn(value_expr=CppVariableRef(name="_f2c_call_result")),
             ],
             return_type=dchar_ret_t,
+        )
+    if result.kind is ResultKind.ALLOC_ARRAY_DESCRIPTOR:
+        if not isinstance(invocation, _abi_call_nodes):
+            raise ValueError("allocatable array result requires a Fortran ABI call")
+        from alforce.abi.names import call_alloc_array_ret_fn_name
+        from alforce.abi.target import DEFAULT_TARGET as _ABI_T_aa
+        from alforce.hir.semantic_plans import NoShape as _NS_aa
+        from alforce.lowering.bound_array import alloc_array_result_elem_and_rank, deferred_shape_spec as _dss_aa
+        from alforce.lowering.bound_final import capture_finalizable_result_temp
+        from alforce.type_mapping import fortran_descriptor_type_name
+
+        res_decls_aa = program.entity(result.entity).declarations if program.has_entity(result.entity) else ()
+        res_shape_aa = (guarded_case_value_or_none(res_decls_aa[0].shape, domain, arena) if res_decls_aa else None) or _NS_aa()
+        if (
+            not isinstance(res_shape_aa, ShapeSpec)
+            and isinstance(variant.target, ExternalContract)
+            and variant.target.iface_result_dims
+        ):
+            res_shape_aa = _dss_aa(domain, arena, len(variant.target.iface_result_dims))
+        _, elem_aa, rank_aa = alloc_array_result_elem_and_rank(
+            selected_result_type, res_shape_aa, int_width, real_width, program=program,
+        )
+        if isinstance(invocation, CppF2CAbiCall):
+            fn_sym_aa = invocation.symbol or _ABI_T_aa.call_symbol(invocation.name, invocation.mod_name)
+            fn_arg_aa: CppExpression = CppLiteral(value=fn_sym_aa, lit_type="OTHER")
+        elif isinstance(invocation, CppIndirectCall):
+            assert invocation.callee is not None
+            fn_arg_aa = invocation.callee
+        else:
+            assert isinstance(invocation, CppFunctionCall)
+            fn_arg_aa = CppVariableRef(name=invocation.name)
+        alloc_arr_call: CppExpression = CppTemplateInstantiation(
+            template_name=call_alloc_array_ret_fn_name(),
+            template_args=[elem_aa, str(rank_aa)],
+            ctor_args=[fn_arg_aa, *invocation.args],
+        )
+        if before or after:
+            alloc_arr_ret_t = CppNamedType(name=fortran_descriptor_type_name(elem_aa, rank_aa))
+            alloc_arr_call = CppIifeExpr(
+                stmts=[
+                    *before,
+                    CppVarDecl(name="_f2c_call_result", type=alloc_arr_ret_t, init_expr=alloc_arr_call),
+                    *after,
+                    CppReturn(value_expr=CppVariableRef(name="_f2c_call_result")),
+                ],
+                return_type=alloc_arr_ret_t,
+            )
+        return capture_finalizable_result_temp(
+            program,
+            alloc_arr_call,
+            selected_result_type,
+            rank_aa,
+            is_alloc=True,
+            is_pointer=False,
+            is_poly=False,
+            guard=domain,
+            int_width=int_width,
+            real_width=real_width,
         )
     if result.kind is not ResultKind.VALUE:
         raise ValueError("unsupported function result protocol")

@@ -181,6 +181,46 @@ def git_reset_mixed(cwd: Path | str, rev: str) -> None:
     git(cwd, 'reset', '--mixed', rev)
 
 
+def git_restore_staged_deletes_present_on_disk(
+    cwd: Path | str,
+    paths: list[str] | None = None,
+) -> list[str]:
+    """Restore index entries for staged deletions whose files still exist on disk.
+
+    A bare ``git read-tree`` or ``git rm --cached`` drops tracked entries from
+    ``.git/index`` while leaving the working tree intact, making ``git status``
+    report them as staged ``D`` plus untracked ``??``.  This helper is strictly
+    index-only (``git read-tree HEAD`` or ``git reset -q HEAD -- ...``) so
+    uncommitted edits in the working tree are preserved.  Real deletions where
+    the file is absent from disk are left untouched.
+    """
+    root = Path(cwd)
+    if git(root, 'rev-parse', '--verify', '-q', 'HEAD').returncode != 0:
+        return []
+    args = ['diff', '--cached', '--name-only', '--diff-filter=D', '-z']
+    if paths:
+        args += ['--', *paths]
+    r = git(root, *args)
+    if r.returncode != 0:
+        return []
+    staged_del = [p for p in r.stdout.split('\0') if p]
+    if not staged_del:
+        return []
+    present = [p for p in staged_del if (root / p).exists() or (root / p).is_symlink()]
+    if not present:
+        return []
+    if paths is None and not git(root, 'ls-files').stdout.strip():
+        if git(root, 'read-tree', 'HEAD').returncode != 0:
+            return []
+        return present
+    restored: list[str] = []
+    for i in range(0, len(present), 200):
+        chunk = present[i:i + 200]
+        if git(root, 'reset', '-q', 'HEAD', '--', *chunk).returncode == 0:
+            restored.extend(chunk)
+    return restored
+
+
 # ── Staging / commit ─────────────────────────────────────────
 
 def git_add(cwd: Path | str, paths: list[str]) -> None:

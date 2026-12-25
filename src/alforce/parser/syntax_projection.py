@@ -1929,7 +1929,9 @@ def _project_value(
             elif kind == "iostmt":
                 (node_obj, io_t, has_unit, has_io_list, fmt_s, fmt_l,
                  iostat_v, end_l, err_l, nml_g, file_v, status_v,
-                 form_v, access_v, advance_v, lbl_v, line_v, col_v) = metadata
+                 form_v, access_v, blank_v, position_v, action_v,
+                 delim_v, sign_v, decimal_v, pad_v, advance_v,
+                 lbl_v, line_v, col_v) = metadata
                 ci = 0
                 unit_v = children[ci] if has_unit else None
                 if has_unit:
@@ -1940,7 +1942,9 @@ def _project_value(
                     io_list=io_list_v, iostat_var=iostat_v,
                     end_label=end_l, err_label=err_l, nml_group=nml_g,
                     file=file_v, status=status_v, form=form_v,
-                    access=access_v, advance=advance_v,
+                    access=access_v, blank=blank_v, position=position_v,
+                    action=action_v, delim=delim_v, sign=sign_v,
+                    decimal=decimal_v, pad=pad_v, advance=advance_v,
                     label=lbl_v, line=line_v, col=col_v, source_file=source_file,
                 )
                 if node_obj.source_tokens:
@@ -3113,7 +3117,7 @@ def _project_value(
                     work.append((if_then, allow_choice, False, None, in_expr))
                     work.append((if_cond, allow_choice, False, None, in_expr))
                     continue
-            if sc is SourceSyntaxClass.IOSTATEMENT and 19 <= len(current.fields) <= 22:
+            if sc is SourceSyntaxClass.IOSTATEMENT and 26 <= len(current.fields) <= 29:
                 io_t = ""
                 io_unit: Any = None
                 fmt_s = ""
@@ -3127,6 +3131,13 @@ def _project_value(
                 status_v = ""
                 form_v = ""
                 access_v = ""
+                blank_v = ""
+                position_v = ""
+                action_v = ""
+                delim_v = ""
+                sign_v = ""
+                decimal_v = ""
+                pad_v = ""
                 advance_v = ""
                 lbl_v = 0
                 line_v = 0
@@ -3163,6 +3174,20 @@ def _project_value(
                         form_v = cast(str, fval.value)
                     elif fk == "access" and type(fval) is SyntaxScalar:
                         access_v = cast(str, fval.value)
+                    elif fk == "blank" and type(fval) is SyntaxScalar:
+                        blank_v = cast(str, fval.value)
+                    elif fk == "position" and type(fval) is SyntaxScalar:
+                        position_v = cast(str, fval.value)
+                    elif fk == "action" and type(fval) is SyntaxScalar:
+                        action_v = cast(str, fval.value)
+                    elif fk == "delim" and type(fval) is SyntaxScalar:
+                        delim_v = cast(str, fval.value)
+                    elif fk == "sign" and type(fval) is SyntaxScalar:
+                        sign_v = cast(str, fval.value)
+                    elif fk == "decimal" and type(fval) is SyntaxScalar:
+                        decimal_v = cast(str, fval.value)
+                    elif fk == "pad" and type(fval) is SyntaxScalar:
+                        pad_v = cast(str, fval.value)
                     elif fk == "advance" and type(fval) is SyntaxScalar:
                         advance_v = cast(str, fval.value)
                     elif fk in ("extra_specs", "owned_spec_exprs") and type(fval) is SyntaxMapping and not fval.entries:
@@ -3193,7 +3218,10 @@ def _project_value(
                             io_type=io_t, fmt=fmt_s, fmt_label=fmt_l,
                             iostat_var=iostat_v, end_label=end_l, err_label=err_l,
                             nml_group=nml_g, file=file_v, status=status_v,
-                            form=form_v, access=access_v, advance=advance_v,
+                            form=form_v, access=access_v, blank=blank_v,
+                            position=position_v, action=action_v, delim=delim_v,
+                            sign=sign_v, decimal=decimal_v, pad=pad_v,
+                            advance=advance_v,
                             label=lbl_v, line=line_v, col=col_v, source_file=source_file,
                         ))
                         continue
@@ -3201,7 +3229,9 @@ def _project_value(
                                  ("iostmt", cnt, (
                                      current, io_t, has_unit, has_io_list, fmt_s, fmt_l,
                                      iostat_v, end_l, err_l, nml_g, file_v, status_v,
-                                     form_v, access_v, advance_v, lbl_v, line_v, col_v,
+                                     form_v, access_v, blank_v, position_v, action_v,
+                                     delim_v, sign_v, decimal_v, pad_v, advance_v,
+                                     lbl_v, line_v, col_v,
                                  )), in_expr))
                     if has_io_list:
                         work.append((io_list_val, allow_choice, False, None, in_expr))

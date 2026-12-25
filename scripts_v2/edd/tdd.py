@@ -11,7 +11,13 @@ import hashlib
 import subprocess
 from pathlib import Path
 
-from git_utils import git_config_user_name, git_head, git_commit
+from git_utils import (
+    git_config_user_name,
+    git_diff_names,
+    git_head,
+    git_commit,
+    git_restore_staged_deletes_present_on_disk,
+)
 
 from . import report as report_mod
 from . import store, todo_v2
@@ -58,11 +64,23 @@ def git_guard_check(root: Path, entry: todo_v2.Entry,
     errs: list[str] = []
     if git_head(root) != head_before:
         errs.append('agent made a git commit — forbidden')
+    restored = git_restore_staged_deletes_present_on_disk(root)
+    if restored:
+        log.action(
+            f'.git/index had {len(restored)} staged deletion(s) whose files still exist on disk '
+            f'— restored index entries from HEAD (worktree preserved): {restored[:5]}',
+            action=Action.WARN,
+        )
     gs = git_status_all(root)
     t = gs['by_type']
     pre_tests = set(preexisting_dirty_tests or ())
+    staged_tests_del = git_diff_names(root, ['tests'], staged=True, filters='D')
     tests_weakened = [
-        p for p in (t['modified']['tests']['all'] + t['deleted']['tests']['all'])
+        p for p in dict.fromkeys(
+            t['modified']['tests']['all']
+            + t['deleted']['tests']['all']
+            + staged_tests_del
+        )
         if p not in pre_tests
     ]
     if tests_weakened:
@@ -144,6 +162,13 @@ def commit_src_with_output(root: Path, entry: todo_v2.Entry, author: str,
     smuggled into the fix commit).  When *unit_key* is given, appends an
     ``ALForce-Unit: <unit_key>`` trailer to the commit message.
     """
+    restored = git_restore_staged_deletes_present_on_disk(root)
+    if restored:
+        log.action(
+            f'.git/index had {len(restored)} staged deletion(s) whose files still exist on disk '
+            f'— restored index entries from HEAD (worktree preserved): {restored[:5]}',
+            action=Action.WARN,
+        )
     gs = git_status_all(root)
     src_dirty = (gs['by_type']['modified']['src']['all']
                  + gs['by_type']['untracked']['src']['all'])

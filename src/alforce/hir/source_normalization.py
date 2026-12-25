@@ -322,6 +322,7 @@ def _code_spans(
 
 def comment_free_spans(
     text: str, *, fixed_form: bool = False, in_block_comment: bool = False,
+    strip_block_comments: bool = True,
 ) -> tuple[tuple[tuple[int, int], ...], bool]:
     """Return the character ranges of *text* that are program text, not comment.
 
@@ -365,11 +366,15 @@ def comment_free_spans(
             return ((0, len(text)),), False
         if fixed_form and _is_fixed_comment_line(text):
             return (), False
-        if "!" not in text and "/*" not in text:
+        if "!" not in text and (not strip_block_comments or "/*" not in text):
             # No comment can open on this line: every character is code.
             return (((0, len(text)),) if text else ()), False
-    block_spans, ends_in_block_comment = block_comment_spans(
-        text, fixed_form=fixed_form, in_block_comment=in_block_comment)
+    if strip_block_comments:
+        block_spans, ends_in_block_comment = block_comment_spans(
+            text, fixed_form=fixed_form, in_block_comment=in_block_comment)
+    else:
+        block_spans = ()
+        ends_in_block_comment = False
     # Scan ``!`` only after the block comments are gone: a quote inside a
     # block comment is comment text, not the start of a literal.
     bang_spans = _fortran_comment_spans(

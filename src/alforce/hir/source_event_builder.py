@@ -1410,23 +1410,45 @@ def _event_file_bundle(source_file: SourceFile) -> SourceEventBundle:
                              source_file.guard_domain)
 
 
+_CPP_FORTRAN_EXTS = frozenset({
+    '.F', '.F77', '.FOR', '.FTN', '.F90', '.F95', '.F03', '.F08', '.fpp', '.FPP',
+})
+_NON_CPP_FORTRAN_EXTS = frozenset({
+    '.f', '.f77', '.for', '.ftn', '.f90', '.f95', '.f03', '.f08',
+})
+
+
+def _source_file_uses_cpp(source_file: SourceFile) -> bool:
+    """True when C preprocessing applies to *source_file* by extension."""
+    path = str(source_file.file_id.key[0]) if source_file.file_id.key else ""
+    ext = os.path.splitext(path)[1]
+    if ext in _CPP_FORTRAN_EXTS:
+        return True
+    if ext in _NON_CPP_FORTRAN_EXTS:
+        return False
+    return True
+
+
 def token_dag_from_source_file(
     source_file: SourceFile, *, fixed_form: bool | None = None,
-    fc: str = "gfortran", fpp: bool = True,
+    fc: str = "gfortran", fpp: bool = True, cpp: bool | None = None,
 ) -> SourceTokenDAG:
     """Turn conditional source events into a shared-suffix token DAG."""
     arena = GuardArena.from_snapshot(source_file.guard_domain)
     effective_fixed = (_source_file_uses_fixed_form(source_file)
                        if fixed_form is None else fixed_form)
+    effective_cpp = _source_file_uses_cpp(source_file) if cpp is None else bool(cpp)
     items = _token_dag_from_events(
-        source_file.events, arena=arena, fixed_form=effective_fixed)
+        source_file.events, arena=arena, fixed_form=effective_fixed,
+        cpp=effective_cpp)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
     dag = SourceTokenDAG(
         source_file.source_id, items, (), arena.snapshot(),
         _event_file_bundle(source_file), SourceNormalizationConfig(
             SourceTokenProducerKind.DIRECT_FILE,
-            SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp),
+            SourceForm.FIXED if effective_fixed else SourceForm.FREE,
+            fc, fpp, effective_cpp),
         (), source_file.epoch_ids)
     from alforce.hir.source_macro_provenance import _register_attested_dag
     _register_attested_dag(dag)
@@ -1469,14 +1491,19 @@ def _flatten_bundle_events(
 
 def token_dag_from_source_bundle(
     bundle: SourceEventBundle, *, fixed_form: bool | None = None,
-    fc: str = "gfortran", fpp: bool = True,
+    fc: str = "gfortran", fpp: bool = True, cpp: bool | None = None,
 ) -> SourceTokenDAG:
     """Expand include edges into one guarded token DAG in source order."""
     effective_fixed = (_source_file_uses_fixed_form(bundle.files[0])
                        if fixed_form is None and bundle.files else bool(fixed_form))
+    effective_cpp = (
+        (_source_file_uses_cpp(bundle.files[0]) if bundle.files else True)
+        if cpp is None else bool(cpp)
+    )
     normalization = SourceNormalizationConfig(
         SourceTokenProducerKind.EXPANDED_BUNDLE,
-        SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp)
+        SourceForm.FIXED if effective_fixed else SourceForm.FREE,
+        fc, fpp, effective_cpp)
     if not bundle.files:
         dag = SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle,
                              normalization)
@@ -1500,7 +1527,7 @@ def token_dag_from_source_bundle(
     items = _token_dag_from_events(
         tuple(flattened), snapshots, diagnostics, candidate_names,
         candidate_universe_complete, arena, invocations,
-        fixed_form=effective_fixed)
+        fixed_form=effective_fixed, cpp=effective_cpp)
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
     dag = SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
@@ -2866,6 +2893,7 @@ def _token_dag_from_events(
     arena: GuardArena | None = None,
     invocations: list[SourceMacroInvocation] | None = None,
     fixed_form: bool = False,
+    cpp: bool = True,
 ) -> tuple[_NormalizationInputItem, ...]:
     if arena is None:
         raise ValueError("token-DAG construction requires an authoritative GuardArena")
@@ -2873,6 +2901,7 @@ def _token_dag_from_events(
     output_stack: list[list[_NormalizationInputItem]] = [output]
     choice_stack: list[dict[str, object]] = []
     block_comment_open = False
+    c_include_depth = 0
     in_fixed = fixed_form
     directive_origins = {
         event.origin for event in events if isinstance(event, SourceEvent)
@@ -2897,6 +2926,8 @@ def _token_dag_from_events(
 
     for event in events:
         if isinstance(event, _IncludeBoundary):
+            if event.kind is SourceIncludeKind.CPP:
+                c_include_depth += 1 if event.entering else -1
             output_stack[-1].append(event)
             continue
         payload = event.payload
@@ -2964,10 +2995,15 @@ def _token_dag_from_events(
                 # source form.  A line inside a multi-line block comment is
                 # comment text, not a directive.
                 in_fixed = form_directive.group(1).lower() == "fixed"
+        strip_c_comments = cpp or c_include_depth > 0
         block_open_before = block_comment_open
-        block_spans, block_comment_open = block_comment_spans(
-            text, fixed_form=in_fixed, in_block_comment=block_open_before)
-        tokens = _blank_span_tokens(tokens, block_spans)
+        if strip_c_comments:
+            block_spans, block_comment_open = block_comment_spans(
+                text, fixed_form=in_fixed, in_block_comment=block_open_before)
+            tokens = _blank_span_tokens(tokens, block_spans)
+        else:
+            block_spans = ()
+            block_comment_open = False
         if snapshots is None:
             output_stack[-1].extend(tokens)
             continue
@@ -2979,7 +3015,8 @@ def _token_dag_from_events(
         code_mask: tuple[bool, ...] | None = None
         if block_spans or line_has_comment_syntax(text, fixed_form=in_fixed):
             code_spans, _ends_in_block = comment_free_spans(
-                text, fixed_form=in_fixed, in_block_comment=block_open_before)
+                text, fixed_form=in_fixed, in_block_comment=block_open_before,
+                strip_block_comments=strip_c_comments)
             code_mask = _code_token_mask(tokens, code_spans)
         output_stack[-1].extend(_expand_macro_tokens(
             tokens, event.guard, snapshots,

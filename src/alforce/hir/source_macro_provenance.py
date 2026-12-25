@@ -41,17 +41,20 @@ def canonical_normalized_dag(
     if (type(normalization) is not SourceNormalizationConfig
             or type(normalization.producer) is not SourceTokenProducerKind
             or type(normalization.form) is not SourceForm
-            or type(normalization.fc) is not str or type(normalization.fpp) is not bool):
+            or type(normalization.fc) is not str or type(normalization.fpp) is not bool
+            or type(normalization.cpp) is not bool):
         raise ValueError("source normalization has an invalid effective configuration")
     fixed = normalization.form is SourceForm.FIXED
     if normalization.producer is SourceTokenProducerKind.DIRECT_FILE:
         if len(bundle.files) != 1:
             raise ValueError("direct-file source normalization requires exactly one file")
         expected = token_dag_from_source_file(
-            bundle.files[0], fixed_form=fixed, fc=normalization.fc, fpp=normalization.fpp)
+            bundle.files[0], fixed_form=fixed, fc=normalization.fc,
+            fpp=normalization.fpp, cpp=normalization.cpp)
     else:
         expected = token_dag_from_source_bundle(
-            bundle, fixed_form=fixed, fc=normalization.fc, fpp=normalization.fpp)
+            bundle, fixed_form=fixed, fc=normalization.fc,
+            fpp=normalization.fpp, cpp=normalization.cpp)
     if (expected.source_id != bundle.source_id
             or expected.guard_domain != bundle.guard_domain
             or expected.source_bundle != bundle):

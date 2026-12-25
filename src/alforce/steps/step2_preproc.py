@@ -114,6 +114,7 @@ def _resolve_and_build_models(
     return _build_source_models(
         filepath, resolved_include_dirs, fc=fc,
         fixed_format=flags.fixed_format, active_operations=tuple(flags.defines),
+        cpp=flags.cpp,
         candidate_records=finfo.get("external_macro_candidate_sets", []))
 
 
@@ -159,6 +160,7 @@ def _build_source_models(
     fixed_format: Optional[bool],
     candidate_records: object,
     active_operations: Tuple[str, ...] = (),
+    cpp: Optional[bool] = None,
 ) -> Tuple[Any, Any, bool]:
     """Delegate source-model building while forwarding monkeypatched ``open``."""
     return _build_source_models_impl(
@@ -168,6 +170,7 @@ def _build_source_models(
         fixed_format=fixed_format,
         candidate_records=candidate_records,
         active_operations=active_operations,
+        cpp=cpp,
         open_fn=globals().get("open"),
     )
 

@@ -922,6 +922,11 @@ def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
         # assignment, so state it: default-construct (the in-class ``= {}``
         # leaves every component unallocated) then assign through the
         # adapter, exactly as ``operator=`` does.
+        # Declaring a copy constructor suppresses the implicit default one;
+        # ``_emit_structure_ctor`` only re-declares ``T() = default;`` when
+        # ``_structure_ctor_members(sd)`` is not None.
+        if _structure_ctor_members(sd) is None:
+            lines.append(f"    {sd.name}() = default;")
         lines.append(f"    {sd.name}(const {sd.name}& _f2c_rhs) {{")
         lines.append("        *this = _f2c_rhs;")
         lines.append("    }")

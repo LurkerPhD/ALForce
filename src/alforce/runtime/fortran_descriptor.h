@@ -1430,6 +1430,17 @@ public:
             deallocate();
             return *this;
         }
+        if (is_allocated() && other.is_allocated()) {
+            std::uintptr_t dst_lo = 0, dst_hi = 0, src_lo = 0, src_hi = 0;
+            if (_this_byte_bounds(dst_lo, dst_hi)
+                && other._this_byte_bounds(src_lo, src_hi)
+                && dst_lo < src_hi && src_lo < dst_hi) {
+                auto owned = other.to_arr();
+                _realloc_like(other);
+                _store_arr_values(owned);
+                return *this;
+            }
+        }
         _realloc_like(other);
         if constexpr (_is_char_marker) {
             // PACKED CHARACTER: copy the BYTES at the source's element
@@ -3915,8 +3926,70 @@ private:
     // refuses such an operand outright — which is the shape a materialized
     // array constructor has when the constructor's own type is not the
     // assignment's (F2018 7.4.4.2 gives ``[1,2,3]`` the ac-values' type).
+    bool _this_byte_bounds(std::uintptr_t& lo, std::uintptr_t& hi) const {
+        if (!is_allocated()) return false;
+        const char* base_b = static_cast<const char*>(_data_ptr());
+        if (!base_b) return false;
+        const int nr = Rank > 0 ? Rank : rank();
+        if (nr <= 0) return false;
+        ptrdiff_t min_off = 0;
+        ptrdiff_t max_off = 0;
+        for (int k = 0; k < nr; ++k) {
+            const ptrdiff_t ext = _extent(k);
+            if (ext <= 0) return false;
+            const ptrdiff_t span = (ext - 1) * _stride_bytes(k);
+            if (span >= 0) max_off += span;
+            else min_off += span;
+        }
+        ptrdiff_t elem_b = _elem_span();
+        if (elem_b <= 0) elem_b = static_cast<ptrdiff_t>(sizeof(T));
+        lo = reinterpret_cast<std::uintptr_t>(base_b + min_off);
+        hi = reinterpret_cast<std::uintptr_t>(base_b + max_off + elem_b);
+        return true;
+    }
+
+    template <typename U, int RS>
+    bool _av_overlaps_this(const arr<U, RS>& av) const {
+        if (!av._is_view()) return false;
+        const int n = av.capacity();
+        if (n <= 0 || av.data() == nullptr) return false;
+        std::uintptr_t dst_lo = 0, dst_hi = 0;
+        if (!_this_byte_bounds(dst_lo, dst_hi)) return false;
+        const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(av.data());
+        const ptrdiff_t step = av._step != 0 ? static_cast<ptrdiff_t>(av._step) : 1;
+        const ptrdiff_t span_bytes = static_cast<ptrdiff_t>(n - 1) * step * static_cast<ptrdiff_t>(sizeof(U));
+        const std::uintptr_t last = static_cast<std::uintptr_t>(
+            static_cast<std::intptr_t>(first) + span_bytes);
+        const std::uintptr_t src_lo = first < last ? first : last;
+        const std::uintptr_t src_hi = (first < last ? last : first)
+                                    + static_cast<std::uintptr_t>(sizeof(U));
+        return dst_lo < src_hi && src_lo < dst_hi;
+    }
+
+    template <typename U, int RS>
+    static arr<U, RS> _materialize_owned(const arr<U, RS>& av) {
+        arr<U, RS> owned(av._dims);
+        owned._lb = av._lb;
+        const int n = av.capacity();
+        const U* src = av.data();
+        U* dst = owned.data();
+        if (av._step == 1) {
+            for (int i = 0; i < n; ++i) dst[i] = src[i];
+        } else {
+            const ptrdiff_t step = static_cast<ptrdiff_t>(av._step);
+            for (int i = 0; i < n; ++i) dst[i] = src[static_cast<ptrdiff_t>(i) * step];
+        }
+        return owned;
+    }
+
     template <typename U, int RS>
     void _assign_arr(const arr<U, RS>& av) {
+        if (_av_overlaps_this(av)) {
+            auto owned = _materialize_owned(av);
+            _realloc_like(owned);
+            _store_arr_values(owned);
+            return;
+        }
         _realloc_like(av);
         _store_arr_values(av);
     }
@@ -3929,6 +4002,11 @@ private:
     // column-major element order.
     template <typename U, int RS>
     void _store_arr_values(const arr<U, RS>& av, bool conform = false) {
+        if (_av_overlaps_this(av)) {
+            auto owned = _materialize_owned(av);
+            _store_arr_values(owned, conform);
+            return;
+        }
         if constexpr (_is_char_marker) {
             _store_packed_char_values(av, conform);
         } else {
@@ -4016,6 +4094,12 @@ private:
     // source whose own bounds are not 1 needs its shape read from ITSELF.
     template <typename SrcShape, typename U, int RS>
     void _assign_arr_like(const SrcShape& shape, const arr<U, RS>& av) {
+        if (_av_overlaps_this(av)) {
+            auto owned = _materialize_owned(av);
+            _realloc_like(shape);
+            _store_arr_values(owned);
+            return;
+        }
         _realloc_like(shape);
         _store_arr_values(av);
     }
@@ -4051,12 +4135,25 @@ public:
                     == static_cast<const void*>(this)) return *this;
             if (!other.is_allocated()) { deallocate(); return *this; }
         }
+        auto av = other.to_arr();
+        if (_av_overlaps_this(av)) {
+            auto owned = _materialize_owned(av);
+            _realloc_from(other);
+            _store_arr_values(owned);
+            return *this;
+        }
         _realloc_from(other);
-        _assign_arr(other.to_arr());
+        _store_arr_values(av);
         return *this;
     }
     template <typename U>
     fortran_array& assign_component(const arr<U, Rank>& other) {
+        if (_av_overlaps_this(other)) {
+            auto owned = _materialize_owned(other);
+            _realloc_from(owned);
+            _store_arr_values(owned);
+            return *this;
+        }
         _realloc_from(other);
         _assign_arr(other);
         return *this;

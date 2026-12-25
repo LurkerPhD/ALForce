@@ -684,6 +684,8 @@ def _eval_actual_expression(ctx: _SlotContext) -> tuple[CppExpression, bool, boo
     from alforce.hir.source_model import SourceScalarValue
     from alforce.lowering.bound_expr import lower_bound_expr
 
+    from alforce.hir.semantic_plans import PassingKind
+
     binding = ctx.arg.actual_binding
     assert isinstance(binding.actual, NodeID)
     act_syntax_src = ctx.program.node(binding.actual).syntax.source
@@ -710,8 +712,14 @@ def _eval_actual_expression(ctx: _SlotContext) -> tuple[CppExpression, bool, boo
             h_target_t,
         )
     else:
+        actual_is_lvalue = bool(
+            ctx.arg.actual_is_definable
+            and not ctx.arg.actual_is_section
+            and ctx.arg.representation is not PassingKind.BY_VALUE
+        )
         expression = lower_bound_expr(
             ctx.program, binding.actual, ctx.int_width, ctx.real_width, ctx.local_vars,
+            is_lhs=actual_is_lvalue,
             optional_bindings=ctx.optional, non_ptr_shadows=ctx.non_ptr_shadows,
             arena=ctx.arena, active_guard=ctx.active_guard,
         )

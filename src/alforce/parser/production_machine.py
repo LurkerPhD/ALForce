@@ -5040,19 +5040,23 @@ class ProductionMachine:
                     if resume is None or resume.caller is None:
                         selected = index
                         break
-                    waiting = False
-                    for peer_index, peer in enumerate(pending):
-                        if peer_index == index or peer.completed or peer.stack is None:
-                            continue
-                        if (peer.last_return is not None
-                                and peer.last_return.caller == resume.caller):
-                            continue
-                        if self.stack_table.is_strict_ancestor(resume.caller, peer.stack):
-                            waiting = True
-                            break
-                    if not waiting:
-                        selected = index
-                        break
+                if selected is None:
+                    # Every pending item holds a non-root return resume whose
+                    # active stack equals ``resume.caller``.  An item at the
+                    # maximum stack depth cannot be a strict ancestor of any
+                    # peer stack, so picking a deepest return caller in O(P)
+                    # preserves the strict-ancestor wait invariant without
+                    # walking ancestor chains and drains nested child frames
+                    # before advancing shallower outer frames.
+                    depths = self.stack_table._depths
+                    best_depth = -1
+                    for index, candidate in enumerate(pending):
+                        resume = candidate.last_return
+                        assert resume is not None and resume.caller is not None
+                        depth = depths[resume.caller.slot]
+                        if depth > best_depth:
+                            best_depth = depth
+                            selected = index
                 if selected is None:
                     raise ValueError("production return frontier has no runnable item")
                 item = pending[selected]
@@ -5070,19 +5074,28 @@ class ProductionMachine:
                 if recovered is None:
                     raise
                 batch = _fast_batch_one(recovered)
+            dirty_callers: set[MachineStackRef] | None = None
             for updated in batch.work_items:
                 if updated.completed:
                     completed.append(updated)
                 else:
                     pending.append(updated)
-            if len(pending) > 1 or (
-                    len(pending) == 1
-                    and pending[0].last_return is not None
-                    and pending[0].last_return.caller is not None
-                    and pending[0].source_paths != ((),)
-                    and isinstance(pending[0].last_return.value, StatementProductionResult)
-                    and pending[0].last_return.value.kind is StatementResultKind.STATEMENT_SEGMENT):
-                pending = deque(self._join_return_port_choices(tuple(pending)))
+                    if (updated.last_return is not None
+                            and updated.last_return.caller is not None):
+                        if dirty_callers is None:
+                            dirty_callers = {updated.last_return.caller}
+                        else:
+                            dirty_callers.add(updated.last_return.caller)
+            if dirty_callers is not None and (
+                    len(pending) > 1 or (
+                        len(pending) == 1
+                        and pending[0].source_paths != ((),)
+                        and isinstance(pending[0].last_return, ProductionResume)
+                        and isinstance(pending[0].last_return.value, StatementProductionResult)
+                        and pending[0].last_return.value.kind is StatementResultKind.STATEMENT_SEGMENT
+                    )):
+                pending = deque(self._join_return_port_choices(
+                    tuple(pending), dirty_callers=dirty_callers))
         return tuple(completed)
 
     def _recover_choice_body_arm_error(
@@ -5993,6 +6006,8 @@ class ProductionMachine:
     def _join_return_port_choices(
         self,
         items: tuple[MachineWorkItem, ...],
+        *,
+        dirty_callers: set[MachineStackRef] | None = None,
     ) -> tuple[MachineWorkItem, ...]:
         """Join complete source-choice values at a common typed return port."""
         current = list(items)
@@ -6003,6 +6018,8 @@ class ProductionMachine:
             for index, item in enumerate(current):
                 resume = item.last_return
                 if resume is None or resume.caller is None:
+                    continue
+                if dirty_callers is not None and resume.caller not in dirty_callers:
                     continue
                 val_t = type(resume.value)
                 if (val_t not in _SYNTAX_VALUE_TYPES
@@ -6136,8 +6153,8 @@ class ProductionMachine:
                         # reject a candidate whose guards contradict the context
                         # the arm items were actually parsed under.
                         if any(
-                                self.guards.satisfiable(self.guards.and_(
-                                    by_arm[arm_id].active_guard, eff_guard)) is Proof.NO
+                                not self.guards.may_be_satisfiable(self.guards.and_(
+                                    by_arm[arm_id].active_guard, eff_guard))
                                 for arm_id, _arm_guard, eff_guard in all_arms
                                 if arm_id in by_arm):
                             continue
@@ -6145,8 +6162,8 @@ class ProductionMachine:
                         outer_guard = (self._remaining_paths_guard(outer_paths)
                                        if any(outer_paths) else self.guards.true())
                         if any(
-                                self.guards.satisfiable(self.guards.and_(
-                                    outer_guard, eff_guard)) is not Proof.NO
+                                self.guards.may_be_satisfiable(self.guards.and_(
+                                    outer_guard, eff_guard))
                                 for arm_id, _arm_guard, eff_guard in all_arms
                                 if arm_id not in by_arm):
                             continue

@@ -499,11 +499,13 @@ class GuardArena:
         items: set[GuardID] = set()
         negated_in_items: set[GuardID] = set()
         neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+        neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
         unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
 
         def _insert_fact(
             fact: GuardID,
             out_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]],
+            out_neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]],
             out_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]],
         ) -> bool | None:
             """Insert *fact* into items/negated_in_items.
@@ -527,16 +529,15 @@ class GuardArena:
                     finner = f._children[0]
                     if finner in items:
                         return None
-                    if finner._tag == "or":
-                        for disj in finner._children:
-                            work.append(self.not_(disj))
-                        continue
                     if f not in items:
                         items.add(f)
                         negated_in_items.add(finner)
                         added_any = True
-                        if finner._tag == "and":
+                        finner_tag = finner._tag
+                        if finner_tag == "and":
                             out_neg_ands.append((f, finner._children))
+                        elif finner_tag == "or":
+                            out_neg_ors.append((f, finner._children))
                 else:
                     if f in negated_in_items:
                         return None
@@ -548,22 +549,51 @@ class GuardArena:
             return added_any
 
         for guard in guards:
-            if _insert_fact(guard, neg_ands, unions) is None:
+            if _insert_fact(guard, neg_ands, neg_ors, unions) is None:
                 return _FALSE
         if not items:
             return _TRUE
 
-        # Joint unit-propagation fixpoint over disjunctions and negated
-        # conjunctions:
-        #   - A & ((A & B) | (!A & C)) -> A & B (prunes falsified union arms
-        #     and drops subsumed unions)
+        # Joint unit-propagation fixpoint over disjunctions, negated
+        # disjunctions, and negated conjunctions:
+        #   - A & ((A & B) | (!A & C)) -> A & B
+        #   - A & B & !((A & B) | C) -> FALSE; A & !((!A & B) | C) -> A & !C
+        #     (keeps unrelated not(or(...)) compact instead of shattering it
+        #     into K separate not(and(...)) conjuncts)
         #   - A & !(A & B) -> A & !B, !A & !(A & B) -> !A
-        # Track shrinking disjunctions/negated conjunctions as raw tuples
-        # during the fixpoint loop and materialize only after termination.
-        if (unions or neg_ands) and len(items) > 1:
+        if (unions or neg_ors or neg_ands) and len(items) > 1:
             pending_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+            pending_neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
             pending_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
-            while unions or neg_ands:
+
+            def _arm_status(arm: GuardID) -> int:
+                if arm in items:
+                    return 1
+                if (
+                    arm in negated_in_items
+                    or (arm._tag == "not" and arm._children and arm._children[0] in items)
+                ):
+                    return -1
+                if arm._tag == "and":
+                    all_true = True
+                    for part in arm._children:
+                        if part in items:
+                            continue
+                        if (
+                            part in negated_in_items
+                            or (
+                                part._tag == "not"
+                                and part._children
+                                and part._children[0] in items
+                            )
+                        ):
+                            return -1
+                        all_true = False
+                    if all_true:
+                        return 1
+                return 0
+
+            while unions or neg_ors or neg_ands:
                 added_fact = False
                 if unions:
                     next_unions: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
@@ -574,39 +604,14 @@ class GuardArena:
                         dropped = False
                         rem_arms: list[GuardID] = []
                         for arm in arms:
-                            if arm in items:
+                            st = _arm_status(arm)
+                            if st == 1:
                                 satisfied = True
                                 break
-                            if (
-                                arm in negated_in_items
-                                or (arm._tag == "not" and arm._children and arm._children[0] in items)
-                            ):
+                            if st == -1:
                                 dropped = True
-                                continue
-                            if arm._tag == "and":
-                                all_true = True
-                                arm_false = False
-                                for part in arm._children:
-                                    if part in items:
-                                        continue
-                                    if (
-                                        part in negated_in_items
-                                        or (
-                                            part._tag == "not"
-                                            and part._children
-                                            and part._children[0] in items
-                                        )
-                                    ):
-                                        arm_false = True
-                                        break
-                                    all_true = False
-                                if arm_false:
-                                    dropped = True
-                                    continue
-                                if all_true:
-                                    satisfied = True
-                                    break
-                            rem_arms.append(arm)
+                            else:
+                                rem_arms.append(arm)
                         if satisfied:
                             if orig_u is not None:
                                 items.discard(orig_u)
@@ -619,20 +624,57 @@ class GuardArena:
                         if orig_u is not None:
                             items.discard(orig_u)
                         if len(rem_arms) == 1:
-                            ins_u = _insert_fact(rem_arms[0], pending_neg_ands, pending_unions)
+                            ins_u = _insert_fact(
+                                rem_arms[0], pending_neg_ands, pending_neg_ors, pending_unions
+                            )
                             if ins_u is None:
                                 return _FALSE
                             if ins_u:
                                 added_fact = True
                             continue
                         next_unions.append((None, tuple(rem_arms)))
-                    if pending_unions:
-                        next_unions.extend(pending_unions)
-                        pending_unions.clear()
-                    if pending_neg_ands:
-                        neg_ands.extend(pending_neg_ands)
-                        pending_neg_ands.clear()
                     unions = next_unions
+
+                if neg_ors:
+                    next_neg_ors: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
+                    for orig_no, arms in neg_ors:
+                        if orig_no is not None and orig_no not in items:
+                            continue
+                        dropped = False
+                        rem_no: list[GuardID] = []
+                        for arm in arms:
+                            st = _arm_status(arm)
+                            if st == 1:
+                                return _FALSE
+                            if st == -1:
+                                dropped = True
+                            else:
+                                rem_no.append(arm)
+                        if not rem_no:
+                            if orig_no is not None:
+                                items.discard(orig_no)
+                                negated_in_items.discard(orig_no._children[0])
+                            continue
+                        if not dropped:
+                            next_neg_ors.append((orig_no, arms))
+                            continue
+                        if orig_no is not None:
+                            items.discard(orig_no)
+                            negated_in_items.discard(orig_no._children[0])
+                        if len(rem_no) == 1:
+                            ins_no = _insert_fact(
+                                self.not_(rem_no[0]),
+                                pending_neg_ands,
+                                pending_neg_ors,
+                                pending_unions,
+                            )
+                            if ins_no is None:
+                                return _FALSE
+                            if ins_no:
+                                added_fact = True
+                            continue
+                        next_neg_ors.append((None, tuple(rem_no)))
+                    neg_ors = next_neg_ors
 
                 if neg_ands:
                     next_neg_ands: list[tuple[GuardID | None, tuple[GuardID, ...]]] = []
@@ -667,7 +709,10 @@ class GuardArena:
                             negated_in_items.discard(orig_g._children[0])
                         if len(rem) == 1:
                             ins_n = _insert_fact(
-                                self.not_(rem[0]), pending_neg_ands, pending_unions
+                                self.not_(rem[0]),
+                                pending_neg_ands,
+                                pending_neg_ors,
+                                pending_unions,
                             )
                             if ins_n is None:
                                 return _FALSE
@@ -675,16 +720,20 @@ class GuardArena:
                                 added_fact = True
                             continue
                         next_neg_ands.append((None, rem))
-                    if pending_neg_ands:
-                        next_neg_ands.extend(pending_neg_ands)
-                        pending_neg_ands.clear()
-                        added_fact = True
-                    if pending_unions:
-                        unions.extend(pending_unions)
-                        pending_unions.clear()
-                        added_fact = True
                     neg_ands = next_neg_ands
 
+                if pending_neg_ands:
+                    neg_ands.extend(pending_neg_ands)
+                    pending_neg_ands.clear()
+                    added_fact = True
+                if pending_neg_ors:
+                    neg_ors.extend(pending_neg_ors)
+                    pending_neg_ors.clear()
+                    added_fact = True
+                if pending_unions:
+                    unions.extend(pending_unions)
+                    pending_unions.clear()
+                    added_fact = True
                 if not added_fact:
                     break
 
@@ -697,6 +746,15 @@ class GuardArena:
                         if mat_u in negated_in_items:
                             return _FALSE
                         items.add(mat_u)
+            for orig_no, arms in neg_ors:
+                if orig_no is None:
+                    mat_o = self.or_(*arms)
+                    if mat_o is _TRUE or mat_o == _TRUE:
+                        return _FALSE
+                    if mat_o is not _FALSE and mat_o != _FALSE:
+                        if mat_o in items:
+                            return _FALSE
+                        items.add(self.not_(mat_o))
             for orig_g, sub in neg_ands:
                 if orig_g is None:
                     mat = self.not_(self._make_and(sub))

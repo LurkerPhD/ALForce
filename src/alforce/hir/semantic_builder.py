@@ -1572,6 +1572,7 @@ class CollectedTypeBindingRecord:
     iface: str
     guard: GuardID
     origin: OriginID
+    generic_guards: tuple[tuple[str, GuardID], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -3804,28 +3805,62 @@ class SemanticBuilder:
         first_generic: CollectedTypeBindingRecord | None = None
         first_generic_dt: CollectedDerivedTypeRecord | None = None
         merged_generics: list[str] = []
-        seen_generics: set[str] = set()
+        merged_generic_guards: dict[str, GuardID] = {}
+        generic_guards_all: list[GuardID] = []
 
         def _collect_from(
             rec_dt: CollectedDerivedTypeRecord, eff_guard: GuardID
         ) -> tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord] | None:
             nonlocal first_generic, first_generic_dt
+            first_spec: CollectedTypeBindingRecord | None = None
+            first_spec_key: tuple[str, bool, str, str, bool, bool] | None = None
+            spec_guards: list[GuardID] = []
             for b in rec_dt.bindings:
                 if b.name != low:
                     continue
-                if arena.satisfiable(arena.and_(eff_guard, b.guard)) is Proof.NO:
+                inter = arena.and_(eff_guard, b.guard)
+                if arena.satisfiable(inter) is Proof.NO:
                     continue
                 if not b.generics:
                     if first_generic is None:
-                        return b, rec_dt
+                        key = (
+                            b.target,
+                            b.nopass,
+                            b.pass_arg,
+                            b.iface,
+                            b.deferred,
+                            b.non_overridable,
+                        )
+                        if first_spec is None:
+                            first_spec = b
+                            first_spec_key = key
+                            spec_guards.append(inter)
+                        elif key == first_spec_key:
+                            spec_guards.append(inter)
                     continue
                 if first_generic is None:
                     first_generic = b
                     first_generic_dt = rec_dt
+                generic_guards_all.append(inter)
                 for spec in b.generics:
-                    if spec not in seen_generics:
-                        seen_generics.add(spec)
+                    if spec not in merged_generic_guards:
                         merged_generics.append(spec)
+                        merged_generic_guards[spec] = inter
+                    else:
+                        merged_generic_guards[spec] = arena.or_(
+                            merged_generic_guards[spec], inter
+                        )
+            if first_spec is not None and first_generic is None:
+                merged_g = (
+                    spec_guards[0]
+                    if len(spec_guards) == 1
+                    else arena.or_(*spec_guards)
+                )
+                return (
+                    first_spec
+                    if merged_g == first_spec.guard
+                    else replace(first_spec, guard=merged_g)
+                ), rec_dt
             return None
 
         dt = self._derived_types_by_id.get(type_id)
@@ -3838,7 +3873,22 @@ class SemanticBuilder:
             if direct is not None:
                 return direct
         if first_generic is not None and first_generic_dt is not None:
-            return replace(first_generic, generics=tuple(merged_generics)), first_generic_dt
+            merged_gen_g = (
+                generic_guards_all[0]
+                if len(generic_guards_all) == 1
+                else arena.or_(*generic_guards_all)
+            )
+            return (
+                replace(
+                    first_generic,
+                    generics=tuple(merged_generics),
+                    guard=merged_gen_g,
+                    generic_guards=tuple(
+                        (s, merged_generic_guards[s]) for s in merged_generics
+                    ),
+                ),
+                first_generic_dt,
+            )
         return None
 
     def visible_generics_in_scope(

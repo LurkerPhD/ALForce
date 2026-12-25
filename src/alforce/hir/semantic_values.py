@@ -171,19 +171,54 @@ class FileID(_CachedHash):
         return (type(self), (self.key,))
 
 
+class _ExpansionSlots(_CachedHash):
+    """Non-dataclass Merkle digest slot kept out of dataclasses.fields(ExpansionID)."""
+
+    __slots__ = ("_digest",)
+    if TYPE_CHECKING:
+        _digest: str
+
+
 @dataclass(frozen=True, slots=True)
-class ExpansionID(_CachedHash):
+class ExpansionID(_ExpansionSlots):
     caller: ExpansionID | None
     include_origin_key: tuple[str | int, ...]
     source_ordinal: int
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "_digest", "")
         try:
             object.__setattr__(
                 self, "_h", hash((self.caller, self.include_origin_key, self.source_ordinal)))
         except TypeError:
             object.__setattr__(self, "_h", None)
+
+    @property
+    def digest(self) -> str:
+        """Content-addressed fixed-size Merkle digest for this expansion chain."""
+        cached = self._digest
+        if cached:
+            return cached
+        pending: list[ExpansionID] = []
+        current: ExpansionID | None = self
+        parent_digest = ""
+        while current is not None:
+            current_digest = current._digest
+            if current_digest:
+                parent_digest = current_digest
+                break
+            pending.append(current)
+            current = current.caller
+        for frame in reversed(pending):
+            payload = repr(
+                (parent_digest, frame.include_origin_key, frame.source_ordinal)
+            )
+            parent_digest = hashlib.sha256(
+                payload.encode("utf-8", errors="surrogateescape")
+            ).hexdigest()
+            object.__setattr__(frame, "_digest", parent_digest)
+        return parent_digest
 
     def __reduce__(self) -> tuple[type[ExpansionID], tuple[Any, ...]]:
         return (type(self), (self.caller, self.include_origin_key, self.source_ordinal))
@@ -222,6 +257,30 @@ class OriginID(_CachedHash):
 
     def _compute_hash(self) -> int:
         return hash((self.file_id, self.source_span, self.expansion_id))
+
+    def local_site_key(self) -> tuple[str | int, ...]:
+        """O(1) site key within the current expansion frame (excludes caller chain)."""
+        span = self.source_span
+        return (
+            "origin-site",
+            *self.file_id.key,
+            span.start_line,
+            span.start_column,
+            span.end_line,
+            span.end_column,
+        )
+
+    def identity_key(self) -> tuple[str | int, ...]:
+        """O(1) deterministic key identifying file, span, and full expansion chain."""
+        expansion = self.expansion_id
+        if not isinstance(expansion, ExpansionID) or expansion.caller is None:
+            return (repr(self),)
+        return (
+            "origin",
+            *self.file_id.key,
+            repr(self.source_span),
+            expansion.digest,
+        )
 
     def __reduce__(self) -> tuple[type[OriginID], tuple[Any, ...]]:
         return (type(self), (self.file_id, self.source_span, self.expansion_id))

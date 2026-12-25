@@ -105,6 +105,18 @@ def _file_id(path: str) -> FileID:
 
 
 def _identity_key(value: object) -> tuple[str | int, ...]:
+    if isinstance(value, OriginID):
+        return value.identity_key()
+    if isinstance(value, MacroEpochID):
+        if value.predecessor is None:
+            return ("macro-epoch", *value.event_origin.identity_key(), "root")
+        return (
+            "macro-epoch",
+            *value.event_origin.identity_key(),
+            "anchor",
+            *value.predecessor.root_origin.identity_key(),
+            value.predecessor.ordinal,
+        )
     return (repr(value),)
 
 
@@ -579,7 +591,7 @@ def build_source_event_file(
                 ordinal = include_ordinals.get(include_key, 0)
                 include_ordinals[include_key] = ordinal + 1
                 included_expansion = ExpansionID(
-                    expansion, _identity_key(origin), ordinal)
+                    expansion, origin.local_site_key(), ordinal)
                 assert include_kind is not None
                 payload = SourceIncludeEvent(
                     included_file, included_expansion, include_kind)
@@ -966,7 +978,7 @@ class _RecursiveEventScan:
                 ordinal = self.include_ordinals.get(include_key, 0)
                 self.include_ordinals[include_key] = ordinal + 1
                 child_expansion = ExpansionID(
-                    expansion, _identity_key(origin), ordinal)
+                    expansion, origin.local_site_key(), ordinal)
                 assert include_kind is not None
                 record.events.append(SourceEvent(
                     origin, active_guard(), self.epoch,
@@ -3053,8 +3065,13 @@ def macro_binding_replacement(
     expansion_key = (_identity_key(value.origin)
                      if isinstance(value, SourceMacroDefinitionValue)
                      else _identity_key(value.candidate_id))
-    replacement = tuple(_macro_expansion_token(
-        part, token, token.spelling, ordinal, expansion_key)
+    expansion = ExpansionID(
+        token.origin.expansion_id,
+        ("macro", *expansion_key, token.spelling,
+         *token.origin.local_site_key()),
+        ordinal,
+    )
+    replacement = tuple(_macro_expansion_token(part, token, expansion)
                         for part in replacement)
     return _MacroBindingReplacement(replacement, consumed, diagnostic)
 
@@ -3291,16 +3308,8 @@ def _is_declaration_prefix_macro(
 
 
 def _macro_expansion_token(
-    token: SourceToken, invocation: SourceToken, macro_name: str,
-    alternative_ordinal: int, definition_key: tuple[str | int, ...],
+    token: SourceToken, invocation: SourceToken, expansion: ExpansionID,
 ) -> SourceToken:
-    invocation_origin = invocation.origin
-    expansion = ExpansionID(
-        invocation_origin.expansion_id,
-        ("macro", *definition_key, macro_name,
-         *_identity_key(invocation_origin)),
-        alternative_ordinal,
-    )
     origin = OriginID(token.origin.file_id, token.origin.source_span, expansion)
     return SourceToken(token.spelling, origin, invocation.macro_epoch)
 

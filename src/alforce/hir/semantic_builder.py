@@ -366,13 +366,13 @@ def merge_source_guard_domains(
         selector_digests: dict[GuardID, str] = {}
 
         if program.macro_epochs and program.macro_epochs[0].epoch_id.predecessor is None:
-            env_epoch_keys.add((repr(program.macro_epochs[0].epoch_id.event_origin),))
+            env_epoch_keys.add(program.macro_epochs[0].epoch_id.event_origin.identity_key())
 
         for source_file in program.files:
             for event in source_file.events:
                 payload = event.payload
                 if isinstance(payload, SourceMacroEnvironmentEvent):
-                    env_epoch_keys.add((repr(event.origin),))
+                    env_epoch_keys.add(event.origin.identity_key())
                     for candidate_set in payload.candidate_sets:
                         selector_digests[candidate_set.selector_guard] = (
                             candidate_set.candidate_set_id.operations_digest

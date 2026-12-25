@@ -90,7 +90,7 @@ class MacroExpansionArmID:
 def macro_expansion_choice_key(
     origin: OriginID, macro_name: str,
 ) -> tuple[str | int, ...]:
-    return ("macro-expansion", repr(origin), macro_name)
+    return ("macro-expansion", *origin.identity_key(), macro_name)
 
 
 SourceAlternativeID = ArmID | MacroExpansionArmID

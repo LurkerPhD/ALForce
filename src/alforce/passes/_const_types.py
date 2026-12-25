@@ -845,7 +845,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                         orig = rc.edge.original_name.lower() if rc.edge is not None else low
                         arms = tuple(
                             a
-                            for a in self.builder.decl_arms_for_scope(rc.entity_id.scope).get(orig, ())
+                            for a in self.builder.decl_arms_for_key(rc.entity_id.scope, orig)
                             if a.entity_id == rc.entity_id
                         )
                         if arms:

@@ -97,6 +97,16 @@ _END_COMPOUND_WORDS = {
     "ENDSTRUCTURE": ("STRUCTURE",),
 }
 
+# Table 6.2 SELECT-row subset: ``SELECT CASE`` and ``SELECT TYPE`` permit the
+# separating blank to be omitted in both free and fixed source form.  Like
+# ``_END_COMPOUND_WORDS``, these words remain legal identifiers (F2018 5.5.2),
+# so ``_split_compound_select_statements`` rewrites them only when they appear
+# at construct-statement start with a single balanced ``(...)`` selector tail.
+_SELECT_COMPOUND_WORDS: dict[str, tuple[TokenKind, str]] = {
+    "SELECTCASE": (TokenKind.IDENTIFIER, "CASE"),
+    "SELECTTYPE": (TokenKind.KEYWORD, "TYPE"),
+}
+
 
 def ends_statement(tok: "Token") -> bool:
     """Does ``tok`` END a statement?
@@ -137,26 +147,27 @@ def _at_statement_start(toks: List["Token"], idx: int) -> bool:
     return False
 
 
-def _at_do_statement_start(toks: List["Token"], idx: int) -> bool:
-    """True when ``toks[idx]`` starts a DO statement (optionally labelled/named)."""
+def _at_construct_statement_start(toks: List["Token"], idx: int) -> bool:
+    """True when ``toks[idx]`` starts a construct header (optionally labelled/named)."""
     if _at_statement_start(toks, idx):
         return True
     if (idx >= 2
             and toks[idx - 1].kind is TokenKind.DELIMITER
             and toks[idx - 1].value == ":"
-            and toks[idx - 2].kind is TokenKind.IDENTIFIER
+            and toks[idx - 2].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
             and _at_statement_start(toks, idx - 2)):
         return True
     return False
 
 
-def _has_balanced_dowhile_condition(toks: List["Token"], idx: int) -> bool:
-    """True when ``toks[idx+1:]`` has the shape ``( <expr> ) <stmt-end>``.
+def _has_balanced_parenthesized_tail(toks: List["Token"], idx: int) -> bool:
+    """True when ``toks[idx+1:]`` has the shape ``( <non-empty> ) <stmt-end>``.
 
-    ``DOWHILE`` is a legal variable/array name in Fortran, so only a statement
-    whose entire tail is a single non-empty parenthesised condition followed by
-    EOL, EOF, or ``;`` is rewritten as ``DO`` + ``WHILE`` (``DOWHILE(1) = 5``
-    and ``INTEGER DOWHILE(10)`` stay identifiers).
+    Used to disambiguate compound construct-header keywords (``DOWHILE``,
+    ``SELECTCASE``, ``SELECTTYPE``) from ordinary array/function identifiers:
+    only a statement whose entire tail is a single non-empty parenthesised
+    group followed by EOL, EOF, or ``;`` qualifies (``SELECTCASE(1) = 5`` and
+    ``INTEGER :: SELECTCASE(10)`` stay identifiers).
     """
     open_idx = idx + 1
     if open_idx >= len(toks):
@@ -520,6 +531,7 @@ class FortranLexer:
 
         self.tokens.append(Token(TokenKind.EOF, "", self.line, self.col, self.source_file))
         self._split_compound_end_statements()
+        self._split_compound_select_statements()
         self._split_fixed_dowhile_statements()
         return self.tokens
 
@@ -583,6 +595,45 @@ class FortranLexer:
                                  tok.source_file))
         self.tokens = out
 
+    def _split_compound_select_statements(self) -> None:
+        """Rewrite ``SELECTCASE(...)`` / ``SELECTTYPE(...)`` as ``SELECT`` + keyword.
+
+        F2018 6.3.2.2 Table 6.2 permits omitting the blank between ``SELECT``
+        and ``CASE`` / ``TYPE`` in both free and fixed source form.  Because
+        ``SELECTCASE`` and ``SELECTTYPE`` are also legal identifiers (F2018
+        5.5.2), rewriting requires construct-statement-start position (allowing
+        a label and/or construct name) and a balanced non-empty ``(...)``
+        selector ending the statement.
+        """
+        toks = self.tokens
+        if not any(
+                tok.kind is TokenKind.IDENTIFIER
+                and len(tok.value) == 10
+                and tok.value[0] in "sS"
+                and tok.value.upper() in _SELECT_COMPOUND_WORDS
+                for tok in toks):
+            return
+        out: List[Token] = []
+        for idx, tok in enumerate(toks):
+            second = (
+                _SELECT_COMPOUND_WORDS.get(tok.value.upper())
+                if (tok.kind is TokenKind.IDENTIFIER
+                    and len(tok.value) == 10
+                    and tok.value[0] in "sS")
+                else None
+            )
+            if (second is not None
+                    and _at_construct_statement_start(toks, idx)
+                    and _has_balanced_parenthesized_tail(toks, idx)):
+                kind2, word2 = second
+                out.append(Token(TokenKind.KEYWORD, "SELECT", tok.line, tok.col,
+                                 tok.source_file))
+                out.append(Token(kind2, word2, tok.line, tok.col + 6,
+                                 tok.source_file))
+                continue
+            out.append(tok)
+        self.tokens = out
+
     def _split_fixed_dowhile_statements(self) -> None:
         """Rewrite fixed-form ``DOWHILE(...)`` statements as ``DO`` + ``WHILE``.
 
@@ -612,8 +663,8 @@ class FortranLexer:
                     and len(tok.value) == 7
                     and tok.value[0] in "dD"
                     and tok.value.upper() == "DOWHILE"
-                    and _at_do_statement_start(toks, idx)
-                    and _has_balanced_dowhile_condition(toks, idx)):
+                    and _at_construct_statement_start(toks, idx)
+                    and _has_balanced_parenthesized_tail(toks, idx)):
                 out.append(Token(TokenKind.KEYWORD, "DO", tok.line, tok.col,
                                  tok.source_file))
                 out.append(Token(TokenKind.KEYWORD, "WHILE", tok.line,

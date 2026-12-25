@@ -574,7 +574,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                             for _rc_c in res_ca_c.cases:
                                 _orig_c = _rc_c.edge.original_name.lower() if _rc_c.edge is not None else call.callee_name.lower()
                                 cand_arms_c = tuple(
-                                    a for a in builder.decl_arms_for_scope(_rc_c.entity_id.scope).get(_orig_c, ())
+                                    a for a in builder.decl_arms_for_key(_rc_c.entity_id.scope, _orig_c)
                                     if a.entity_id == _rc_c.entity_id
                                 )
                                 if cand_arms_c:

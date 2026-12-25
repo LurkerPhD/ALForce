@@ -795,6 +795,11 @@ def _lower_bound_program_impl(
                                     )
                                 )
                 mod_decl_init_stmts: list[CppStatement] = []
+                seen_constexpr_gvs: set[str] = {
+                    gv.name
+                    for gv in (*global_vars, *mod_gvs)
+                    if gv.is_constexpr or gv.is_constexpr_def
+                }
                 if isinstance(mod_body, SourceUnitBodySyntax):
                     for body_item in mod_body.source_order:
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
@@ -815,10 +820,8 @@ def _lower_bound_program_impl(
                                 elif isinstance(ms, CppVarDecl) and ms.is_constexpr and not is_ext_file:
                                     from alforce.abi.mangle import safe_ident as _safe_ident_gv
                                     safe_gv_name = _safe_ident_gv(ms.name)
-                                    if ms.init_expr is not None and not any(
-                                        (gv.is_constexpr or gv.is_constexpr_def) and gv.name == safe_gv_name
-                                        for gv in (*global_vars, *mod_gvs)
-                                    ):
+                                    if ms.init_expr is not None and safe_gv_name not in seen_constexpr_gvs:
+                                        seen_constexpr_gvs.add(safe_gv_name)
                                         mod_gvs.append(
                                             CppGlobalVar(
                                                 name=safe_gv_name,

@@ -612,7 +612,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             continue
                         ent_scope = rc.entity_id.scope
                         ent_name = builder.entity_name(rc.entity_id).lower()
-                        for ent_arm in builder.decl_arms_for_scope(ent_scope).get(ent_name, ()):
+                        for ent_arm in builder.decl_arms_for_key(ent_scope, ent_name):
                             dt_inner = _derived_type_name_from_var_type(ent_arm.var_type)
                             if not dt_inner:
                                 continue

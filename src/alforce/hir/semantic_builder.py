@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
 from enum import Enum
 from itertools import product
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar, cast
 
 from alforce.hir.associations import (
@@ -2339,7 +2340,7 @@ class SemanticBuilder:
     )
     _sealed: bool = False
     _cells: dict[CellKey, SemanticCell] = field(default_factory=dict)
-    _dependencies: dict[CellKey, list[CellKey]] = field(default_factory=dict)
+    _dependencies: dict[CellKey, dict[CellKey, None]] = field(default_factory=dict)
     _scopes: list[ScopeID] = field(default_factory=list)
     _nodes: dict[NodeID, BoundNode] = field(default_factory=dict)
     _root_node_ids: list[NodeID] = field(default_factory=list)
@@ -2477,6 +2478,8 @@ class SemanticBuilder:
 
     _identity_guard_programs: dict[int, bool] = field(default_factory=dict)
     _decl_arms_by_scope: dict[ScopeID, dict[str, list[CollectedDeclArm]]] = field(default_factory=dict)
+    _decl_arms_by_entity: dict[EntityID, list[CollectedDeclArm]] = field(default_factory=dict)
+    _decl_arms_for_scope_cache: dict[ScopeID, Mapping[str, tuple[CollectedDeclArm, ...]]] = field(default_factory=dict)
     _scope_decls_by_key_cache: dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]] | None = None
 
     def __post_init__(self) -> None:
@@ -2645,9 +2648,7 @@ class SemanticBuilder:
             self._cells[dependent] = SemanticCell(key=dependent)
         if dependency not in self._cells:
             self._cells[dependency] = SemanticCell(key=dependency)
-        edges = self._dependencies.setdefault(dependent, [])
-        if dependency not in edges:
-            edges.append(dependency)
+        self._dependencies.setdefault(dependent, {})[dependency] = None
 
     def solve_sccs(
         self,
@@ -2665,24 +2666,24 @@ class SemanticBuilder:
         for root in list(self._cells):
             if root in indices:
                 continue
-            call_stack: list[tuple[CellKey, int]] = [(root, 0)]
+            call_stack: list[tuple[CellKey, Iterator[CellKey]]] = [
+                (root, iter(self._dependencies.get(root, ())))
+            ]
             indices[root] = lowlink[root] = index_counter
             index_counter += 1
             tarjan_stack.append(root)
             on_stack.add(root)
 
             while call_stack:
-                node, dep_pos = call_stack[-1]
-                deps = self._dependencies.get(node, ())
-                if dep_pos < len(deps):
-                    call_stack[-1] = (node, dep_pos + 1)
-                    dep = deps[dep_pos]
+                node, dep_iter = call_stack[-1]
+                dep = next(dep_iter, None)
+                if dep is not None:
                     if dep not in indices:
                         indices[dep] = lowlink[dep] = index_counter
                         index_counter += 1
                         tarjan_stack.append(dep)
                         on_stack.add(dep)
-                        call_stack.append((dep, 0))
+                        call_stack.append((dep, iter(self._dependencies.get(dep, ()))))
                     elif dep in on_stack:
                         lowlink[node] = min(lowlink[node], indices[dep])
                     continue
@@ -4765,18 +4766,29 @@ class SemanticBuilder:
         self._require_open_write("entities")
         self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
         self._decl_arms_by_scope.setdefault(arm.scope_id, {}).setdefault(arm.var_name, []).append(arm)
+        self._decl_arms_by_entity.setdefault(arm.entity_id, []).append(arm)
         self._scope_decls_by_key_cache = None
+        self._decl_arms_for_scope_cache.pop(arm.scope_id, None)
 
     def decl_arms_for_scope(self, scope_id: ScopeID) -> Mapping[str, tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
+        cached = self._decl_arms_for_scope_cache.get(scope_id)
+        if cached is not None:
+            return cached
         by_name = self._decl_arms_by_scope.get(scope_id)
-        if not by_name:
-            return {}
-        return {name: tuple(arms) for name, arms in by_name.items()}
+        built = MappingProxyType(
+            {name: tuple(arms) for name, arms in by_name.items()} if by_name else {}
+        )
+        self._decl_arms_for_scope_cache[scope_id] = built
+        return built
 
     def decl_arms_for_key(self, scope_id: ScopeID, var_name: str) -> tuple[CollectedDeclArm, ...]:
         self._require_open_read()
         return tuple(self._decl_arms.get((scope_id, var_name), ()))
+
+    def decl_arms_for_entity(self, entity_id: EntityID) -> tuple[CollectedDeclArm, ...]:
+        self._require_open_read()
+        return tuple(self._decl_arms_by_entity.get(entity_id, ()))
 
     def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
@@ -4793,10 +4805,25 @@ class SemanticBuilder:
         arms: Sequence[CollectedDeclArm],
     ) -> None:
         self._require_open_write("entities")
+        old_arms = self._decl_arms.get((scope_id, var_name), ())
         arms_list = list(arms)
         self._decl_arms[(scope_id, var_name)] = arms_list
         self._decl_arms_by_scope.setdefault(scope_id, {})[var_name] = arms_list
+        if old_arms:
+            old_ids = {id(a) for a in old_arms}
+            for eid in {a.entity_id for a in old_arms}:
+                remaining = [
+                    a for a in self._decl_arms_by_entity.get(eid, ())
+                    if id(a) not in old_ids
+                ]
+                if remaining:
+                    self._decl_arms_by_entity[eid] = remaining
+                else:
+                    self._decl_arms_by_entity.pop(eid, None)
+        for arm in arms_list:
+            self._decl_arms_by_entity.setdefault(arm.entity_id, []).append(arm)
         self._scope_decls_by_key_cache = None
+        self._decl_arms_for_scope_cache.pop(scope_id, None)
 
     def set_entity_name(self, entity_id: EntityID, name: str) -> None:
         self._require_open_write("entities")
@@ -5140,6 +5167,8 @@ class SemanticBuilder:
         self._write_plans.clear()
         self._bound_declarations.clear()
         self._decl_arms_by_scope.clear()
+        self._decl_arms_by_entity.clear()
+        self._decl_arms_for_scope_cache.clear()
         self._scope_decls_by_key_cache = None
         self._derived_types_by_scope_name.clear()
         self._procedure_plans_cache = None

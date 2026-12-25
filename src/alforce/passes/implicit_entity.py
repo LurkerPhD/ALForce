@@ -955,8 +955,7 @@ class ImplicitEntityPass(Pass):
                 if tag not in ("Call", "FunctionCall"):
                     continue
                 name = (source_scalar_str(source, "name") or source_scalar_str(source, "base_name")).strip().lower()
-                scope_arms_map = existing if call_scope == unit.unit_scope else builder.decl_arms_for_scope(call_scope)
-                arms = scope_arms_map.get(name, ())
+                arms = existing.get(name, ()) if call_scope == unit.unit_scope else builder.decl_arms_for_key(call_scope, name)
                 explicit_external = any(arm.is_external or arm.is_procedure for arm in arms)
                 explicit_intrinsic = any(arm.is_intrinsic for arm in arms)
                 all_dummy_names = set(unit.dummy_names)
@@ -974,15 +973,12 @@ class ImplicitEntityPass(Pass):
                             if case.edge is not None
                             else name
                         )
-                        target_arms = builder.decl_arms_for_scope(target_eid.scope).get(
-                            orig_name, ()
-                        )
+                        target_arms = builder.decl_arms_for_key(target_eid.scope, orig_name)
                         if not target_arms:
                             target_arms = tuple(
                                 arm
-                                for arms_v in builder.decl_arms_for_scope(target_eid.scope).values()
-                                for arm in arms_v
-                                if arm.entity_id == target_eid
+                                for arm in builder.decl_arms_for_entity(target_eid)
+                                if arm.scope_id == target_eid.scope
                             )
                         if any(
                             arm.entity_id == target_eid and arm.dim_specs
@@ -1036,11 +1032,10 @@ class ImplicitEntityPass(Pass):
                         or any(
                             tc.entity_id.kind is EntityKind.PROCEDURE
                             and not any(
-                                arm.entity_id == tc.entity_id
+                                arm.scope_id == tc.entity_id.scope
                                 and arm.is_intrinsic
                                 and not arm.is_external
-                                for arms_v in builder.decl_arms_for_scope(tc.entity_id.scope).values()
-                                for arm in arms_v
+                                for arm in builder.decl_arms_for_entity(tc.entity_id)
                             )
                             for tc in builder.resolve_name_in_scope(
                                 call_scope, name.lower(), builder.node_guard(nid)
@@ -1384,11 +1379,10 @@ class ImplicitEntityPass(Pass):
 
             # Statement-function dummy names have local identities but inherit
             # the type of the same name in the enclosing scoping unit.
-            outer_decls = builder.decl_arms_for_scope(unit.unit_scope)
             for sf in stmt_funcs_by_scope.get(unit.unit_scope, ()):
                 for dummy_name, dummy_id, dummy_entity in zip(
                         sf.dummy_names, sf.dummy_node_ids, sf.dummy_entities):
-                    inherited = [arm for arm in outer_decls.get(dummy_name, ())
+                    inherited = [arm for arm in builder.decl_arms_for_key(unit.unit_scope, dummy_name)
                                  if not arm.is_attr_only and arm.var_type not in ("DIMENSION", "PARAMETER")]
                     covered_dummy = arena.false()
                     for arm in inherited:

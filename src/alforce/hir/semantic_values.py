@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+import hashlib
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
 
@@ -170,19 +171,54 @@ class FileID(_CachedHash):
         return (type(self), (self.key,))
 
 
+class _ExpansionSlots(_CachedHash):
+    """Non-dataclass Merkle digest slot kept out of dataclasses.fields(ExpansionID)."""
+
+    __slots__ = ("_digest",)
+    if TYPE_CHECKING:
+        _digest: str
+
+
 @dataclass(frozen=True, slots=True)
-class ExpansionID(_CachedHash):
+class ExpansionID(_ExpansionSlots):
     caller: ExpansionID | None
     include_origin_key: tuple[str | int, ...]
     source_ordinal: int
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "_digest", "")
         try:
             object.__setattr__(
                 self, "_h", hash((self.caller, self.include_origin_key, self.source_ordinal)))
         except TypeError:
             object.__setattr__(self, "_h", None)
+
+    @property
+    def digest(self) -> str:
+        """Content-addressed fixed-size Merkle digest for this expansion chain."""
+        cached = self._digest
+        if cached:
+            return cached
+        pending: list[ExpansionID] = []
+        current: ExpansionID | None = self
+        parent_digest = ""
+        while current is not None:
+            current_digest = current._digest
+            if current_digest:
+                parent_digest = current_digest
+                break
+            pending.append(current)
+            current = current.caller
+        for frame in reversed(pending):
+            payload = repr(
+                (parent_digest, frame.include_origin_key, frame.source_ordinal)
+            )
+            parent_digest = hashlib.sha256(
+                payload.encode("utf-8", errors="surrogateescape")
+            ).hexdigest()
+            object.__setattr__(frame, "_digest", parent_digest)
+        return parent_digest
 
     def __reduce__(self) -> tuple[type[ExpansionID], tuple[Any, ...]]:
         return (type(self), (self.caller, self.include_origin_key, self.source_ordinal))
@@ -221,6 +257,30 @@ class OriginID(_CachedHash):
 
     def _compute_hash(self) -> int:
         return hash((self.file_id, self.source_span, self.expansion_id))
+
+    def local_site_key(self) -> tuple[str | int, ...]:
+        """O(1) site key within the current expansion frame (excludes caller chain)."""
+        span = self.source_span
+        return (
+            "origin-site",
+            *self.file_id.key,
+            span.start_line,
+            span.start_column,
+            span.end_line,
+            span.end_column,
+        )
+
+    def identity_key(self) -> tuple[str | int, ...]:
+        """O(1) deterministic key identifying file, span, and full expansion chain."""
+        expansion = self.expansion_id
+        if not isinstance(expansion, ExpansionID) or expansion.caller is None:
+            return (repr(self),)
+        return (
+            "origin",
+            *self.file_id.key,
+            repr(self.source_span),
+            expansion.digest,
+        )
 
     def __reduce__(self) -> tuple[type[OriginID], tuple[Any, ...]]:
         return (type(self), (self.file_id, self.source_span, self.expansion_id))
@@ -300,16 +360,262 @@ class ReferenceID(_CachedHash):
         return (type(self), (self.owner, self.node_id, self.field_path))
 
 
-@dataclass(frozen=True, slots=True)
-class GuardID(_CachedHash):
+def _is_hashable_part(value: object) -> bool:
+    """Return True iff *value* is hashable, visiting shared tuple DAGs in O(|DAG|)."""
+    t = type(value)
+    if t is str or t is int or t is bool:
+        return True
+    if isinstance(value, tuple) and t is tuple:
+        seen: set[int] = {id(value)}
+        stack: list[object] = list(value)
+        while stack:
+            item = stack.pop()
+            it = type(item)
+            if it is str or it is int or it is bool:
+                continue
+            if isinstance(item, tuple) and it is tuple:
+                iid = id(item)
+                if iid in seen:
+                    continue
+                seen.add(iid)
+                stack.extend(item)
+                continue
+            try:
+                hash(item)
+            except TypeError:
+                return False
+        return True
+    try:
+        hash(value)
+        return True
+    except TypeError:
+        return False
+
+
+def _leaf_digest(prefix: str, payload: object) -> str:
+    """Format a type-distinguishing digest for a leaf guard payload."""
+    if type(payload) is str:
+        return f"{prefix}s:{payload}"
+    if isinstance(payload, int):
+        return f"{prefix}i:{int(payload)}"
+    return f"{prefix}r:{type(payload).__qualname__}:{payload!r}"
+
+
+def _guard_node_digest(
+    tag: str,
+    children: tuple[GuardID, ...],
+    payload: object,
+) -> str:
+    """Compute a fixed-size content-addressed Merkle digest for one guard node."""
+    if tag == "bool":
+        return _leaf_digest("b", payload)
+    if tag == "atom":
+        return _leaf_digest("a", payload)
+    if tag == "unknown":
+        return _leaf_digest("u", payload)
+    if tag == "not" and len(children) == 1:
+        return "n:" + hashlib.sha256(children[0]._digest.encode("utf-8")).hexdigest()
+    if tag == "and":
+        body = ",".join(f"{len(c._digest)}:{c._digest}" for c in children)
+        return "A:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if tag == "or":
+        body = ",".join(f"{len(c._digest)}:{c._digest}" for c in children)
+        return "O:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return "x:" + hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
+
+
+def _classify_guard_tuple(
+    ek: object,
+) -> tuple[str, tuple[tuple[GuardExpressionPart, ...], ...] | None]:
+    """Return (tag, child_tuples) for a compound guard tuple, else (tag, None)."""
+    if not isinstance(ek, tuple) or not ek:
+        return "", None
+    tag = ek[0]
+    if tag in ("bool", "atom", "unknown") and len(ek) == 2:
+        return str(tag), None
+    if tag == "not" and len(ek) == 2 and isinstance(ek[1], tuple):
+        return "not", (ek[1],)
+    if tag in ("and", "or"):
+        parts: list[tuple[GuardExpressionPart, ...]] = []
+        for part in ek[1:]:
+            if not isinstance(part, tuple):
+                return str(tag), None
+            parts.append(part)
+        return str(tag), tuple(parts)
+    tag_str = str(tag) if isinstance(tag, str) else ""
+    return tag_str, None
+
+
+def _parse_guard_key_leaf(
+    ek: object,
+    tag: str,
+) -> tuple[str, tuple[GuardID, ...], str, bool, bool]:
+    """Decode a leaf or fallback expression_key without recursing."""
+    if isinstance(ek, tuple) and tag in ("bool", "atom", "unknown") and len(ek) == 2:
+        payload = ek[1]
+        digest = _guard_node_digest(tag, (), payload)
+        hashable = (
+            _is_hashable_part(payload)
+            if type(ek) is tuple
+            else _is_hashable_part(ek)
+        )
+        return tag, (), digest, tag == "unknown", hashable
+    digest = _guard_node_digest("", (), ek)
+    return tag, (), digest, False, _is_hashable_part(ek)
+
+
+def _parse_guard_key_root(
+    ek: object,
+) -> tuple[str, tuple[GuardID, ...], str, bool, bool]:
+    """Decode *ek* into DAG metadata iteratively in O(|DAG|) time."""
+    root_tag, root_child_eks = _classify_guard_tuple(ek)
+    if root_child_eks is None:
+        return _parse_guard_key_leaf(ek, root_tag)
+
+    memo: dict[int, GuardID] = {}
+    stack: list[tuple[tuple[GuardExpressionPart, ...], bool]] = [
+        (child_ek, False) for child_ek in root_child_eks
+    ]
+    while stack:
+        cur_ek, ready = stack.pop()
+        cur_id = id(cur_ek)
+        if cur_id in memo:
+            continue
+        cur_tag, child_eks = _classify_guard_tuple(cur_ek)
+        if child_eks is None:
+            l_tag, l_children, l_digest, l_has_unk, l_hashable = _parse_guard_key_leaf(
+                cur_ek, cur_tag
+            )
+            memo[cur_id] = GuardID._from_parts(
+                cur_ek, l_tag, l_children, l_digest, l_has_unk, l_hashable
+            )
+            continue
+        if not ready:
+            stack.append((cur_ek, True))
+            for child_ek in child_eks:
+                if id(child_ek) not in memo:
+                    stack.append((child_ek, False))
+            continue
+        children = tuple(memo[id(child_ek)] for child_ek in child_eks)
+        digest = _guard_node_digest(cur_tag, children, None)
+        has_unknown = any(c._has_unknown for c in children)
+        hashable = (
+            all(c._h is not None for c in children)
+            if type(cur_ek) is tuple
+            else _is_hashable_part(cur_ek)
+        )
+        memo[cur_id] = GuardID._from_parts(
+            cur_ek, cur_tag, children, digest, has_unknown, hashable
+        )
+
+    root_children = tuple(memo[id(child_ek)] for child_ek in root_child_eks)
+    root_digest = _guard_node_digest(root_tag, root_children, None)
+    root_has_unknown = any(c._has_unknown for c in root_children)
+    root_hashable = (
+        all(c._h is not None for c in root_children)
+        if type(ek) is tuple
+        else _is_hashable_part(ek)
+    )
+    return root_tag, root_children, root_digest, root_has_unknown, root_hashable
+
+
+class _GuardDAGSlots(_CachedHash):
+    """Non-dataclass DAG metadata slots kept out of dataclasses.fields(GuardID)."""
+
+    __slots__ = ("_tag", "_children", "_digest", "_has_unknown")
+    if TYPE_CHECKING:
+        _tag: str
+        _children: tuple[GuardID, ...]
+        _digest: str
+        _has_unknown: bool
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class GuardID(_GuardDAGSlots):
     expression_key: tuple[GuardExpressionPart, ...]
     __hash__ = _CachedHash.__hash__
 
     def __post_init__(self) -> None:
-        try:
-            object.__setattr__(self, "_h", hash((self.expression_key,)))
-        except TypeError:
-            object.__setattr__(self, "_h", None)
+        tag, children, digest, has_unknown, hashable = _parse_guard_key_root(
+            self.expression_key
+        )
+        object.__setattr__(self, "_tag", tag)
+        object.__setattr__(self, "_children", children)
+        object.__setattr__(self, "_digest", digest)
+        object.__setattr__(self, "_has_unknown", has_unknown)
+        object.__setattr__(self, "_h", hash(digest) if hashable else None)
+
+    @classmethod
+    def _from_parts(
+        cls,
+        expression_key: tuple[GuardExpressionPart, ...],
+        tag: str,
+        children: tuple[GuardID, ...],
+        digest: str,
+        has_unknown: bool,
+        hashable: bool = True,
+    ) -> GuardID:
+        node = object.__new__(cls)
+        object.__setattr__(node, "expression_key", expression_key)
+        object.__setattr__(node, "_tag", tag)
+        object.__setattr__(node, "_children", children)
+        object.__setattr__(node, "_digest", digest)
+        object.__setattr__(node, "_has_unknown", has_unknown)
+        object.__setattr__(node, "_h", hash(digest) if hashable else None)
+        return node
+
+    @classmethod
+    def make(
+        cls,
+        tag: str,
+        children: tuple[GuardID, ...],
+        expression_key: tuple[GuardExpressionPart, ...],
+    ) -> GuardID:
+        """Construct a DAG-backed GuardID in O(arity) without walking subtrees."""
+        is_leaf = tag in ("bool", "atom", "unknown") and len(expression_key) == 2
+        payload: object = expression_key[1] if is_leaf else expression_key
+        digest = _guard_node_digest(tag, children, payload)
+        has_unknown = (tag == "unknown") or any(c._has_unknown for c in children)
+        if is_leaf:
+            hashable = (
+                _is_hashable_part(payload)
+                if type(expression_key) is tuple
+                else _is_hashable_part(expression_key)
+            )
+        elif tag in ("not", "and", "or"):
+            hashable = (
+                all(c._h is not None for c in children)
+                if type(expression_key) is tuple
+                else _is_hashable_part(expression_key)
+            )
+        else:
+            hashable = _is_hashable_part(expression_key)
+        return cls._from_parts(
+            expression_key, tag, children, digest, has_unknown, hashable
+        )
+
+    @property
+    def tag(self) -> str:
+        return self._tag
+
+    @property
+    def children(self) -> tuple[GuardID, ...]:
+        return self._children
+
+    @property
+    def digest(self) -> str:
+        return self._digest
+
+    @property
+    def has_unknown(self) -> bool:
+        return self._has_unknown
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) is not GuardID:
+            return NotImplemented
+        return self._digest == other._digest
 
     def __reduce__(self) -> tuple[type[GuardID], tuple[Any, ...]]:
         return (type(self), (self.expression_key,))

@@ -224,6 +224,7 @@ template<int R> struct _sec_odo;
 // `std::length_error` (gap_dg_shape_4, `SHAPE(a(1:1,10:1:1))` must be (1,0)).
 // step == 0 is illegal Fortran but must not divide by zero.
 inline int section_count(int lo, int hi, int st) {
+    if (st == 1) return lo > hi ? 0 : (hi - lo) + 1;
     if (st == 0) return 0;
     if (st > 0) return lo > hi ? 0 : (hi - lo) / st + 1;
     return lo < hi ? 0 : (lo - hi) / (-st) + 1;
@@ -4218,48 +4219,48 @@ inline auto operator-(const A& a, const B& b) {
     constexpr int R = _cmp_common_rank<A, B>();
     return _arr_ew_sub(_cmp_operand<R>(a), _cmp_operand<R>(b));
 }
+template<typename T>
+__attribute__((noinline))
+inline arr<T, 2> _ptr2_sub_arr2_slow(const ptr_array<T, 2>& a, const arr<T, 2>& b) {
+    return _arr_ew_sub(a.template to_arr_ranked<2>(), b);
+}
 template<typename T,
          std::enable_if_t<_is_array_elem_v<T> && !std::is_same_v<T, bool>
                           && !_ptr_runtime_char_v<T>, int> = 0>
 inline arr<T, 2> operator-(const ptr_array<T, 2>& a, arr<T, 2>&& b) {
     const int n = b.capacity();
     if (!b._is_view() && b.elem_step() == 1 && a.data_ != nullptr
-        && static_cast<std::size_t>(n) == a.size_) {
-        T* __restrict bp = b.data();
-        bool has_steps = false;
-        for (int k = 0; k < 7; ++k) {
-            if (a.steps_[k] != 0) { has_steps = true; break; }
-        }
-        if (!has_steps && a.stride_ == 1) {
-            const T* __restrict ap = a.data_;
-            for (int i = 0; i < n; ++i) bp[i] = ap[i] - bp[i];
-            return std::move(b);
-        }
-        if (a.ndim_ == 2) {
-            const ptrdiff_t s0 = a.elem_stride(0);
-            const ptrdiff_t s1 = a.elem_stride(1);
-            const int e0 = a.extent(0);
-            const int e1 = a.extent(1);
-            if (e0 == b.extent(0) && e1 == b.extent(1)) {
-                if (s0 == 1) {
-                    for (int j = 0; j < e1; ++j) {
-                        const T* ap = a.data_ + static_cast<ptrdiff_t>(j) * s1;
-                        for (int i = 0; i < e0; ++i) bp[i] = ap[i] - bp[i];
-                        bp += e0;
-                    }
-                } else {
-                    for (int j = 0; j < e1; ++j) {
-                        const T* ap = a.data_ + static_cast<ptrdiff_t>(j) * s1;
-                        for (int i = 0; i < e0; ++i)
-                            bp[i] = ap[static_cast<ptrdiff_t>(i) * s0] - bp[i];
-                        bp += e0;
-                    }
+        && a.ndim_ == 2 && static_cast<std::size_t>(n) == a.size_) {
+        const int e0 = a.ext_[0];
+        const int e1 = a.ext_[1];
+        const ptrdiff_t s0 = a.steps_[0] != 0
+            ? static_cast<ptrdiff_t>(a.steps_[0])
+            : static_cast<ptrdiff_t>(a.stride_);
+        if (s0 == 1 && e0 == b.extent(0) && e1 == b.extent(1) && e0 > 0 && e1 > 0) {
+            const ptrdiff_t s1 = a.steps_[1] != 0
+                ? static_cast<ptrdiff_t>(a.steps_[1])
+                : static_cast<ptrdiff_t>(e0) * static_cast<ptrdiff_t>(a.stride_);
+            const ptrdiff_t span1 = static_cast<ptrdiff_t>(e1 - 1) * s1;
+            const ptrdiff_t omin = span1 < 0 ? span1 : 0;
+            const ptrdiff_t omax = (e0 - 1) + (span1 > 0 ? span1 : 0);
+            T* bp = b.data();
+            const std::uintptr_t alo = reinterpret_cast<std::uintptr_t>(a.data_ + omin);
+            const std::uintptr_t ahi = reinterpret_cast<std::uintptr_t>(a.data_ + omax);
+            const std::uintptr_t blo = reinterpret_cast<std::uintptr_t>(bp);
+            const std::uintptr_t bhi = reinterpret_cast<std::uintptr_t>(bp + (n - 1));
+            if (bhi < alo || ahi < blo) {
+                T* __restrict rbp = bp;
+                const T* __restrict abase = a.data_;
+                for (int j = 0; j < e1; ++j) {
+                    const T* __restrict ap = abase + static_cast<ptrdiff_t>(j) * s1;
+                    for (int i = 0; i < e0; ++i) rbp[i] = ap[i] - rbp[i];
+                    rbp += e0;
                 }
                 return std::move(b);
             }
         }
     }
-    return _arr_ew_sub(a.template to_arr_ranked<2>(), b);
+    return _ptr2_sub_arr2_slow(a, b);
 }
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
@@ -4734,7 +4735,13 @@ inline arr<T, N> operator*(arr<T, N>&& a, T s) {
 template<typename T, int N,
          std::enable_if_t<_is_array_elem_v<T> && !std::is_same_v<T, bool>, int> = 0>
 inline arr<T, N> operator*(T s, arr<T, N>&& a) {
-    return std::move(a) * s;
+    if (!a._is_view() && a.elem_step() == 1) {
+        const int n = a.capacity();
+        T* __restrict ap = a.data();
+        for (int i = 0; i < n; ++i) ap[i] = ap[i] * s;
+        return std::move(a);
+    }
+    return static_cast<const arr<T, N>&>(a) * s;
 }
 
 // The promoted spelling of the same two: an ARITHMETIC scalar against an
@@ -6552,8 +6559,8 @@ public:
                     const std::uintptr_t slo = reinterpret_cast<std::uintptr_t>(sp);
                     const std::uintptr_t shi = reinterpret_cast<std::uintptr_t>(sp + (m - 1));
                     if (dhi < slo || shi < dlo) {
-                        T* dcol = _p + base;
-                        const auto* scol = sp;
+                        T* __restrict dcol = _p + base;
+                        const auto* __restrict scol = sp;
                         if (s0 == 1) {
                             for (int j = 0; j < c1; ++j) {
                                 for (int i = 0; i < c0; ++i) dcol[i] = scol[i];
@@ -6635,8 +6642,8 @@ public:
                 const int c0 = _cnt[0], c1 = _cnt[1];
                 const std::ptrdiff_t ds0 = _step[0], ds1 = _step[1];
                 const std::ptrdiff_t ss0 = s._step[0], ss1 = s._step[1];
-                T* dcol = _p + static_cast<std::ptrdiff_t>(_off[0]) + static_cast<std::ptrdiff_t>(_off[1]);
-                const T* scol = s._p + static_cast<std::ptrdiff_t>(s._off[0]) + static_cast<std::ptrdiff_t>(s._off[1]);
+                T* __restrict dcol = _p + static_cast<std::ptrdiff_t>(_off[0]) + static_cast<std::ptrdiff_t>(_off[1]);
+                const T* __restrict scol = s._p + static_cast<std::ptrdiff_t>(s._off[0]) + static_cast<std::ptrdiff_t>(s._off[1]);
                 if (ds0 == 1 && ss0 == 1) {
                     for (int j = 0; j < c1; ++j) {
                         for (int i = 0; i < c0; ++i) dcol[i] = scol[i];
@@ -7952,10 +7959,23 @@ struct _ptr_array_shape {
 
 template<typename T, int R, int Rank, typename... Sels>
 inline arrs_section<T, R> _ptr_array_sec(const ptr_array<T, Rank>& p, Sels... sel) {
-    int _o[R], _s[R], _c[R], _e[R];
-    _sec_scan<R>(_ptr_array_shape<T, Rank>{&p}, _o, _s, _c, _e,
-                 arr<T, R>::_as_range(sel)...);
-    return arrs_section<T, R>(const_cast<T*>(p.data()), _o, _s, _c, _e);
+    if constexpr (R == 2 && sizeof...(Sels) == 2
+                  && (std::is_same_v<std::decay_t<Sels>, all_bound> && ...)) {
+        const int e0 = p.extent(0);
+        const int e1 = p.extent(1);
+        const int s0 = p.steps_[0] != 0 ? p.steps_[0] : p.stride_;
+        const int s1 = p.steps_[1] != 0 ? p.steps_[1] : e0 * p.stride_;
+        const int _o[2] = {0, 0};
+        const int _s[2] = {s0, s1};
+        const int _c[2] = {e0, e1};
+        const int _e[2] = {e0, e1};
+        return arrs_section<T, 2>(const_cast<T*>(p.data()), _o, _s, _c, _e);
+    } else {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_ptr_array_shape<T, Rank>{&p}, _o, _s, _c, _e,
+                     arr<T, R>::_as_range(sel)...);
+        return arrs_section<T, R>(const_cast<T*>(p.data()), _o, _s, _c, _e);
+    }
 }
 
 template<typename T, int Rank>

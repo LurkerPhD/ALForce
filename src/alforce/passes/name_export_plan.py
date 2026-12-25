@@ -15,6 +15,7 @@ from alforce.hir.semantic_values import (
     EntityKind,
     FileID,
     GuardedCase,
+    GuardID,
     OperationID,
     OperationKind,
     PlanFamily,
@@ -351,16 +352,27 @@ class NameExportPlanPass(Pass):
                 definitions = (proc.plan_id,) if proc is not None else (exp_plan_id,)
             unit_epochs = file_epochs.get(unit.file_id, ())
             if unit_epochs:
-                guard_keys: list[str] = [repr(unit_guard.expression_key)]
+                leaf_tokens: set[str] = set()
+                seen_guards: set[GuardID] = set()
+                pending_guards: list[GuardID] = [unit_guard]
                 for ent_id in unit_decls.get(unit.unit_scope, ()):
                     for bdecl in builder.bound_declarations(ent_id):
                         for type_case in bdecl.type.cases:
-                            guard_keys.append(repr(type_case.guard.expression_key))
+                            pending_guards.append(type_case.guard)
                 for pid in prototypes:
                     pp = proc_by_plan_id.get(pid)
                     if pp is not None:
-                        guard_keys.append(repr(pp.guard.expression_key))
-                joined_guards = "\n".join(guard_keys)
+                        pending_guards.append(pp.guard)
+                while pending_guards:
+                    g = pending_guards.pop()
+                    if g in seen_guards:
+                        continue
+                    seen_guards.add(g)
+                    if g.children:
+                        pending_guards.extend(g.children)
+                    else:
+                        leaf_tokens.add(repr(g.expression_key))
+                joined_guards = "\n".join(leaf_tokens)
                 event_slice = tuple(
                     ep for ep in unit_epochs
                     if ep.predecessor is None or repr(ep.event_origin) in joined_guards

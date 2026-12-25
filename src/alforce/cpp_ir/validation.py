@@ -217,71 +217,127 @@ def _bool_and(lhs: _BoolNode, rhs: _BoolNode) -> _BoolNode:
     return ("and", lhs, rhs)
 
 
-def _bool_node_from_guard_expr(expr: Tuple[Any, ...]) -> _BoolNode:
+def _bool_node_from_guard_expr(
+    expr: Tuple[Any, ...],
+    memo: Optional[dict[int, _BoolNode]] = None,
+) -> _BoolNode:
     """Convert a structured GuardID expression_key tuple into a _BoolNode."""
+    if memo is None:
+        memo = {}
+    obj_id = id(expr)
+    cached = memo.get(obj_id)
+    if cached is not None:
+        return cached
     if not expr:
-        return ("true",)
-    tag = expr[0]
-    if tag == "bool":
-        return ("true",) if expr[1] else ("false",)
-    if tag == "atom":
-        return ("atom", f"g:{expr[1]}")
-    if tag == "unknown":
-        return ("atom", f"u:{expr[1]}")
-    if tag == "not":
-        return ("not", _bool_node_from_guard_expr(expr[1]))
-    if tag == "and":
-        children = [_bool_node_from_guard_expr(c) for c in expr[1:]]
-        if not children:
-            return ("true",)
-        acc = children[0]
-        for child in children[1:]:
-            acc = _bool_and(acc, child)
-        return acc
-    if tag == "or":
-        children = [_bool_node_from_guard_expr(c) for c in expr[1:]]
-        if not children:
-            return ("false",)
-        acc = children[0]
-        for child in children[1:]:
-            if acc == ("true",) or child == ("true",):
-                acc = ("true",)
-            elif acc == ("false",):
-                acc = child
-            elif child == ("false",):
-                pass
+        res: _BoolNode = ("true",)
+    else:
+        tag = expr[0]
+        if tag == "bool":
+            res = ("true",) if expr[1] else ("false",)
+        elif tag == "atom":
+            res = ("atom", f"g:{expr[1]}")
+        elif tag == "unknown":
+            res = ("atom", f"u:{expr[1]}")
+        elif tag == "not":
+            res = ("not", _bool_node_from_guard_expr(expr[1], memo))
+        elif tag == "and":
+            children = [_bool_node_from_guard_expr(c, memo) for c in expr[1:]]
+            if not children:
+                res = ("true",)
             else:
-                acc = ("or", acc, child)
-        return acc
-    return ("true",)
+                acc = children[0]
+                for child in children[1:]:
+                    acc = _bool_and(acc, child)
+                res = acc
+        elif tag == "or":
+            children = [_bool_node_from_guard_expr(c, memo) for c in expr[1:]]
+            if not children:
+                res = ("false",)
+            else:
+                acc = children[0]
+                for child in children[1:]:
+                    if acc == ("true",) or child == ("true",):
+                        acc = ("true",)
+                    elif acc == ("false",):
+                        acc = child
+                    elif child == ("false",):
+                        pass
+                    else:
+                        acc = ("or", acc, child)
+                res = acc
+        else:
+            res = ("true",)
+    memo[obj_id] = res
+    return res
 
 
-def _collect_pp_atoms(node: _BoolNode, out: Set[str]) -> None:
-    kind = node[0]
-    if kind == "atom":
-        out.add(node[1])
-    elif kind == "not":
-        _collect_pp_atoms(node[1], out)
-    elif kind in ("and", "or"):
-        _collect_pp_atoms(node[1], out)
-        _collect_pp_atoms(node[2], out)
+def _collect_pp_atoms(
+    node: _BoolNode,
+    out: Set[str],
+    visited: Optional[Set[int]] = None,
+) -> None:
+    if visited is None:
+        visited = set()
+    stack: list[_BoolNode] = [node]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        kind = cur[0]
+        if kind == "atom":
+            out.add(cur[1])
+        elif kind == "not":
+            stack.append(cur[1])
+        elif kind in ("and", "or"):
+            stack.append(cur[1])
+            stack.append(cur[2])
 
 
-def _eval_pp_mask(node: _BoolNode, atom_masks: Mapping[str, int], full_mask: int) -> int:
-    kind = node[0]
-    if kind == "true":
-        return full_mask
-    if kind == "false":
-        return 0
-    if kind == "atom":
-        return atom_masks[node[1]]
-    if kind == "not":
-        return full_mask ^ _eval_pp_mask(node[1], atom_masks, full_mask)
-    if kind == "and":
-        return _eval_pp_mask(node[1], atom_masks, full_mask) & _eval_pp_mask(node[2], atom_masks, full_mask)
-    if kind == "or":
-        return _eval_pp_mask(node[1], atom_masks, full_mask) | _eval_pp_mask(node[2], atom_masks, full_mask)
-    return full_mask
+def _eval_pp_mask(
+    node: _BoolNode,
+    atom_masks: Mapping[str, int],
+    full_mask: int,
+    memo: Optional[dict[int, int]] = None,
+) -> int:
+    if memo is None:
+        memo = {}
+    stack: list[tuple[_BoolNode, bool]] = [(node, False)]
+    while stack:
+        cur, ready = stack.pop()
+        obj_id = id(cur)
+        if obj_id in memo:
+            continue
+        kind = cur[0]
+        if kind == "true":
+            memo[obj_id] = full_mask
+            continue
+        if kind == "false":
+            memo[obj_id] = 0
+            continue
+        if kind == "atom":
+            memo[obj_id] = atom_masks[cur[1]]
+            continue
+        if kind == "not":
+            if not ready:
+                stack.append((cur, True))
+                stack.append((cur[1], False))
+            else:
+                memo[obj_id] = full_mask ^ memo[id(cur[1])]
+            continue
+        if kind in ("and", "or"):
+            if not ready:
+                stack.append((cur, True))
+                stack.append((cur[1], False))
+                stack.append((cur[2], False))
+            else:
+                lhs = memo[id(cur[1])]
+                rhs = memo[id(cur[2])]
+                memo[obj_id] = (lhs & rhs) if kind == "and" else (lhs | rhs)
+            continue
+        memo[obj_id] = full_mask
+    return memo[id(node)]
 
 
 def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:

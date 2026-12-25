@@ -98,28 +98,39 @@ def _symbolically_equivalent_guards(
     without deciding that condition's value.
     """
     symbolic_arena = GuardArena(max_atoms=arena.max_atoms)
+    memo: dict[GuardID, GuardID] = {}
 
     def abstract(guard: GuardID) -> GuardID:
-        key = guard.expression_key
-        tag = key[0]
-        if tag == "bool":
-            return symbolic_arena.true() if key[1] else symbolic_arena.false()
-        if tag == "atom":
-            return GuardID(("atom", key[1]))
-        if tag == "unknown":
-            return GuardID(("atom", f"opaque:{key[1]}"))
-        if tag == "not":
-            assert isinstance(key[1], tuple)
-            return symbolic_arena.not_(abstract(GuardID(key[1])))
-        if tag == "and":
-            return symbolic_arena.and_(*(
-                abstract(GuardID(item)) for item in key[1:] if isinstance(item, tuple)
-            ))
-        if tag == "or":
-            return symbolic_arena.or_(*(
-                abstract(GuardID(item)) for item in key[1:] if isinstance(item, tuple)
-            ))
-        raise ValueError(f"unsupported guard expression tag {tag!r}")
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            if node in memo:
+                continue
+            tag = node.tag
+            if tag == "bool":
+                memo[node] = symbolic_arena.true() if node.expression_key[1] else symbolic_arena.false()
+                continue
+            if tag == "atom":
+                memo[node] = GuardID.make("atom", (), ("atom", node.expression_key[1]))
+                continue
+            if tag == "unknown":
+                memo[node] = GuardID.make("atom", (), ("atom", f"opaque:{node.expression_key[1]}"))
+                continue
+            if tag not in ("not", "and", "or"):
+                raise ValueError(f"unsupported guard expression tag {tag!r}")
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    if child not in memo:
+                        stack.append((child, False))
+                continue
+            if tag == "not":
+                memo[node] = symbolic_arena.not_(memo[node.children[0]])
+            elif tag == "and":
+                memo[node] = symbolic_arena.and_(*(memo[c] for c in node.children))
+            else:
+                memo[node] = symbolic_arena.or_(*(memo[c] for c in node.children))
+        return memo[guard]
 
     return symbolic_arena.equivalent(abstract(left), abstract(right)) is Proof.YES
 

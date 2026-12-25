@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import itertools
 import operator
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from alforce.hir.semantic_values import GuardExpressionPart, GuardedValue, GuardID
 from alforce.hir.source_model import (
@@ -86,16 +85,65 @@ _FALSE = GuardID(("bool", 0))
 #: ordinary atom's. Both are keyed by a digest of the atom's identity, so the
 #: two key spaces must stay apart in an assignment.
 _UNKNOWN_VAR_PREFIX = "unknown:"
-#: Expression tags whose guard is a single opaque literal: ``and_``/``or_``
-#: flattening and the post-flatten complement scan already treat them
-#: correctly, so the pre-flatten complement scan skips them.
-_ATOMIC_TAGS = frozenset({("atom",), ("bool",), ("unknown",)})
+_GUARD_SORT_KEY = operator.attrgetter("digest")
+_MAX_TRUTH_TABLE_ATOMS = 8
+_TT_FULL_MASKS: tuple[int, ...] = tuple(
+    (1 << (1 << k)) - 1 for k in range(_MAX_TRUTH_TABLE_ATOMS + 1)
+)
 
 
-def _nested_guard(value: GuardExpressionPart) -> GuardID:
-    if not isinstance(value, tuple):
-        raise ValueError("compound guard child must be a nested expression tuple")
-    return GuardID(value)
+def _build_tt_var_masks() -> tuple[tuple[int, ...], ...]:
+    tables: list[tuple[int, ...]] = [()]
+    for k in range(1, _MAX_TRUTH_TABLE_ATOMS + 1):
+        n_bits = 1 << k
+        var_masks: list[int] = []
+        for i in range(k):
+            period = 1 << (i + 1)
+            half = 1 << i
+            block = ((1 << half) - 1) << half
+            mask = 0
+            for shift in range(0, n_bits, period):
+                mask |= block << shift
+            var_masks.append(mask)
+        tables.append(tuple(var_masks))
+    return tuple(tables)
+
+
+_TT_VAR_MASKS: tuple[tuple[int, ...], ...] = _build_tt_var_masks()
+
+
+def _is_literal(guard: GuardID) -> bool:
+    tag = guard.tag
+    if tag == "atom" or tag == "unknown":
+        return True
+    if tag == "not" and len(guard.children) == 1:
+        ctag = guard.children[0].tag
+        return ctag == "atom" or ctag == "unknown"
+    return False
+
+
+def _is_trivially_falsifiable(guard: GuardID) -> bool:
+    """True when *guard* definitely has a falsifying assignment (not a tautology)."""
+    if _is_literal(guard):
+        return True
+    if guard.tag == "and":
+        return any(_is_literal(c) for c in guard.children)
+    return False
+
+
+@dataclass(slots=True)
+class _ConstraintComponent:
+    mask: int
+    guards: list[GuardID]
+    sat: Proof | None
+    version: int
+
+
+def _is_unknown_lit(guard: GuardID) -> bool:
+    return guard.tag == "unknown" or (
+        guard.tag == "not" and len(guard.children) == 1
+        and guard.children[0].tag == "unknown"
+    )
 
 
 def _digest(value: object) -> str:
@@ -118,20 +166,51 @@ class GuardArena:
         self._groups: dict[str, GuardGroup] = {}
         self._constraints: list[GuardID] = []
         self._unknowns: set[str] = set()
-        self._sat_cache: dict[GuardID, Proof] = {}
-        self._sat_cache_n: int = 0
-        self._constraints_sat: Proof | None = None
-        self._repr_cache: dict[GuardExpressionPart, str] = {}
+        self._var_to_idx: dict[str, int] = {}
+        self._atom_mask_cache: dict[GuardID, int] = {}
+        self._indexed_constraints: int = 0
+        self._indexed_constraint_set: set[GuardID] = set()
+        self._all_constraints_mask: int = 0
+        self._has_false_constraint: bool = False
+        self._bit_to_comp: dict[int, int] = {}
+        self._comp_parent: dict[int, int] = {}
+        self._comps: dict[int, _ConstraintComponent] = {}
+        self._next_comp_id: int = 0
+        self._next_comp_version: int = 0
+        self._unchecked_comps: set[int] = set()
+        self._constraints_sat: Proof | None = Proof.YES
+        self._unconstrained_sat_cache: dict[GuardID, Proof] = {}
+        self._unconstrained_may_sat: set[GuardID] = set()
+        self._constrained_sat_cache: dict[
+            GuardID, tuple[int | tuple[int, ...], Proof]
+        ] = {}
+        self._constrained_may_sat: dict[GuardID, int | tuple[int, ...]] = {}
+        self._prop_comp_cache: dict[GuardID | frozenset[GuardID], Proof] = {}
+        self._not_cache: dict[GuardID, GuardID] = {}
+        self._and_nodes: dict[tuple[GuardID, ...], GuardID] = {}
+        self._or_nodes: dict[tuple[GuardID, ...], GuardID] = {}
         self._and2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
         self._or2_cache: dict[tuple[GuardID, GuardID], GuardID] = {}
 
-    def _expr_sort_key(self, ek: GuardExpressionPart) -> str:
-        cached = self._repr_cache.get(ek)
+    def _make_and(self, items: Iterable[GuardID]) -> GuardID:
+        ordered = tuple(sorted(items, key=_GUARD_SORT_KEY))
+        cached = self._and_nodes.get(ordered)
         if cached is not None:
             return cached
-        s = repr(ek)
-        self._repr_cache[ek] = s
-        return s
+        ek: tuple[GuardExpressionPart, ...] = ("and", *(g.expression_key for g in ordered))
+        node = GuardID.make("and", ordered, ek)
+        self._and_nodes[ordered] = node
+        return node
+
+    def _make_or(self, items: Iterable[GuardID]) -> GuardID:
+        ordered = tuple(sorted(items, key=_GUARD_SORT_KEY))
+        cached = self._or_nodes.get(ordered)
+        if cached is not None:
+            return cached
+        ek: tuple[GuardExpressionPart, ...] = ("or", *(g.expression_key for g in ordered))
+        node = GuardID.make("or", ordered, ek)
+        self._or_nodes[ordered] = node
+        return node
 
     @classmethod
     def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
@@ -157,7 +236,7 @@ class GuardArena:
                   for _key, atom in sorted(self._atoms.items())),
             tuple(GuardGroupRecord(group.key, group.arm_guards, group.complete)
                   for _key, group in sorted(self._groups.items())),
-            tuple(sorted(set(self._constraints), key=repr)),
+            tuple(sorted(set(self._constraints), key=_GUARD_SORT_KEY)),
             tuple(sorted(self._unknowns)),
         )
 
@@ -175,7 +254,7 @@ class GuardArena:
         atom_key = _digest((source_key, epoch_key, tokens))
         self._atoms.setdefault(
             atom_key, GuardAtom(atom_key, source_key, epoch_key, tokens))
-        return GuardID(("atom", atom_key))
+        return GuardID.make("atom", (), ("atom", atom_key))
 
     def exclusive_selectors(
         self, source_key: tuple[str | int, ...],
@@ -188,11 +267,11 @@ class GuardArena:
             ("candidate", label)) for label in labels)
         for index, left in enumerate(selectors):
             for right in selectors[index + 1:]:
-                self._constraints.append(self.not_(self.and_(left, right)))
+                self._add_constraint(self.not_(self.and_(left, right)))
         if require_cover:
             if not selectors:
                 raise ValueError("a complete selector universe needs an explicit empty-set arm")
-            self._constraints.append(self.or_(*selectors))
+            self._add_constraint(self.or_(*selectors))
         return selectors
 
     def condition(self, source_key: tuple[str | int, ...],
@@ -291,7 +370,7 @@ class GuardArena:
         del source_key
         key = _digest(("unknown", epoch_key, tokens))
         self._unknowns.add(key)
-        return GuardID(("unknown", key))
+        return GuardID.make("unknown", (), ("unknown", key))
 
     def defined(self, source_key: tuple[str | int, ...],
                 epoch_key: tuple[str | int, ...], name: str,
@@ -308,7 +387,7 @@ class GuardArena:
         defined = self.macro_defined(epoch_key, name)
         nonzero = self.macro_nonzero(epoch_key, name)
         # Undefined identifiers have value zero, so nonzero implies defined.
-        self._constraints.append(self.or_(self.not_(nonzero), defined))
+        self._add_constraint(self.or_(self.not_(nonzero), defined))
         return self.and_(defined, nonzero)
 
     def macro_nonzero(self, epoch_key: tuple[str | int, ...],
@@ -321,9 +400,9 @@ class GuardArena:
         positive = self.atom(("macro-value-positive", name), epoch_key,
                              ("value", name, ">", "0"))
         nonzero = self.macro_nonzero(epoch_key, name)
-        self._constraints.append(self.or_(self.not_(positive), nonzero))
+        self._add_constraint(self.or_(self.not_(positive), nonzero))
         defined = self.macro_defined(epoch_key, name)
-        self._constraints.append(self.or_(self.not_(positive), defined))
+        self._add_constraint(self.or_(self.not_(positive), defined))
         return positive
 
     def macro_negative(self, epoch_key: tuple[str | int, ...],
@@ -331,9 +410,9 @@ class GuardArena:
         negative = self.atom(("macro-value-negative", name), epoch_key,
                              ("value", name, "<", "0"))
         nonzero = self.macro_nonzero(epoch_key, name)
-        self._constraints.append(self.or_(self.not_(negative), nonzero))
+        self._add_constraint(self.or_(self.not_(negative), nonzero))
         defined = self.macro_defined(epoch_key, name)
-        self._constraints.append(self.or_(self.not_(negative), defined))
+        self._add_constraint(self.or_(self.not_(negative), defined))
         return negative
 
     def choice(self, source_key: tuple[str | int, ...],
@@ -374,15 +453,14 @@ class GuardArena:
         exact complement can no longer be recognised by key.  Detecting it here
         collapses the term at construction time instead of leaving the
         contradiction for the solver to rediscover on every query.  At least
-        one side of a complement pair is always non-atomic (its tag is
-        ``not``), so the scan only needs the non-atomic operands and an
-        all-atom call pays no set allocation.
+        one side of a complement pair is always a ``not`` node, so checking
+        ``g.children[0] in present`` avoids allocating negated guards.
         """
-        non_atomic = [g for g in guards if g.expression_key[:1] not in _ATOMIC_TAGS]
-        if not non_atomic:
+        negated = [g.children[0] for g in guards if g.tag == "not" and g.children]
+        if not negated:
             return False
         present = set(guards)
-        return any(self.not_(g) in present for g in non_atomic)
+        return any(inner in present for inner in negated)
 
     def and_(self, *guards: GuardID) -> GuardID:
         n = len(guards)
@@ -390,8 +468,6 @@ class GuardArena:
             return _TRUE
         if n == 1:
             return guards[0]
-        if self._contains_complement_pair(guards):
-            return _FALSE
         if n == 2:
             a, b = guards
             if a is _FALSE or b is _FALSE:
@@ -406,97 +482,126 @@ class GuardArena:
                 return b
             if b == _TRUE or a == b:
                 return a
+            if (
+                (a.tag == "not" and a.children and a.children[0] == b)
+                or (b.tag == "not" and b.children and b.children[0] == a)
+            ):
+                return _FALSE
             pair = (a, b)
             cached = self._and2_cache.get(pair)
             if cached is not None:
                 return cached
-        elif all(g is _TRUE or g == _TRUE for g in guards):
-            return _TRUE
+        else:
+            if self._contains_complement_pair(guards):
+                return _FALSE
+            if all(g is _TRUE or g == _TRUE for g in guards):
+                return _TRUE
         items: set[GuardID] = set()
         for guard in guards:
-            if guard == _FALSE:
+            if guard is _FALSE or guard == _FALSE:
                 return _FALSE
-            if guard == _TRUE:
+            if guard is _TRUE or guard == _TRUE:
                 continue
-            if guard.expression_key[:1] == ("and",):
-                items.update(_nested_guard(item) for item in guard.expression_key[1:])
+            if guard.tag == "and":
+                items.update(guard.children)
             else:
                 items.add(guard)
         if not items:
             return _TRUE
+        has_neg_and = False
+        unions: list[GuardID] = []
         for item in items:
-            if self.not_(item) in items:
-                return _FALSE
+            tag = item.tag
+            if tag == "not" and item.children:
+                inner = item.children[0]
+                if inner in items:
+                    return _FALSE
+                if inner.tag == "and":
+                    has_neg_and = True
+            elif tag == "or":
+                unions.append(item)
 
         # A selected arm already implies a union containing that arm.
         # Conjunctions were flattened above, so match all factors of an arm:
         # A & B & ((A & B) | C) -> A & B.
-        unions = [g for g in items if g.expression_key[0] == "or"]
         if unions and len(items) > 1:
-            factors = {g.expression_key for g in items}
             for union in unions:
-                for arm in union.expression_key[1:]:
-                    if arm in factors or (
-                        isinstance(arm, tuple) and arm[0] == "and"
-                        and all(part in factors for part in arm[1:])
+                for arm in union.children:
+                    if arm in items or (
+                        arm.tag == "and"
+                        and all(part in items for part in arm.children)
                     ):
                         items.remove(union)
                         break
 
         # Simplify negated conjunctions: A & !(A & B) -> A & !B, !A & !(A & B) -> !A.
-        if any(
-            g.expression_key[:1] == ("not",)
-            and isinstance(g.expression_key[1], tuple)
-            and g.expression_key[1][:1] == ("and",)
-            for g in items
-        ):
-            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
-                if isinstance(k, tuple) and k[:1] == ("not",):
-                    return k[1]
-                return ("not", k)
-
+        if has_neg_and:
             changed = True
             while changed:
                 changed = False
-                item_keys = {g.expression_key for g in items}
-                next_items: set[GuardID] = set()
+                negated_in_items = {
+                    g.children[0] for g in items if g.tag == "not" and g.children
+                }
+                to_remove: list[GuardID] | None = None
+                to_add: list[GuardID] | None = None
                 for g in items:
-                    ek = g.expression_key
-                    if (
-                        ek[:1] == ("not",)
-                        and isinstance(ek[1], tuple)
-                        and ek[1][:1] == ("and",)
-                    ):
-                        sub = ek[1][1:]
-                        if any(_neg_key(s) in item_keys for s in sub):
+                    if g.tag == "not" and g.children and g.children[0].tag == "and":
+                        sub = g.children[0].children
+                        falsified = False
+                        has_present = False
+                        for s in sub:
+                            if s in items:
+                                has_present = True
+                            elif s.tag == "not" and s.children:
+                                if s.children[0] in items:
+                                    falsified = True
+                                    break
+                            elif s in negated_in_items:
+                                falsified = True
+                                break
+                        if falsified:
+                            if to_remove is None:
+                                to_remove = []
+                            to_remove.append(g)
                             changed = True
                             continue
-                        rem = [s for s in sub if s not in item_keys]
+                        if not has_present:
+                            continue
+                        rem = [s for s in sub if s not in items]
                         if not rem:
                             return _FALSE
+                        if to_remove is None:
+                            to_remove = []
+                        to_remove.append(g)
+                        if to_add is None:
+                            to_add = []
                         if len(rem) == 1:
-                            ng = self.not_(_nested_guard(rem[0]))
-                            if self.not_(ng) in next_items or self.not_(ng) in items:
+                            ng = self.not_(rem[0])
+                            if ng.tag == "not" and ng.children:
+                                if ng.children[0] in items:
+                                    return _FALSE
+                            elif ng in negated_in_items:
                                 return _FALSE
-                            next_items.add(ng)
+                            to_add.append(ng)
                             changed = True
                             continue
-                        if len(rem) < len(sub):
-                            next_items.add(GuardID(("not", ("and", *rem))))
-                            changed = True
-                            continue
-                    next_items.add(g)
-                items = next_items
-                if not items:
-                    return _TRUE
-                for item in items:
-                    if self.not_(item) in items:
-                        return _FALSE
+                        to_add.append(self.not_(self._make_and(rem)))
+                        changed = True
+                if changed:
+                    if to_remove is not None:
+                        items.difference_update(to_remove)
+                    if to_add is not None:
+                        items.update(to_add)
+                    if not items:
+                        return _TRUE
+                    for item in items:
+                        if item.tag == "not" and item.children and item.children[0] in items:
+                            return _FALSE
 
         if len(items) == 1:
             res = next(iter(items))
         else:
-            res = GuardID(("and", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+            res = self._make_and(items)
         if n == 2:
             self._and2_cache[(guards[0], guards[1])] = res
         return res
@@ -536,8 +641,8 @@ class GuardArena:
                 return _TRUE
             if guard == _FALSE:
                 continue
-            if guard.expression_key[:1] == ("or",):
-                items.update(_nested_guard(item) for item in guard.expression_key[1:])
+            if guard.tag == "or":
+                items.update(guard.children)
             else:
                 items.add(guard)
         if not items:
@@ -548,16 +653,10 @@ class GuardArena:
         if len(items) == 1:
             return next(iter(items))
         if 2 <= len(items) <= 32:
-            def _neg_key(k: GuardExpressionPart) -> GuardExpressionPart:
-                if isinstance(k, tuple) and k[:1] == ("not",):
-                    return k[1]
-                return ("not", k)
-
-            clauses: list[frozenset[GuardExpressionPart]] = []
-            seen_clauses: set[frozenset[GuardExpressionPart]] = set()
+            clauses: list[frozenset[GuardID]] = []
+            seen_clauses: set[frozenset[GuardID]] = set()
             for g in items:
-                ek = g.expression_key
-                cl = frozenset(ek[1:] if ek[:1] == ("and",) else (ek,))
+                cl = frozenset(g.children if g.tag == "and" else (g,))
                 if cl not in seen_clauses:
                     seen_clauses.add(cl)
                     clauses.append(cl)
@@ -574,8 +673,35 @@ class GuardArena:
                     clauses = filtered
                     changed = True
                     continue
-                # Complementary pair resolution: (X & A) | (X & !A) -> X.
+                # Unit complement reduction: A | (!A & X) -> A | X.
                 n_cl = len(clauses)
+                for i in range(n_cl):
+                    ci = clauses[i]
+                    if len(ci) != 1:
+                        continue
+                    lit = next(iter(ci))
+                    if _is_unknown_lit(lit):
+                        continue
+                    neg_lit = self.not_(lit)
+                    for j in range(n_cl):
+                        if j == i or neg_lit not in clauses[j]:
+                            continue
+                        reduced = clauses[j] - {neg_lit}
+                        if not reduced:
+                            return _TRUE
+                        next_clauses = [
+                            c for idx, c in enumerate(clauses) if idx != j
+                        ]
+                        if reduced not in next_clauses:
+                            next_clauses.append(reduced)
+                        clauses = next_clauses
+                        changed = True
+                        break
+                    if changed:
+                        break
+                if changed:
+                    continue
+                # Complementary pair resolution: (X & A) | (X & !A) -> X.
                 for i in range(n_cl):
                     ci = clauses[i]
                     for j in range(i + 1, n_cl):
@@ -587,15 +713,7 @@ class GuardArena:
                         if len(d1) == 1 and len(d2) == 1:
                             k1 = next(iter(d1))
                             k2 = next(iter(d2))
-                            is_unknown_lit = isinstance(k1, tuple) and (
-                                k1[:1] == ("unknown",)
-                                or (
-                                    k1[:1] == ("not",)
-                                    and isinstance(k1[1], tuple)
-                                    and k1[1][:1] == ("unknown",)
-                                )
-                            )
-                            if not is_unknown_lit and _neg_key(k1) == k2:
+                            if not _is_unknown_lit(k1) and self.not_(k1) == k2:
                                 merged = ci & cj
                                 if not merged:
                                     return _TRUE
@@ -614,17 +732,17 @@ class GuardArena:
             simplified: list[GuardID] = []
             for cl in clauses:
                 if len(cl) == 1:
-                    simplified.append(_nested_guard(next(iter(cl))))
+                    simplified.append(next(iter(cl)))
                 else:
-                    simplified.append(self.and_(*(_nested_guard(k) for k in cl)))
+                    simplified.append(self.and_(*cl))
             if len(simplified) == 1:
                 res = simplified[0]
             else:
-                res = GuardID(("or", *sorted((g.expression_key for g in simplified), key=self._expr_sort_key)))
+                res = self._make_or(simplified)
             if n == 2:
                 self._or2_cache[(guards[0], guards[1])] = res
             return res
-        res = GuardID(("or", *sorted((g.expression_key for g in items), key=self._expr_sort_key)))
+        res = self._make_or(items)
         if n == 2:
             self._or2_cache[(guards[0], guards[1])] = res
         return res
@@ -634,221 +752,808 @@ class GuardArena:
             return _FALSE
         if guard is _FALSE or guard == _FALSE:
             return _TRUE
-        if guard.expression_key[:1] == ("not",):
-            return _nested_guard(guard.expression_key[1])
-        return GuardID(("not", guard.expression_key))
+        if guard.tag == "not" and guard.children:
+            return guard.children[0]
+        cached = self._not_cache.get(guard)
+        if cached is not None:
+            return cached
+        res = GuardID.make("not", (guard,), ("not", guard.expression_key))
+        self._not_cache[guard] = res
+        self._not_cache[res] = guard
+        return res
 
     def restrict(self, guard: GuardID,
                  assignments: Mapping[GuardID, bool]) -> GuardID:
-        if guard in assignments:
-            return self.true() if assignments[guard] else self.false()
-        tag = guard.expression_key[0]
-        if tag == "not":
-            return self.not_(self.restrict(_nested_guard(guard.expression_key[1]), assignments))
-        if tag == "and":
-            return self.and_(*(self.restrict(_nested_guard(x), assignments)
-                               for x in guard.expression_key[1:]))
-        if tag == "or":
-            return self.or_(*(self.restrict(_nested_guard(x), assignments)
-                              for x in guard.expression_key[1:]))
-        return guard
+        memo: dict[GuardID, GuardID] = {}
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            if node in memo:
+                continue
+            if node in assignments:
+                memo[node] = _TRUE if assignments[node] else _FALSE
+                continue
+            tag = node.tag
+            if tag not in ("not", "and", "or"):
+                memo[node] = node
+                continue
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    if child not in memo:
+                        stack.append((child, False))
+                continue
+            if tag == "not":
+                memo[node] = self.not_(memo[node.children[0]])
+            elif tag == "and":
+                memo[node] = self.and_(*(memo[c] for c in node.children))
+            else:
+                memo[node] = self.or_(*(memo[c] for c in node.children))
+        return memo[guard]
 
-    def _atoms_in(self, guard: GuardID) -> set[str]:
-        out: set[str] = set()
+    def _var_bit(self, key: str) -> int:
+        idx = self._var_to_idx.get(key)
+        if idx is None:
+            idx = len(self._var_to_idx)
+            self._var_to_idx[key] = idx
+        return 1 << idx
 
-        def _walk(key: tuple[Any, ...]) -> None:
-            tag = key[0]
+    def _atom_mask(self, guard: GuardID) -> int:
+        while guard.tag == "not" and guard.children:
+            guard = guard.children[0]
+        cached = self._atom_mask_cache.get(guard)
+        if cached is not None:
+            return cached
+        cache = self._atom_mask_cache
+        stack: list[tuple[GuardID, bool]] = [(guard, False)]
+        while stack:
+            node, ready = stack.pop()
+            while node.tag == "not" and node.children:
+                node = node.children[0]
+            if node in cache:
+                continue
+            tag = node.tag
             if tag == "atom":
-                out.add(str(key[1]))
-            elif tag == "unknown":
-                out.add(_UNKNOWN_VAR_PREFIX + str(key[1]))
-            elif tag in {"and", "or"}:
-                for sub in key[1:]:
-                    _walk(sub)
-            elif tag == "not":
-                _walk(key[1])
-
-        _walk(guard.expression_key)
-        return out
+                cache[node] = self._var_bit(str(node.expression_key[1]))
+                continue
+            if tag == "unknown":
+                cache[node] = self._var_bit(
+                    _UNKNOWN_VAR_PREFIX + str(node.expression_key[1])
+                )
+                continue
+            if tag not in ("and", "or"):
+                cache[node] = 0
+                continue
+            if not ready:
+                stack.append((node, True))
+                for child in node.children:
+                    while child.tag == "not" and child.children:
+                        child = child.children[0]
+                    if child not in cache:
+                        stack.append((child, False))
+                continue
+            mask = 0
+            for child in node.children:
+                while child.tag == "not" and child.children:
+                    child = child.children[0]
+                mask |= cache[child]
+            cache[node] = mask
+        return cache[guard]
 
     def _contains_unknown(self, guard: GuardID) -> bool:
-        def _walk(key: tuple[Any, ...]) -> bool:
-            tag = key[0]
-            if tag == "unknown":
-                return True
-            if tag in {"and", "or"}:
-                return any(_walk(sub) for sub in key[1:])
-            if tag == "not":
-                return _walk(key[1])
-            return False
+        return guard.has_unknown
 
-        return _walk(guard.expression_key)
+    def _add_constraint(self, constraint: GuardID) -> None:
+        if self._indexed_constraints != len(self._constraints):
+            self._sync_constraints()
+        if constraint in self._indexed_constraint_set:
+            return
+        self._constraints.append(constraint)
+        self._indexed_constraints = len(self._constraints)
+        self._index_constraint(constraint)
 
-    def _evaluate(self, guard: GuardID, assignment: Mapping[str, bool]) -> bool:
-        key = guard.expression_key
-        if key == _TRUE.expression_key:
-            return True
-        if key == _FALSE.expression_key:
-            return False
-        if key[0] == "atom":
-            return assignment[str(key[1])]
-        if key[0] == "unknown":
-            return assignment[_UNKNOWN_VAR_PREFIX + str(key[1])]
-        if key[0] == "not":
-            return not self._evaluate(_nested_guard(key[1]), assignment)
-        if key[0] == "and":
-            return all(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
-        if key[0] == "or":
-            return any(self._evaluate(_nested_guard(x), assignment) for x in key[1:])
-        raise ValueError(f"unknown guard expression tag: {key[0]!r}")
+    def _sync_constraints(self) -> None:
+        constraints = self._constraints
+        n = len(constraints)
+        while self._indexed_constraints < n:
+            c = constraints[self._indexed_constraints]
+            self._indexed_constraints += 1
+            self._index_constraint(c)
 
-    def _dpll_satisfiable(self, guard: GuardID, atoms: list[str], *, max_branches: int = 8192) -> Proof:
-        atom_var = {atom: idx + 1 for idx, atom in enumerate(atoms)}
-        next_var = len(atoms) + 2  # 1..len(atoms) are atoms; len(atoms)+1 is TRUE const
-        true_lit = len(atoms) + 1
-        clauses: list[list[int]] = [[true_lit]]
-        memo: dict[tuple[Any, ...], int] = {}
+    def _find_comp(self, cid: int) -> int:
+        parent = self._comp_parent
+        root = cid
+        while parent[root] != root:
+            root = parent[root]
+        cur = cid
+        while parent[cur] != root:
+            nxt = parent[cur]
+            parent[cur] = root
+            cur = nxt
+        return root
 
-        def encode(key: tuple[Any, ...]) -> int:
+    def _index_constraint(self, constraint: GuardID) -> None:
+        if constraint in self._indexed_constraint_set:
+            return
+        self._indexed_constraint_set.add(constraint)
+        if constraint is _TRUE or constraint == _TRUE:
+            return
+        if constraint is _FALSE or constraint == _FALSE:
+            self._has_false_constraint = True
+            self._constraints_sat = Proof.NO
+            return
+        c_mask = self._atom_mask(constraint)
+        if c_mask == 0:
+            if self._solve_formula(constraint, mask=0) is Proof.NO:
+                self._has_false_constraint = True
+                self._constraints_sat = Proof.NO
+            return
+        overlap = c_mask & self._all_constraints_mask
+        if overlap == 0:
+            cid = self._next_comp_id
+            self._next_comp_id += 1
+            self._next_comp_version += 1
+            self._comp_parent[cid] = cid
+            self._comps[cid] = _ConstraintComponent(
+                c_mask, [constraint], None, self._next_comp_version
+            )
+            m = c_mask
+            while m:
+                lsb = m & -m
+                self._bit_to_comp[lsb.bit_length() - 1] = cid
+                m ^= lsb
+            self._all_constraints_mask |= c_mask
+            self._unchecked_comps.add(cid)
+            if self._constraints_sat is not Proof.NO:
+                self._constraints_sat = None
+            return
+        roots: list[int] = []
+        seen_roots: set[int] = set()
+        m = overlap
+        while m:
+            lsb = m & -m
+            root = self._find_comp(self._bit_to_comp[lsb.bit_length() - 1])
+            if root not in seen_roots:
+                seen_roots.add(root)
+                roots.append(root)
+            m ^= lsb
+        target = max(roots, key=lambda r: len(self._comps[r].guards))
+        target_comp = self._comps[target]
+        for r in roots:
+            if r == target:
+                continue
+            other = self._comps.pop(r)
+            self._comp_parent[r] = target
+            self._unchecked_comps.discard(r)
+            target_comp.mask |= other.mask
+            target_comp.guards.extend(other.guards)
+        new_bits = c_mask & ~self._all_constraints_mask
+        m = new_bits
+        while m:
+            lsb = m & -m
+            self._bit_to_comp[lsb.bit_length() - 1] = target
+            m ^= lsb
+        target_comp.mask |= c_mask
+        target_comp.guards.append(constraint)
+        target_comp.sat = None
+        self._next_comp_version += 1
+        target_comp.version = self._next_comp_version
+        self._all_constraints_mask |= c_mask
+        self._unchecked_comps.add(target)
+        if self._constraints_sat is not Proof.NO:
+            self._constraints_sat = None
+
+    def _ensure_constraints_checked(self) -> Proof:
+        if self._indexed_constraints != len(self._constraints):
+            self._sync_constraints()
+        if self._has_false_constraint:
+            self._constraints_sat = Proof.NO
+            return Proof.NO
+        if self._constraints_sat is not None and not self._unchecked_comps:
+            return self._constraints_sat
+        if self._unchecked_comps:
+            for cid in list(self._unchecked_comps):
+                comp = self._comps.get(cid)
+                if comp is None:
+                    continue
+                c_guard = (
+                    comp.guards[0]
+                    if len(comp.guards) == 1
+                    else self.and_(*comp.guards)
+                )
+                comp.sat = self._solve_formula(c_guard)
+            self._unchecked_comps.clear()
+        overall = Proof.YES
+        for comp in self._comps.values():
+            if comp.sat is Proof.NO:
+                overall = Proof.NO
+                break
+            if comp.sat is Proof.UNKNOWN:
+                overall = Proof.UNKNOWN
+        self._constraints_sat = overall
+        return overall
+
+    def _overlapping_components(
+        self, overlap: int
+    ) -> tuple[list[int], int | tuple[int, ...]]:
+        roots: list[int] = []
+        seen: set[int] = set()
+        m = overlap
+        while m:
+            lsb = m & -m
+            root = self._find_comp(self._bit_to_comp[lsb.bit_length() - 1])
+            if root not in seen:
+                seen.add(root)
+                roots.append(root)
+            m ^= lsb
+        if len(roots) == 1:
+            return roots, self._comps[roots[0]].version
+        versions = [self._comps[r].version for r in roots]
+        versions.sort()
+        return roots, tuple(versions)
+
+    def _eval_truth_table_conj(
+        self, conjuncts: tuple[GuardID, ...], mask: int
+    ) -> tuple[int, int]:
+        """Evaluate conjunction of *conjuncts* over all 2**k truth assignments."""
+        k = mask.bit_count()
+        full_mask = _TT_FULL_MASKS[k]
+        var_tt: dict[int, int] = {}
+        if k > 0:
+            tt_table = _TT_VAR_MASKS[k]
+            m = mask
+            local_idx = 0
+            while m:
+                lsb = m & -m
+                var_tt[lsb] = tt_table[local_idx]
+                local_idx += 1
+                m ^= lsb
+        memo: dict[GuardID, int] = {}
+        total_tt = full_mask
+        for root in conjuncts:
+            if root not in memo:
+                stack: list[tuple[GuardID, bool]] = [(root, False)]
+                while stack:
+                    node, ready = stack.pop()
+                    if node in memo:
+                        continue
+                    tag = node.tag
+                    if tag == "bool":
+                        memo[node] = full_mask if node.expression_key[1] else 0
+                        continue
+                    if tag == "atom" or tag == "unknown":
+                        memo[node] = var_tt[self._atom_mask(node)]
+                        continue
+                    if tag not in ("not", "and", "or"):
+                        raise ValueError(f"unknown guard expression tag: {tag!r}")
+                    if not ready:
+                        stack.append((node, True))
+                        for child in node.children:
+                            if child not in memo:
+                                stack.append((child, False))
+                        continue
+                    if tag == "not":
+                        memo[node] = full_mask ^ memo[node.children[0]]
+                    elif tag == "and":
+                        acc = full_mask
+                        for c in node.children:
+                            acc &= memo[c]
+                        memo[node] = acc
+                    else:
+                        acc = 0
+                        for c in node.children:
+                            acc |= memo[c]
+                        memo[node] = acc
+            total_tt &= memo[root]
+            if total_tt == 0:
+                return 0, full_mask
+        return total_tt, full_mask
+
+    def _dpll_satisfiable_conj(
+        self, conjuncts: tuple[GuardID, ...], mask: int, *, max_branches: int = 8192
+    ) -> Proof:
+        bit_to_lit: dict[int, int] = {}
+        m = mask
+        next_var = 1
+        while m:
+            lsb = m & -m
+            bit_to_lit[lsb] = next_var << 1
+            next_var += 1
+            m ^= lsb
+
+        unit_lits: list[int] = []
+        bin_flat: list[int] = []
+        long_raw: list[list[int]] = []
+        memo: dict[GuardID, int] = {}
+        atom_mask = self._atom_mask
+
+        def encode_node(target: GuardID) -> int:
             nonlocal next_var
-            cached_lit = memo.get(key)
-            if cached_lit is not None:
-                return cached_lit
-            tag = key[0]
-            if tag == "bool":
-                lit = true_lit if key[1] else -true_lit
-            elif tag == "atom":
-                lit = atom_var[str(key[1])]
-            elif tag == "unknown":
-                lit = atom_var[_UNKNOWN_VAR_PREFIX + str(key[1])]
-            elif tag == "not":
-                lit = -encode(key[1])
-            elif tag == "and":
-                subs = [encode(sub) for sub in key[1:]]
-                if not subs:
-                    lit = true_lit
-                elif len(subs) == 1:
-                    lit = subs[0]
+            cached = memo.get(target)
+            if cached is not None:
+                return cached
+            st_node: list[GuardID] = [target]
+            st_ready: list[bool] = [False]
+            while st_node:
+                node = st_node.pop()
+                ready = st_ready.pop()
+                if node in memo:
+                    continue
+                tag = node.tag
+                if tag == "bool":
+                    memo[node] = 1 if node.expression_key[1] else 0
+                    continue
+                if tag == "atom" or tag == "unknown":
+                    memo[node] = bit_to_lit[atom_mask(node)]
+                    continue
+                if tag not in ("not", "and", "or"):
+                    raise ValueError(f"unknown guard expression tag: {tag!r}")
+                if not ready:
+                    st_node.append(node)
+                    st_ready.append(True)
+                    for child in node.children:
+                        if child not in memo:
+                            st_node.append(child)
+                            st_ready.append(False)
+                    continue
+                if tag == "not":
+                    memo[node] = memo[node.children[0]] ^ 1
+                elif tag == "and":
+                    subs = [memo[c] for c in node.children]
+                    if not subs:
+                        lit = 1
+                    elif len(subs) == 1:
+                        lit = subs[0]
+                    else:
+                        lit = next_var << 1
+                        next_var += 1
+                        neg_lit = lit ^ 1
+                        for c in subs:
+                            bin_flat.append(neg_lit)
+                            bin_flat.append(c)
+                        long_raw.append([lit, *(c ^ 1 for c in subs)])
+                    memo[node] = lit
                 else:
-                    lit = next_var
-                    next_var += 1
-                    for c in subs:
-                        clauses.append([-lit, c])
-                    clauses.append([lit, *(-c for c in subs)])
-            elif tag == "or":
-                subs = [encode(sub) for sub in key[1:]]
-                if not subs:
-                    lit = -true_lit
-                elif len(subs) == 1:
-                    lit = subs[0]
-                else:
-                    lit = next_var
-                    next_var += 1
-                    for c in subs:
-                        clauses.append([lit, -c])
-                    clauses.append([-lit, *subs])
-            else:
-                raise ValueError(f"unknown guard expression tag: {tag!r}")
-            memo[key] = lit
-            return lit
+                    subs = [memo[c] for c in node.children]
+                    if not subs:
+                        lit = 0
+                    elif len(subs) == 1:
+                        lit = subs[0]
+                    else:
+                        lit = next_var << 1
+                        next_var += 1
+                        neg_lit = lit ^ 1
+                        for c in subs:
+                            bin_flat.append(lit)
+                            bin_flat.append(c ^ 1)
+                        long_raw.append([neg_lit, *subs])
+                    memo[node] = lit
+            return memo[target]
 
-        root_lit = encode(guard.expression_key)
-        clauses.append([root_lit])
+        req_node: list[GuardID] = list(conjuncts)
+        req_pos: list[bool] = [True] * len(conjuncts)
+        while req_node:
+            node = req_node.pop()
+            pos = req_pos.pop()
+            tag = node.tag
+            if tag == "not" and len(node.children) == 1:
+                req_node.append(node.children[0])
+                req_pos.append(not pos)
+                continue
+            if pos and tag == "and":
+                for child in node.children:
+                    req_node.append(child)
+                    req_pos.append(True)
+                continue
+            if not pos and tag == "or":
+                for child in node.children:
+                    req_node.append(child)
+                    req_pos.append(False)
+                continue
+            if pos and tag == "or":
+                children = node.children
+                n_ch = len(children)
+                if n_ch == 0:
+                    return Proof.NO
+                if n_ch == 1:
+                    unit_lits.append(encode_node(children[0]))
+                elif n_ch == 2:
+                    # Encode both operands before appending: encode_node also
+                    # appends Tseitin binary-clause pairs into bin_flat.
+                    l0 = encode_node(children[0])
+                    l1 = encode_node(children[1])
+                    bin_flat.append(l0)
+                    bin_flat.append(l1)
+                else:
+                    long_raw.append([encode_node(c) for c in children])
+                continue
+            if not pos and tag == "and":
+                children = node.children
+                n_ch = len(children)
+                if n_ch == 0:
+                    return Proof.NO
+                if n_ch == 1:
+                    unit_lits.append(encode_node(children[0]) ^ 1)
+                elif n_ch == 2:
+                    l0 = encode_node(children[0]) ^ 1
+                    l1 = encode_node(children[1]) ^ 1
+                    bin_flat.append(l0)
+                    bin_flat.append(l1)
+                else:
+                    long_raw.append([encode_node(c) ^ 1 for c in children])
+                continue
+            lit = encode_node(node)
+            unit_lits.append(lit if pos else (lit ^ 1))
 
         n_vars = next_var - 1
-        budget = [max_branches]
+        n_lits = (n_vars + 1) << 1
+        val: list[int] = [0] * n_lits
+        trail: list[int] = []
+        bin_implies: dict[int, list[int]] = {}
+        watches: dict[int, list[list[int]]] = {}
+        activity: list[float] = [0.0] * (n_vars + 1)
 
-        class _BudgetExceeded(Exception):
-            pass
+        for u in unit_lits:
+            if u == 0:
+                return Proof.NO
+            if u == 1:
+                continue
+            vu = val[u]
+            if vu == -1:
+                return Proof.NO
+            if vu == 0:
+                val[u] = 1
+                val[u ^ 1] = -1
+                trail.append(u)
 
-        def solve(assign: list[int | None]) -> bool:
-            trail: list[int] = []
-            try:
-                while True:
-                    propagated = False
-                    all_sat = True
-                    occurrences = [0] * (n_vars + 1)
-                    for cl in clauses:
-                        sat = False
-                        unassigned: list[int] = []
-                        for lit in cl:
-                            val = assign[abs(lit)]
-                            if val is None:
-                                unassigned.append(lit)
-                            elif (val == 1 and lit > 0) or (val == 0 and lit < 0):
-                                sat = True
-                                break
-                        if sat:
-                            continue
-                        if not unassigned:
+        for idx in range(0, len(bin_flat), 2):
+            a = bin_flat[idx]
+            b = bin_flat[idx + 1]
+            if a == 1 or b == 1 or a == (b ^ 1):
+                continue
+            if a == 0:
+                if b == 0:
+                    return Proof.NO
+                vb = val[b]
+                if vb == -1:
+                    return Proof.NO
+                if vb == 0:
+                    val[b] = 1
+                    val[b ^ 1] = -1
+                    trail.append(b)
+                continue
+            if b == 0 or a == b:
+                va = val[a]
+                if va == -1:
+                    return Proof.NO
+                if va == 0:
+                    val[a] = 1
+                    val[a ^ 1] = -1
+                    trail.append(a)
+                continue
+            na = a ^ 1
+            nb = b ^ 1
+            lst = bin_implies.get(na)
+            if lst is None:
+                bin_implies[na] = [b]
+            else:
+                lst.append(b)
+            lst = bin_implies.get(nb)
+            if lst is None:
+                bin_implies[nb] = [a]
+            else:
+                lst.append(a)
+            activity[a >> 1] += 2.0
+            activity[b >> 1] += 2.0
+
+        for cl in long_raw:
+            taut = False
+            dedup: list[int] = []
+            seen_lits: set[int] = set()
+            for lit in cl:
+                if lit == 1:
+                    taut = True
+                    break
+                if lit == 0:
+                    continue
+                if (lit ^ 1) in seen_lits:
+                    taut = True
+                    break
+                if lit not in seen_lits:
+                    seen_lits.add(lit)
+                    dedup.append(lit)
+            if taut:
+                continue
+            cl_len = len(dedup)
+            if cl_len == 0:
+                return Proof.NO
+            if cl_len == 1:
+                u = dedup[0]
+                vu = val[u]
+                if vu == -1:
+                    return Proof.NO
+                if vu == 0:
+                    val[u] = 1
+                    val[u ^ 1] = -1
+                    trail.append(u)
+            elif cl_len == 2:
+                a, b = dedup[0], dedup[1]
+                na = a ^ 1
+                nb = b ^ 1
+                lst = bin_implies.get(na)
+                if lst is None:
+                    bin_implies[na] = [b]
+                else:
+                    lst.append(b)
+                lst = bin_implies.get(nb)
+                if lst is None:
+                    bin_implies[nb] = [a]
+                else:
+                    lst.append(a)
+                activity[a >> 1] += 2.0
+                activity[b >> 1] += 2.0
+            else:
+                w0, w1 = dedup[0], dedup[1]
+                wl = watches.get(w0)
+                if wl is None:
+                    watches[w0] = [dedup]
+                else:
+                    wl.append(dedup)
+                wl = watches.get(w1)
+                if wl is None:
+                    watches[w1] = [dedup]
+                else:
+                    wl.append(dedup)
+                for lit in dedup:
+                    activity[lit >> 1] += 1.0
+
+        bump = 1.0
+        activity_dirty = False
+
+        def propagate(qhead: int) -> bool:
+            nonlocal bump, activity_dirty
+            while qhead < len(trail):
+                p = trail[qhead]
+                qhead += 1
+                imp = bin_implies.get(p)
+                if imp is not None:
+                    for q in imp:
+                        vq = val[q]
+                        if vq == -1:
+                            activity[p >> 1] += bump
+                            activity[q >> 1] += bump
+                            bump *= 1.05
+                            activity_dirty = True
+                            if bump > 1e100:
+                                for idx in range(1, n_vars + 1):
+                                    activity[idx] *= 1e-100
+                                bump *= 1e-100
                             return False
-                        all_sat = False
-                        if len(unassigned) == 1:
-                            ulit = unassigned[0]
-                            assign[abs(ulit)] = 1 if ulit > 0 else 0
-                            trail.append(abs(ulit))
-                            propagated = True
-                            continue
-                        for pending in unassigned:
-                            occurrences[abs(pending)] += 1
-                    if all_sat:
-                        return True
-                    if not propagated:
+                        if vq == 0:
+                            val[q] = 1
+                            val[q ^ 1] = -1
+                            trail.append(q)
+                neg_p = p ^ 1
+                wlist = watches.get(neg_p)
+                if wlist is None:
+                    continue
+                i = 0
+                wlen = len(wlist)
+                while i < wlen:
+                    cl = wlist[i]
+                    if cl[0] == neg_p:
+                        cl[0], cl[1] = cl[1], cl[0]
+                    first = cl[0]
+                    if val[first] == 1:
+                        i += 1
+                        continue
+                    found = False
+                    for k in range(2, len(cl)):
+                        lit = cl[k]
+                        if val[lit] != -1:
+                            cl[1], cl[k] = lit, neg_p
+                            wl_lit = watches.get(lit)
+                            if wl_lit is None:
+                                watches[lit] = [cl]
+                            else:
+                                wl_lit.append(cl)
+                            wlen -= 1
+                            wlist[i] = wlist[wlen]
+                            wlist.pop()
+                            found = True
+                            break
+                    if found:
+                        continue
+                    if val[first] == -1:
+                        for lit in cl:
+                            activity[lit >> 1] += bump
+                        bump *= 1.05
+                        activity_dirty = True
+                        if bump > 1e100:
+                            for idx in range(1, n_vars + 1):
+                                activity[idx] *= 1e-100
+                            bump *= 1e-100
+                        return False
+                    val[first] = 1
+                    val[first ^ 1] = -1
+                    trail.append(first)
+                    i += 1
+            return True
+
+        if not propagate(0):
+            return Proof.NO
+
+        # Branch on all constrained variables (both original atoms and Tseitin
+        # gate variables): branching on shared Tseitin subformulas avoids
+        # exponential truth-table enumeration over independent multi-atom
+        # subguards.
+        active_vars = sorted(
+            (v for v in range(1, n_vars + 1) if activity[v] > 0.0),
+            key=activity.__getitem__,
+            reverse=True,
+        )
+        n_active = len(active_vars)
+        order_pos = 0
+        dec_var: list[int] = []
+        dec_saved: list[int] = []
+        dec_tried: list[bool] = []
+        budget = max_branches
+
+        while True:
+            best_var = 0
+            if not activity_dirty:
+                while order_pos < n_active:
+                    v = active_vars[order_pos]
+                    order_pos += 1
+                    if val[v << 1] == 0:
+                        best_var = v
                         break
-                # Split on the variable shared by the most unresolved clauses.
-                # Independent macro tests otherwise consume the branch budget
-                # before the common precision selector is considered.
-                var = max(range(1, n_vars + 1), key=occurrences.__getitem__)
-                if budget[0] <= 0:
-                    raise _BudgetExceeded()
-                budget[0] -= 1
-                for val in (1, 0):
-                    assign[var] = val
-                    if solve(assign):
-                        return True
-                assign[var] = None
-                return False
-            finally:
-                for v in trail:
-                    assign[v] = None
+            else:
+                best_act = -1.0
+                for v in active_vars:
+                    if val[v << 1] == 0:
+                        act = activity[v]
+                        if act > best_act:
+                            best_act = act
+                            best_var = v
+            if best_var == 0:
+                return Proof.YES
 
-        try:
-            init_assign: list[int | None] = [None] * (n_vars + 1)
-            return Proof.YES if solve(init_assign) else Proof.NO
-        except _BudgetExceeded:
+            if budget <= 0:
+                return Proof.UNKNOWN
+            budget -= 1
+
+            saved = len(trail)
+            lit = best_var << 1
+            val[lit] = 1
+            val[lit ^ 1] = -1
+            trail.append(lit)
+            dec_var.append(best_var)
+            dec_saved.append(saved)
+            dec_tried.append(False)
+
+            while not propagate(saved):
+                while dec_var:
+                    d_var = dec_var.pop()
+                    d_saved = dec_saved.pop()
+                    tried_second = dec_tried.pop()
+                    while len(trail) > d_saved:
+                        u = trail.pop()
+                        val[u] = 0
+                        val[u ^ 1] = 0
+                    if not tried_second:
+                        neg_lit = (d_var << 1) | 1
+                        val[neg_lit] = 1
+                        val[neg_lit ^ 1] = -1
+                        trail.append(neg_lit)
+                        dec_var.append(d_var)
+                        dec_saved.append(d_saved)
+                        dec_tried.append(True)
+                        saved = d_saved
+                        break
+                else:
+                    return Proof.NO
+
+    def _solve_propositional_conj(
+        self, conjuncts: tuple[GuardID, ...], mask: int
+    ) -> Proof:
+        n_atoms = mask.bit_count()
+        if n_atoms > self.max_atoms:
             return Proof.UNKNOWN
+        if n_atoms <= _MAX_TRUTH_TABLE_ATOMS:
+            tt, _full = self._eval_truth_table_conj(conjuncts, mask)
+            return Proof.YES if tt != 0 else Proof.NO
+        # Decompose top-level conjunctions into atom-disjoint components so
+        # independent sub-guards solve via O(1) literals / <=8-atom truth tables
+        # instead of running DPLL over the combined formula.
+        comp_masks: list[int] = []
+        comp_items: list[list[GuardID]] = []
+        atom_mask = self._atom_mask
+        stack: list[GuardID] = list(conjuncts)
+        while stack:
+            item = stack.pop()
+            if item.tag == "and":
+                stack.extend(item.children)
+                continue
+            imask = atom_mask(item)
+            if imask == 0:
+                if item is _FALSE or item == _FALSE:
+                    return Proof.NO
+                if item is _TRUE or item == _TRUE:
+                    continue
+                tt0, _ = self._eval_truth_table_conj((item,), 0)
+                if tt0 == 0:
+                    return Proof.NO
+                continue
+            hit = -1
+            i = 0
+            while i < len(comp_masks):
+                if comp_masks[i] & imask:
+                    if hit == -1:
+                        comp_masks[i] |= imask
+                        comp_items[i].append(item)
+                        hit = i
+                        i += 1
+                    else:
+                        comp_masks[hit] |= comp_masks[i]
+                        comp_items[hit].extend(comp_items[i])
+                        comp_masks[i] = comp_masks[-1]
+                        comp_masks.pop()
+                        comp_items[i] = comp_items[-1]
+                        comp_items.pop()
+                else:
+                    i += 1
+            if hit == -1:
+                comp_masks.append(imask)
+                comp_items.append([item])
+        overall = Proof.YES
+        prop_cache = self._prop_comp_cache
+        for cmask, citems in zip(comp_masks, comp_items, strict=True):
+            if len(citems) == 1 and _is_literal(citems[0]):
+                continue
+            comp_key: GuardID | frozenset[GuardID] = (
+                citems[0] if len(citems) == 1 else frozenset(citems)
+            )
+            cached_res = prop_cache.get(comp_key)
+            if cached_res is None:
+                c_atoms = cmask.bit_count()
+                if c_atoms <= _MAX_TRUTH_TABLE_ATOMS:
+                    tt, _full = self._eval_truth_table_conj(tuple(citems), cmask)
+                    cached_res = Proof.YES if tt != 0 else Proof.NO
+                else:
+                    cached_res = self._dpll_satisfiable_conj(tuple(citems), cmask)
+                prop_cache[comp_key] = cached_res
+            if cached_res is Proof.NO:
+                return Proof.NO
+            if cached_res is Proof.UNKNOWN:
+                overall = Proof.UNKNOWN
+        return overall
 
-    def _solve_propositional(self, formula: GuardID, *, want_sat: bool = True) -> Proof:
-        """Exact propositional satisfiability of *formula*.
-
-        ``unknown`` atoms are ordinary propositional variables here (their
-        digest is namespaced by :data:`_UNKNOWN_VAR_PREFIX`; see
-        :meth:`_atoms_in`). Solving with them free answers the *unsatisfiable*
-        side soundly: a formula with no model for any value of the unknown atoms
-        has no model for the build-supplied values either. ``want_sat=False``
-        asks the dual question, "is *formula* unsat" — used to recognise a
-        tautology, which holds regardless of the unknown atoms' values.
-
-        A budget-exhausted proof returns UNKNOWN; it never guesses.
-        """
-        if formula == _TRUE:
-            return Proof.YES if want_sat else Proof.NO
-        if formula == _FALSE:
-            return Proof.NO if want_sat else Proof.YES
-        atoms = sorted(self._atoms_in(formula))
-        if len(atoms) > self.max_atoms:
+    def _solve_formula_conj(
+        self, conjuncts: tuple[GuardID, ...], mask: int, has_unknown: bool
+    ) -> Proof:
+        n_atoms = mask.bit_count()
+        if n_atoms > self.max_atoms:
             return Proof.UNKNOWN
-        if len(atoms) <= 8:
-            for values in itertools.product((False, True), repeat=len(atoms)):
-                if self._evaluate(formula, dict(zip(atoms, values))):
-                    return Proof.YES if want_sat else Proof.NO
-            return Proof.NO if want_sat else Proof.YES
-        sat = self._dpll_satisfiable(formula, atoms)
-        if sat is Proof.UNKNOWN:
+        if n_atoms <= _MAX_TRUTH_TABLE_ATOMS:
+            tt, full_mask = self._eval_truth_table_conj(conjuncts, mask)
+            if tt == 0:
+                return Proof.NO
+            if not has_unknown or tt == full_mask:
+                return Proof.YES
             return Proof.UNKNOWN
-        return sat if want_sat else {Proof.YES: Proof.NO, Proof.NO: Proof.YES}[sat]
+        sat = self._solve_propositional_conj(conjuncts, mask)
+        if sat is not Proof.YES:
+            return sat
+        if not has_unknown:
+            return Proof.YES
+        if any(_is_trivially_falsifiable(g) for g in conjuncts):
+            return Proof.UNKNOWN
+        formula = conjuncts[0] if len(conjuncts) == 1 else self.and_(*conjuncts)
+        negated_sat = self._solve_propositional_conj((self.not_(formula),), mask)
+        return Proof.YES if negated_sat is Proof.NO else Proof.UNKNOWN
 
-    def _solve_formula(self, formula: GuardID) -> Proof:
+    def _solve_formula(self, formula: GuardID, *, mask: int | None = None) -> Proof:
         """Satisfiability with ``unknown`` atoms held to their build value.
 
         An ``unknown`` atom is one whose macro value the build supplies and the
@@ -868,86 +1573,121 @@ class GuardArena:
         ``unknown`` atom is exactly that case, which is why it stays UNKNOWN
         rather than being guessed true.
         """
-        sat = self._solve_propositional(formula)
-        if sat is not Proof.YES:
-            return sat
-        if not self._contains_unknown(formula):
+        if formula is _TRUE or formula == _TRUE:
             return Proof.YES
-        # Satisfiable with the unknown atoms free, but only provable true if no
-        # resolution falsifies it: ask whether its negation is unsatisfiable.
-        # YES there → tautology → YES here; anything else → UNKNOWN.
-        negated_unsat = self._solve_propositional(self.not_(formula), want_sat=False)
-        return Proof.YES if negated_unsat is Proof.YES else Proof.UNKNOWN
+        if formula is _FALSE or formula == _FALSE:
+            return Proof.NO
+        f_mask = self._atom_mask(formula) if mask is None else mask
+        return self._solve_formula_conj((formula,), f_mask, self._contains_unknown(formula))
 
     def satisfiable(self, guard: GuardID) -> Proof:
         if guard is _FALSE or guard == _FALSE:
             return Proof.NO
-        n_constraints = len(self._constraints)
-        if n_constraints == 0 and (guard is _TRUE or guard == _TRUE):
+        if self._indexed_constraints != len(self._constraints):
+            self._sync_constraints()
+        has_constraints = bool(self._comps) or self._has_false_constraint
+        if not has_constraints and (guard is _TRUE or guard == _TRUE):
             return Proof.YES
-        if n_constraints != self._sat_cache_n:
-            self._sat_cache.clear()
-            self._sat_cache_n = n_constraints
-            self._constraints_sat = None
-        cached = self._sat_cache.get(guard)
-        if cached is not None:
-            return cached
-        if n_constraints > 0 and self._constraints_sat is None:
-            # Check each connected component of constraints independently
-            comp_sat = Proof.YES
-            remaining = list(self._constraints)
-            while remaining:
-                seed = remaining.pop()
-                comp_atoms = set(self._atoms_in(seed))
-                comp_list = [seed]
-                changed = True
-                while changed:
-                    changed = False
-                    nxt_rem = []
-                    for c in remaining:
-                        c_atoms = self._atoms_in(c)
-                        if c_atoms & comp_atoms:
-                            comp_atoms |= c_atoms
-                            comp_list.append(c)
-                            changed = True
-                        else:
-                            nxt_rem.append(c)
-                    remaining = nxt_rem
-                c_res = self._solve_formula(self.and_(*comp_list))
-                if c_res is Proof.NO:
-                    comp_sat = Proof.NO
-                    break
-                if c_res is Proof.UNKNOWN:
-                    comp_sat = Proof.UNKNOWN
-            self._constraints_sat = comp_sat
-        if n_constraints > 0 and self._constraints_sat is Proof.NO:
-            self._sat_cache[guard] = Proof.NO
+        constraints_sat = (
+            self._ensure_constraints_checked() if has_constraints else Proof.YES
+        )
+        if constraints_sat is Proof.NO:
             return Proof.NO
-        if n_constraints == 0:
-            res = self._solve_formula(guard)
+        g_mask = self._atom_mask(guard)
+        overlap = g_mask & self._all_constraints_mask
+        if overlap == 0:
+            res = self._unconstrained_sat_cache.get(guard)
+            if res is None:
+                res = self._solve_formula_conj((guard,), g_mask, guard.has_unknown)
+                self._unconstrained_sat_cache[guard] = res
         else:
-            relevant_atoms = set(self._atoms_in(guard))
-            relevant_constraints: list[GuardID] = []
-            remaining = list(self._constraints)
-            changed = True
-            while changed:
-                changed = False
-                nxt_rem = []
-                for c in remaining:
-                    c_atoms = self._atoms_in(c)
-                    if not c_atoms or (c_atoms & relevant_atoms):
-                        relevant_atoms |= c_atoms
-                        relevant_constraints.append(c)
-                        changed = True
-                    else:
-                        nxt_rem.append(c)
-                remaining = nxt_rem
-            constrained = self.and_(guard, *relevant_constraints) if relevant_constraints else guard
-            res = self._solve_formula(constrained)
-            if res is Proof.YES and self._constraints_sat is Proof.UNKNOWN:
-                res = Proof.UNKNOWN
-        self._sat_cache[guard] = res
+            roots, sig = self._overlapping_components(overlap)
+            cached_entry = self._constrained_sat_cache.get(guard)
+            if cached_entry is not None and cached_entry[0] == sig:
+                res = cached_entry[1]
+            else:
+                conjuncts_list: list[GuardID] = [guard]
+                total_mask = g_mask
+                has_unk = guard.has_unknown
+                for r in roots:
+                    comp = self._comps[r]
+                    total_mask |= comp.mask
+                    for cg in comp.guards:
+                        conjuncts_list.append(cg)
+                        if cg.has_unknown:
+                            has_unk = True
+                res = self._solve_formula_conj(
+                    tuple(conjuncts_list), total_mask, has_unk
+                )
+                self._constrained_sat_cache[guard] = (sig, res)
+        if res is Proof.YES and constraints_sat is Proof.UNKNOWN:
+            return Proof.UNKNOWN
         return res
+
+    def may_be_satisfiable(self, guard: GuardID) -> bool:
+        """True iff ``self.satisfiable(guard) is not Proof.NO``.
+
+        For >8-atom formulas containing ``unknown`` atoms, avoids the second
+        DPLL tautology solve on ``not_(formula)`` that ``satisfiable()`` only
+        needs to distinguish ``Proof.YES`` from ``Proof.UNKNOWN``.
+        """
+        if guard is _FALSE or guard == _FALSE:
+            return False
+        if self._indexed_constraints != len(self._constraints):
+            self._sync_constraints()
+        has_constraints = bool(self._comps) or self._has_false_constraint
+        if not has_constraints and (guard is _TRUE or guard == _TRUE):
+            return True
+        if has_constraints and self._ensure_constraints_checked() is Proof.NO:
+            return False
+        g_mask = self._atom_mask(guard)
+        overlap = g_mask & self._all_constraints_mask
+        if overlap == 0:
+            cached = self._unconstrained_sat_cache.get(guard)
+            if cached is not None:
+                return cached is not Proof.NO
+            if guard in self._unconstrained_may_sat:
+                return True
+            if (
+                not guard.has_unknown
+                or g_mask.bit_count() <= _MAX_TRUTH_TABLE_ATOMS
+            ):
+                res = self._solve_formula_conj((guard,), g_mask, guard.has_unknown)
+                self._unconstrained_sat_cache[guard] = res
+                return res is not Proof.NO
+            sat = self._solve_propositional_conj((guard,), g_mask)
+            if sat is Proof.NO:
+                self._unconstrained_sat_cache[guard] = Proof.NO
+                return False
+            self._unconstrained_may_sat.add(guard)
+            return True
+        roots, sig = self._overlapping_components(overlap)
+        cached_entry = self._constrained_sat_cache.get(guard)
+        if cached_entry is not None and cached_entry[0] == sig:
+            return cached_entry[1] is not Proof.NO
+        if self._constrained_may_sat.get(guard) == sig:
+            return True
+        conjuncts_list: list[GuardID] = [guard]
+        total_mask = g_mask
+        has_unk = guard.has_unknown
+        for r in roots:
+            comp = self._comps[r]
+            total_mask |= comp.mask
+            for cg in comp.guards:
+                conjuncts_list.append(cg)
+                if cg.has_unknown:
+                    has_unk = True
+        conjuncts = tuple(conjuncts_list)
+        if not has_unk or total_mask.bit_count() <= _MAX_TRUTH_TABLE_ATOMS:
+            res = self._solve_formula_conj(conjuncts, total_mask, has_unk)
+            self._constrained_sat_cache[guard] = (sig, res)
+            return res is not Proof.NO
+        sat = self._solve_propositional_conj(conjuncts, total_mask)
+        if sat is Proof.NO:
+            self._constrained_sat_cache[guard] = (sig, Proof.NO)
+            return False
+        self._constrained_may_sat[guard] = sig
+        return True
 
     def implies(self, left: GuardID, right: GuardID) -> Proof:
         if left == _FALSE or right == _TRUE or left == right:
@@ -1117,7 +1857,7 @@ def iter_guarded_cases(
     """Yield (intersected_guard, value) for every case satisfiable under *active_guard*."""
     for case in gv.cases:
         combined = arena.and_(case.guard, active_guard)
-        if arena.satisfiable(combined) is not Proof.NO:
+        if arena.may_be_satisfiable(combined):
             yield combined, case.value
 
 
@@ -1154,18 +1894,18 @@ def evaluate_guard_in_build(
     def _eval(g: GuardID) -> bool | None:
         if g in memo:
             return memo[g]
+        tag = g.tag
         key = g.expression_key
-        tag = key[0] if key else None
         res: bool | None = None
         if tag == "bool":
             res = bool(key[1])
-        elif tag == "not":
-            sub = _eval(_nested_guard(key[1]))
+        elif tag == "not" and g.children:
+            sub = _eval(g.children[0])
             res = None if sub is None else (not sub)
         elif tag == "and":
             all_true = True
-            for part in key[1:]:
-                sub = _eval(_nested_guard(part))
+            for child in g.children:
+                sub = _eval(child)
                 if sub is False:
                     res = False
                     all_true = False
@@ -1176,8 +1916,8 @@ def evaluate_guard_in_build(
                 res = True if all_true else None
         elif tag == "or":
             all_false = True
-            for part in key[1:]:
-                sub = _eval(_nested_guard(part))
+            for child in g.children:
+                sub = _eval(child)
                 if sub is True:
                     res = True
                     all_false = False

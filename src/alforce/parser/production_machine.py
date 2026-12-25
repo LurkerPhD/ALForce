@@ -5855,18 +5855,17 @@ class ProductionMachine:
             return self.guards.true()
         terms: list[set[GuardID]] = []
         for guard in relevant:
-            if guard.expression_key[:1] == ("and",):
-                terms.append({GuardID(cast(tuple[Any, ...], part))
-                              for part in guard.expression_key[1:]})
+            if guard.tag == "and":
+                terms.append(set(guard.children))
             else:
                 terms.append({guard})
         common = set.intersection(*terms)
         if not common:
             return self.guards.or_(*relevant)
-        alternatives = tuple(self.guards.and_(*sorted(term - common, key=repr))
+        alternatives = tuple(self.guards.and_(*sorted(term - common, key=lambda g: g.digest))
                              for term in terms)
         return self.guards.and_(
-            *sorted(common, key=repr), self.guards.or_(*alternatives))
+            *sorted(common, key=lambda g: g.digest), self.guards.or_(*alternatives))
 
     def _dag_choices_for_arm(
         self,
@@ -6656,38 +6655,11 @@ def _epoch_key(epoch: MacroEpochID) -> tuple[str | int, ...]:
 def _choice_key(choice: SourceChoice) -> tuple[str | int, ...]:
     parts: list[str | int] = ["continuation"]
     parts.extend(choice.continuation_key)
-    parts.extend(("guard", *_flatten_parts(choice.source_guard.expression_key), "arms"))
+    parts.extend(("guard", choice.source_guard.digest, "arms"))
     for alternative in choice.alternatives:
         parts.extend(_arm_key(alternative.arm_id))
-        parts.extend(("guard", *_flatten_parts(alternative.guard.expression_key)))
+        parts.extend(("guard", alternative.guard.digest))
     return tuple(parts)
-
-
-def _flatten_parts(values: tuple[object, ...]) -> tuple[str | int, ...]:
-    result: list[str | int] = []
-    pending: list[object] = list(reversed(values))
-    while pending:
-        part = pending.pop()
-        if type(part) is tuple:
-            result.append("tuple-start")
-            pending.append(_TupleEnd)
-            pending.extend(reversed(part))
-        elif part is _TupleEnd:
-            result.append("tuple-end")
-        elif type(part) is str:
-            result.append(part)
-        elif type(part) is int:
-            result.append(part)
-        else:
-            raise TypeError("source identity contains a non-scalar structural part")
-    return tuple(result)
-
-
-class _TupleEndType:
-    __slots__ = ()
-
-
-_TupleEnd = _TupleEndType()
 
 
 def _arm_key(arm_id: SourceAlternativeID) -> tuple[str | int, ...]:

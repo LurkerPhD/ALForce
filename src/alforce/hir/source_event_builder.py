@@ -105,6 +105,18 @@ def _file_id(path: str) -> FileID:
 
 
 def _identity_key(value: object) -> tuple[str | int, ...]:
+    if isinstance(value, OriginID):
+        return value.identity_key()
+    if isinstance(value, MacroEpochID):
+        if value.predecessor is None:
+            return ("macro-epoch", *value.event_origin.identity_key(), "root")
+        return (
+            "macro-epoch",
+            *value.event_origin.identity_key(),
+            "anchor",
+            *value.predecessor.root_origin.identity_key(),
+            value.predecessor.ordinal,
+        )
     return (repr(value),)
 
 
@@ -579,7 +591,7 @@ def build_source_event_file(
                 ordinal = include_ordinals.get(include_key, 0)
                 include_ordinals[include_key] = ordinal + 1
                 included_expansion = ExpansionID(
-                    expansion, _identity_key(origin), ordinal)
+                    expansion, origin.local_site_key(), ordinal)
                 assert include_kind is not None
                 payload = SourceIncludeEvent(
                     included_file, included_expansion, include_kind)
@@ -638,7 +650,7 @@ def initial_macro_slots(
         covered = arena.or_(*(binding.guard for binding in bindings))
         missing = arena.not_(covered)
         slot_bindings = list(bindings)
-        if arena.satisfiable(missing) is not Proof.NO:
+        if arena.may_be_satisfiable(missing):
             slot_bindings.append(GuardedMacroBinding(
                 missing, UnknownMacroValue(environment_origin, name)))
         slots[name] = tuple(slot_bindings)
@@ -651,16 +663,29 @@ def updated_macro_slot(
     value: MacroBindingValue, arena: GuardArena,
 ) -> tuple[GuardedMacroBinding, ...]:
     """Apply one define/undef only in its activity domain, preserving ordinals."""
+    true_guard = arena.true()
+    false_guard = arena.false()
+    if guard == true_guard:
+        if arena.may_be_satisfiable(true_guard):
+            return (GuardedMacroBinding(guard, value),)
+        return ()
+    if guard == false_guard:
+        if old_bindings is None:
+            if arena.may_be_satisfiable(true_guard):
+                return (GuardedMacroBinding(
+                    true_guard, UnknownMacroValue(environment_origin, name)),)
+            return ()
+        return old_bindings
     if old_bindings is None:
         old_bindings = (GuardedMacroBinding(
-            arena.true(), UnknownMacroValue(environment_origin, name)),)
+            true_guard, UnknownMacroValue(environment_origin, name)),)
     outside_guard = arena.not_(guard)
     remaining: list[GuardedMacroBinding] = []
     for binding in old_bindings:
         residual = arena.and_(binding.guard, outside_guard)
-        if arena.satisfiable(residual) is not Proof.NO:
+        if residual != false_guard and arena.may_be_satisfiable(residual):
             remaining.append(GuardedMacroBinding(residual, binding.value))
-    if arena.satisfiable(guard) is not Proof.NO:
+    if arena.may_be_satisfiable(guard):
         remaining.append(GuardedMacroBinding(guard, value))
     return tuple(remaining)
 
@@ -966,7 +991,7 @@ class _RecursiveEventScan:
                 ordinal = self.include_ordinals.get(include_key, 0)
                 self.include_ordinals[include_key] = ordinal + 1
                 child_expansion = ExpansionID(
-                    expansion, _identity_key(origin), ordinal)
+                    expansion, origin.local_site_key(), ordinal)
                 assert include_kind is not None
                 record.events.append(SourceEvent(
                     origin, active_guard(), self.epoch,
@@ -2609,7 +2634,7 @@ def _normalize_expanded_source_items(
                     sequence, position + 1, fc, following_continues,
                     state_pending_omp(state))
                 for branch in state.alternatives:
-                    if arena.satisfiable(branch.guard) is Proof.NO:
+                    if not arena.may_be_satisfiable(branch.guard):
                         continue
                     child_items, child_state = normalize_sequence(
                         (item,), branch.state, widths[position + 1],
@@ -2640,7 +2665,7 @@ def _normalize_expanded_source_items(
             branches = []
             for alternative in item.alternatives:
                 branch_guard = arena.and_(state.guard, alternative.guard)
-                if state.guard != arena.true() and arena.satisfiable(branch_guard) is Proof.NO:
+                if state.guard != arena.true() and not arena.may_be_satisfiable(branch_guard):
                     continue
                 branch_state = fork(state, alternative.guard)
                 branch_items, branch_state = normalize_sequence(
@@ -3053,8 +3078,13 @@ def macro_binding_replacement(
     expansion_key = (_identity_key(value.origin)
                      if isinstance(value, SourceMacroDefinitionValue)
                      else _identity_key(value.candidate_id))
-    replacement = tuple(_macro_expansion_token(
-        part, token, token.spelling, ordinal, expansion_key)
+    expansion = ExpansionID(
+        token.origin.expansion_id,
+        ("macro", *expansion_key, token.spelling,
+         *token.origin.local_site_key()),
+        ordinal,
+    )
+    replacement = tuple(_macro_expansion_token(part, token, expansion)
                         for part in replacement)
     return _MacroBindingReplacement(replacement, consumed, diagnostic)
 
@@ -3114,7 +3144,7 @@ def _expand_macro_tokens_rec(
         alternatives: list[tuple[SourceAlternative, int]] = []
         for ordinal, binding in enumerate(bindings):
             branch_guard = arena.and_(active_guard, binding.guard)
-            if arena.satisfiable(branch_guard) is Proof.NO:
+            if not arena.may_be_satisfiable(branch_guard):
                 continue
             value = binding.value
             projected = macro_binding_replacement(items, index, value, ordinal)
@@ -3291,16 +3321,8 @@ def _is_declaration_prefix_macro(
 
 
 def _macro_expansion_token(
-    token: SourceToken, invocation: SourceToken, macro_name: str,
-    alternative_ordinal: int, definition_key: tuple[str | int, ...],
+    token: SourceToken, invocation: SourceToken, expansion: ExpansionID,
 ) -> SourceToken:
-    invocation_origin = invocation.origin
-    expansion = ExpansionID(
-        invocation_origin.expansion_id,
-        ("macro", *definition_key, macro_name,
-         *_identity_key(invocation_origin)),
-        alternative_ordinal,
-    )
     origin = OriginID(token.origin.file_id, token.origin.source_span, expansion)
     return SourceToken(token.spelling, origin, invocation.macro_epoch)
 

@@ -347,9 +347,21 @@ def _lower_elemental_loop_call(
                     val_cpp = _cpp_type(active.actual_type, int_width, real_width, program=program)
                     if val_cpp == CppFundamentalType("void", 0):
                         val_cpp = _cpp_type(active.dummy_type, int_width, real_width, program=program)
+                # A scalar derived-type variable bound to a non-definable dummy is
+                # associated by reference (F2018 15.5.2.4), never copied.
+                bind_derived_by_ref = (
+                    isinstance(val_expr, CppVariableRef)
+                    and isinstance(active.actual_type, DerivedTypeExpr)
+                    and not active.actual_type.polymorphic
+                    and not has_writable_arr
+                    and not binding.parenthesized
+                    and active.representation is PassingKind.BY_REFERENCE
+                )
                 sc_t = (
                     CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
-                    if act_tag == "Identifier" and active.actual_is_definable and not active.actual_is_section
+                    if act_tag == "Identifier"
+                    and not active.actual_is_section
+                    and (active.actual_is_definable or bind_derived_by_ref)
                     else CppFundamentalType("auto", 0)
                     if val_cpp == CppFundamentalType("void", 0)
                     else val_cpp

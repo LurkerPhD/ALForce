@@ -1633,6 +1633,23 @@ def _materialize_non_definable_actual(
     skip_materialize = (
         section_adapted
         or arg.actual_is_definable
+        # A scalar derived-type variable bound to a non-definable (INTENT(IN))
+        # dummy is associated with the dummy by reference (F2018 15.5.2.4); it
+        # is not an expression value, so there is nothing to copy.
+        or (
+            isinstance(expr, CppVariableRef)
+            and arg.actual_rank == 0
+            and isinstance(arg.actual_type, DerivedTypeExpr)
+            and not arg.actual_type.polymorphic
+            and not actual_is_non_ptr_shadow
+            and not actual_body_is_descriptor
+            and arg.representation is PassingKind.BY_REFERENCE
+            and not binding.parenthesized
+            and not arg.actual_is_section
+            and not ctx.target_is_bind_c
+            and not ctx.is_poly_dummy
+            and not ctx.formal_is_alloc_or_ptr
+        )
         or (
             isinstance(expr, CppVariableRef)
             and arg.actual_rank > 0

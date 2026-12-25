@@ -39,13 +39,16 @@ from alforce.cpp_ir.nodes import (
     CppVarDecl,
 )
 from alforce.hir.bound_program import BoundProgram
-from alforce.hir.semantic_values import EntityKind
+from alforce.hir.guards import Proof
+from alforce.hir.semantic_values import EntityKind, GuardedValue
 from alforce.lowering.bound_guards import (
+    _type_category_key,
     expr_rank_in_domain,
     expr_type_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_comp_type_or_none,
+    guarded_statements,
 )
 from alforce.hir.semantic_builder import (
     source_array_subscripts,
@@ -115,6 +118,76 @@ def _resolve_stat_ref(
     return CppVariableRef(name=stat_name.lower())
 
 
+def _alloc_stmt_split_guards(
+    program: BoundProgram,
+    node_id: NodeID,
+    syntax: SourceNode,
+    state: BoundLoweringState,
+    stmt_guard: GuardID,
+) -> list[GuardID]:
+    """Partition *stmt_guard* when any ALLOCATE/DEALLOCATE target has conflicting guarded types."""
+    arena = program.guard_arena()
+    bnode = program.node(node_id)
+    partition: list[GuardID] = [stmt_guard]
+    for idx, item in enumerate(source_field(syntax, "allocations")):
+        if not isinstance(item, SourceMappingValue):
+            continue
+        entries = {e.key: e.value for e in item.entries}
+        type_gvs: list[GuardedValue[TypeExpr]] = []
+        tgt_v = entries.get("target")
+        if isinstance(tgt_v, SourceChild):
+            t_node = program.node(tgt_v.node_id)
+            t_syn = t_node.syntax.source
+            t_st = t_syn.node_id.structural_path
+            t_tag = str(t_st[1]) if len(t_st) > 1 else ""
+            if t_tag in ("MemberAccess", "MemberArrayRef"):
+                base_f = source_single_field(t_syn, "target")
+                if isinstance(base_f, SourceChild):
+                    bt_gv = program.expr_guarded_type(base_f.node_id)
+                    if bt_gv is not None:
+                        type_gvs.append(bt_gv)
+            if isinstance(t_node.records, tuple):
+                ref_id = next((r for r in t_node.records if isinstance(r, ReferenceID)), None)
+                if ref_id is not None:
+                    eid = guarded_case_value_or_none(program.reference(ref_id).targets, stmt_guard, arena)
+                    if eid is not None:
+                        decls = program.entity(eid).declarations
+                        if decls:
+                            type_gvs.append(decls[0].type)
+            elif t_tag == "Identifier":
+                t_ident = source_scalar_str(t_syn, "name").strip().lower()
+                if t_ident in state.select_assoc_entities:
+                    sa_decls = program.entity(state.select_assoc_entities[t_ident]).declarations
+                    if sa_decls:
+                        type_gvs.append(sa_decls[0].type)
+        elif isinstance(bnode.records, tuple):
+            for rec in bnode.records:
+                if isinstance(rec, ReferenceID) and rec.field_path == ("allocations", str(idx), "name"):
+                    eid = guarded_case_value_or_none(program.reference(rec).targets, stmt_guard, arena)
+                    if eid is not None:
+                        decls = program.entity(eid).declarations
+                        if decls:
+                            type_gvs.append(decls[0].type)
+        for tgv in type_gvs:
+            next_partition: list[GuardID] = []
+            for pg in partition:
+                live = [
+                    (ag, c.value)
+                    for c in tgv.cases
+                    if arena.satisfiable(ag := arena.and_(pg, c.guard)) is not Proof.NO
+                ]
+                if (
+                    len(live) >= 2
+                    and len({_type_category_key(v) for _, v in live}) > 1
+                    and any(ag != pg for ag, _ in live)
+                ):
+                    next_partition.extend(ag for ag, _ in live)
+                else:
+                    next_partition.append(pg)
+            partition = next_partition
+    return partition
+
+
 def _resolve_alloc_item_target(
     program: BoundProgram,
     node_id: NodeID,
@@ -123,14 +196,23 @@ def _resolve_alloc_item_target(
     int_width: int,
     real_width: int,
     state: BoundLoweringState,
+    *,
+    active_guard: GuardID | None = None,
 ) -> tuple[CppExpression | None, CppType | None, Role | None, TypeExpr | None]:
+    arena = program.guard_arena()
     tgt_v = entries.get("target")
     if isinstance(tgt_v, SourceChild):
         tgt_expr = lower_bound_expr(
             program, tgt_v.node_id, int_width, real_width,
             local_vars=state.local_vars or None, is_lhs=True, optional_bindings=state.optional_bindings,
+            active_guard=active_guard,
         )
         t_node = program.node(tgt_v.node_id)
+        eff_t_guard = (
+            arena.and_(t_node.source_guard, active_guard)
+            if active_guard is not None
+            else t_node.source_guard
+        )
         t_syn = t_node.syntax.source
         t_st = t_syn.node_id.structural_path
         t_tag = str(t_st[1]) if len(t_st) > 1 else ""
@@ -138,7 +220,7 @@ def _resolve_alloc_item_target(
             base_f = source_single_field(t_syn, "target")
             mem_name = source_scalar_str(t_syn, "member").strip().lower()
             if isinstance(base_f, SourceChild):
-                base_t = expr_type_in_domain(program, base_f.node_id)
+                base_t = expr_type_in_domain(program, base_f.node_id, eff_t_guard, arena)
                 if isinstance(base_t, DerivedTypeExpr):
                     pending_tids: list[TypeID] = [base_t.type_id]
                     seen_tids: set[TypeID] = set()
@@ -151,31 +233,31 @@ def _resolve_alloc_item_target(
                         for mgv in ly.members:
                             if not mgv.cases:
                                 continue
-                            comp = guarded_case_value(mgv, t_node.source_guard, program.guard_arena())
+                            comp = guarded_case_value(mgv, eff_t_guard, arena)
                             cname = source_scalar_str(
                                 program.node(comp.entity.declaration_node).syntax.source, "name"
                             ).strip().lower()
                             if cname == mem_name:
                                 cdecls = program.entity(comp.entity).declarations
                                 if cdecls:
-                                    c_t = guarded_comp_type_or_none(cdecls[0].type, t_node.source_guard, program.guard_arena())
-                                    c_s = guarded_case_value(cdecls[0].shape, t_node.source_guard, program.guard_arena())
-                                    c_r = guarded_case_value(cdecls[0].role, t_node.source_guard, program.guard_arena())
+                                    c_t = guarded_comp_type_or_none(cdecls[0].type, eff_t_guard, arena)
+                                    c_s = guarded_case_value(cdecls[0].shape, eff_t_guard, arena)
+                                    c_r = guarded_case_value(cdecls[0].role, eff_t_guard, arena)
                                     if c_t is not None:
                                         return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r, c_t
                         for pt_gv in ly.parent_types:
-                            pt_id = guarded_case_value_or_none(pt_gv, t_node.source_guard, program.guard_arena())
+                            pt_id = guarded_case_value_or_none(pt_gv, eff_t_guard, arena)
                             if pt_id is not None and pt_id not in seen_tids:
                                 pending_tids.append(pt_id)
         if isinstance(t_node.records, tuple):
             ref_id = next((r for r in t_node.records if isinstance(r, ReferenceID)), None)
             if ref_id is not None:
-                eid = guarded_case_value(program.reference(ref_id).targets, t_node.source_guard, program.guard_arena())
+                eid = guarded_case_value(program.reference(ref_id).targets, eff_t_guard, arena)
                 decls = program.entity(eid).declarations
                 if decls:
-                    e_t = guarded_comp_type_or_none(decls[0].type, t_node.source_guard, program.guard_arena())
-                    e_s = guarded_case_value(decls[0].shape, t_node.source_guard, program.guard_arena())
-                    e_r = guarded_case_value(decls[0].role, t_node.source_guard, program.guard_arena())
+                    e_t = guarded_comp_type_or_none(decls[0].type, eff_t_guard, arena)
+                    e_s = guarded_case_value(decls[0].shape, eff_t_guard, arena)
+                    e_r = guarded_case_value(decls[0].role, eff_t_guard, arena)
                     if e_t is not None:
                         return tgt_expr, decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program), e_r, e_t
         if t_tag == "Identifier":
@@ -184,23 +266,28 @@ def _resolve_alloc_item_target(
                 sa_eid = state.select_assoc_entities[t_ident]
                 sa_decls = program.entity(sa_eid).declarations
                 if sa_decls:
-                    e_t = guarded_comp_type_or_none(sa_decls[0].type, t_node.source_guard, program.guard_arena())
-                    e_s = guarded_case_value(sa_decls[0].shape, t_node.source_guard, program.guard_arena())
-                    e_r = guarded_case_value(sa_decls[0].role, t_node.source_guard, program.guard_arena())
+                    e_t = guarded_comp_type_or_none(sa_decls[0].type, eff_t_guard, arena)
+                    e_s = guarded_case_value(sa_decls[0].shape, eff_t_guard, arena)
+                    e_r = guarded_case_value(sa_decls[0].role, eff_t_guard, arena)
                     if e_t is not None:
                         return tgt_expr, decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program), e_r, e_t
         return tgt_expr, None, None, None
 
     bnode = program.node(node_id)
+    eff_b_guard = (
+        arena.and_(bnode.source_guard, active_guard)
+        if active_guard is not None
+        else bnode.source_guard
+    )
     if isinstance(bnode.records, tuple):
         for rec in bnode.records:
             if isinstance(rec, ReferenceID) and rec.field_path == ("allocations", str(idx), "name"):
-                eid = guarded_case_value(program.reference(rec).targets, bnode.source_guard, program.guard_arena())
+                eid = guarded_case_value(program.reference(rec).targets, eff_b_guard, arena)
                 np = program.single_name_for(eid)
                 decls = program.entity(eid).declarations
-                e_t = guarded_comp_type_or_none(decls[0].type, bnode.source_guard, program.guard_arena())
-                e_s = guarded_case_value(decls[0].shape, bnode.source_guard, program.guard_arena())
-                e_r = guarded_case_value(decls[0].role, bnode.source_guard, program.guard_arena())
+                e_t = guarded_comp_type_or_none(decls[0].type, eff_b_guard, arena)
+                e_s = guarded_case_value(decls[0].shape, eff_b_guard, arena)
+                e_r = guarded_case_value(decls[0].role, eff_b_guard, arena)
                 if e_t is not None:
                     return (
                         CppVariableRef(name=np.emitted_name, module_name=np.module_name),
@@ -217,9 +304,9 @@ def _resolve_alloc_item_target(
                 sa_eid = state.select_assoc_entities[raw_n]
                 sa_decls = program.entity(sa_eid).declarations
                 if sa_decls:
-                    e_t = guarded_comp_type_or_none(sa_decls[0].type, bnode.source_guard, program.guard_arena())
-                    e_s = guarded_case_value(sa_decls[0].shape, bnode.source_guard, program.guard_arena())
-                    e_r = guarded_case_value(sa_decls[0].role, bnode.source_guard, program.guard_arena())
+                    e_t = guarded_comp_type_or_none(sa_decls[0].type, eff_b_guard, arena)
+                    e_s = guarded_case_value(sa_decls[0].shape, eff_b_guard, arena)
+                    e_r = guarded_case_value(sa_decls[0].role, eff_b_guard, arena)
                     if e_t is not None:
                         return tgt_ref, decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program), e_r, e_t
             return tgt_ref, None, None, None
@@ -266,9 +353,28 @@ def _lower_allocate(
     int_width: int,
     real_width: int,
     state: BoundLoweringState,
+    *,
+    active_guard: GuardID | None = None,
 ) -> list[CppStatement]:
     from alforce.abi.names import alloc_stat_scope_fn_name, resize_like_fn_name
     from alforce.cpp_ir.cpp_types import is_scalar_ptr_like
+
+    arena = program.guard_arena()
+    stmt_guard = (
+        arena.and_(program.node(node_id).source_guard, active_guard)
+        if active_guard is not None
+        else program.node(node_id).source_guard
+    )
+    if active_guard is None:
+        part_guards = _alloc_stmt_split_guards(program, node_id, syntax, state, stmt_guard)
+        if len(part_guards) >= 2:
+            arms = [
+                (pg, _lower_allocate(program, node_id, syntax, int_width, real_width, state, active_guard=pg))
+                for pg in part_guards
+            ]
+            if all(s == arms[0][1] for _, s in arms[1:]):
+                return arms[0][1]
+            return guarded_statements(program, arena, stmt_guard, arms)
 
     stmts: list[CppStatement] = []
     stat_ref = _resolve_stat_ref(program, node_id, source_scalar_str(syntax, "stat_var").strip())
@@ -334,7 +440,8 @@ def _lower_allocate(
             continue
         entries = {e.key: e.value for e in item.entries}
         tgt_expr, obj_cpp, obj_role, obj_texpr = _resolve_alloc_item_target(
-            program, node_id, idx, entries, int_width, real_width, state
+            program, node_id, idx, entries, int_width, real_width, state,
+            active_guard=active_guard,
         )
         if tgt_expr is None:
             continue
@@ -646,7 +753,26 @@ def _lower_deallocate(
     int_width: int,
     real_width: int,
     state: BoundLoweringState,
+    *,
+    active_guard: GuardID | None = None,
 ) -> list[CppStatement]:
+    arena = program.guard_arena()
+    stmt_guard = (
+        arena.and_(program.node(node_id).source_guard, active_guard)
+        if active_guard is not None
+        else program.node(node_id).source_guard
+    )
+    if active_guard is None:
+        part_guards = _alloc_stmt_split_guards(program, node_id, syntax, state, stmt_guard)
+        if len(part_guards) >= 2:
+            arms = [
+                (pg, _lower_deallocate(program, node_id, syntax, int_width, real_width, state, active_guard=pg))
+                for pg in part_guards
+            ]
+            if all(s == arms[0][1] for _, s in arms[1:]):
+                return arms[0][1]
+            return guarded_statements(program, arena, stmt_guard, arms)
+
     stmts: list[CppStatement] = []
     stat_ref = _resolve_stat_ref(program, node_id, source_scalar_str(syntax, "stat_var").strip())
     stat_assigned = False
@@ -656,7 +782,8 @@ def _lower_deallocate(
             continue
         entries = {e.key: e.value for e in item.entries}
         tgt_expr, obj_cpp, obj_role, obj_texpr = _resolve_alloc_item_target(
-            program, node_id, idx, entries, int_width, real_width, state
+            program, node_id, idx, entries, int_width, real_width, state,
+            active_guard=active_guard,
         )
         if tgt_expr is None:
             continue
@@ -693,6 +820,7 @@ def _lower_deallocate(
                     is_alloc=True,
                     is_poly=is_p_d,
                     expr_is_abi_desc=False,
+                    guard=stmt_guard,
                     int_width=int_width,
                     real_width=real_width,
                     counter=state.res_tmp_counter,
@@ -705,6 +833,7 @@ def _lower_deallocate(
                             obj_texpr.type_id,
                             fin_rank,
                             is_alloc_outer=(fin_rank == 0),
+                            guard=stmt_guard,
                             int_width=int_width,
                             real_width=real_width,
                             counter=state.res_tmp_counter,

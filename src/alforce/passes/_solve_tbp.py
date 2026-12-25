@@ -327,12 +327,17 @@ def _resolve_tbp_target(
             tuple[int, int, int],
             tuple[CollectedTypeBindingRecord, CollectedDerivedTypeRecord, CollectedUnitRecord | None, CollectedInterfaceProcedure | None],
         ] | None = None
+        generic_guard_map = dict(binding.generic_guards) if binding.generic_guards else {}
         for spec_name in binding.generics:
-            spec_res = builder.resolve_type_binding(lookup_tid, spec_name, guard)
+            gen_member_guard = generic_guard_map.get(spec_name, guard)
+            query_guard = arena.and_(guard, gen_member_guard)
+            if arena.satisfiable(query_guard) is Proof.NO:
+                continue
+            spec_res = builder.resolve_type_binding(lookup_tid, spec_name, query_guard)
             if spec_res is None:
                 continue
             spec_b, spec_dt = spec_res
-            spec_guard = arena.and_(guard, spec_b.guard)
+            spec_guard = arena.and_(query_guard, spec_b.guard)
             if arena.satisfiable(spec_guard) is Proof.NO:
                 continue
             spec_lookup_name = (

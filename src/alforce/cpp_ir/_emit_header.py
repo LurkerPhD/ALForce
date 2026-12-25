@@ -553,24 +553,36 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     poly_lines: List[str] = []
     for sd in tu.struct_defs:
         sd_poly_lines: List[str] = []
-        flat: List[str] = []
         has_guarded_bindings = False
 
-        def _collect_poly_binding_lines(bindings_seq: Sequence[CppStructBinding]) -> None:
+        def _collect_poly_binding_lines(bindings_seq: Sequence[CppStructBinding]) -> List[str]:
             nonlocal has_guarded_bindings
+            out: List[str] = []
             for b in bindings_seq:
                 if b.guarded_arms is not None:
+                    arm_results = [
+                        (directive, _collect_poly_binding_lines(arm_bs))
+                        for directive, arm_bs in b.guarded_arms
+                    ]
+                    if all(not arm_lines for _, arm_lines in arm_results):
+                        continue
                     has_guarded_bindings = True
-                    for directive, arm_bs in b.guarded_arms:
+                    if (
+                        len(arm_results) >= 2
+                        and arm_results[-1][0].lstrip().startswith("#else")
+                        and not arm_results[-1][1]
+                    ):
+                        arm_results.pop()
+                    for directive, arm_lines in arm_results:
                         dir_line = directive if directive.lstrip().startswith("#") else f"#if {directive}"
-                        flat.append(dir_line)
-                        _collect_poly_binding_lines(arm_bs)
-                    flat.append("#endif")
+                        out.append(dir_line)
+                        out.extend(arm_lines)
+                    out.append("#endif")
                     continue
                 if not b.name or b.generics:
                     continue
                 if getattr(b, 'deferred', False):
-                    flat.append('            {"%s", nullptr},' % b.name.lower())
+                    out.append('            {"%s", nullptr},' % b.name.lower())
                     continue
                 if not b.target:
                     continue
@@ -585,10 +597,11 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
                     addr = named_procedure_address(
                         b.target, getattr(b, "target_module", "") or ""
                     )
-                flat.append('            {"%s", %s},' % (b.name.lower(),
-                                                         addr.render(emit_type)))
+                out.append('            {"%s", %s},' % (b.name.lower(),
+                                                        addr.render(emit_type)))
+            return out
 
-        _collect_poly_binding_lines(sd.bindings)
+        flat = _collect_poly_binding_lines(sd.bindings)
         if flat:
             if has_guarded_bindings:
                 entries = (

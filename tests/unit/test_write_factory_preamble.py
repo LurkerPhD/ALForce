@@ -30,7 +30,7 @@ WRITE_H = ROOT / "src" / "alforce" / "runtime" / "write.h"
 
 # Preamble calls that must happen at most once per factory.  These are the
 # per-statement unit-registry touches; each does a hash lookup.
-SINGLE_SHOT = ("_mark_write_transfer",)
+SINGLE_SHOT = ("_mark_write_transfer", "resolve_write_unit")
 
 # The factories that begin a WRITE statement, located by the part of their
 # signature that carries the overload.  The return type is not part of the
@@ -82,7 +82,9 @@ def test_the_scan_finds_a_repeated_call():
     """
     text = WRITE_H.read_text()
     body = _body(text, FACTORIES[0])
-    doubled = body + "\n    _mark_write_transfer(unit);\n"
-    n = len(re.findall(r"\b_mark_write_transfer\s*\(", doubled))
+    doubled = body + "\n    resolve_write_unit(unit, _fp);\n"
+    n = len(re.findall(r"\bresolve_write_unit\s*\(", doubled))
     assert n > 1, "the repeat scan does not see a fabricated duplicate — " \
                   "it is not measuring what it claims"
+    fake = "_mark_write_transfer(unit);\n_mark_write_transfer(unit);\n"
+    assert len(re.findall(r"\b_mark_write_transfer\s*\(", fake)) > 1

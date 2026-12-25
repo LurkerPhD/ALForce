@@ -50,6 +50,7 @@ from alforce.cpp_ir.nodes import (
 from alforce.hir.bound_program import BoundProgram
 from alforce.lowering.bound_guards import (
     expr_const_in_domain,
+    expr_is_character_in_domain,
     expr_rank_in_domain,
     expr_type_in_domain,
     guarded_case_value,
@@ -831,8 +832,7 @@ def _lower_io_statement(
                         optional_bindings=active_state.optional_bindings,
                         non_ptr_shadows=active_state.non_ptr_shadows,
                     )
-                    ft = expr_type_in_domain(program, fmt_node_id)
-                    fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
+                    fmt_expr_is_char = expr_is_character_in_domain(program, fmt_node_id)
                     fmt_expr_is_array = expr_rank_in_domain(program, fmt_node_id) > 0
                     cpp_fmt = _fortran_fmt_to_cpp(raw_fmt) if raw_fmt else "*"
             else:
@@ -842,8 +842,7 @@ def _lower_io_statement(
                     optional_bindings=active_state.optional_bindings,
                     non_ptr_shadows=active_state.non_ptr_shadows,
                 )
-                ft = expr_type_in_domain(program, fmt_node_id)
-                fmt_expr_is_char = isinstance(ft, IntrinsicTypeExpr) and ft.category is IntrinsicCategory.CHARACTER
+                fmt_expr_is_char = expr_is_character_in_domain(program, fmt_node_id)
                 fmt_expr_is_array = expr_rank_in_domain(program, fmt_node_id) > 0
                 cpp_fmt = _fortran_fmt_to_cpp(raw_fmt) if raw_fmt else "*"
         elif isinstance(fmt_val, IOFormatStringControl):
@@ -866,14 +865,12 @@ def _lower_io_statement(
         if not isinstance(ifile_f, SourceChild):
             uval_if = _io_plan_control(IOControlKind.UNIT)
             if isinstance(uval_if, IOExpressionControl):
-                ut_cand = expr_type_in_domain(program, uval_if.expression)
-                if isinstance(ut_cand, IntrinsicTypeExpr) and ut_cand.category is IntrinsicCategory.CHARACTER:
+                if expr_is_character_in_domain(program, uval_if.expression):
                     ifile_f = SourceChild(uval_if.expression)
             else:
                 uf_cand = source_single_field(syntax, "unit")
                 if isinstance(uf_cand, SourceChild):
-                    ut_cand = expr_type_in_domain(program, uf_cand.node_id)
-                    if isinstance(ut_cand, IntrinsicTypeExpr) and ut_cand.category is IntrinsicCategory.CHARACTER:
+                    if expr_is_character_in_domain(program, uf_cand.node_id):
                         ifile_f = uf_cand
         if isinstance(ifile_f, SourceChild):
             ifile_e = lower_bound_expr(
@@ -882,8 +879,7 @@ def _lower_io_statement(
                 optional_bindings=active_state.optional_bindings,
                 non_ptr_shadows=active_state.non_ptr_shadows,
             )
-            ifile_t = expr_type_in_domain(program, ifile_f.node_id)
-            if isinstance(ifile_t, IntrinsicTypeExpr) and ifile_t.category is IntrinsicCategory.CHARACTER:
+            if expr_is_character_in_domain(program, ifile_f.node_id):
                 if io_type in ("WRITE", "PRINT", "TYPE"):
                     ifile_e = _as_elem_substr_view(ifile_e, int_width, real_width)
                 if isinstance(ifile_e, CppSubstringRef):

@@ -17,6 +17,7 @@ from alforce.hir.semantic_values import (
     DerivedTypeExpr,
     GuardedValue,
     GuardID,
+    IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
     OriginID,
@@ -246,6 +247,30 @@ def expr_type_in_domain(
     if len(vals) == 1:
         return next(iter(vals))
     return None
+
+
+def expr_is_character_in_domain(
+    program: BoundProgram,
+    node_id: NodeID,
+    guard: GuardID | None = None,
+    arena: GuardArena | None = None,
+) -> bool:
+    """True if every active guarded TypeExpr case for *node_id* is CHARACTER."""
+    gv = program.expr_guarded_type(node_id)
+    if gv is None or not gv.cases:
+        return False
+    if guard is not None and arena is not None:
+        active = [
+            case.value
+            for case in gv.cases
+            if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO
+        ]
+    else:
+        active = [case.value for case in gv.cases]
+    return bool(active) and all(
+        isinstance(t, IntrinsicTypeExpr) and t.category is IntrinsicCategory.CHARACTER
+        for t in active
+    )
 
 
 def expr_rank_in_domain(

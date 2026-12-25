@@ -1277,6 +1277,9 @@ class TestWatchTreeScrollingAndBilingual:
             "def f(c): return c.startswith('build_')\n",
             "Q = 'SELECT * FROM units'\n",
             'def _is_unit_business_failed(): pass\n',
+            "kind = 'bisect_batch'\n",
+            "kind = 'bisect_layer'\n",
+            'def _nest_bisect_entries(): pass\n',
         ):
             assert check_watch_presentation_only.check_source(bad_src), bad_src
 

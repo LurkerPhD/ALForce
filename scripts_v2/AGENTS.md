@@ -144,8 +144,20 @@ CLI help and update the relevant tests and operating instructions.
   extraction or test repair, `src/` for compiler fixes). Keep new files.
   If ownership or HEAD is uncertain, salvage only. Never reset the whole
   checkout. No orphan means no crash rollback.
-- `edd/watch.py` renders data only. Put read-only queries, hierarchy, and
-  status decisions in `edd/projection.py`. Show separate conversion, C++
+- Strict 3-layer boundary for dashboard and workflow-tree data:
+  - **Source of truth (`orch/` + `state.db`)**: All workflow and unit hierarchy
+    (`parent_workflow_id`, `parent_unit_key`, slice/depth/outcome metadata in
+    `result_json`) MUST originate in `orch/` and be persisted natively in
+    `state.db`.
+  - **Projection (`edd/projection.py`)**: Read-only queries and faithful tree
+    assembly strictly from DB parent columns (`parent_workflow_id`,
+    `parent_unit_key`). Never invent synthetic container nodes, re-parent
+    heuristically, or reconstruct workflow-specific structure in projection.
+  - **Presentation (`edd/watch.py`)**: Strictly a thin translation layer —
+    format projected nodes and fields into UI text/layout verbatim. Never
+    adjust tree structure (no synthesizing, re-parenting, reordering, or
+    filtering nodes) and never inspect child units for business semantics.
+  Show separate conversion, C++
   build and runtime bars per corpus. Exclude the baseline and never count
   the global todo queue as corpus progress. Invalidate prior build evidence
   when conversion restarts. Show the latest agent usage report with its

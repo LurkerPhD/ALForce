@@ -478,18 +478,16 @@ struct ptr_array {
     // extents come from the recorded shape, so a rank-N pointer indexes
     // column-major exactly as ``operator()(i, j)`` does: ``i1`` advances one
     // element, ``i2`` one extent(0), and so on.
+    template<int D, typename A0, typename... An>
+    __attribute__((always_inline)) std::ptrdiff_t _flat_horner(A0 a0, An... an) const {
+        const std::ptrdiff_t cur = static_cast<std::ptrdiff_t>(a0)
+            - static_cast<std::ptrdiff_t>(D == 0 ? lb_ : lbound(D));
+        if constexpr (sizeof...(An) == 0) return cur;
+        else return cur + static_cast<std::ptrdiff_t>(extent(D)) * _flat_horner<D + 1>(an...);
+    }
     template<typename... Rest>
-    std::size_t _flat_index(int i, int j, int k, Rest... rest) const {
-        const int subs[sizeof...(Rest) + 3] = {i, j, k, static_cast<int>(rest)...};
-        constexpr int n = static_cast<int>(sizeof...(Rest)) + 3;
-        std::size_t idx = static_cast<std::size_t>(subs[0] - lb_);
-        int stride = extent(0);
-        for (int d = 1; d < n; ++d) {
-            idx += static_cast<std::size_t>(subs[d] - lbound(d)) *
-                   static_cast<std::size_t>(stride);
-            stride *= extent(d);
-        }
-        return idx;
+    __attribute__((always_inline)) std::size_t _flat_index(int i, int j, int k, Rest... rest) const {
+        return static_cast<std::size_t>(_flat_horner<0>(i, j, k, rest...));
     }
 
     decltype(auto) operator()(int i) {

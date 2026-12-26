@@ -20,7 +20,7 @@ template<typename T, int N>
 inline arr<typename _abs_result<T>::type, N> abs(const arr<T, N>& a) {
     using R = typename _abs_result<T>::type;
     arr<R, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(n)); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) {
         if constexpr (std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16>) {
             r._data.data()[i] = std::hypot(a.data()[i].r, a.data()[i].i);
@@ -49,14 +49,14 @@ inline auto abs(const V& e) { return abs(e.to_arr()); }
 template<typename T, int N>
 inline arr<T, N> maskl(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(n)); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data.data()[i] = maskl(a.data()[i]);
     return r;
 }
 template<typename T, int N>
 inline arr<T, N> maskr(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(n)); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data.data()[i] = maskr(a.data()[i]);
     return r;
 }
@@ -83,7 +83,7 @@ inline arr<T, N> maskr(const arr<T, N>& a, S) { return f2c::maskr(a); }
 template<typename T, int N>
 inline arr<T, N> conjg(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(n)); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data.data()[i] = conjg(a.data()[i]);
     return r;
 }
@@ -117,7 +117,7 @@ inline arr<std::remove_cv_t<decltype(aimag(std::declval<T>()))>, N>
 aimag(const arr<T, N>& a) {
     using R = std::remove_cv_t<decltype(aimag(std::declval<T>()))>;
     arr<R, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(n)); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data.data()[i] = aimag(a.data()[i]);
     return r;
 }
@@ -131,7 +131,7 @@ inline arr<std::remove_cv_t<decltype(dimag(std::declval<T>()))>, N>
 dimag(const arr<T, N>& a) {
     using R = std::remove_cv_t<decltype(dimag(std::declval<T>()))>;
     arr<R, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(n)); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data.data()[i] = dimag(a.data()[i]);
     return r;
 }
@@ -2418,6 +2418,65 @@ inline f2c_c16 _dot_lhs(f2c_c16 v) { return {v.r, -v.i}; }
 template<typename T> inline T _dot_lhs(T v) { return v; }
 
 // ── DOT_PRODUCT (unified over array_traits<A>, array_traits<B>) ──
+template<typename A, typename Elem, typename = void>
+struct _has_linear_span_1d : std::false_type {};
+template<typename A, typename Elem>
+struct _has_linear_span_1d<
+    A, Elem,
+    std::void_t<decltype(std::declval<const A&>()._linear_span(
+        std::declval<const Elem*&>(),
+        std::declval<std::ptrdiff_t&>(),
+        std::declval<int&>()))>> : std::true_type {};
+
+template<typename A, typename Elem>
+__attribute__((always_inline)) inline bool
+_try_linear_span_1d(const A& a, const Elem*& ptr, std::ptrdiff_t& stride) {
+    using D = std::decay_t<A>;
+    using Traits = array_traits<D>;
+    if constexpr (_has_linear_span_1d<D, Elem>::value) {
+        int cnt = 0;
+        return a._linear_span(ptr, stride, cnt);
+    } else if constexpr (Traits::has_data) {
+        if (Traits::runtime_contiguous(a)) {
+            ptr = Traits::data(a);
+            stride = 1;
+            return true;
+        }
+        return false;
+    } else {
+        return false;
+    }
+}
+
+template<typename A, typename B>
+using _dot_slow_arg_t = std::conditional_t<
+    std::is_trivially_copyable_v<std::decay_t<A>> && (sizeof(std::decay_t<A>) <= 128),
+    std::decay_t<A>,
+    const A&>;
+
+template<typename A, typename B>
+__attribute__((noinline)) inline auto
+_dot_product_slow(_dot_slow_arg_t<A, B> a, _dot_slow_arg_t<B, A> b, std::size_t n) {
+    using TraitsA = array_traits<std::decay_t<A>>;
+    using TraitsB = array_traits<std::decay_t<B>>;
+    using TA = std::decay_t<f2c_elem_t<A>>;
+    using TB = std::decay_t<f2c_elem_t<B>>;
+    if constexpr (is_logical_elem<TA>::value) {
+        for (std::size_t i = 0; i < n; ++i)
+            if (static_cast<bool>(TraitsA::flat_elem(a, i))
+                    && static_cast<bool>(TraitsB::flat_elem(b, i)))
+                return TA(F2C_LOGICAL_TRUE_4);
+        return TA(0);
+    } else {
+        using T = decltype(TA(0) * TB(0));
+        T s = T(0);
+        for (std::size_t i = 0; i < n; ++i)
+            s += _dot_lhs(static_cast<TA>(TraitsA::flat_elem(a, i)))
+                 * static_cast<TB>(TraitsB::flat_elem(b, i));
+        return s;
+    }
+}
+
 template<typename A, typename B,
          std::enable_if_t<
              is_f2c_array_v<A> && is_f2c_array_v<B>
@@ -2428,7 +2487,7 @@ template<typename A, typename B,
                  || (_is_numeric_reduction_elem_v<f2c_elem_t<A>>
                      && _is_numeric_reduction_elem_v<f2c_elem_t<B>>)),
              int> = 0>
-inline auto dot_product(const A& a, const B& b) {
+__attribute__((always_inline)) inline auto dot_product(const A& a, const B& b) {
     using TraitsA = array_traits<std::decay_t<A>>;
     using TraitsB = array_traits<std::decay_t<B>>;
     using TA = std::decay_t<f2c_elem_t<A>>;
@@ -2436,43 +2495,37 @@ inline auto dot_product(const A& a, const B& b) {
     const std::size_t na = TraitsA::size(a);
     const std::size_t nb = TraitsB::size(b);
     const std::size_t n = na < nb ? na : nb;
-    if constexpr (is_logical_elem<TA>::value) {
-        if constexpr (TraitsA::has_data) {
-            if constexpr (TraitsB::has_data) {
-                if (TraitsA::runtime_contiguous(a) && TraitsB::runtime_contiguous(b)) {
-                    const auto* pa = TraitsA::data(a);
-                    const auto* pb = TraitsB::data(b);
-                    for (std::size_t i = 0; i < n; ++i)
-                        if (static_cast<bool>(pa[i]) && static_cast<bool>(pb[i]))
-                            return TA(F2C_LOGICAL_TRUE_4);
-                    return TA(0);
-                }
+    const TA* pa = nullptr;
+    const TB* pb = nullptr;
+    std::ptrdiff_t sa = 1, sb = 1;
+    if (_try_linear_span_1d(a, pa, sa) && _try_linear_span_1d(b, pb, sb)) {
+        if constexpr (is_logical_elem<TA>::value) {
+            if (sa == 1 && sb == 1) {
+                for (std::size_t i = 0; i < n; ++i)
+                    if (static_cast<bool>(pa[i]) && static_cast<bool>(pb[i]))
+                        return TA(F2C_LOGICAL_TRUE_4);
+                return TA(0);
             }
-        }
-        for (std::size_t i = 0; i < n; ++i)
-            if (static_cast<bool>(TraitsA::flat_elem(a, i))
-                    && static_cast<bool>(TraitsB::flat_elem(b, i)))
-                return TA(F2C_LOGICAL_TRUE_4);
-        return TA(0);
-    } else {
-        using T = decltype(TA(0) * TB(0));
-        T s = T(0);
-        if constexpr (TraitsA::has_data) {
-            if constexpr (TraitsB::has_data) {
-                if (TraitsA::runtime_contiguous(a) && TraitsB::runtime_contiguous(b)) {
-                    const auto* pa = TraitsA::data(a);
-                    const auto* pb = TraitsB::data(b);
-                    for (std::size_t i = 0; i < n; ++i)
-                        s += _dot_lhs(static_cast<TA>(pa[i])) * static_cast<TB>(pb[i]);
-                    return s;
-                }
+            for (std::size_t i = 0; i < n; ++i)
+                if (static_cast<bool>(pa[static_cast<std::ptrdiff_t>(i) * sa])
+                        && static_cast<bool>(pb[static_cast<std::ptrdiff_t>(i) * sb]))
+                    return TA(F2C_LOGICAL_TRUE_4);
+            return TA(0);
+        } else {
+            using T = decltype(TA(0) * TB(0));
+            T s = T(0);
+            if (sa == 1 && sb == 1) {
+                for (std::size_t i = 0; i < n; ++i)
+                    s += _dot_lhs(static_cast<TA>(pa[i])) * static_cast<TB>(pb[i]);
+                return s;
             }
+            for (std::size_t i = 0; i < n; ++i)
+                s += _dot_lhs(static_cast<TA>(pa[static_cast<std::ptrdiff_t>(i) * sa]))
+                     * static_cast<TB>(pb[static_cast<std::ptrdiff_t>(i) * sb]);
+            return s;
         }
-        for (std::size_t i = 0; i < n; ++i)
-            s += _dot_lhs(static_cast<TA>(TraitsA::flat_elem(a, i)))
-                 * static_cast<TB>(TraitsB::flat_elem(b, i));
-        return s;
     }
+    return _dot_product_slow<A, B>(a, b, n);
 }
 
 // ── MATMUL ──────────────────────────────────────────────────────
@@ -3070,10 +3123,53 @@ inline arr<std::decay_t<f2c_elem_t<A>>, 2> transpose(const A& a) {
 }
 
 // ── SPREAD (unified over array_traits<A>) ───────────────────────
+// Eager 1D SPREAD for rvalue arr<T, 1>&& so temporary sources never dangle.
+template<typename T, typename D, typename C,
+         std::enable_if_t<std::is_arithmetic_v<T>
+                          && !std::is_same_v<T, bool>
+                          && std::is_integral_v<D>
+                          && std::is_integral_v<C>, int> = 0>
+inline arr<T, 2> spread(arr<T, 1>&& source, D dim, C ncopies) {
+    const int n = static_cast<int>(ncopies);
+    const int d = static_cast<int>(dim);
+    const int sn = source.capacity();
+    return _ew_spread_1d<T>{source.data(), static_cast<std::ptrdiff_t>(source.elem_step()), sn, d, n}.to_arr();
+}
+
+// Lazy 1D -> 2D SPREAD over an lvalue linear arithmetic array (no allocation).
+template<typename A, typename D, typename C,
+         std::enable_if_t<is_f2c_array_v<A>
+                          && f2c_result_rank_v<A> == 1
+                          && array_traits<std::decay_t<A>>::has_data
+                          && std::is_arithmetic_v<std::decay_t<f2c_elem_t<A>>>
+                          && !std::is_same_v<std::decay_t<f2c_elem_t<A>>, bool>
+                          && !_is_packed_char_desc_v<A>
+                          && std::is_integral_v<D>
+                          && std::is_integral_v<C>, int> = 0>
+__attribute__((always_inline)) inline auto
+spread(const A& source, D dim, C ncopies) {
+    using DA = std::decay_t<A>;
+    using Traits = array_traits<DA>;
+    using T = std::decay_t<f2c_elem_t<A>>;
+    const int n = static_cast<int>(ncopies);
+    const int d = static_cast<int>(dim);
+    const int sn = static_cast<int>(Traits::size(source));
+    std::ptrdiff_t st = 1;
+    if constexpr (_is_arr_type<DA>::value) {
+        st = static_cast<std::ptrdiff_t>(source.elem_step());
+    }
+    return _ew_spread_1d<T>{Traits::data(source), st, sn, d, n};
+}
+
 template<typename A, typename D, typename C,
          std::enable_if_t<is_f2c_array_v<A>
                           && _f2c_traits_has_flat_elem<A>::value
                           && (f2c_result_rank_v<A> >= 1)
+                          && !(f2c_result_rank_v<A> == 1
+                               && array_traits<std::decay_t<A>>::has_data
+                               && std::is_arithmetic_v<std::decay_t<f2c_elem_t<A>>>
+                               && !std::is_same_v<std::decay_t<f2c_elem_t<A>>, bool>
+                               && !_is_packed_char_desc_v<A>)
                           && std::is_integral_v<D>
                           && std::is_integral_v<C>, int> = 0>
 inline arr<std::decay_t<f2c_elem_t<A>>, f2c_result_rank_v<A> + 1>
@@ -3097,7 +3193,7 @@ spread(const A& source, D dim, C ncopies) {
         for (int k = 0; k <= N; ++k) total *= rdims[k];
         r._dims = rdims;
         r._lb.fill(1);
-        r._data.resize(static_cast<std::size_t>(total));
+        r._resize_data_uninit(static_cast<std::size_t>(total));
         r._p = r._data.data();
         if (total == 0) return r;
         long long sstr[N];
@@ -3156,7 +3252,7 @@ inline arr<T, 1> spread(const T& source, D dim, C ncopies) {
     if (n <= 0) return r;
     r._dims[0] = n;
     r._lb.fill(1);
-    r._data.resize(static_cast<std::size_t>(n));
+    r._resize_data_uninit(static_cast<std::size_t>(n));
     r._p = r._data.data();
     for (int i = 0; i < n; ++i) r._data.data()[i] = source;
     return r;
@@ -3172,7 +3268,7 @@ inline arr<fstring<M - 1>, 1> spread(const char (&source)[M], D dim, C ncopies) 
     if (n <= 0) return r;
     r._dims[0] = n;
     r._lb.fill(1);
-    r._data.resize(static_cast<std::size_t>(n));
+    r._resize_data_uninit(static_cast<std::size_t>(n));
     r._p = r._data.data();
     const fstring<M - 1> v(source);
     for (int i = 0; i < n; ++i) r._data.data()[i] = v;

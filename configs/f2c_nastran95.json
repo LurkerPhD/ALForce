@@ -17,6 +17,15 @@
     "-falign-functions=64",
     "-DF2C_NO_BLAS"
   ],
+  "mode_flags": {
+    "release": [
+      "-O0 -fno-automatic",
+      "-O2"
+    ]
+  },
+  "comments": {
+    "mode_flags": "NASTRAN-95 upstream Makefiles omit -O* (defaulting to -O0): gfortran -O1 and -O2 both break 1970s NASTRAN-95 Fortran with SYSTEM FATAL MESSAGE 3021 on D01-01-1B. Generated C++ passes 132/132 cleanly at -O2 (4.13s CPU vs 5.11s Fortran -O0; vs 96.86s C++ -O0)."
+  },
   "include_dirs": [
     "benchmark/012-NASTRAN-95/NASTRAN-95/source/mis",
     "benchmark/012-NASTRAN-95/NASTRAN-95/source/mds",

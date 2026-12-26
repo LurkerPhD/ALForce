@@ -8589,6 +8589,10 @@ template<typename T, int N>
 inline arr<T, N> value_of(arr<T, N>&& v) { return std::move(v); }
 template<typename L, typename Rt, int Op>
 inline auto value_of(const _ew_bin<L, Rt, Op>& v) { return v.to_arr(); }
+template<int ExplicitRank, typename Fn, typename... Args>
+inline auto value_of(const _ew_map<ExplicitRank, Fn, Args...>& v) { return v.to_arr(); }
+template<typename T, int N>
+inline auto value_of(const _ew_own<T, N>& v) { return v.to_arr(); }
 template<typename E>
 inline auto value_of(const _ew_neg<E>& v) { return v.to_arr(); }
 template<typename T, int R>

@@ -11,7 +11,7 @@ from alforce.hir.semantic_builder import (
     CollectedUnitRecord,
     ProcedureActualType,
     SolvedExprFact,
-    interface_type_str_to_expr,
+    interface_type_str_to_expr_cases,
     make_guarded_value,
     source_actual_nodes,
     source_actual_variants,
@@ -546,7 +546,7 @@ def _solve_call_expr(
             for ig, ip in iface_candidates:
                 if not ip.return_type:
                     continue
-                ip_res_t = interface_type_str_to_expr(
+                ip_res_cases = interface_type_str_to_expr_cases(
                     ip.return_type,
                     char_len=ip.return_length,
                     builder=builder,
@@ -554,11 +554,12 @@ def _solve_call_expr(
                     guard=ig,
                     iface_uses=ip.uses,
                 )
-                if ip_res_t is not None:
+                if ip_res_cases:
                     ip_rk = len(ip.result_dims) if ip.result_dims else 0
-                    comb_type_cases.append(GuardedCase(ig, ip_res_t, (node.origin,)))
-                    comb_rank_cases.append(GuardedCase(ig, ip_rk, (node.origin,)))
-                    comb_covered = arena.or_(comb_covered, ig)
+                    for ip_g, ip_res_t in ip_res_cases:
+                        comb_type_cases.append(GuardedCase(ip_g, ip_res_t, (node.origin,)))
+                        comb_rank_cases.append(GuardedCase(ip_g, ip_rk, (node.origin,)))
+                        comb_covered = arena.or_(comb_covered, ip_g)
             if comb_type_cases:
                 guarded_comb_t = make_guarded_value(arena, guard, tuple(comb_type_cases), input_ids=(node_id,))
                 guarded_comb_r = make_guarded_value(arena, guard, tuple(comb_rank_cases), input_ids=(node_id,))

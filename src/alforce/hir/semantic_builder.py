@@ -1941,6 +1941,196 @@ def _resolve_iface_use_candidates(
     return out
 
 
+_IFACE_CAT_MAP: dict[str, IntrinsicCategory] = {
+    "INTEGER": IntrinsicCategory.INTEGER,
+    "REAL": IntrinsicCategory.REAL,
+    "DOUBLE PRECISION": IntrinsicCategory.REAL,
+    "DOUBLE_PRECISION": IntrinsicCategory.REAL,
+    "LOGICAL": IntrinsicCategory.LOGICAL,
+    "CHARACTER": IntrinsicCategory.CHARACTER,
+    "COMPLEX": IntrinsicCategory.COMPLEX,
+    "DOUBLE COMPLEX": IntrinsicCategory.COMPLEX,
+    "DOUBLE_COMPLEX": IntrinsicCategory.COMPLEX,
+}
+
+
+def _build_iface_intrinsic_type(
+    base: str,
+    kind_val: int | None,
+    char_len: int,
+) -> IntrinsicTypeExpr | None:
+    cat = _IFACE_CAT_MAP.get(base)
+    if cat is None:
+        return None
+    if base in ("DOUBLE PRECISION", "DOUBLE_PRECISION", "DOUBLE COMPLEX", "DOUBLE_COMPLEX") and kind_val is None:
+        kind_val = 8
+    kind_spec = ExplicitKind(IntegerLiteral(kind_val, DefaultKind())) if kind_val is not None else DefaultKind()
+    if cat is IntrinsicCategory.CHARACTER:
+        if char_len == -2:
+            from alforce.hir.semantic_values import DeferredCharacterLength
+
+            clen: Any = DeferredCharacterLength()
+        elif char_len == -1:
+            clen = AssumedCharacterLength()
+        elif char_len > 0:
+            clen = ExplicitCharacterLength(IntegerLiteral(char_len, DefaultKind()))
+        else:
+            clen = DefaultCharacterLength()
+        return IntrinsicTypeExpr(cat, kind_spec, clen)
+    from alforce.hir.semantic_values import NoCharacterLength
+    return IntrinsicTypeExpr(cat, kind_spec, NoCharacterLength())
+
+
+def _collect_iface_kind_cases(
+    inner: str,
+    *,
+    builder: SemanticBuilder,
+    scope_id: ScopeID | None,
+    eff_guard: GuardID,
+    iface_uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...],
+) -> list[tuple[GuardID, int]]:
+    """Resolve an interface kind-parameter name across all satisfiable guard cases."""
+    from alforce.intrinsics import intrinsic_module_kind
+
+    arena = builder.guard_arena()
+    cases: list[tuple[GuardID, int]] = []
+    covered = arena.false()
+
+    def _add(kg: GuardID, kv: int) -> None:
+        nonlocal covered
+        rem = arena.and_(kg, arena.not_(covered))
+        if arena.satisfiable(rem) is not Proof.NO:
+            cases.append((rem, kv))
+            covered = arena.or_(covered, rem)
+
+    def _collect_from_res(res: Any) -> None:
+        for rc in res.cases:
+            rc_guard = arena.and_(eff_guard, rc.guard)
+            if arena.satisfiable(rc_guard) is Proof.NO:
+                continue
+            pv = builder.param_value(rc.entity_id)
+            found_pv = False
+            if pv is not None:
+                for pc in pv.cases:
+                    if isinstance(pc.value, int) and not isinstance(pc.value, bool):
+                        kg = arena.and_(rc_guard, pc.guard)
+                        if arena.satisfiable(kg) is not Proof.NO:
+                            _add(kg, pc.value)
+                            found_pv = True
+            if not found_pv:
+                im_spec = builder.intrinsic_module_entity(rc.entity_id)
+                if (
+                    im_spec is not None
+                    and (im_spec.is_width_only or im_spec.kind_category == "kind_param")
+                    and isinstance(im_spec.const_value, int)
+                    and not isinstance(im_spec.const_value, bool)
+                ):
+                    _add(rc_guard, im_spec.const_value)
+
+    if iface_uses:
+        for mod_name, orig_name in _resolve_iface_use_candidates(iface_uses, inner.lower()):
+            if mod_name in ("iso_c_binding", "iso_fortran_env"):
+                mod_k_u = intrinsic_module_kind(orig_name.upper())
+                if mod_k_u is not None:
+                    _add(eff_guard, mod_k_u)
+                    break
+            for mod_scope in builder.module_scopes_by_name(mod_name):
+                _collect_from_res(builder.resolve_name_in_scope(mod_scope, orig_name, eff_guard))
+            if arena.implies(eff_guard, covered) is Proof.YES:
+                break
+
+    if not cases:
+        mod_k = intrinsic_module_kind(inner)
+        if mod_k is not None:
+            _add(eff_guard, mod_k)
+        elif scope_id is not None:
+            _collect_from_res(builder.resolve_name_in_scope(scope_id, inner.lower(), eff_guard))
+
+    return cases
+
+
+def interface_type_str_to_expr_cases(
+    raw_type: str,
+    char_len: int = 0,
+    *,
+    builder: SemanticBuilder,
+    scope_id: ScopeID | None = None,
+    guard: GuardID | None = None,
+    iface_uses: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...] = (),
+) -> list[tuple[GuardID, TypeExpr]]:
+    """Parse an InterfaceBlock type string into guarded ``(GuardID, TypeExpr)`` cases.
+
+    Unlike ``interface_type_str_to_expr``, this preserves ``#ifdef``-guarded kind
+    parameters (e.g. ``REAL(wp)`` under ``REAL32 / REAL64 / REAL128``) instead of
+    collapsing to the first satisfiable ``param_value`` case.
+    """
+    eff_guard = guard if guard is not None else builder.guard_arena().true()
+    t = raw_type.strip().upper()
+    if not t:
+        return []
+    if t in ("TYPE(*)", "CLASS(*)") or ((t.startswith("TYPE(") or t.startswith("CLASS(")) and t.endswith(")")):
+        single = interface_type_str_to_expr(
+            raw_type,
+            char_len=char_len,
+            builder=builder,
+            scope_id=scope_id,
+            guard=eff_guard,
+            iface_uses=iface_uses,
+        )
+        return [(eff_guard, single)] if single is not None else []
+
+    kind_val: int | None = None
+    inner_name = ""
+    base = t
+    if "(" in t and t.endswith(")"):
+        base_part, inner = t.split("(", 1)
+        base = base_part.strip()
+        inner = inner[:-1].strip()
+        if inner.startswith("KIND="):
+            inner = inner[5:].strip()
+        elif base == "CHARACTER" and inner == "*":
+            char_len = -1
+            inner = ""
+        elif base == "CHARACTER" and inner == ":":
+            char_len = -2
+            inner = ""
+        elif inner.startswith("LEN=") and base == "CHARACTER":
+            len_part = inner[4:].strip()
+            if len_part == "*":
+                char_len = -1
+            elif len_part == ":":
+                char_len = -2
+            elif len_part.isdigit():
+                char_len = int(len_part)
+            inner = ""
+        if inner.isdigit():
+            kind_val = int(inner)
+        elif inner:
+            inner_name = inner
+
+    if base not in _IFACE_CAT_MAP:
+        return []
+
+    if inner_name:
+        kind_cases = _collect_iface_kind_cases(
+            inner_name,
+            builder=builder,
+            scope_id=scope_id,
+            eff_guard=eff_guard,
+            iface_uses=iface_uses,
+        )
+        if kind_cases:
+            out: list[tuple[GuardID, TypeExpr]] = []
+            for kg, kv in kind_cases:
+                te = _build_iface_intrinsic_type(base, kv, char_len)
+                if te is not None:
+                    out.append((kg, te))
+            return out
+
+    single_i = _build_iface_intrinsic_type(base, kind_val, char_len)
+    return [(eff_guard, single_i)] if single_i is not None else []
+
+
 def interface_type_str_to_expr(
     raw_type: str,
     char_len: int = 0,
@@ -2007,6 +2197,16 @@ def interface_type_str_to_expr(
                     parameters=(),
                 )
         return None
+    if builder is not None:
+        cases = interface_type_str_to_expr_cases(
+            raw_type,
+            char_len=char_len,
+            builder=builder,
+            scope_id=scope_id,
+            guard=guard,
+            iface_uses=iface_uses,
+        )
+        return cases[0][1] if cases else None
     kind_val: int | None = None
     base = t
     if "(" in t and t.endswith(")"):
@@ -2035,108 +2235,10 @@ def interface_type_str_to_expr(
         elif inner:
             from alforce.intrinsics import intrinsic_module_kind
 
-            if iface_uses and builder is not None:
-                eff_guard = guard if guard is not None else builder.guard_arena().true()
-                for mod_name, orig_name in _resolve_iface_use_candidates(iface_uses, inner.lower()):
-                    if mod_name in ("iso_c_binding", "iso_fortran_env"):
-                        mod_k_u = intrinsic_module_kind(orig_name.upper())
-                        if mod_k_u is not None:
-                            kind_val = mod_k_u
-                            break
-                    for mod_scope in builder.module_scopes_by_name(mod_name):
-                        res_uk = builder.resolve_name_in_scope(mod_scope, orig_name, eff_guard)
-                        for rc in res_uk.cases:
-                            pv = builder.param_value(rc.entity_id)
-                            if pv is not None:
-                                for pc in pv.cases:
-                                    if (
-                                        builder.guard_arena().satisfiable(
-                                            builder.guard_arena().and_(eff_guard, pc.guard)
-                                        )
-                                        is not Proof.NO
-                                        and isinstance(pc.value, int)
-                                        and not isinstance(pc.value, bool)
-                                    ):
-                                        kind_val = pc.value
-                                        break
-                            if kind_val is None:
-                                im_spec = builder.intrinsic_module_entity(rc.entity_id)
-                                if (
-                                    im_spec is not None
-                                    and (im_spec.is_width_only or im_spec.kind_category == "kind_param")
-                                    and isinstance(im_spec.const_value, int)
-                                    and not isinstance(im_spec.const_value, bool)
-                                ):
-                                    kind_val = im_spec.const_value
-                            if kind_val is not None:
-                                break
-                        if kind_val is not None:
-                            break
-                    if kind_val is not None:
-                        break
-            if kind_val is None:
-                mod_k = intrinsic_module_kind(inner)
-                if mod_k is not None:
-                    kind_val = mod_k
-                elif builder is not None and scope_id is not None:
-                    eff_guard = guard if guard is not None else builder.guard_arena().true()
-                    res_k = builder.resolve_name_in_scope(scope_id, inner.lower(), eff_guard)
-                    for rc in res_k.cases:
-                        pv = builder.param_value(rc.entity_id)
-                        if pv is not None:
-                            for pc in pv.cases:
-                                if (
-                                    builder.guard_arena().satisfiable(
-                                        builder.guard_arena().and_(eff_guard, pc.guard)
-                                    )
-                                    is not Proof.NO
-                                    and isinstance(pc.value, int)
-                                    and not isinstance(pc.value, bool)
-                                ):
-                                    kind_val = pc.value
-                                    break
-                        if kind_val is None:
-                            im_spec = builder.intrinsic_module_entity(rc.entity_id)
-                            if (
-                                im_spec is not None
-                                and (im_spec.is_width_only or im_spec.kind_category == "kind_param")
-                                and isinstance(im_spec.const_value, int)
-                                and not isinstance(im_spec.const_value, bool)
-                            ):
-                                kind_val = im_spec.const_value
-                        if kind_val is not None:
-                            break
-    cat_map = {
-        "INTEGER": IntrinsicCategory.INTEGER,
-        "REAL": IntrinsicCategory.REAL,
-        "DOUBLE PRECISION": IntrinsicCategory.REAL,
-        "DOUBLE_PRECISION": IntrinsicCategory.REAL,
-        "LOGICAL": IntrinsicCategory.LOGICAL,
-        "CHARACTER": IntrinsicCategory.CHARACTER,
-        "COMPLEX": IntrinsicCategory.COMPLEX,
-        "DOUBLE COMPLEX": IntrinsicCategory.COMPLEX,
-        "DOUBLE_COMPLEX": IntrinsicCategory.COMPLEX,
-    }
-    cat = cat_map.get(base)
-    if cat is None:
-        return None
-    if base in ("DOUBLE PRECISION", "DOUBLE_PRECISION", "DOUBLE COMPLEX", "DOUBLE_COMPLEX") and kind_val is None:
-        kind_val = 8
-    kind_spec = ExplicitKind(IntegerLiteral(kind_val, DefaultKind())) if kind_val is not None else DefaultKind()
-    if cat is IntrinsicCategory.CHARACTER:
-        if char_len == -2:
-            from alforce.hir.semantic_values import DeferredCharacterLength
-
-            clen: Any = DeferredCharacterLength()
-        elif char_len == -1:
-            clen = AssumedCharacterLength()
-        elif char_len > 0:
-            clen = ExplicitCharacterLength(IntegerLiteral(char_len, DefaultKind()))
-        else:
-            clen = DefaultCharacterLength()
-        return IntrinsicTypeExpr(cat, kind_spec, clen)
-    from alforce.hir.semantic_values import NoCharacterLength
-    return IntrinsicTypeExpr(cat, kind_spec, NoCharacterLength())
+            mod_k = intrinsic_module_kind(inner)
+            if mod_k is not None:
+                kind_val = mod_k
+    return _build_iface_intrinsic_type(base, kind_val, char_len)
 
 
 @dataclass(frozen=True, slots=True)

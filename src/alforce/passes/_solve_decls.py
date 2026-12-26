@@ -1441,14 +1441,14 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
             and arm.procedure_interface
             and not arm.procedure_interface.startswith("__type__:")
         ):
-            from alforce.hir.semantic_builder import interface_type_str_to_expr
+            from alforce.hir.semantic_builder import interface_type_str_to_expr_cases
 
             ip_matches = builder.find_interface_procs_with_guards(
                 scope_id, arm.procedure_interface, arm.guard, include_module_procedures=True
             )
             ip_match = ip_matches[0][1] if ip_matches else builder.find_interface_proc(scope_id, arm.procedure_interface)
             if ip_match is not None and ip_match.return_type:
-                ip_ret_t = interface_type_str_to_expr(
+                ip_ret_cases = interface_type_str_to_expr_cases(
                     ip_match.return_type,
                     char_len=ip_match.return_length,
                     builder=builder,
@@ -1456,8 +1456,8 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     guard=arm.guard,
                     iface_uses=ip_match.uses,
                 )
-                if ip_ret_t is not None:
-                    return [GuardedCase(arm.guard, ip_ret_t, (arm.origin,))]
+                if ip_ret_cases:
+                    return [GuardedCase(g, t, (arm.origin,)) for g, t in ip_ret_cases]
         norm_vt = normalize_derived_type_spelling(arm.var_type)
         if norm_vt.upper().startswith(("TYPE(", "CLASS(")):
             is_arm_poly = getattr(arm, "is_polymorphic", False)

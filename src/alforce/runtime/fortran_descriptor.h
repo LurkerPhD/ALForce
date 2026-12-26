@@ -2083,6 +2083,29 @@ public:
         __attribute__((always_inline)) bool _linear_unrolled(
             const T*& p0, std::ptrdiff_t& stride, int& cnt,
             std::index_sequence<Ks...>) const {
+            if constexpr (R == 1) {
+                const ptrdiff_t c = _count(0);
+                if (c <= 0) { cnt = 0; p0 = nullptr; stride = 1; return true; }
+                if (!_arr->is_allocated()) { cnt = 0; p0 = nullptr; stride = 1; return false; }
+                constexpr ptrdiff_t es = static_cast<ptrdiff_t>(sizeof(T));
+                if (_arr->_elem_span() != es) { cnt = 0; p0 = nullptr; stride = 1; return false; }
+                const int d = _dim[0];
+#ifdef F2C_ABI_IFORT
+                const ptrdiff_t sb = _arr->_dims()[d].stride_bytes;
+                const ptrdiff_t st_bytes = static_cast<ptrdiff_t>(_step[0]) * sb;
+                if (c > 1 && (st_bytes % es) != 0) { cnt = 0; p0 = nullptr; stride = 1; return false; }
+                const ptrdiff_t byte_off = _base_byte_off + (_start[0] - _arr->_lbound(d)) * sb;
+                p0 = _arr->_elem_ptr_bytes_unchecked(byte_off);
+                stride = (c > 1) ? (st_bytes / es) : 1;
+#else
+                const ptrdiff_t sm = _arr->_dims()[d].stride;
+                const ptrdiff_t elem_off = (_start[0] - _arr->_lbound(d)) * sm;
+                p0 = _arr->_elem_ptr_bytes_unchecked(_base_byte_off + elem_off * es);
+                stride = (c > 1) ? static_cast<ptrdiff_t>(_step[0]) * sm : 1;
+#endif
+                cnt = static_cast<int>(c);
+                return true;
+            }
             cnt = 0; p0 = nullptr; stride = 1;
             if (_empty()) return true;
             if (!_arr->is_allocated()) return false;
@@ -2302,7 +2325,13 @@ public:
         template <typename U = T,
                   std::enable_if_t<R == 1 && _is_ew_elem_v<U>
                                    && !_is_char_marker, int> = 0>
-        __attribute__((always_inline)) _ew_leaf_t _ew_leaf() const { return _ew_leaf_t(*this); }
+        __attribute__((always_inline)) _ew_flat<T, 1> _ew_leaf() const {
+            const T* p0 = nullptr;
+            std::ptrdiff_t st = 1;
+            int cnt = 0;
+            if (!_linear(p0, st, cnt)) return {nullptr, 1, 0, {0}};
+            return {p0, st, cnt, {cnt}};
+        }
 
         // The byte span this section's elements occupy, as a CONSERVATIVE
         // bound (a strided section's span includes its gaps).  Fortran's
@@ -2573,9 +2602,9 @@ public:
         // it other than element-for-element, so the caller falls back to
         // materializing the right-hand side first (F2018 10.2.1.3).
         template <typename V>
-        __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+        __attribute__((always_inline)) bool _assign_ew(V e) {
             if constexpr (_is_char_marker || std::is_void_v<T> || std::is_const_v<T>) {
-                (void)e0;
+                (void)e;
                 return false;
             } else {
                 const T* p0 = nullptr;
@@ -2583,9 +2612,6 @@ public:
                 int n = 0;
                 if (!_linear(p0, dstep, n)) return false;
                 if (n <= 0) return true;
-                // Local copy keeps expression geometry in registers across
-                // stores under -fno-strict-aliasing.
-                const V e = e0;
                 const int en = e._n();
                 const int m = n < en ? n : en;
                 if (m <= 0) return true;

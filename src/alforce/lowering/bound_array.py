@@ -10,6 +10,7 @@ from alforce.abi.names import (
     default_int_type_name,
     default_logical_type_name,
     default_real_type_name,
+    ew_map_fn_name,
     int_cast_type_name,
     matmul_operand_fn_name,
     open_section_arg,
@@ -2118,6 +2119,32 @@ def lower_array_or_elemental_call(
                 else CppFundamentalType(name=default_real_type_name(real_width), size=real_width)
             )
         ret_cpp_s = type_to_string(ret_cpp_t)
+        eff_rank = max(1, res_rank)
+        _ew_cats = (_IC_ea.INTEGER, _IC_ea.REAL, _IC_ea.COMPLEX, _IC_ea.LOGICAL)
+        is_ew_map_candidate = (
+            fn_name not in VALUE_KIND_INTRINSICS
+            and fn_name not in MASK_KIND_INTRINSICS
+            and isinstance(res_type, _ITE_ea)
+            and res_type.category in _ew_cats
+            and all(isinstance(at, _ITE_ea) and at.category in _ew_cats for at in arg_types)
+        )
+        if is_ew_map_candidate:
+            ew_params: list[str] = []
+            ew_call_args: list[CppExpression] = []
+            for idx in range(len(value_nodes)):
+                pname = f"_f2c_ea{idx}"
+                ew_params.append(f"auto {pname}")
+                ew_call_args.append(CppVariableRef(name=pname))
+            ew_scalar_call = CppFunctionCall(name=scalar_fn, args=ew_call_args, is_intrinsic=True)
+            ew_lam = CppLiteral(
+                value=f"[]({', '.join(ew_params)}) -> {ret_cpp_s} {{ return {ew_scalar_call.render()}; }}"
+            )
+            _ = syntax
+            return CppFunctionCall(
+                name=ew_map_fn_name(eff_rank),
+                args=[ew_lam, *lowered_args],
+                is_intrinsic=True,
+            )
         elem_idx_var = "_f2c_ei"
         setup_stmts: list[str] = []
         call_args: list[CppExpression] = []

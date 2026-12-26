@@ -1201,3 +1201,8 @@ def ptr_array_dummy_scope_type_name() -> str:
 def direct_1based_view_fn_name() -> str:
     """Return the C++ runtime helper producing a 1-based read-only array view."""
     return "f2c::direct_1based_view"
+
+
+def ew_map_fn_name(rank: int) -> str:
+    """Return the C++ runtime helper building a lazy elementwise map expression."""
+    return f"f2c::ew_map<{rank}>"

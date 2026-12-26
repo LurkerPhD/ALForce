@@ -3123,10 +3123,53 @@ inline arr<std::decay_t<f2c_elem_t<A>>, 2> transpose(const A& a) {
 }
 
 // ── SPREAD (unified over array_traits<A>) ───────────────────────
+// Eager 1D SPREAD for rvalue arr<T, 1>&& so temporary sources never dangle.
+template<typename T, typename D, typename C,
+         std::enable_if_t<std::is_arithmetic_v<T>
+                          && !std::is_same_v<T, bool>
+                          && std::is_integral_v<D>
+                          && std::is_integral_v<C>, int> = 0>
+inline arr<T, 2> spread(arr<T, 1>&& source, D dim, C ncopies) {
+    const int n = static_cast<int>(ncopies);
+    const int d = static_cast<int>(dim);
+    const int sn = source.capacity();
+    return _ew_spread_1d<T>{source.data(), static_cast<std::ptrdiff_t>(source.elem_step()), sn, d, n}.to_arr();
+}
+
+// Lazy 1D -> 2D SPREAD over an lvalue linear arithmetic array (no allocation).
+template<typename A, typename D, typename C,
+         std::enable_if_t<is_f2c_array_v<A>
+                          && f2c_result_rank_v<A> == 1
+                          && array_traits<std::decay_t<A>>::has_data
+                          && std::is_arithmetic_v<std::decay_t<f2c_elem_t<A>>>
+                          && !std::is_same_v<std::decay_t<f2c_elem_t<A>>, bool>
+                          && !_is_packed_char_desc_v<A>
+                          && std::is_integral_v<D>
+                          && std::is_integral_v<C>, int> = 0>
+__attribute__((always_inline)) inline auto
+spread(const A& source, D dim, C ncopies) {
+    using DA = std::decay_t<A>;
+    using Traits = array_traits<DA>;
+    using T = std::decay_t<f2c_elem_t<A>>;
+    const int n = static_cast<int>(ncopies);
+    const int d = static_cast<int>(dim);
+    const int sn = static_cast<int>(Traits::size(source));
+    std::ptrdiff_t st = 1;
+    if constexpr (_is_arr_type<DA>::value) {
+        st = static_cast<std::ptrdiff_t>(source.elem_step());
+    }
+    return _ew_spread_1d<T>{Traits::data(source), st, sn, d, n};
+}
+
 template<typename A, typename D, typename C,
          std::enable_if_t<is_f2c_array_v<A>
                           && _f2c_traits_has_flat_elem<A>::value
                           && (f2c_result_rank_v<A> >= 1)
+                          && !(f2c_result_rank_v<A> == 1
+                               && array_traits<std::decay_t<A>>::has_data
+                               && std::is_arithmetic_v<std::decay_t<f2c_elem_t<A>>>
+                               && !std::is_same_v<std::decay_t<f2c_elem_t<A>>, bool>
+                               && !_is_packed_char_desc_v<A>)
                           && std::is_integral_v<D>
                           && std::is_integral_v<C>, int> = 0>
 inline arr<std::decay_t<f2c_elem_t<A>>, f2c_result_rank_v<A> + 1>

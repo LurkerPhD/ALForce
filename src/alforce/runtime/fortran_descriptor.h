@@ -2509,24 +2509,23 @@ public:
             }
         }
 
+        template <typename SliceLike>
+        __attribute__((noinline)) slice_view& _assign_from_to_arr(const SliceLike& src) {
+            auto av = src.to_arr();
+            _store_flat(av.data(), static_cast<int>(av.capacity()));
+            return *this;
+        }
+
         template <typename SliceLike,
                   std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
                       && _has_to_arr<std::decay_t<SliceLike>>::value
                       && !std::is_same_v<std::decay_t<SliceLike>,
                                          std::initializer_list<T>>, int> = 0>
-        slice_view& operator=(const SliceLike& src) {
+        __attribute__((always_inline)) slice_view& operator=(const SliceLike& src) {
             if constexpr (_is_ew_expr<std::decay_t<SliceLike>>::value) {
                 if (_assign_ew(src)) return *this;
             }
-            // The source's OWN element type (``auto``), not ``arr<T, R>``:
-            // the store below converts per element, which is what a
-            // whole-array assignment of a different element type means (see
-            // the same rule in ``fortran_array::fill``).  Naming ``arr<T,R>``
-            // here made an INTEGER constructor section-assigned to a REAL
-            // array — legal Fortran, converting — a build error.
-            auto av = src.to_arr();
-            _store_flat(av.data(), static_cast<int>(av.capacity()));
-            return *this;
+            return _assign_from_to_arr(src);
         }
 
         // Mirror of ``arrs_section::assign_elements`` and

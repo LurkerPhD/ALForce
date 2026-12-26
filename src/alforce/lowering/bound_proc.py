@@ -2338,6 +2338,14 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             ),
         )
         fn_omp_directives, execution = extract_function_omp_directives(execution)
+        from alforce.lowering.bound_stmt import (
+            collect_numeric_alloc_array_names,
+            fuse_alloc_zero_stmts,
+        )
+        execution = fuse_alloc_zero_stmts(
+            execution,
+            collect_numeric_alloc_array_names(program, emitted),
+        )
     else:
         raise ValueError('procedure has no source-order body')
     implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted, state=state)

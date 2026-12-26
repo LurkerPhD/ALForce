@@ -167,11 +167,13 @@ __all__ = [
     "_modules_with_preproc_decls",
     "_program_ref_index",
     "abi_target_for_program",
+    "collect_numeric_alloc_array_names",
     "collect_unit_assign_labels",
     "collect_unit_exit_labels",
     "collect_unit_format_labels",
     "common_abi_symbol",
     "emit_use_module_var_aliases",
+    "fuse_alloc_zero_stmts",
     "is_uncond_module_common_scalar",
     "lower_bound_body_item",
     "lower_bound_implicit_decls",
@@ -2249,3 +2251,225 @@ def lower_bound_stmt(
             else:
                 stmts = [post_err_stmt]
     return stmts
+
+
+def collect_numeric_alloc_array_names(
+    program: BoundProgram,
+    entity_ids: list[EntityID] | set[EntityID],
+) -> frozenset[str]:
+    """Return emitted C++ names of ALLOCATABLE numeric intrinsic arrays among *entity_ids*."""
+    from alforce.hir.semantic_plans import ShapeSpec
+    from alforce.hir.semantic_values import IntrinsicCategory, IntrinsicTypeExpr
+
+    names: set[str] = set()
+    for eid in entity_ids:
+        if not program.has_entity(eid):
+            continue
+        decls = program.entity(eid).declarations
+        if not decls:
+            continue
+        decl = decls[0]
+        if not decl.role.cases or not decl.type.cases or not decl.shape.cases:
+            continue
+        ok = all(
+            rc.value.allocatable and not rc.value.pointer and not rc.value.dummy
+            for rc in decl.role.cases
+        )
+        if not ok:
+            continue
+        ok = all(
+            isinstance(tc.value, IntrinsicTypeExpr)
+            and tc.value.category
+            in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX)
+            for tc in decl.type.cases
+        )
+        if not ok:
+            continue
+        ok = all(
+            isinstance(sc.value, ShapeSpec) and len(sc.value.dimensions) > 0
+            for sc in decl.shape.cases
+        )
+        if not ok:
+            continue
+        try:
+            nm = program.single_name_for(eid).emitted_name
+        except (KeyError, ValueError):
+            continue
+        if nm:
+            names.add(nm)
+    return frozenset(names)
+
+
+_ZERO_CAST_FNS: frozenset[str] = frozenset({
+    "f2c_i1", "f2c_i2", "f2c_i4", "f2c_i8",
+    "f2c_r4", "f2c_r8", "f2c_r16", "f2c_c8", "f2c_c16",
+})
+
+
+def _is_all_bits_zero_expr(expr: CppExpression | None) -> bool:
+    """Return True iff *expr* is a positive/unsigned all-bits-zero numeric constant."""
+    from alforce.cpp_ir.expressions import CppParenExpr
+
+    if expr is None:
+        return False
+    if isinstance(expr, CppParenExpr):
+        return _is_all_bits_zero_expr(expr.inner)
+    if isinstance(expr, CppStaticCast):
+        return _is_all_bits_zero_expr(expr.inner)
+    if isinstance(expr, CppLiteral):
+        raw = expr.value.strip()
+        if not raw or raw.startswith("-") or raw.startswith('"') or raw.startswith("'"):
+            return False
+        cleaned = raw.rstrip("fFlLuU")
+        try:
+            return float(cleaned) == 0.0
+        except ValueError:
+            return False
+    if isinstance(expr, CppFunctionCall) and expr.name in _ZERO_CAST_FNS and expr.args:
+        return all(_is_all_bits_zero_expr(a) for a in expr.args)
+    return False
+
+
+def _expr_mentions_var(expr: object, name: str) -> bool:
+    if isinstance(expr, CppVariableRef):
+        return expr.name == name
+    if isinstance(expr, (list, tuple)):
+        return any(_expr_mentions_var(x, name) for x in expr)
+    if isinstance(expr, CppExpression):
+        for val in expr.__dict__.values():
+            if _expr_mentions_var(val, name):
+                return True
+    return False
+
+
+def _match_resize_call(
+    stmt: CppStatement,
+    numeric_alloc_names: frozenset[str],
+) -> tuple[str, CppMethodCall] | None:
+    if not isinstance(stmt, CppExprStmt) or not isinstance(stmt.expr_obj, CppMethodCall):
+        return None
+    mc = stmt.expr_obj
+    if mc.method != "resize" or not mc.args:
+        return None
+    if isinstance(mc.target, CppVariableRef) and mc.target.name in numeric_alloc_names:
+        return mc.target.name, mc
+    return None
+
+
+def _match_set_lbound_call(
+    stmt: CppStatement,
+    numeric_alloc_names: frozenset[str],
+) -> str | None:
+    if not isinstance(stmt, CppExprStmt) or not isinstance(stmt.expr_obj, CppMethodCall):
+        return None
+    mc = stmt.expr_obj
+    if mc.method != "set_lbound":
+        return None
+    if isinstance(mc.target, CppVariableRef) and mc.target.name in numeric_alloc_names:
+        return mc.target.name
+    return None
+
+
+def _match_zero_assign(
+    stmt: CppStatement,
+    numeric_alloc_names: frozenset[str],
+) -> str | None:
+    if not isinstance(stmt, CppExprStmt) or not isinstance(stmt.expr_obj, CppBinaryOp):
+        return None
+    bop = stmt.expr_obj
+    if bop.op.strip() != "=" or not _is_all_bits_zero_expr(bop.right):
+        return None
+    if isinstance(bop.left, CppVariableRef) and bop.left.name in numeric_alloc_names:
+        return bop.left.name
+    return None
+
+
+def fuse_alloc_zero_stmts(
+    stmts: list[CppStatement],
+    numeric_alloc_names: frozenset[str],
+) -> list[CppStatement]:
+    """Fuse ``x.resize(dims...)`` + subsequent ``x = 0`` into ``x.resize_zero(dims...)``.
+
+    Mirrors gfortran's ``malloc + memset(0) -> calloc`` fusion so large zeroed
+    allocatable arrays stay demand-paged by the OS without faulting untouched
+    pages.  Only fuses across benign intervening ``y.resize(...)`` /
+    ``y.set_lbound(...)`` / ``y = 0`` statements that do not mention ``x``.
+    """
+    if not stmts or not numeric_alloc_names:
+        return stmts
+
+    from alforce.cpp_ir.nodes import (
+        CppCompound,
+        CppFor,
+        CppIf,
+        CppPreprocessorChoice,
+        CppSwitch,
+        CppWhile,
+    )
+
+    rebuilt: list[CppStatement] = []
+    for st in stmts:
+        if isinstance(st, CppCompound):
+            rebuilt.append(CppCompound(stmts=fuse_alloc_zero_stmts(st.stmts, numeric_alloc_names)))
+        elif isinstance(st, CppIf):
+            st.then_body = fuse_alloc_zero_stmts(st.then_body, numeric_alloc_names)
+            st.else_body = fuse_alloc_zero_stmts(st.else_body, numeric_alloc_names)
+            rebuilt.append(st)
+        elif isinstance(st, CppFor):
+            st.body = fuse_alloc_zero_stmts(st.body, numeric_alloc_names)
+            rebuilt.append(st)
+        elif isinstance(st, CppWhile):
+            st.body = fuse_alloc_zero_stmts(st.body, numeric_alloc_names)
+            rebuilt.append(st)
+        elif isinstance(st, CppSwitch):
+            for c in st.cases:
+                c.body = fuse_alloc_zero_stmts(c.body, numeric_alloc_names)
+            rebuilt.append(st)
+        elif isinstance(st, CppPreprocessorChoice):
+            for arm in st.arms:
+                arm.body = fuse_alloc_zero_stmts(arm.body, numeric_alloc_names)
+            rebuilt.append(st)
+        else:
+            rebuilt.append(st)
+
+    drop_indices: set[int] = set()
+    n = len(rebuilt)
+    for i in range(n):
+        if i in drop_indices:
+            continue
+        m = _match_resize_call(rebuilt[i], numeric_alloc_names)
+        if m is None:
+            continue
+        var_name, mc = m
+        for j in range(i + 1, n):
+            if j in drop_indices:
+                continue
+            cand = rebuilt[j]
+            zname = _match_zero_assign(cand, numeric_alloc_names)
+            if zname == var_name:
+                rebuilt[i] = CppExprStmt(
+                    expr_obj=CppMethodCall(target=mc.target, method="resize_zero", args=mc.args)
+                )
+                drop_indices.add(j)
+                break
+            if zname is not None:
+                continue
+            lb_name = _match_set_lbound_call(cand, numeric_alloc_names)
+            if lb_name is not None:
+                if (
+                    lb_name != var_name
+                    and isinstance(cand, CppExprStmt)
+                    and _expr_mentions_var(cand.expr_obj, var_name)
+                ):
+                    break
+                continue
+            r_other = _match_resize_call(cand, numeric_alloc_names)
+            if r_other is not None:
+                if r_other[0] == var_name or _expr_mentions_var(r_other[1].args, var_name):
+                    break
+                continue
+            break
+
+    if not drop_indices:
+        return rebuilt
+    return [st for idx, st in enumerate(rebuilt) if idx not in drop_indices]

@@ -2275,6 +2275,21 @@ struct arr {
         try { _data.resize(n); _dims[0] = n; _p = _data.data(); return 0; }
         catch (...) { return 1; }
     }
+    int resize_zero(int n) {
+        if (_is_view()) return 1;
+        if (alloc_stat_has_stat && _is_allocated())
+            return alloc_stat_already_allocated;
+        _release_storage();
+        return resize(n);
+    }
+    template<typename... Dims>
+    int resize_zero(int first, Dims... rest) {
+        if (_is_view()) return 1;
+        if (alloc_stat_has_stat && _is_allocated())
+            return alloc_stat_already_allocated;
+        _release_storage();
+        return resize(first, rest...);
+    }
     // Fortran automatic-length CHARACTER array
     // (``CHARACTER(LEN=<run-time expr>) :: A(n)``): every element's declared
     // length is the same run-time value fixed at procedure entry.  Applies

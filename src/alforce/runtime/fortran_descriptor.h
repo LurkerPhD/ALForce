@@ -1010,6 +1010,13 @@ public:
                 const ptrdiff_t es = _elem_span();
                 if (es == static_cast<ptrdiff_t>(sizeof(T))) {
                     T* __restrict dst = reinterpret_cast<T*>(p);
+                    if constexpr (std::is_trivially_copyable_v<T>) {
+                        static const unsigned char _zero_bytes[sizeof(T)] = {};
+                        if (std::memcmp(&val_copy, _zero_bytes, sizeof(T)) == 0) {
+                            std::memset(dst, 0, static_cast<size_t>(n) * sizeof(T));
+                            return;
+                        }
+                    }
                     for (ptrdiff_t i = 0; i < n; ++i) dst[i] = val_copy;
                 } else {
                     for (ptrdiff_t i = 0; i < n; ++i)
@@ -1238,6 +1245,13 @@ public:
                 const ptrdiff_t es = _elem_span();
                 if (es == static_cast<ptrdiff_t>(sizeof(T))) {
                     T* __restrict dst = reinterpret_cast<T*>(p);
+                    if constexpr (std::is_trivially_copyable_v<T>) {
+                        static const unsigned char _zero_bytes[sizeof(T)] = {};
+                        if (std::memcmp(&val_copy, _zero_bytes, sizeof(T)) == 0) {
+                            std::memset(dst, 0, static_cast<size_t>(n) * sizeof(T));
+                            return *this;
+                        }
+                    }
                     for (ptrdiff_t i = 0; i < n; ++i) dst[i] = val_copy;
                 } else {
                     for (ptrdiff_t i = 0; i < n; ++i)
@@ -1620,13 +1634,39 @@ public:
         if (!is_allocated()) return arr<_Out, Rank>{};
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
+        ptrdiff_t ntot = 1;
+        for (int k = 0; k < Rank; ++k) ntot *= dims[k];
+        if constexpr (!_is_char_marker && std::is_trivially_copyable_v<_Out>) {
+            arr<_Out, Rank> r(typename arr<_Out, Rank>::_uninit_tag{}, dims);
+            if (ntot <= 0) return r;
+            _Out* dst = r.data();
+            if (contiguous() && _elem_span() == static_cast<ptrdiff_t>(sizeof(T))) {
+                std::memcpy(dst, _data_ptr(), static_cast<size_t>(ntot) * sizeof(T));
+                return r;
+            }
+            ptrdiff_t n = 0;
+            ptrdiff_t idx[Rank];
+            for (int k = 0; k < Rank; ++k) idx[k] = _lbound(k);
+            while (true) {
+                ptrdiff_t byte_off = 0;
+                for (int k = 0; k < Rank; ++k)
+                    byte_off += (idx[k] - _lbound(k)) * _stride_bytes(k);
+                dst[n++] = *_elem_ptr_bytes(byte_off);
+                int k = 0;
+                while (k < Rank) {
+                    if (++idx[k] < _lbound(k) + _extent(k)) break;
+                    idx[k] = _lbound(k);
+                    ++k;
+                }
+                if (k == Rank) break;
+            }
+            return r;
+        }
         arr<_Out, Rank> r(dims);
         // A ZERO-SIZE array has no elements to copy: the walk below is a
         // do-while (it reads one element before it can decide to stop), so it
         // would read element 0 of a buffer that holds none — measured as the
         // SIGSEGV in gap_dg_zero_sized_3's ``mm = 0`` on an ``ALLOCATE(mm(-2))``.
-        ptrdiff_t ntot = 1;
-        for (int k = 0; k < Rank; ++k) ntot *= dims[k];
         if (ntot <= 0) return r;
         _Out* dst = r.data();
         ptrdiff_t n = 0;
@@ -3392,6 +3432,20 @@ public:
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
     }
 
+    // Zero-initialized ALLOCATE (calloc): fused ALLOCATE(a(...)) + a = 0 so
+    // large zero-initialized buffers stay demand-paged in the OS (matching
+    // gfortran's malloc+memset -> calloc fusion) with 0 page faults for
+    // untouched pages.
+    template<typename... D,
+             std::enable_if_t<(sizeof...(D) >= 1)
+                 && (sizeof...(D) <= (Rank > 0 ? Rank : f2c_max_rank))
+                 && (std::is_convertible_v<D, ptrdiff_t> && ...), int> = 0>
+    int resize_zero(D... ds) {
+        ptrdiff_t dims[sizeof...(D)] = {static_cast<ptrdiff_t>(ds)...};
+        return _resize_impl(dims, static_cast<int>(sizeof...(D)),
+                            static_cast<size_t>(sizeof(T)), true);
+    }
+
     // ALLOCATE of a SCALAR object with no shape.  A scalar ALLOCATABLE of a
     // derived type is represented by this descriptor at rank one (one
     // element), so its ``allocate(obj)`` statement — which states no extent
@@ -4309,7 +4363,7 @@ public:
     // Only the owning face of ``fstrs_view`` (fortran_string.h) calls this;
     // every other ALLOCATE goes through the one-argument form above and is
     // byte-identical to what it was.
-    int _resize_impl(const ptrdiff_t* dims, int rank, size_t esz) {
+    int _resize_impl(const ptrdiff_t* dims, int rank, size_t esz, bool zero_init = false) {
         // ALLOCATE of an object that is ALREADY ALLOCATED is an error
         // condition (F2018 7.5.6.3): under a STAT= statement it is REPORTED
         // and NOTHING ELSE CHANGES — the descriptor keeps its data pointer,
@@ -4374,9 +4428,11 @@ public:
         // writes below then overwrite.
         deallocate();
 #ifdef F2C_ABI_IFORT
-        void* mem = detail::ifort_alloc_block(bytes);
+        void* mem = zero_init ? detail::ifort_calloc_block(bytes)
+                              : detail::ifort_alloc_block(bytes);
 #else
-        void* mem = std::malloc(bytes);
+        void* mem = zero_init ? std::calloc(1, bytes)
+                              : std::malloc(bytes);
 #endif
         if (!mem) return 1;
         // Fortran ALLOCATE of a derived-type/CHARACTER array default-
@@ -4391,11 +4447,13 @@ public:
         // smallbin path reuses the dirty block verbatim).  Value-init the
         // elements: zeroes POD components (fortran_array descriptor fields)
         // and default-constructs f2c::arr members — the same unallocated
-        // state native code produces.  Intrinsic element values are
-        // undefined by Fortran, so arithmetic types keep malloc's untouched
-        // bytes — mirroring gfortran and f2c::arr's resize path,
-        // which do not zero intrinsic arrays either.
-        if constexpr (!std::is_arithmetic_v<T>) {
+        // state native code produces.  Intrinsic element values (including
+        // COMPLEX f2c_c8 / f2c_c16, for which std::is_arithmetic_v is false)
+        // are undefined by Fortran (F2018 19.6.6), so intrinsic numeric types
+        // keep malloc's untouched pages without faulting virtual memory.
+        if constexpr (!std::is_arithmetic_v<T>
+                      && !std::is_same_v<T, f2c_c8>
+                      && !std::is_same_v<T, f2c_c16>) {
             if (esz == sizeof(T)) {
                 T* first = static_cast<T*>(mem);
                 for (ptrdiff_t i = 0; i < total; ++i)

@@ -573,6 +573,11 @@ public:
         _n = n;
         _cap = n;
     }
+    void release() noexcept {
+        _p.reset();
+        _n = 0;
+        _cap = 0;
+    }
     bool* data() noexcept { return _p.get(); }
     const bool* data() const noexcept { return _p.get(); }
     std::size_t size() const noexcept { return _n; }
@@ -656,6 +661,7 @@ public:
         for (std::size_t i = old; i < n; ++i) _ptr[i] = v;
     }
     void clear() noexcept { _sz = 0; }
+    void release() noexcept { _release(); }
     T* data() noexcept { return _ptr; }
     const T* data() const noexcept { return _ptr; }
     std::size_t size() const noexcept { return _sz; }
@@ -2281,6 +2287,15 @@ struct arr {
         for (int i = 0, c = capacity(); i < c; ++i) p[i].resize(n);
     }
     void clear() { if (!_is_view()) { _data.resize(0); _dims.fill(0); _p = _data.data(); } }
+    void _release_storage() {
+        if constexpr (std::is_same_v<Storage, _bool_buffer>
+                      || (_is_array_elem_v<T> && !std::is_same_v<T, bool>
+                          && std::is_trivially_copyable_v<T>)) {
+            _data.release();
+        } else {
+            Storage().swap(_data);
+        }
+    }
 
     // Fortran DEALLOCATE — release the storage and answer the status the
     // statement reports through ``STAT=`` (F2018 9.7.3.3): nonzero when the
@@ -2289,7 +2304,11 @@ struct arr {
     // assigned the result of a void call and did not compile.
     int deallocate() {
         const bool was = _is_allocated();
-        clear();
+        if (!_is_view()) {
+            _release_storage();
+            _dims.fill(0);
+            _p = _data.data();
+        }
         return was ? 0 : 1;
     }
     void nullify() {

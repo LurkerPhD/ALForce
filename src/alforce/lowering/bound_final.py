@@ -803,11 +803,11 @@ def emit_finalize_and_dealloc_subcomponents(
                                 counter=ctr,
                             )
                         )
-                        if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic and crank == 0:
+                        if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic:
                             sub_fin.extend(
                                 emit_finalize_and_dealloc_subcomponents(
-                                    program, m_acc, ct.type_id, 0,
-                                    is_alloc_outer=True, guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                                    program, m_acc, ct.type_id, crank,
+                                    is_alloc_outer=(crank == 0), guard=g, int_width=int_width, real_width=real_width, counter=ctr,
                                     _seen_types=next_seen,
                                 )
                             )

@@ -9105,14 +9105,32 @@ inline int _section_arg_extent(const P& p, int k) {
 // ``elem_stride`` apart inside the base's) is never aliased either — it takes
 // the copy path, which is correct for it by construction.
 template<typename P, typename = void>
+struct _has_array_section_marker : std::false_type {};
+template<typename P>
+struct _has_array_section_marker<P, std::void_t<decltype(P::_f2c_is_array_section)>>
+    : std::true_type {};
+
+template<typename P, typename = void>
+struct _has_descriptor_view_marker : std::false_type {};
+template<typename P>
+struct _has_descriptor_view_marker<P, std::void_t<decltype(P::_f2c_is_descriptor_view)>>
+    : std::true_type {};
+
+template<typename P>
+struct _section_arg_is_view
+    : std::integral_constant<bool,
+          _has_array_section_marker<P>::value
+          || _has_descriptor_view_marker<P>::value> {};
+
+template<typename P, typename = void>
 struct _section_arg_aliasable : std::false_type {};
 template<typename P>
 struct _section_arg_aliasable<P, std::void_t<
-    decltype(P::_f2c_is_array_section),
     decltype(std::declval<const P&>().contiguous()),
     decltype(std::declval<P&>().flat_elem(0))>>
     : std::integral_constant<bool,
-          std::is_convertible_v<decltype(std::declval<const P&>().contiguous()), bool>
+          _section_arg_is_view<std::decay_t<P>>::value
+          && std::is_convertible_v<decltype(std::declval<const P&>().contiguous()), bool>
           && std::is_lvalue_reference_v<decltype(std::declval<P&>().flat_elem(0))>> {};
 
 // A section whose elements may be WIDER than ``sizeof(T)`` (a native
@@ -9149,7 +9167,10 @@ public:
     // on after the callee returns.
     explicit section_arg(const P& p, bool copy_back = true)
         : _p(p), _buf(), _alias(nullptr), _copy_back(copy_back), _copied_back(false) {
-        const int n = _p.size();
+        if constexpr (is_abi_descriptor<std::decay_t<P>>::value) {
+            if (!_p.is_allocated()) return;
+        }
+        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(_p.size());
         if (n <= 0) return;
         if constexpr (_section_arg_aliasable<P>::value) {
             bool span_ok = true;
@@ -9165,7 +9186,8 @@ public:
             }
         }
         _buf.resize(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) _buf[static_cast<std::size_t>(i)] = _p.flat_elem(i);
+        for (std::ptrdiff_t i = 0; i < n; ++i)
+            _buf[static_cast<std::size_t>(i)] = _p.flat_elem(static_cast<int>(i));
     }
     ~section_arg() { copy_back(); }
     // Write the callee's definitions back to the parent's elements.  The

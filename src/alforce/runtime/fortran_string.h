@@ -95,6 +95,7 @@ class fortran_char;
 class char_component_ref;
 template<typename S> class substr_proxy;
 template<typename T> struct common_ref;
+template<typename SA, typename SB> struct _fstr_concat;
 
 // ── Shared CHARACTER buffer primitives ──────────────────────────
 namespace detail {
@@ -237,6 +238,16 @@ struct char_scalar_traits<char_component_ref> {
     static constexpr bool is_aliased = true;
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::deferred_alloc;
+    static constexpr std::size_t static_len = 0;
+};
+template<typename SA, typename SB>
+struct char_scalar_traits<_fstr_concat<SA, SB>> {
+    static constexpr bool is_char_scalar = true;
+    static constexpr bool is_f2c_char = true;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_aliased = true;
+    static constexpr bool is_abi_scalar = false;
+    static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
     static constexpr std::size_t static_len = 0;
 };
 
@@ -583,6 +594,9 @@ public:
         detail::assign_char_buf(data_, N, s.data(), s.size());
         return *this;
     }
+
+    template<typename SA, typename SB>
+    fstring& operator=(const _fstr_concat<SA, SB>& rhs);
 
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_; }
@@ -1012,6 +1026,9 @@ public:
         assign(s.data(), s.size());
         return *this;
     }
+
+    template<typename SA, typename SB>
+    fstring_view& operator=(const _fstr_concat<SA, SB>& rhs);
 
     // ── Substring write: str(lo:hi) = value ──
 
@@ -1976,10 +1993,28 @@ inline size_t char_length(I v) {
 
 class fstring_dyn {
 public:
-    fstring_dyn() = default;
+    struct _uninit_tag {};
+
+    fstring_dyn() noexcept : buf_(sso_), len_(0), cap_(_sso_cap) {
+        sso_[0] = '\0';
+    }
+
+    ~fstring_dyn() noexcept {
+        if (buf_ != sso_) std::free(buf_);
+    }
+
+    // Uninitialized buffer of length ``n`` (NUL-terminated for C interop):
+    // used by ``f2c::retbuf`` where the callee immediately writes all ``n``
+    // bytes, avoiding a redundant O(n) space-fill memset.
+    fstring_dyn(_uninit_tag, size_t n) : buf_(sso_), len_(0), cap_(_sso_cap) {
+        _alloc_uninit(n);
+    }
 
     template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
-    explicit fstring_dyn(T n) { resize(n); }
+    explicit fstring_dyn(T n) : buf_(sso_), len_(0), cap_(_sso_cap) {
+        sso_[0] = '\0';
+        resize(n);
+    }
 
     // A CHARACTER VALUE of its own length — a TRIM/ADJUSTL/REPEAT result or
     // any concatenation, which the runtime spells as std::string.  A
@@ -1989,70 +2024,90 @@ public:
     // interior NUL and, for the constructor path, not converting at all
     // (measured: gap_dg_elemental_function_3's ``c = adjustl(c)``, where the
     // implied-DO's element conversion had no candidate).
-    fstring_dyn(const std::string& s) : data_(s) {}
+    fstring_dyn(const std::string& s) : buf_(sso_), len_(0), cap_(_sso_cap) {
+        _alloc_uninit(s.size());
+        if (len_ > 0) std::memcpy(buf_, s.data(), len_);
+    }
 
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
     // behave like an empty string (Fortran's space-padding convention).
     template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
-    void resize(T n) { data_.assign(_clamp_char_len(n), ' '); }
+    void resize(T n) {
+        const size_t m = _clamp_char_len(n);
+        _alloc_uninit(m);
+        if (len_ > 0) std::memset(buf_, ' ', len_);
+    }
 
     // LEN() — current declared length
-    size_t len() const { return data_.size(); }
-    size_t size() const { return data_.size(); }
-    size_t capacity() const { return data_.size(); }
+    size_t len() const noexcept { return len_; }
+    size_t size() const noexcept { return len_; }
+    size_t capacity() const noexcept { return len_; }
 
     // LEN_TRIM() — length without trailing spaces
-    size_t len_trim() const {
-        size_t i = data_.size();
-        while (i > 0 && data_[i-1] == ' ') i--;
+    size_t len_trim() const noexcept {
+        size_t i = len_;
+        while (i > 0 && buf_[i - 1] == ' ') i--;
         return i;
     }
 
     // TRIM() — trimmed copy (std::string, matching f2c::trim(fstring<N>))
     std::string trim() const {
-        return std::string(data_.data(), len_trim());
+        return std::string(buf_, len_trim());
     }
 
-    const char* data() const { return data_.data(); }
-    char* data() { return &data_[0]; }
+    const char* data() const noexcept { return buf_; }
+    char* data() noexcept { return buf_; }
+
+    bool _is_heap() const noexcept { return buf_ != sso_; }
+
+    // Transfer ownership of a malloc-allocated buffer to ``fortran_char`` in
+    // O(1) without copying or reallocating.  Caller must check ``_is_heap()``.
+    void _release_to(void*& out_data, size_t& out_len) noexcept {
+        out_data = buf_;
+        out_len = len_;
+        buf_ = sso_;
+        len_ = 0;
+        cap_ = _sso_cap;
+        sso_[0] = '\0';
+    }
 
     // 1-based indexing (Fortran convention)
-    char& operator()(size_t i) { return data_[i - 1]; }
+    char& operator()(size_t i) { return buf_[i - 1]; }
 
     // Section notation s({lo, hi}) — the Fortran s(lo:hi), read+write.
     substr_proxy<fstring_dyn> operator()(std::initializer_list<int> il) {
-        size_t lo, hi; substr_bounds(il, data_.size(), lo, hi);
+        size_t lo, hi; substr_bounds(il, len_, lo, hi);
         return substr_proxy<fstring_dyn>(*this, lo, hi);
     }
     substr_proxy<const fstring_dyn> operator()(std::initializer_list<int> il) const {
-        size_t lo, hi; substr_bounds(il, data_.size(), lo, hi);
+        size_t lo, hi; substr_bounds(il, len_, lo, hi);
         return substr_proxy<const fstring_dyn>(*this, lo, hi);
     }
-    char operator()(size_t i) const { return data_[i - 1]; }
+    char operator()(size_t i) const { return buf_[i - 1]; }
 
     // 0-based indexing (generated-code compatibility)
-    char& flat_elem(size_t i) { return data_[i]; }
-    char flat_elem(size_t i) const { return data_[i]; }
+    char& flat_elem(size_t i) { return buf_[i]; }
+    char flat_elem(size_t i) const { return buf_[i]; }
 
     // Substring: s(i:j) — 1-based, inclusive
     std::string substr(size_t i, size_t j) const {
         if (i < 1) i = 1;
-        if (j > data_.size()) j = data_.size();
+        if (j > len_) j = len_;
         if (i > j) return "";
-        return std::string(data_.data() + (i - 1), j - i + 1);
+        return std::string(buf_ + (i - 1), j - i + 1);
     }
 
     // s(i:) — from i to end
     std::string substr_from(size_t i) const {
-        return substr(i, data_.size());
+        return substr(i, len_);
     }
 
     // ── Fortran assignment: copy src, pad/truncate to this length ──
 
     void assign(const char* s, size_t n) {
-        if (data_.empty()) return;
-        detail::assign_char_buf(&data_[0], data_.size(), s, n);
+        if (len_ == 0) return;
+        detail::assign_char_buf(buf_, len_, s, n);
     }
 
     template<size_t M>
@@ -2079,26 +2134,68 @@ public:
     fstring_dyn& operator=(const fortran_char& rhs);
     template<typename S>
     fstring_dyn& operator=(const substr_proxy<S>& rhs);
+    template<typename SA, typename SB>
+    fstring_dyn& operator=(const _fstr_concat<SA, SB>& rhs);
 
     fstring_dyn& operator=(char c) {
         assign(&c, 1);
         return *this;
     }
 
-    fstring_dyn& operator=(const fstring_dyn&) = default;
+    // Copy constructor / copy assignment preserve length (matching the prior
+    // ``std::string``-backed ``= default`` semantics).
+    fstring_dyn(const fstring_dyn& o) : buf_(sso_), len_(0), cap_(_sso_cap) {
+        _alloc_uninit(o.len_);
+        if (len_ > 0) std::memcpy(buf_, o.buf_, len_);
+    }
 
-    // MOVE assignment takes the source's whole state — the value INCLUDING its
-    // length, because a moved-from object has no value to conform to.  It must
-    // be declared: a user-declared copy assignment suppresses the implicit
-    // move assignment, so `dst = std::move(fresh)` silently selected the COPY
-    // rule and conformed to the target's old width (measured: an element
-    // rebuilt at the source's length was truncated back).
-    //
-    // The COPY CONSTRUCTOR must then be stated as well: declaring a move
-    // assignment suppresses it, and every container copy (``std::vector``
-    // growth, ``arr``'s initializer list) needs it.
-    fstring_dyn(const fstring_dyn&) = default;
-    fstring_dyn& operator=(fstring_dyn&&) = default;
+    fstring_dyn& operator=(const fstring_dyn& o) {
+        if (this != &o) {
+            _alloc_uninit(o.len_);
+            if (len_ > 0) std::memcpy(buf_, o.buf_, len_);
+        }
+        return *this;
+    }
+
+    fstring_dyn(fstring_dyn&& o) noexcept : buf_(sso_), len_(o.len_), cap_(_sso_cap) {
+        if (o.buf_ != o.sso_) {
+            buf_ = o.buf_;
+            cap_ = o.cap_;
+            o.buf_ = o.sso_;
+            o.len_ = 0;
+            o.cap_ = _sso_cap;
+            o.sso_[0] = '\0';
+        } else {
+            if (len_ > 0) std::memcpy(sso_, o.sso_, len_);
+            sso_[len_] = '\0';
+            o.len_ = 0;
+            o.sso_[0] = '\0';
+        }
+    }
+
+    fstring_dyn& operator=(fstring_dyn&& o) noexcept {
+        if (this != &o) {
+            if (buf_ != sso_) std::free(buf_);
+            if (o.buf_ != o.sso_) {
+                buf_ = o.buf_;
+                len_ = o.len_;
+                cap_ = o.cap_;
+                o.buf_ = o.sso_;
+                o.len_ = 0;
+                o.cap_ = _sso_cap;
+                o.sso_[0] = '\0';
+            } else {
+                buf_ = sso_;
+                len_ = o.len_;
+                cap_ = _sso_cap;
+                if (len_ > 0) std::memcpy(sso_, o.sso_, len_);
+                sso_[len_] = '\0';
+                o.len_ = 0;
+                o.sso_[0] = '\0';
+            }
+        }
+        return *this;
+    }
 
     // ── Substring assignment: s(lo:hi) = src ──
 
@@ -2112,8 +2209,8 @@ public:
     }
 
     void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
-        if (!src || data_.empty()) return;
-        detail::write_substr_buf(&data_[0], data_.size(), lo, hi, src, src_len, true);
+        if (!src || len_ == 0) return;
+        detail::write_substr_buf(buf_, len_, lo, hi, src, src_len, true);
     }
 
     template<size_t M>
@@ -2130,10 +2227,34 @@ public:
     }
 
     // Implicit conversion to const char* (for passing to C functions)
-    operator const char*() const { return data_.data(); }
+    operator const char*() const noexcept { return buf_; }
 
 private:
-    std::string data_;
+    static constexpr size_t _sso_cap = 31;
+
+    void _alloc_uninit(size_t n) {
+        if (n <= cap_) {
+            len_ = n;
+            buf_[n] = '\0';
+            return;
+        }
+        char* p = static_cast<char*>(std::malloc(n + 1));
+        if (!p) {
+            len_ = 0;
+            buf_[0] = '\0';
+            return;
+        }
+        if (buf_ != sso_) std::free(buf_);
+        buf_ = p;
+        len_ = n;
+        cap_ = n;
+        buf_[n] = '\0';
+    }
+
+    char* buf_;
+    size_t len_;
+    size_t cap_;
+    char sso_[_sso_cap + 1];
 };
 
 // ``char_array_elem_len`` — the ELEMENT length of a CHARACTER array, read
@@ -2396,7 +2517,7 @@ inline f2c_i8 storage_size(const fortran_array<fstring<0>, Rank>& a) {
 // (``fstring_dyn`` is a std::string under resize+reserve semantics, so the
 // callee's space-padding/truncation writes stay inside the buffer.)
 inline fstring_dyn retbuf(size_t len) {
-    return fstring_dyn(len);
+    return fstring_dyn(fstring_dyn::_uninit_tag{}, len);
 }
 
 // fstring_view::operator=(const fstring_dyn&) — a local automatic-length
@@ -2997,6 +3118,16 @@ public:
         return 0;
     }
 
+    int resize_uninit(size_t n) {
+        if (alloc_stat_has_stat && data_ != nullptr)
+            return alloc_stat_already_allocated;
+        void* mem = std::realloc(data_, n == 0 ? 1 : n);
+        if (n > 0 && !mem) return 1;
+        data_ = mem;
+        len_ = n;
+        return 0;
+    }
+
     // ALLOCATE(s, SOURCE=/MOLD=): size to the operand's LENGTH — the shape of
     // a CHARACTER object.  The member ``f2c::resize_like`` forwards to; see
     // its definition below for why the descriptor owes this entry point and
@@ -3113,18 +3244,27 @@ public:
     // a POINTER is wrapped by the F90 pointer path — so the reallocation
     // rule applies unconditionally.)
     void assign(const char* s, size_t n) {
-        // Snapshot when s aliases [data_, data_ + len_) because resize(n) may
-        // realloc/free data_ and space-fill it before copying.
+        // Snapshot when s aliases [data_, data_ + len_) because resize_uninit(n)
+        // may realloc/free data_ before copying.
         if (s && data_ && n > 0 &&
             s >= static_cast<const char*>(data_) &&
             s < static_cast<const char*>(data_) + len_) {
+            if (n <= len_) {
+                if (s != static_cast<const char*>(data_))
+                    std::memmove(data_, s, n);
+                if (len_ != n) resize_uninit(n);
+                return;
+            }
             std::string tmp(s, n);
-            if (len_ != n) resize(n);
+            if (len_ != n) resize_uninit(n);
             if (data_) std::memcpy(data_, tmp.data(), n);
             return;
         }
-        if (len_ != n || !data_) resize(n);
-        if (n > 0 && data_ && s) std::memcpy(data_, s, n);
+        if (len_ != n || !data_) resize_uninit(n);
+        if (n > 0 && data_) {
+            if (s) std::memcpy(data_, s, n);
+            else std::memset(data_, ' ', n);
+        }
     }
 
     template<size_t M>
@@ -3159,6 +3299,21 @@ public:
         assign(rhs.data(), rhs.len());
         return *this;
     }
+
+    // Move-steal a heap-allocated fstring_dyn (e.g. f2c::retbuf returned from
+    // a character function) in O(1) without allocating or copying.
+    fortran_char& operator=(fstring_dyn&& rhs) {
+        if (rhs._is_heap()) {
+            deallocate();
+            rhs._release_to(data_, len_);
+            return *this;
+        }
+        assign(rhs.data(), rhs.len());
+        return *this;
+    }
+
+    template<typename SA, typename SB>
+    fortran_char& operator=(const _fstr_concat<SA, SB>& rhs);
 
     fortran_char& operator=(const fortran_char& rhs) {
         if (this != &rhs) {
@@ -3623,7 +3778,205 @@ inline size_t char_scalar_len(const substr_proxy<S>& s) { return s.size(); }
 inline const char* char_scalar_data(const fortran_char& s) { return s.data() ? s.data() : ""; }
 inline size_t char_scalar_len(const fortran_char& s) { return s.len(); }
 
+template<typename SA, typename SB>
+inline const char* char_scalar_data(const _fstr_concat<SA, SB>& s);
+template<typename SA, typename SB>
+inline size_t char_scalar_len(const _fstr_concat<SA, SB>& s);
+
+// Helper: types cheap to store by value/move inside lazy ``_fstr_concat``.
+template<typename T>
+struct _is_lazy_concat_storage : std::false_type {};
+template<> struct _is_lazy_concat_storage<fstring_view> : std::true_type {};
+template<> struct _is_lazy_concat_storage<const char*> : std::true_type {};
+template<> struct _is_lazy_concat_storage<char*> : std::true_type {};
+template<> struct _is_lazy_concat_storage<char> : std::true_type {};
+
+template<typename T>
+inline constexpr bool _can_lazy_concat_operand_v =
+    _is_lazy_concat_storage<std::decay_t<T>>::value
+    || (!std::is_lvalue_reference_v<T>
+        && (std::is_same_v<std::decay_t<T>, fstring_dyn>
+            || std::is_same_v<std::decay_t<T>, std::string>));
+
+template<typename T>
+struct _lazy_concat_store {
+    using type = std::conditional_t<
+        std::is_same_v<std::decay_t<T>, char*>,
+        const char*,
+        std::decay_t<T>>;
+};
+
 } // namespace detail
+
+// Lazy two-operand Fortran CHARACTER concatenation expression.
+// Owns moved temporaries (``fstring_dyn&&``, ``std::string&&``) and lightweight
+// views (``fstring_view``, ``const char*``, ``char``) by value, so even
+// ``auto s = a + b;`` or ``return a + b;`` stays lifetime-safe while direct
+// assignment into ``fstring_view`` / ``fortran_char`` / ``fstring_dyn`` /
+// ``fstring<N>`` writes both halves directly without allocating an intermediate
+// ``std::string``.  Any consumer calling ``data()`` (e.g. ``f2c_arg(a + b)``)
+// lazily materializes into ``_mat``.
+template<typename SA, typename SB>
+struct _fstr_concat {
+    SA a;
+    SB b;
+    mutable fstring_dyn _mat;
+    mutable bool _materialized = false;
+
+    _fstr_concat(SA&& a_, SB&& b_) noexcept
+        : a(std::move(a_)), b(std::move(b_)) {}
+    _fstr_concat(const SA& a_, SB&& b_)
+        : a(a_), b(std::move(b_)) {}
+    _fstr_concat(SA&& a_, const SB& b_)
+        : a(std::move(a_)), b(b_) {}
+    _fstr_concat(const SA& a_, const SB& b_)
+        : a(a_), b(b_) {}
+
+    size_t len() const noexcept {
+        return detail::char_scalar_len(a) + detail::char_scalar_len(b);
+    }
+    size_t size() const noexcept { return len(); }
+    size_t capacity() const noexcept { return len(); }
+
+    const fstring_dyn& _ensure() const {
+        if (!_materialized) {
+            const char* p1 = detail::char_scalar_data(a);
+            const size_t n1 = detail::char_scalar_len(a);
+            const char* p2 = detail::char_scalar_data(b);
+            const size_t n2 = detail::char_scalar_len(b);
+            _mat = fstring_dyn(fstring_dyn::_uninit_tag{}, n1 + n2);
+            if (n1 > 0 && p1) std::memcpy(_mat.data(), p1, n1);
+            if (n2 > 0 && p2) std::memcpy(_mat.data() + n1, p2, n2);
+            _materialized = true;
+        }
+        return _mat;
+    }
+
+    const char* data() const { return _ensure().data(); }
+    char* data() { return const_cast<char*>(_ensure().data()); }
+
+    std::string str() const {
+        const char* p1 = detail::char_scalar_data(a);
+        const size_t n1 = detail::char_scalar_len(a);
+        const char* p2 = detail::char_scalar_data(b);
+        const size_t n2 = detail::char_scalar_len(b);
+        std::string r;
+        r.reserve(n1 + n2);
+        if (p1 && n1 > 0) r.append(p1, n1);
+        if (p2 && n2 > 0) r.append(p2, n2);
+        return r;
+    }
+    operator std::string() const { return str(); }
+};
+
+namespace detail {
+template<typename SA, typename SB>
+inline const char* char_scalar_data(const _fstr_concat<SA, SB>& s) { return s.data(); }
+template<typename SA, typename SB>
+inline size_t char_scalar_len(const _fstr_concat<SA, SB>& s) { return s.len(); }
+} // namespace detail
+
+template<typename SA, typename SB>
+inline fstring_view& fstring_view::operator=(const _fstr_concat<SA, SB>& rhs) {
+    if (!data_ || len_ == 0) return *this;
+    const char* p1 = detail::char_scalar_data(rhs.a);
+    const size_t n1 = detail::char_scalar_len(rhs.a);
+    const char* p2 = detail::char_scalar_data(rhs.b);
+    const size_t n2 = detail::char_scalar_len(rhs.b);
+    const bool ov1 = p1 && n1 > 0 && p1 + n1 > data_ && p1 < data_ + len_;
+    const bool ov2 = p2 && n2 > 0 && p2 + n2 > data_ && p2 < data_ + len_;
+    if (ov1 || ov2) {
+        std::string tmp;
+        tmp.reserve(n1 + n2);
+        if (p1 && n1 > 0) tmp.append(p1, n1);
+        if (p2 && n2 > 0) tmp.append(p2, n2);
+        detail::assign_char_buf(data_, len_, tmp.data(), tmp.size());
+        return *this;
+    }
+    const size_t c1 = n1 < len_ ? n1 : len_;
+    if (c1 > 0 && p1) std::memcpy(data_, p1, c1);
+    const size_t rem = len_ - c1;
+    const size_t c2 = n2 < rem ? n2 : rem;
+    if (c2 > 0 && p2) std::memcpy(data_ + c1, p2, c2);
+    if (c1 + c2 < len_) std::memset(data_ + c1 + c2, ' ', len_ - c1 - c2);
+    return *this;
+}
+
+template<size_t N>
+template<typename SA, typename SB>
+inline fstring<N>& fstring<N>::operator=(const _fstr_concat<SA, SB>& rhs) {
+    const char* p1 = detail::char_scalar_data(rhs.a);
+    const size_t n1 = detail::char_scalar_len(rhs.a);
+    const char* p2 = detail::char_scalar_data(rhs.b);
+    const size_t n2 = detail::char_scalar_len(rhs.b);
+    const bool ov1 = p1 && n1 > 0 && p1 + n1 > data_ && p1 < data_ + N;
+    const bool ov2 = p2 && n2 > 0 && p2 + n2 > data_ && p2 < data_ + N;
+    if (ov1 || ov2) {
+        std::string tmp = rhs.str();
+        detail::assign_char_buf(data_, N, tmp.data(), tmp.size());
+        return *this;
+    }
+    const size_t c1 = n1 < N ? n1 : N;
+    if (c1 > 0 && p1) std::memcpy(data_, p1, c1);
+    const size_t rem = N - c1;
+    const size_t c2 = n2 < rem ? n2 : rem;
+    if (c2 > 0 && p2) std::memcpy(data_ + c1, p2, c2);
+    if (c1 + c2 < N) std::memset(data_ + c1 + c2, ' ', N - c1 - c2);
+    return *this;
+}
+
+template<typename SA, typename SB>
+inline fstring_dyn& fstring_dyn::operator=(const _fstr_concat<SA, SB>& rhs) {
+    if (len_ == 0) return *this;
+    const char* p1 = detail::char_scalar_data(rhs.a);
+    const size_t n1 = detail::char_scalar_len(rhs.a);
+    const char* p2 = detail::char_scalar_data(rhs.b);
+    const size_t n2 = detail::char_scalar_len(rhs.b);
+    const bool ov1 = p1 && n1 > 0 && p1 + n1 > buf_ && p1 < buf_ + len_;
+    const bool ov2 = p2 && n2 > 0 && p2 + n2 > buf_ && p2 < buf_ + len_;
+    if (ov1 || ov2) {
+        std::string tmp = rhs.str();
+        assign(tmp.data(), tmp.size());
+        return *this;
+    }
+    const size_t c1 = n1 < len_ ? n1 : len_;
+    if (c1 > 0 && p1) std::memcpy(buf_, p1, c1);
+    const size_t rem = len_ - c1;
+    const size_t c2 = n2 < rem ? n2 : rem;
+    if (c2 > 0 && p2) std::memcpy(buf_ + c1, p2, c2);
+    if (c1 + c2 < len_) std::memset(buf_ + c1 + c2, ' ', len_ - c1 - c2);
+    return *this;
+}
+
+template<typename SA, typename SB>
+inline fortran_char& fortran_char::operator=(const _fstr_concat<SA, SB>& rhs) {
+    const char* p1 = detail::char_scalar_data(rhs.a);
+    const size_t n1 = detail::char_scalar_len(rhs.a);
+    const char* p2 = detail::char_scalar_data(rhs.b);
+    const size_t n2 = detail::char_scalar_len(rhs.b);
+    const char* cur = static_cast<const char*>(data_);
+    const bool ov1 = cur && p1 && n1 > 0 && p1 + n1 > cur && p1 < cur + len_;
+    const bool ov2 = cur && p2 && n2 > 0 && p2 + n2 > cur && p2 < cur + len_;
+    if (ov1 || ov2) {
+        if (p1 == cur && n1 == len_ && !ov2) {
+            if (n2 > 0) {
+                resize_uninit(n1 + n2);
+                if (data_ && p2) std::memcpy(static_cast<char*>(data_) + n1, p2, n2);
+            }
+            return *this;
+        }
+        std::string tmp = rhs.str();
+        assign(tmp.data(), tmp.size());
+        return *this;
+    }
+    const size_t tot = n1 + n2;
+    if (len_ != tot || !data_) resize_uninit(tot);
+    if (data_) {
+        if (n1 > 0 && p1) std::memcpy(data_, p1, n1);
+        if (n2 > 0 && p2) std::memcpy(static_cast<char*>(data_) + n1, p2, n2);
+    }
+    return *this;
+}
 
 // ── Unified Fortran CHARACTER scalar comparison & concatenation ──
 // Driven solely by char_scalar_traits<T>.  Equal compile-time lengths keep
@@ -3671,8 +4024,8 @@ template<typename A, typename B,
 inline bool operator>=(const A& a, const B& b) { return char_compare(a, b) >= 0; }
 
 template<typename A, typename B,
-         std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline auto operator+(const A& a, const B& b) {
+         std::enable_if_t<is_f2c_char_binary_op_v<std::decay_t<A>, std::decay_t<B>>, int> = 0>
+inline auto operator+(A&& a, B&& b) {
     using DA = std::decay_t<A>;
     using DB = std::decay_t<B>;
     if constexpr (detail::is_fstring_fixed_v<DA> && detail::is_fstring_fixed_v<DB>) {
@@ -3682,6 +4035,11 @@ inline auto operator+(const A& a, const B& b) {
         if constexpr (NA > 0) std::memcpy(result.data(), a.data(), NA);
         if constexpr (NB > 0) std::memcpy(result.data() + NA, b.data(), NB);
         return result;
+    } else if constexpr (detail::_can_lazy_concat_operand_v<A&&>
+                         && detail::_can_lazy_concat_operand_v<B&&>) {
+        using SA = typename detail::_lazy_concat_store<A>::type;
+        using SB = typename detail::_lazy_concat_store<B>::type;
+        return _fstr_concat<SA, SB>(std::forward<A>(a), std::forward<B>(b));
     } else {
         const char* pa = detail::char_scalar_data(a);
         const size_t la = detail::char_scalar_len(a);

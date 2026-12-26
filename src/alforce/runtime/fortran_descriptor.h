@@ -106,6 +106,7 @@ inline arr<R, 1> _index_vector(R pos) {
 // common.h).
 template <size_t N> class fstring;
 class fstring_dyn;
+template <typename SA, typename SB> struct _fstr_concat;
 
 // The CHARACTER scalar shapes.  Needed by the ac-value trait below: the
 // array-shape accept (``is_array_like``: data() + capacity()) is documented to
@@ -115,6 +116,7 @@ class fstring_dyn;
 // specialisation only needs the declaration.
 class fstring_view;
 class fstring_dyn;
+template <typename SA, typename SB> struct _fstr_concat;
 class fortran_char;
 // A derived type's deferred-length ALLOCATABLE CHARACTER COMPONENT access
 // (fortran_string.h).  It DERIVES from ``fortran_char`` and carries the same
@@ -156,6 +158,8 @@ template <> struct is_ac_char_scalar<fortran_char> : std::true_type {};
 // character (measured: size=5/len=1 vs the reference's size=1/len=5).
 template <> struct is_ac_char_scalar<char_component_ref> : std::true_type {};
 template <typename S> struct is_ac_char_scalar<substr_proxy<S>> : std::true_type {};
+template <typename SA, typename SB>
+struct is_ac_char_scalar<_fstr_concat<SA, SB>> : std::true_type {};
 
 // A native-Fortran DESCRIPTOR is an array too, and it does NOT expose
 // data()/capacity() (its ``data`` is the gfortran layout FIELD).  Leaving it
@@ -334,6 +338,10 @@ struct fortran_array {
     // that must answer "what rank is this array-shaped operand" has one
     // spelling for every representation.
     static constexpr int _f2c_rank = Rank;
+    // Non-owning ABI descriptor view marker: copying ``fortran_array`` copies
+    // only the descriptor header pointing at the caller's buffer, so
+    // ``section_arg`` may alias ``flat_elem(0)`` directly when contiguous.
+    static constexpr bool _f2c_is_descriptor_view = true;
     // The element type, as a standard container typedef — the same member
     // ``f2c::arr`` states, so a generic helper that only needs "the element
     // of this array-shaped operand" reads one spelling for every

@@ -276,20 +276,9 @@ inline constexpr bool is_ac_array_value_v =
 // ``fortran_array`` is declared below, so its two accessors are stated where
 // it is complete (beside ``ac_values``).
 
-// Forward declaration of the arr ABS overload — the fortran_array mirror
-// below calls it with the dependent ``to_arr()`` result; the definition in
-// array_intrinsics_v2.h is always visible at instantiation (common.h
-// includes fortran_descriptor.h before array_intrinsics.h, and generated
-// code includes common.h).
-#ifndef F2C_ABS_RESULT_DEFINED
-#define F2C_ABS_RESULT_DEFINED
-template<typename T> struct _abs_result { using type = T; };
-template<> struct _abs_result<f2c_c8> { using type = f2c_r4; };
-template<> struct _abs_result<f2c_c16> { using type = f2c_r8; };
-#endif
-
-template <typename T, int N> arr<typename _abs_result<T>::type, N> abs(const arr<T, N>&);
-// Same forward, for the MASKL/MASKR mirrors below (identical reason).
+// Forward declarations for the MASKL/MASKR descriptor mirrors below: their
+// definitions in array_intrinsics_v2.h are always visible at instantiation
+// (common.h includes fortran_descriptor.h before array_intrinsics.h).
 template <typename T, int N> arr<T, N> maskl(const arr<T, N>&);
 template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
 // ...and for the LOGICAL element trait, which says whether a reduction is
@@ -5877,23 +5866,6 @@ inline auto operator OP(S s, const fortran_array<T, Rank>& a) {                \
 F2C_DESC_LOGICAL_OP(&&)
 F2C_DESC_LOGICAL_OP(||)
 #undef F2C_DESC_LOGICAL_OP
-
-// ── ABS over a native-Fortran array descriptor ──
-// Element-wise absolute value, the mirror of
-// ``f2c::abs(const arr<T, N>&)`` in array_intrinsics_v2.h (audit
-// 3.14/3.14a: mirror every operation on BOTH array types).  A module
-// ALLOCATABLE/POINTER (deferred-shape) array is a descriptor, not an
-// f2c::arr, so the arr overload does not match; materialize through
-// ``to_arr()`` — the same bridge unary ``operator-`` above uses — and
-// delegate to the arr implementation (single source of the element-wise
-// semantics).  The arr overload is only forward-declared here (same
-// trick as the fstring forward declaration above): the body calls it
-// with the dependent ``to_arr()`` result, resolved at instantiation when
-// array_intrinsics_v2.h (included later by common.h) is fully visible.
-template<typename T, int Rank>
-inline auto abs(const fortran_array<T, Rank>& a) {
-    return f2c::abs(a.to_arr());
-}
 
 // ── MASKL / MASKR over a native-Fortran array descriptor ──
 // The mirror of the arr overloads above (audit 3.14/3.14a: mirror every

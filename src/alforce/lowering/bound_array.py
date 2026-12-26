@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from alforce.abi.mangle import safe_ident
 from alforce.abi.names import (
+    as_rank_fn_name,
     complex_ctor_name,
     default_int_type_name,
     default_logical_type_name,
@@ -1579,6 +1580,58 @@ def _is_ptr_array_var_expr(
     )
 
 
+_RANK_ERASING_RUNTIME_FNS = frozenset({runtime_name("POW"), runtime_name("ABS")})
+_ZERO_COPY_RANKED_REDUCTIONS = frozenset({
+    "SUM",
+    "PRODUCT",
+    "MAXVAL",
+    "MINVAL",
+    "ALL",
+    "ANY",
+    "COUNT",
+    "IALL",
+    "IANY",
+    "IPARITY",
+    "REDUCE",
+    "NORM2",
+    "PARITY",
+})
+
+
+def _expr_may_erase_rank(expr: CppExpression | None) -> bool:
+    """True if *expr* may evaluate to a C++ type with dynamic_rank (rank-erased section/ew tree)."""
+    if expr is None:
+        return False
+    if (
+        isinstance(expr, CppSliceRef)
+        or (isinstance(expr, CppMemberAccess) and expr.is_section)
+        or (isinstance(expr, CppMethodCall) and expr.method in ("slice", "slice_stride"))
+    ):
+        return True
+    if isinstance(expr, CppParenExpr):
+        return _expr_may_erase_rank(expr.inner)
+    if isinstance(expr, CppUnaryOp):
+        return _expr_may_erase_rank(expr.operand)
+    if isinstance(expr, CppBinaryOp):
+        return _expr_may_erase_rank(expr.left) or _expr_may_erase_rank(expr.right)
+    if isinstance(expr, CppFunctionCall) and expr.name in _RANK_ERASING_RUNTIME_FNS:
+        return any(_expr_may_erase_rank(a) for a in expr.args)
+    return False
+
+
+def _as_rank_if_needed(
+    program: BoundProgram,
+    nid: NodeID,
+    expr: CppExpression,
+    rank: int | None = None,
+) -> CppExpression:
+    """Stamp a statically known rank via zero-copy f2c::as_rank<rk>(expr) when rank may be erased."""
+    rk = rank if rank is not None else expr_rank_in_domain(program, nid)
+    if rk >= 1 and (_expr_may_erase_rank(expr) or _is_ptr_array_var_expr(program, nid, expr)):
+        return CppFunctionCall(name=as_rank_fn_name(rk), args=[expr])
+    return expr
+
+
 def _materialize_rank_sensitive_arg(
     program: BoundProgram,
     nid: NodeID,
@@ -1600,11 +1653,7 @@ def _materialize_section_if_needed(
     expr: CppExpression,
     rank: int | None = None,
 ) -> CppExpression:
-    if (
-        isinstance(expr, CppSliceRef)
-        or (isinstance(expr, CppMemberAccess) and expr.is_section)
-        or (isinstance(expr, CppMethodCall) and expr.method in ("slice", "slice_stride"))
-    ):
+    if _expr_may_erase_rank(expr):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)
         if rk > 1:
             return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
@@ -1923,7 +1972,10 @@ def lower_array_or_elemental_call(
                     if pname == "dim":
                         arg_e = cast_to_c_int_if_wide(program, nid_kd, arg_e, int_width)
                     elif pname in ("array", "mask") and fn_name not in OPERAND_AS_WRITTEN_INTRINSICS:
-                        arg_e = _materialize_section_if_needed(program, nid_kd, arg_e, argument_rank(nid_kd))
+                        if fn_name in _ZERO_COPY_RANKED_REDUCTIONS:
+                            arg_e = _as_rank_if_needed(program, nid_kd, arg_e, argument_rank(nid_kd))
+                        else:
+                            arg_e = _materialize_section_if_needed(program, nid_kd, arg_e, argument_rank(nid_kd))
                     kd_args.append(arg_e)
                 elif idx in defaults_kd and defaults_kd[idx] is not None:
                     kd_args.append(CppLiteral(value=str(defaults_kd[idx])))
@@ -2042,6 +2094,8 @@ def lower_array_or_elemental_call(
                 elif k in ("vector_a", "vector_b", "matrix", "array", "mask", "vector", "field", "source", "tsource", "fsource"):
                     if fn_name == "DOT_PRODUCT":
                         pass
+                    elif fn_name in _ZERO_COPY_RANKED_REDUCTIONS:
+                        arg_e = _as_rank_if_needed(program, nid_tr, arg_e, argument_rank(nid_tr))
                     elif fn_name == "TRANSPOSE":
                         arg_e = _materialize_rank_sensitive_arg(program, nid_tr, arg_e, argument_rank(nid_tr))
                     else:

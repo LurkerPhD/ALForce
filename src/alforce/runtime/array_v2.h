@@ -8174,6 +8174,69 @@ struct array_traits<_ew_spread_1d<T>> {
     }
 };
 
+// Zero-copy static-rank adapter for rank-erased array expressions (e.g. an
+// arrs_section<T, 2> or a lazy _ew_map/_ew_bin/_ew_neg wrapping one, whose
+// C++ type carries dynamic_rank even though Fortran statically knows its rank).
+// Allows array_traits-driven DIM reductions (SUM/PRODUCT/MAXVAL/MINVAL/ALL/
+// ANY/COUNT/IALL/IANY/IPARITY/REDUCE/NORM2/PARITY) to consume lazy section
+// expressions with zero intermediate heap allocation.
+template<int R, typename E>
+struct _ew_ranked {
+    using _E = std::decay_t<E>;
+    using value_type = typename array_traits<_E>::value_type;
+    static constexpr int _f2c_rank = R;
+    E _e;
+
+    arr<value_type, R> to_arr() const { return _e.template to_arr_ranked<R>(); }
+    template<int SR = R>
+    arr<value_type, SR> to_arr_ranked() const { return _e.template to_arr_ranked<SR>(); }
+};
+
+template<int R, typename E>
+struct array_traits<_ew_ranked<R, E>> {
+    using _Base = array_traits<std::decay_t<E>>;
+    static constexpr bool is_array = true;
+    using value_type = typename _Base::value_type;
+    static constexpr int static_parent_rank = _Base::static_parent_rank;
+    static constexpr int static_result_rank = R;
+    static constexpr bool is_contiguous_static = _Base::is_contiguous_static;
+    static constexpr bool has_data = _Base::has_data;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = _Base::is_section;
+    static constexpr bool is_lazy_expr = _Base::is_lazy_expr;
+    static constexpr array_value_policy value_policy =
+        (R > 1) ? array_value_policy::materialize_own_rank
+                : array_value_policy::materialize_at_rank;
+    static int runtime_rank(const _ew_ranked<R, E>&) { return R; }
+    static std::size_t size(const _ew_ranked<R, E>& a) { return _Base::size(a._e); }
+    static std::ptrdiff_t extent(const _ew_ranked<R, E>& a, int d) { return _Base::extent(a._e, d); }
+    static std::ptrdiff_t lbound(const _ew_ranked<R, E>& a, int d) { return _Base::lbound(a._e, d); }
+    static bool runtime_contiguous(const _ew_ranked<R, E>& a) { return _Base::runtime_contiguous(a._e); }
+    template<typename B = _Base, std::enable_if_t<B::has_data, int> = 0>
+    static const value_type* data(const _ew_ranked<R, E>& a) { return _Base::data(a._e); }
+    static value_type flat_elem(const _ew_ranked<R, E>& a, std::size_t i) { return _Base::flat_elem(a._e, i); }
+    static arr<value_type, 1> copy_owned_flat(const _ew_ranked<R, E>& a) { return _Base::copy_owned_flat(a._e); }
+};
+
+template<int R, typename E>
+__attribute__((always_inline)) inline decltype(auto) as_rank(const E& e) {
+    if constexpr (R >= 1 && is_f2c_array_v<E> && f2c_result_rank_v<E> == dynamic_rank) {
+        return _ew_ranked<R, const E&>{e};
+    } else {
+        return (e);
+    }
+}
+template<int R, typename E,
+         std::enable_if_t<!std::is_lvalue_reference_v<E>, int> = 0>
+__attribute__((always_inline)) inline auto as_rank(E&& e) {
+    using D = std::decay_t<E>;
+    if constexpr (R >= 1 && is_f2c_array_v<D> && f2c_result_rank_v<D> == dynamic_rank) {
+        return _ew_ranked<R, D>{std::move(e)};
+    } else {
+        return std::move(e);
+    }
+}
+
 template<typename T, int R> struct _ew_kind<_ew_sec<T, R>> { static constexpr int value = 1; };
 template<typename T, int R> struct _ew_kind<_ew_flat<T, R>> { static constexpr int value = 1; };
 template<typename T> struct _ew_kind<_ew_spread_1d<T>> { static constexpr int value = 1; };

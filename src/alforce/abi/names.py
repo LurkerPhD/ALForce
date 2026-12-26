@@ -1206,3 +1206,8 @@ def direct_1based_view_fn_name() -> str:
 def ew_map_fn_name(rank: int) -> str:
     """Return the C++ runtime helper building a lazy elementwise map expression."""
     return f"f2c::ew_map<{rank}>"
+
+
+def as_rank_fn_name(rank: int) -> str:
+    """Return the C++ runtime helper stamping a known compile-time rank onto a lazy/section expr."""
+    return f"f2c::as_rank<{rank}>"

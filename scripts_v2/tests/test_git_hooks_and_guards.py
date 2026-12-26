@@ -144,3 +144,24 @@ def test_harness_invariants_checks_agents_markdown_links(tmp_path: Path) -> None
     (fake_repo / 'AGENTS.md').write_text('See [missing](no_such_file.md).\n', encoding='utf-8')
     errors = gate.check_resources(fake_repo)
     assert any('broken-skill-link' in e and 'no_such_file.md' in e for e in errors)
+
+
+def test_scratch_debris_flags_probe_dirs_and_nested_elfs(tmp_path: Path, monkeypatch) -> None:
+    from util import check_no_scratch_debris as debris
+
+    monkeypatch.setattr(debris, 'ROOT', tmp_path)
+    (tmp_path / '_scratch_alloc').mkdir()
+    (tmp_path / '_scratch_alloc' / 'repro.f90').write_text('end\n', encoding='utf-8')
+    (tmp_path / '.probe_tmp').mkdir()
+    (tmp_path / '.probe_tmp' / 'a.txt').write_text('hi\n', encoding='utf-8')
+    (tmp_path / 'sub').mkdir()
+    (tmp_path / 'sub' / 'bin_out').write_bytes(b'\x7fELF\x02\x01\x01\x00')
+
+    hits = dict(debris.find_debris([
+        '_scratch_alloc/repro.f90',
+        '.probe_tmp/a.txt',
+        'sub/bin_out',
+    ]))
+    assert '_scratch_alloc/repro.f90' in hits and 'scratch/probe' in hits['_scratch_alloc/repro.f90']
+    assert '.probe_tmp/a.txt' in hits and 'scratch/probe' in hits['.probe_tmp/a.txt']
+    assert 'sub/bin_out' in hits and 'ELF' in hits['sub/bin_out']

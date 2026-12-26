@@ -64,7 +64,7 @@ user-invocable: true
   1. **Temporal Server**：`127.0.0.1:7233`（DB `.alforce/temporal.db`）
   2. **Temporal Worker**：`alforce_cli.py worker --daemon`（PID 锁 `.alforce/worker.pid`；每次改动 `scripts_v2/` 或 `.github/skills/convert/scripts/` 后必须在无活跃 agent 的安全窗口重启）
   3. **Monitor Daemon**：`alforce_cli.py monitor --daemon`（每 30s 检查心跳与守护进程、每 300s 检查有效产出与失败模式，写入去重告警至 `state.db` 的 `alerts` 表）
-  4. **Supervisor MCP Server**：`alforce_cli.py mcp --daemon`（基于 `streamable-http`，默认监听 `http://127.0.0.1:7234/mcp`），唯一消费者为 Supervisor Agent，暴露 11 个工具：`get_health`、`get_alerts`、`get_workflow_status`、`get_agent_trace`、`get_agent_usage`、`get_productivity`、`get_incident_evidence`、`ack_alert`、`resolve_alert`、`stop_workflow`、`abort_workflow`
+  4. **Supervisor MCP Server**：`alforce_cli.py mcp --daemon`（基于 `streamable-http`，默认监听 `http://127.0.0.1:7234/mcp`），唯一消费者为 Supervisor Agent，暴露 15 个工具：`get_health`、`get_alerts`、`get_workflow_status`、`get_agent_trace`、`get_agent_usage`、`get_productivity`、`get_incident_evidence`、`ack_alert`、`resolve_alert`、`get_issues`、`create_issue`、`update_issue`、`close_issue`、`stop_workflow`、`abort_workflow`
 - **核心 CLI**（[alforce_cli.py](file:///home/lurker/deepf2c/scripts_v2/alforce_cli.py)）：
   - `python3 scripts_v2/alforce_cli.py server status` — 一次检查 temporal / worker / monitor / mcp 四服务运行与脱离状态
   - `python3 scripts_v2/alforce_cli.py status` — 查看活跃 unit、最近工具调用、语料进度与 `todo` 队列

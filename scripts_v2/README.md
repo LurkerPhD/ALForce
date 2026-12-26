@@ -1,6 +1,6 @@
 # scripts_v2 — EDD/TDD 流程 v2
 
-EDD/TDD 流程脚本。操作纪律见 [AGENTS.md](AGENTS.md)。
+EDD/TDD 流程脚本。操作纪律见 [AGENTS.md](../AGENTS.md)。
 
 ## 核心架构:Temporal 编排 + SQLite 领域库 + 流式观测 + 原子模块
 

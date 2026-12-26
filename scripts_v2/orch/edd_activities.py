@@ -277,8 +277,12 @@ def _build_ctx(
 def _compute_origin_fingerprint(ctx: Any, config_path: str, mode: str) -> str:
     """Compute a deterministic origin fingerprint independent of ``src/`` (Plan §2.1)."""
     h = hashlib.sha256()
+    h.update(b'builder_policy=v2-align-default-opt\0')
     h.update(f'mode={mode}\0'.encode('utf-8'))
     h.update(f'fflags={ctx.fflags!r}\0'.encode('utf-8'))
+    policy = getattr(getattr(ctx, 'builder', None), 'layout', None)
+    if policy is not None and getattr(policy, 'policy_flags', None):
+        h.update(f'policy_flags={tuple(policy.policy_flags)!r}\0'.encode('utf-8'))
     cfg_p = Path(config_path)
     if cfg_p.is_file():
         h.update(b'cfg\0')

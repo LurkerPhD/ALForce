@@ -44,6 +44,7 @@ AUTO_RESOLVE_KINDS = frozenset({
 # sweep over historical runs must not reopen the same incident row.
 TERMINAL_ONCE_KINDS = frozenset({
     'workflow_abnormal_exit',
+    'tree_monotonic_violation',
 })
 
 
@@ -487,23 +488,30 @@ def inspect_once(
                 mono_viols = check_tree_monotonic.check_db(resolved_db)
                 mono_eval_ok = True
                 if mono_viols:
-                    v0 = mono_viols[0]
-                    candidates.append({
-                        'dedupe_key': f"tree_monotonic:{_slug(v0.get('prev_unit_key', ''))}",
-                        'severity': 'critical',
-                        'kind': 'tree_monotonic_violation',
-                        'corpus': '',
-                        'workflow_id': '',
-                        'run_id': '',
-                        'summary': (
-                            f"Workflow tree monotonic check failed ({len(mono_viols)} inversions): "
-                            f"{v0['prev_ts']} -> {v0['curr_ts']}"
-                        ),
-                        'evidence': {
-                            'count': len(mono_viols),
-                            'violations': mono_viols[:10],
-                        },
-                    })
+                    unresolved = [
+                        v for v in mono_viols
+                        if not s.alerts.has_resolved(
+                            f"tree_monotonic:{_slug(v.get('prev_unit_key', ''))}"
+                        )
+                    ]
+                    if unresolved:
+                        v0 = unresolved[0]
+                        candidates.append({
+                            'dedupe_key': f"tree_monotonic:{_slug(v0.get('prev_unit_key', ''))}",
+                            'severity': 'critical',
+                            'kind': 'tree_monotonic_violation',
+                            'corpus': '',
+                            'workflow_id': '',
+                            'run_id': '',
+                            'summary': (
+                                f"Workflow tree monotonic check failed ({len(unresolved)} inversions): "
+                                f"{v0['prev_ts']} -> {v0['curr_ts']}"
+                            ),
+                            'evidence': {
+                                'count': len(unresolved),
+                                'violations': unresolved[:10],
+                            },
+                        })
             except (OSError, sqlite3.Error, ValueError) as exc:
                 errors.append(f'tree_monotonic: {exc}')
 

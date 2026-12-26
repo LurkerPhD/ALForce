@@ -54,6 +54,14 @@ from alcorpora.private_protocol import Protocol, ProtocolError, TREE, expand_tre
 __all__ = ['CorpusLayout', 'GenericBuilder', 'BuildResult',
            'DEFAULT_MODE_FLAGS']
 
+_OPT_FLAG_RE = re.compile(r'(?<![\w-])-O(?:[0-3sgz]|fast)\b')
+
+
+def _extract_opt_flag(flags: str) -> str:
+    """Return the last ``-O*`` token in *flags*, or ``''`` if none."""
+    found = _OPT_FLAG_RE.findall(flags or '')
+    return found[-1] if found else ''
+
 #: The flags a corpus gets when it declares none.  These are the values the
 #: three shipped corpora use, stated once here rather than three times
 #: inside three modules.
@@ -399,7 +407,9 @@ class GenericBuilder:
 
     # ── generation (the ONE expression of the selection) ──────
     def _generate(self, build_dir: Path, state_map: dict,
-                  *, default: str = 'fortran') -> tuple[Path, object]:
+                  *, default: str = 'fortran',
+                  default_fortran_opt: str = '',
+                  default_cpp_opt: str = '') -> tuple[Path, object]:
         """Write the flat CMakeLists for *state_map*; return its path + sel.
 
         No build.  ``_regenerate_makefiles`` and both build paths call this,
@@ -413,6 +423,8 @@ class GenericBuilder:
         # building one.
         build_dir.mkdir(parents=True, exist_ok=True)
         fortran = self.layout.load_fortran()
+        if default_fortran_opt:
+            fortran = self._with_default_opt_policy(fortran, default_fortran_opt)
         # The C++ protocol is DERIVED unless one was declared by hand.
         cpp = self.layout.load_cpp()
         object_map: dict[str, str] = {}
@@ -420,6 +432,8 @@ class GenericBuilder:
             mapping = self._derive_cpp_mapping(build_dir, fortran)
             cpp = mapping.protocol
             object_map = mapping.object_map
+        if default_cpp_opt:
+            cpp = self._with_default_opt_policy(cpp, default_cpp_opt)
         # OpenMP is a fact about the SOURCES, so it is expressed once on each
         # whole protocol — before they are merged — rather than per language:
         # a flip's build must carry the flag whichever form a stem is in.
@@ -560,7 +574,9 @@ class GenericBuilder:
         self._setup_build_dir(build_dir)
         if clean:
             self._discard_build_dir(build_dir)
-        self._generate(build_dir, {}, default='fortran')
+        f_opt = _extract_opt_flag(f'{fflags} {extra_fflags}')
+        self._generate(build_dir, {}, default='fortran',
+                       default_fortran_opt=f_opt)
         r = self._cmake_build(build_dir, jobs)
         return r.ok, r.output
 
@@ -580,7 +596,9 @@ class GenericBuilder:
         if clean and not incremental:
             self._discard_build_dir(build_dir)
         state_map = self._state_map(f2c_state)
-        self._generate(build_dir, state_map)
+        self._generate(build_dir, state_map,
+                       default_fortran_opt=_extract_opt_flag(fflags),
+                       default_cpp_opt=_extract_opt_flag(cxxflags))
         _warn_on_unmatched_state(state_map, self.layout)
         r = self._cmake_build(build_dir, jobs)
         if r.ok and prev_converted is not None and not clean:
@@ -970,6 +988,76 @@ class GenericBuilder:
                         cur_cmd = add(cur_cmd, flag)
                     else:
                         cur_args = add_to_arguments(cur_args, flag)
+            compilation.append(replace(entry, command=cur_cmd, arguments=cur_args))
+        return replace(protocol, compilation=compilation)
+
+    def _with_default_opt_policy(self, protocol: Protocol, opt_flag: str) -> Protocol:
+        """Inject *opt_flag* (e.g. ``-O2``) only on compile units that omit ``-O*``.
+
+        Respects any unit whose recorded command already specifies an explicit
+        ``-O0``/``-O1``/``-O2``/``-O3``/``-Os``/``-Og``/``-Ofast`` level.  Prevents
+        protocols captured without an optimization flag (e.g. ``gfortran -g -w``)
+        from silently building unoptimized ``-O0`` release binaries.
+        """
+        if not opt_flag:
+            return protocol
+        from scripts_v2.protocol_variant import driver_family
+
+        _TOOLCHAINS = ('gfortran', 'ifort', 'g++', 'clang++', 'icpc', 'gcc',
+                       'c++')
+
+        def family(name: str) -> str:
+            base = Path(name).name
+            try:
+                return driver_family(base)['name']
+            except ProtocolError:
+                pass
+            for part in base.split('-'):
+                try:
+                    return driver_family(part)['name']
+                except ProtocolError:
+                    continue
+            return ''
+
+        def driver_token(command: str) -> Optional[Tuple[int, str]]:
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                return None
+            for i, tok in enumerate(argv):
+                if family(tok) in _TOOLCHAINS:
+                    return i, tok
+            return None
+
+        def add_opt(command: str, flag: str) -> str:
+            if not command or _OPT_FLAG_RE.search(command):
+                return command
+            found = driver_token(command)
+            if found is None:
+                return command
+            _, token = found
+            match = re.search(rf'(?<![\'"]){re.escape(token)}(?![\'"])', command)
+            if match is None:
+                return command
+            return f'{command[:match.end()]} {flag}{command[match.end():]}'
+
+        def add_opt_args(args: Tuple[str, ...], flag: str) -> Tuple[str, ...]:
+            if not args or any(_OPT_FLAG_RE.fullmatch(a) for a in args):
+                return args
+            for i, tok in enumerate(args):
+                if family(tok) in _TOOLCHAINS:
+                    return (*args[:i + 1], flag, *args[i + 1:])
+            return args
+
+        compilation = []
+        for entry in protocol.compilation:
+            cur_cmd = entry.command
+            cur_args = entry.arguments
+            if driver_token(entry.command_line()) is not None:
+                if cur_cmd:
+                    cur_cmd = add_opt(cur_cmd, opt_flag)
+                else:
+                    cur_args = add_opt_args(cur_args, opt_flag)
             compilation.append(replace(entry, command=cur_cmd, arguments=cur_args))
         return replace(protocol, compilation=compilation)
 

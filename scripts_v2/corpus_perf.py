@@ -112,21 +112,79 @@ def check_build_parity(fflags: str, cxxflags: str) -> list[str]:
     f_opt, c_opt = _opt_level(fflags), _opt_level(cxxflags)
     if f_opt != c_opt:
         problems.append(f'optimization level differs: Fortran {f_opt}, C++ {c_opt}')
+    elif f_opt in (None, '-O0'):
+        problems.append(f'unoptimized build: Fortran {f_opt or "NONE"}, C++ {c_opt or "NONE"}')
     for side, flags in (('Fortran', fflags), ('C++', cxxflags)):
         if _ALIGN_FLAG not in (flags or ''):
             problems.append(f'{side} flags lack {_ALIGN_FLAG}')
     return problems
 
 
+def inspect_build_ninja_flags(build_dir: Path | str, *, side: str) -> str | None:
+    """Inspect actual compile commands in ``<build_dir>/build/build.ninja``.
+
+    Returns a canonical flag summary (actual optimization level(s) plus
+    ``-falign-functions=64`` ONLY when every compiled unit carries it), or
+    ``None`` when ``build.ninja`` does not exist or has no matching compile
+    commands.
+    """
+    ninja_file = Path(build_dir) / 'build' / 'build.ninja'
+    if not ninja_file.is_file():
+        return None
+    try:
+        text = ninja_file.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    drivers = ('gfortran', 'ifort', 'flang') if side == 'fortran' else ('g++', 'clang++', 'icpc')
+    cmds = [
+        ln for ln in text.splitlines()
+        if ' -c ' in ln and any(drv in ln for drv in drivers)
+    ]
+    if not cmds:
+        return None
+    opts: list[str] = []
+    seen_opts: set[str] = set()
+    all_aligned = True
+    has_debug = False
+    for cmd in cmds:
+        found = _OPT_RE.findall(cmd)
+        lvl = found[-1] if found else '-O0'
+        if lvl not in seen_opts:
+            seen_opts.add(lvl)
+            opts.append(lvl)
+        if _ALIGN_FLAG not in cmd:
+            all_aligned = False
+        if re.search(r'(^|\s)-g(?:\d)?(\s|$)', cmd):
+            has_debug = True
+    # Put lowest opt level last if mixed so _opt_level() surfaces the weakest
+    # optimization level rather than hiding -O0 behind -O2.
+    order = {'-O0': 0, '-Og': 1, '-Os': 2, '-Oz': 2, '-O1': 3, '-O2': 4, '-O3': 5, '-Ofast': 6}
+    opts.sort(key=lambda o: (-order.get(o, 10), o))
+    parts = list(opts)
+    if has_debug:
+        parts.append('-g')
+    if all_aligned:
+        parts.append(_ALIGN_FLAG)
+    return ' '.join(parts)
+
+
 def effective_flags(ctx: Any) -> tuple[str, str]:
     """The flags both builds were really compiled with.
 
-    A corpus's mode flags are only part of it: its ``policy_flags`` (the fixed
-    ``-falign-functions=64`` of §3) are applied to the C++ build and to the
-    pure-Fortran reference alike by the builder, so they belong to both sides.
+    Inspects the actual ``build.ninja`` in ``origin_dir`` and ``build_curr``
+    first so stale or unoptimized builds cannot hide behind default mode flags.
+    Falls back to ``ctx.fflags`` / ``ctx.cxxflags`` + ``policy_flags`` only
+    when no ``build.ninja`` is present (e.g. unit tests with synthetic ctx).
     """
+    origin_dir = getattr(ctx, 'origin_dir', None)
+    build_curr = getattr(ctx, 'build_curr', None)
+    f_real = inspect_build_ninja_flags(origin_dir, side='fortran') if origin_dir else None
+    c_real = inspect_build_ninja_flags(build_curr, side='cpp') if build_curr else None
     policy = ' '.join(str(f) for f in (getattr(ctx.builder.layout, 'policy_flags', ()) or ()))
-    return (f'{ctx.fflags} {policy}'.strip(), f'{ctx.cxxflags} {policy}'.strip())
+    f_fallback = f'{ctx.fflags} {policy}'.strip()
+    c_fallback = f'{ctx.cxxflags} {policy}'.strip()
+    return (f_real if f_real is not None else f_fallback,
+            c_real if c_real is not None else c_fallback)
 
 
 # ── context and the isolated worker ────────────────────────────────────────
@@ -158,6 +216,15 @@ def run_one(config_path: str, mode: str, side: str, timeout: int) -> dict[str, A
     from edd import bench_metrics
 
     ctx = _load_context(config_path, mode)
+    # Raise soft RLIMIT_STACK to hard limit (e.g. unlimited) so gfortran
+    # -fopenmp binaries (whose -frecursive puts large arrays on stack, as in
+    # fftpack bench02_zfft) do not crash on the default 8 MiB soft stack.
+    try:
+        soft_stk, hard_stk = resource.getrlimit(resource.RLIMIT_STACK)
+        if hard_stk == resource.RLIM_INFINITY or soft_stk < hard_stk:
+            resource.setrlimit(resource.RLIMIT_STACK, (hard_stk, hard_stk))
+    except (OSError, ValueError):
+        pass
     build_dir = Path(ctx.origin_dir if side == 'fortran' else ctx.build_curr)
     t0 = time.monotonic()
     out, ok = bench.run_benchmark_suite(

@@ -97,6 +97,7 @@ def _resolve_db_path(db_path: str, ctx: Any) -> Path:
 def _origin_fingerprint(config_path: str, mode: str) -> str:
     """Deterministic fingerprint for the pure-Fortran origin (independent of ``src/``)."""
     h = hashlib.sha256()
+    h.update(b'builder_policy=v2-align-default-opt\0')
     h.update(f'mode={mode}\0'.encode('utf-8'))
     if config_path:
         p = Path(config_path)

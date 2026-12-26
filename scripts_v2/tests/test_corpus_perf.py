@@ -100,6 +100,39 @@ def test_build_parity_requires_same_optimization_and_alignment() -> None:
     # The last -O wins, as in the compiler.
     assert corpus_perf.check_build_parity(
         '-O0 -O2 -falign-functions=64', '-O2 -falign-functions=64') == []
+    # Unoptimized -O0 on both sides must still be flagged as a parity problem.
+    unopt = corpus_perf.check_build_parity(
+        '-O0 -g -falign-functions=64', '-O0 -g -falign-functions=64')
+    assert any('unoptimized' in p for p in unopt)
+
+
+def test_effective_flags_inspects_real_build_ninja(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    origin = tmp_path / 'origin_release'
+    curr = tmp_path / 'curr'
+    (origin / 'build').mkdir(parents=True)
+    (curr / 'build').mkdir(parents=True)
+    (origin / 'build' / 'build.ninja').write_text(
+        '  COMMAND = gfortran -g -w -c a.f -o a.o\n', encoding='utf-8',
+    )
+    (curr / 'build' / 'build.ninja').write_text(
+        '  COMMAND = g++ -O2 -falign-functions=64 -c a.cpp -o a.cpp.o\n',
+        encoding='utf-8',
+    )
+    ctx = SimpleNamespace(
+        origin_dir=origin,
+        build_curr=curr,
+        fflags='-O2 -fno-automatic',
+        cxxflags='-O2',
+        builder=SimpleNamespace(layout=SimpleNamespace(policy_flags=('-falign-functions=64',))),
+    )
+    fflags, cxxflags = corpus_perf.effective_flags(ctx)
+    assert '-O0' in fflags and '-falign-functions=64' not in fflags
+    assert '-O2' in cxxflags and '-falign-functions=64' in cxxflags
+    probs = corpus_perf.check_build_parity(fflags, cxxflags)
+    assert any('optimization level differs' in p for p in probs)
+    assert any('Fortran flags lack -falign-functions=64' in p for p in probs)
 
 
 def test_perf_stat_csv_is_parsed() -> None:

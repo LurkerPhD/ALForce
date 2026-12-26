@@ -1777,3 +1777,50 @@ def test_generic_builder_align_policy_keeps_native_c_merge_clean(
     assert '-falign-functions=64' in merged.compilation[0].command
 
 
+def test_generic_builder_default_opt_policy_injects_only_when_missing(
+    tmp_path: Path,
+) -> None:
+    """Default release -O2 is injected only on compile commands without -O*."""
+    from alcorpora.private_protocol import CompileEntry, Protocol
+    from edd.generic_builder import CorpusLayout, GenericBuilder
+
+    layout = CorpusLayout(
+        target_dir=tmp_path,
+        protocol_fortran='protocol.json',
+        runtime_include='src/alforce',
+    )
+    builder = GenericBuilder(layout)
+    proto = Protocol(
+        compilation=[
+            CompileEntry(
+                directory='${TREE}/build',
+                file='${CORPUS}/no_opt.f',
+                command='gfortran -g -w -c no_opt.f -o no_opt.o',
+                output='no_opt.o',
+                stem='no_opt',
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                file='${CORPUS}/has_o3.f90',
+                command='gfortran -O3 -g -c has_o3.f90 -o has_o3.o',
+                output='has_o3.o',
+                stem='has_o3',
+                language='fortran',
+            ),
+            CompileEntry(
+                directory='${TREE}/build',
+                file='${CORPUS}/explicit_o0.f90',
+                command='gfortran -O0 -g -c explicit_o0.f90 -o explicit_o0.o',
+                output='explicit_o0.o',
+                stem='explicit_o0',
+                language='fortran',
+            ),
+        ]
+    )
+    out = builder._with_default_opt_policy(proto, '-O2')
+    assert '-O2' in out.compilation[0].command
+    assert '-O3' in out.compilation[1].command and '-O2' not in out.compilation[1].command
+    assert '-O0' in out.compilation[2].command and '-O2' not in out.compilation[2].command
+
+

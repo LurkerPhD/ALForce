@@ -657,3 +657,22 @@ def test_monitor_dedupes_tree_monotonic_by_prev_unit_key(
     assert mono3[0]['id'] != aid
     assert mono3[0]['status'] == 'open'
     assert mono3[0]['is_new'] is True
+
+    # Resolving a historical inversion keeps it resolved on later sweeps while
+    # still surfacing any new unresolved inversion.
+    with store.Store(db_path) as s:
+        s.alerts.resolve(mono3[0]['id'], resolution='historical overlap resolved', ts='2026-12-24 15:11:00')
+    sweep4 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts + 900)
+    assert [a for a in sweep4['upserted'] if a['kind'] == 'tree_monotonic_violation'] == []
+
+    current.append({
+        'prev_unit_key': 'wf:exit:brand_new',
+        'curr_unit_key': 'wf:enter:brand_new_2',
+        'prev_ts': '2026-12-24 15:20:00',
+        'curr_ts': '2026-12-24 15:19:00',
+    })
+    sweep5 = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=True, now_ts=now_ts + 1200)
+    mono5 = [a for a in sweep5['upserted'] if a['kind'] == 'tree_monotonic_violation']
+    assert len(mono5) == 1
+    assert mono5[0]['is_new'] is True
+    assert mono5[0]['status'] == 'open'

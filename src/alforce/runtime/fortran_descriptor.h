@@ -1968,6 +1968,9 @@ public:
         // count).  False when it is not (several strided dimensions) or when
         // the descriptor's elements are wider than T.  The lazy
         // element-wise expressions walk such a run with a single counter.
+        __attribute__((always_inline)) bool _linear_span(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+            return _linear(p0, stride, cnt);
+        }
         __attribute__((always_inline)) bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
             cnt = 0; p0 = nullptr; stride = 1;
             if (_empty()) return true;

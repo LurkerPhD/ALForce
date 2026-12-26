@@ -616,7 +616,7 @@ public:
     }
     ~_small_buffer() { _release(); }
 
-    void resize_uninit(std::size_t n) {
+    __attribute__((always_inline)) void resize_uninit(std::size_t n) {
         if (n == 0) { _sz = 0; return; }
         if (_ptr == nullptr && n <= K) {
             _ptr = _inline_ptr();
@@ -827,7 +827,7 @@ struct arr {
             _p = _view_ptr;
         } else {
             const int n = o.capacity();
-            _data.resize(static_cast<std::size_t>(n));
+            _resize_data_uninit(static_cast<std::size_t>(n));
             _bulk_copy(_data.data(), o.data(), n);
             _p = _data.data();
         }
@@ -861,7 +861,7 @@ struct arr {
                               _dims(o._dims), _lb(o._lb) {
         const int n = o.capacity();
         _dims = o._dims;
-        _data.resize(static_cast<std::size_t>(n));
+        _resize_data_uninit(static_cast<std::size_t>(n));
         const U* src = o.data();
         for (int i = 0; i < n; ++i) _data.data()[i] = static_cast<T>(src[i]);
         _p = _data.data();
@@ -895,7 +895,7 @@ struct arr {
         _dims = av._dims;
         _lb = av._lb;
         const int n = av.capacity();
-        _data.resize(static_cast<std::size_t>(n));
+        _resize_data_uninit(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) _data.data()[i] = static_cast<T>(av.data()[i]);
         _p = _data.data();
     }
@@ -915,7 +915,7 @@ struct arr {
         _dims = av._dims;
         _lb = av._lb;
         const int n = av.capacity();
-        _data.resize(static_cast<std::size_t>(n));
+        _resize_data_uninit(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) _data.data()[i] = static_cast<T>(av.data()[i]);
         _p = _data.data();
     }
@@ -958,13 +958,13 @@ struct arr {
             // pointed-to elements instead of the empty backing storage.
             if (other._is_view()) {
                 int total = other.capacity();
-                _data.resize(total);
+                _resize_data_uninit(static_cast<std::size_t>(total));
                 _bulk_copy(_data.data(), other._view_ptr, total);
             } else {
                 // Bulk, not `_data = other._data`: see the copy constructor
                 // for why the vector's own copy is the expensive path here.
                 const int total = other.capacity();
-                _data.resize(total);
+                _resize_data_uninit(static_cast<std::size_t>(total));
                 _bulk_copy(_data.data(), other._data.data(), total);
             }
             _view_ptr = nullptr;
@@ -1000,7 +1000,7 @@ struct arr {
 
     explicit arr(std::array<int, N> dims) : _dims(dims) {
         _normalize_dims();
-        _data.resize(_extent_count(_dims));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
     }
@@ -1012,7 +1012,7 @@ struct arr {
     // to the same storage slot the Fortran callee wrote via its descriptor.
     arr(std::array<int, N> dims, std::array<int, N> lb) : _dims(dims), _lb(lb) {
         _normalize_dims();
-        _data.resize(_extent_count(_dims));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
     }
 
@@ -1021,7 +1021,7 @@ struct arr {
     template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_convertible_v<D, int> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
         _normalize_dims();
-        _data.resize(_extent_count(_dims));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
     }
@@ -1030,7 +1030,7 @@ struct arr {
     // Constrained to N==1 so multi-dim variadic constructor is not shadowed.
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U> && N == 1, int> = 0>
     arr(int d1, U fill_val) : _dims{d1 > 0 ? d1 : 0} {
-        _data.resize(_extent_count(_dims));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
         std::fill(_data.begin(), _data.end(), fill_val);
@@ -1046,7 +1046,7 @@ struct arr {
         // size(h4))``, whose upper bound is below its lower one because both
         // neighbours are empty; the sibling fill constructors already
         // normalize, this one did not).
-        _data.resize(_extent_count(_dims));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
         std::fill(_data.begin(), _data.end(), fill_val);
@@ -1083,7 +1083,7 @@ struct arr {
         // ``b > c``).
         _normalize_dims();
         int s = 1; for (auto d : _dims) s *= d;
-        _data.resize(static_cast<std::size_t>(s));
+        _resize_data_uninit(static_cast<std::size_t>(s));
         _p = _data.data();
         _lb.fill(1);
         std::fill(_data.begin(), _data.end(), fill_val);
@@ -1124,7 +1124,7 @@ struct arr {
     // Initializer-list constructor (1D)
     arr(std::initializer_list<T> il) : _dims{static_cast<int>(il.size())} {
         _lb.fill(1);
-        _data.resize(il.size());
+        _resize_data_uninit(il.size());
         _p = _data.data();
         std::copy(il.begin(), il.end(), _data.data());
     }
@@ -1137,7 +1137,7 @@ struct arr {
         _lb.fill(1);
         _normalize_dims();
         int s = _extent_count(_dims);
-        _data.resize(static_cast<std::size_t>(s));
+        _resize_data_uninit(static_cast<std::size_t>(s));
         _p = _data.data();
         if constexpr (_is_arithmetic_elem)
             std::fill(_data.begin(), _data.end(), T(0));
@@ -1156,7 +1156,7 @@ struct arr {
         std::initializer_list<T> il) : _dims(dims), _lb(lb) {
         _normalize_dims();
         int s = _extent_count(_dims);
-        _data.resize(static_cast<std::size_t>(s));
+        _resize_data_uninit(static_cast<std::size_t>(s));
         _p = _data.data();
         if constexpr (_is_arithmetic_elem)
             std::fill(_data.begin(), _data.end(), T(0));
@@ -1168,7 +1168,7 @@ struct arr {
     arr(const T* src, std::array<int, N> dims) : _dims(dims) {
         _normalize_dims();
         int s = _extent_count(_dims);
-        _data.resize(static_cast<std::size_t>(s));
+        _resize_data_uninit(static_cast<std::size_t>(s));
         _p = _data.data();
         std::copy(src, src + s, _data.data());
         _lb.fill(1);
@@ -2015,7 +2015,7 @@ struct arr {
             // back to the recorded extents for an empty backing store, so
             // sizing the shape alone would leave ``_data`` empty while the
             // element loop below writes through it.
-            _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
+            _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
             _p = _data.data();
         }
         }
@@ -2130,7 +2130,7 @@ struct arr {
             for (int d = 0; d < N; ++d) dims[d] = x._dim[d];
             _dims = dims;
             _lb.fill(1);
-            _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
+            _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
             _p = _data.data();
         }
         T* dst = _is_view() ? _view_ptr : _data.data();
@@ -2782,6 +2782,12 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
     int lbound(int) const { return 1; }
     T* data() { return this->_start; }
     const T* data() const { return this->_start; }
+    __attribute__((always_inline)) bool _linear_span(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+        p0 = this->_start;
+        stride = static_cast<std::ptrdiff_t>(this->_step());
+        cnt = this->_count;
+        return true;
+    }
     T& flat_elem(int i) { return _at(i); }
     const T& flat_elem(int i) const { return _at(i); }
 
@@ -6346,13 +6352,18 @@ public:
     //: (``c(3:2:-1,:)``) has no contiguous run and ``data()`` asserts exactly
     //: that (measured: gap_dg_array_initializer_2 aborted there).
     static constexpr bool _f2c_is_array_section = true;
+    template<std::size_t... Is>
+    __attribute__((always_inline)) void _init_from(
+        const int* off, const int* step, const int* cnt, const int* ext,
+        std::index_sequence<Is...>) {
+        ((_off[Is] = off[Is], _step[Is] = step[Is],
+          _cnt[Is] = cnt[Is], _ext[Is] = ext[Is]), ...);
+    }
+    __attribute__((always_inline))
     arrs_section(T* base, const int* off, const int* step, const int* cnt,
                  const int* ext)
         : _p(base) {
-        for (int d = 0; d < R; ++d) {
-            _off[d] = off[d]; _step[d] = step[d]; _cnt[d] = cnt[d];
-            _ext[d] = ext[d];
-        }
+        _init_from(off, step, cnt, ext, std::make_index_sequence<R>{});
     }
     static constexpr int rank() { return R; }
     // The section's own RANK, mirroring ``f2c::arr``'s constant: every
@@ -6503,10 +6514,14 @@ public:
     // ``_read(o)`` takes a FLAT storage offset — the thing an odometer
     // yields — not a logical element index, which is why the destination
     // can use it without paying _flat()'s per-element %-chain.
-    __attribute__((always_inline)) int _count() const {
+    template<std::size_t... Is>
+    __attribute__((always_inline)) int _count_unrolled(std::index_sequence<Is...>) const {
         int n = 1;
-        for (int d = 0; d < R; ++d) n *= _cnt[d];
+        ((n *= _cnt[Is]), ...);
         return n;
+    }
+    __attribute__((always_inline)) int _count() const {
+        return _count_unrolled(std::make_index_sequence<R>{});
     }
     T _read(int o) const { return _p[o]; }
     const int* _step_ptr() const { return _step; }
@@ -6807,23 +6822,40 @@ public:
     T _apply(T v) const { return v; }
     const T* _base() const { return _p; }
     int _flat_at(int i) const { return _flat(i); }
-    __attribute__((always_inline)) bool _linear(int& start, int& stride) const {
+    template<std::size_t... Is>
+    __attribute__((always_inline)) bool _linear_unrolled(
+        int& start, int& stride, std::index_sequence<Is...>) const {
         start = 0; stride = 1;
         int active = 0, sdim = 0;
         long long run = 1;
         bool dense = true;
-        for (int d = 0; d < R; ++d) {
+        bool has_empty = false;
+        auto step_d = [&](int d) __attribute__((always_inline)) {
             start += _off[d];
-            if (_cnt[d] == 0) return true;      // empty: nothing is walked
+            if (_cnt[d] == 0) { has_empty = true; return; }
             if (_cnt[d] > 1) {
                 ++active; sdim = d;
                 if (_step[d] != run) dense = false;
                 run *= _cnt[d];
             }
-        }
+        };
+        (step_d(static_cast<int>(Is)), ...);
+        if (has_empty) return true;
         if (active == 0) return true;
         if (active == 1) { stride = _step[sdim]; return true; }
         return dense;
+    }
+    __attribute__((always_inline)) bool _linear(int& start, int& stride) const {
+        return _linear_unrolled(start, stride, std::make_index_sequence<R>{});
+    }
+    __attribute__((always_inline)) bool _linear_span(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+        int start = 0, st = 1;
+        cnt = _count();
+        if (cnt <= 0) { p0 = nullptr; stride = 1; return true; }
+        if (!_linear(start, st)) return false;
+        p0 = _p + start;
+        stride = static_cast<std::ptrdiff_t>(st);
+        return true;
     }
     // Lowest and highest element ADDRESS the section touches (inclusive);
     // lo > hi for an empty section.  Used to decide whether two operands of a
@@ -7511,16 +7543,33 @@ inline int _shape_dim_stride(const Shape& shape, int d) {
     }
 }
 
+template<int D, typename Shape>
+__attribute__((always_inline)) inline int _shape_dim_stride_c(const Shape& shape) {
+    if constexpr (_shape_has_dim_stride<Shape>::value) {
+        return shape.dim_stride(D);
+    } else {
+        int fs = 1;
+        for (int q = 0; q < D; ++q) fs *= shape.ext(q);
+        return fs;
+    }
+}
+
+template<int R, typename Shape, std::size_t... Is>
+__attribute__((always_inline)) inline void _sec_scan_ext(
+    const Shape& shape, int* ext, std::index_sequence<Is...>) {
+    ((ext[Is] = shape.ext(static_cast<int>(Is))), ...);
+}
+
 template<int R, typename Shape>
-inline void _sec_scan(const Shape& shape, int* /*off*/, int* /*step*/, int* /*cnt*/, int* ext) {
-    for (int d = 0; d < R; ++d) ext[d] = shape.ext(d);
+__attribute__((always_inline)) inline void _sec_scan(const Shape& shape, int* /*off*/, int* /*step*/, int* /*cnt*/, int* ext) {
+    _sec_scan_ext<R>(shape, ext, std::make_index_sequence<R>{});
 }
 
 template<int R, typename Shape, typename A0, typename... An>
-inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
+__attribute__((always_inline)) inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
                       int* ext, A0 a0, An... an) {
-    const int d = R - 1 - (int)sizeof...(An);
-    const int fs = _shape_dim_stride(shape, d);
+    constexpr int d = R - 1 - static_cast<int>(sizeof...(An));
+    const int fs = _shape_dim_stride_c<d>(shape);
     const int lb = shape.lb(d), ub = lb + shape.ext(d) - 1;
     using AT = std::decay_t<A0>;
     int lo, hi, st;

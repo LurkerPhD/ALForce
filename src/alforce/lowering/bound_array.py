@@ -2039,7 +2039,9 @@ def lower_array_or_elemental_call(
                 if k in ("dim", "ncopies"):
                     arg_e = cast_to_c_int_if_wide(program, nid_tr, arg_e, int_width)
                 elif k in ("vector_a", "vector_b", "matrix", "array", "mask", "vector", "field", "source", "tsource", "fsource"):
-                    if fn_name == "TRANSPOSE":
+                    if fn_name == "DOT_PRODUCT":
+                        pass
+                    elif fn_name == "TRANSPOSE":
                         arg_e = _materialize_rank_sensitive_arg(program, nid_tr, arg_e, argument_rank(nid_tr))
                     else:
                         arg_e = _materialize_section_if_needed(program, nid_tr, arg_e, argument_rank(nid_tr))

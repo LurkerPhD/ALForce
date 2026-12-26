@@ -102,18 +102,37 @@ class SemanticSolveState:
     dynamic_rank_locals: set[str] = field(default_factory=set)
     resolved_refs: dict[ReferenceID, BoundReference] = field(default_factory=dict)
     evaluator: Any = None  # GuardConstEvaluator
+    _invalid_by_scope_len: int = -1
+    _invalid_by_scope: dict[ScopeID, list[GuardID]] = field(default_factory=dict)
+    _scope_invalid_guard_cache: dict[ScopeID, GuardID] = field(default_factory=dict)
 
     def scope_invalid_guard(self, sc: ScopeID) -> GuardID:
         """Return the union of invalid-subdomain guards enclosing *sc*."""
+        invalid_recs = self.builder.invalid_subdomains()
+        n_recs = len(invalid_recs)
+        if n_recs == 0:
+            return self.arena.false()
+        if n_recs != self._invalid_by_scope_len:
+            by_sc: dict[ScopeID, list[GuardID]] = {}
+            for rec in invalid_recs:
+                by_sc.setdefault(rec.scope_id, []).append(rec.guard)
+            self._invalid_by_scope = by_sc
+            self._invalid_by_scope_len = n_recs
+            self._scope_invalid_guard_cache.clear()
+        cached = self._scope_invalid_guard_cache.get(sc)
+        if cached is not None:
+            return cached
         guards_inv: list[GuardID] = []
-        for rec in self.builder.invalid_subdomains():
-            cur: ScopeID | None = sc
-            while cur is not None:
-                if cur == rec.scope_id:
-                    guards_inv.append(rec.guard)
-                    break
-                cur = self.builder.parent_scope_of(cur) or cur.parent
-        return self.arena.or_(*guards_inv) if guards_inv else self.arena.false()
+        cur: ScopeID | None = sc
+        by_sc = self._invalid_by_scope
+        while cur is not None:
+            gs = by_sc.get(cur)
+            if gs:
+                guards_inv.extend(gs)
+            cur = self.builder.parent_scope_of(cur) or cur.parent
+        res = self.arena.or_(*guards_inv) if guards_inv else self.arena.false()
+        self._scope_invalid_guard_cache[sc] = res
+        return res
 
     def guard_in_input_missing_subdomain(self, sc: ScopeID, g: GuardID) -> bool:
         """True if *g* is wholly contained in an INPUT_MISSING subdomain of *sc*."""

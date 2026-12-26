@@ -224,6 +224,31 @@ class ExpansionID(_ExpansionSlots):
         return (type(self), (self.caller, self.include_origin_key, self.source_ordinal))
 
 
+_SOURCE_SPAN_INTERN: dict[tuple[int, int, int, int], "SourceSpan"] = {}
+_SOURCE_SPAN_INTERN_LIMIT = 200_000
+
+
+def _intern_source_span(
+    start_line: int,
+    start_column: int,
+    end_line: int,
+    end_column: int,
+) -> "SourceSpan":
+    if (
+        type(start_line) is int
+        and type(start_column) is int
+        and type(end_line) is int
+        and type(end_column) is int
+    ):
+        key = (start_line, start_column, end_line, end_column)
+        cached = _SOURCE_SPAN_INTERN.get(key)
+        if cached is not None:
+            return cached
+        span = SourceSpan(start_line, start_column, end_line, end_column)
+        return span
+    return SourceSpan(start_line, start_column, end_line, end_column)
+
+
 @dataclass(frozen=True, slots=True)
 class SourceSpan(_CachedHash):
     start_line: int
@@ -234,13 +259,24 @@ class SourceSpan(_CachedHash):
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_h", _HASH_UNSET)
+        if (
+            type(self.start_line) is int
+            and type(self.start_column) is int
+            and type(self.end_line) is int
+            and type(self.end_column) is int
+        ):
+            key = (self.start_line, self.start_column, self.end_line, self.end_column)
+            if key not in _SOURCE_SPAN_INTERN:
+                if len(_SOURCE_SPAN_INTERN) >= _SOURCE_SPAN_INTERN_LIMIT:
+                    _SOURCE_SPAN_INTERN.clear()
+                _SOURCE_SPAN_INTERN[key] = self
 
     def _compute_hash(self) -> int:
         return hash((self.start_line, self.start_column, self.end_line, self.end_column))
 
-    def __reduce__(self) -> tuple[type[SourceSpan], tuple[Any, ...]]:
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
         return (
-            type(self),
+            _intern_source_span,
             (self.start_line, self.start_column, self.end_line, self.end_column),
         )
 

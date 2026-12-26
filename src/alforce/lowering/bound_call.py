@@ -685,18 +685,12 @@ def _call_parts(
             from alforce.lowering.bound_guards import guarded_case_value as _gcv_bc
 
             abi_n = variant.target.fixed_abi_name
-            for _op_id, _op in program.operations:
-                if (
-                    isinstance(_op, ProcedurePlan)
-                    and _op.linkage is LinkageKind.BIND_C
-                    and _op.fixed_abi_name == abi_n
-                    and _op.formal_slots
-                ):
-                    bind_c_formal_types = tuple(
-                        _gcv_bc(_gcv_bc(slot_gv, domain, arena).type, domain, arena)
-                        for slot_gv in _op.formal_slots
-                    )
-                    break
+            _bc_op = program.bind_c_procedure_plan_by_abi(abi_n, require_formal_slots=True)
+            if _bc_op is not None:
+                bind_c_formal_types = tuple(
+                    _gcv_bc(_gcv_bc(slot_gv, domain, arena).type, domain, arena)
+                    for slot_gv in _bc_op.formal_slots
+                )
     before: list[CppStatement] = []
     after: list[CppStatement] = []
     args: list[CppExpression] = []

@@ -36,7 +36,8 @@ from alforce.hir.source_model import (
     SourceUnitBodyAlternativePhase, SourceUnitBodyItem,
     SourceUnitBodyPhase, SourceUnitBodySyntax,
     SourceSyntaxValue, SourceToken, SourceTokenDAG, SOURCE_AST_FIELD_REGISTRY,
-    SOURCE_AST_DYNAMIC_FIELD_REGISTRY, validate_source_node_schema,
+    SOURCE_AST_DYNAMIC_FIELD_REGISTRY, intern_source_field,
+    intern_source_scalar_value, validate_source_node_schema,
 )
 from alforce.parser.production_values import (
     ActualArgumentProductionResult, ExpressionProductionResult,
@@ -1153,6 +1154,7 @@ def _build_native_source_program(
     program = SourceProgram(
         bundle.source_id, files, nodes, bundle.macro_epochs, bundle.diagnostics,
         bundle.guard_domain, dag.macro_invocations, dag.normalization)
+    object.__setattr__(program, "_macro_candidate_diagnostics", dag.diagnostics)
     validate_source_program(program, syntax.guard_domain, _verified_canonical_dag=dag)
     return program
 
@@ -2163,8 +2165,8 @@ def build_source_program(
                 # VariableInfo/Declaration bounds, whose native slots already
                 # own those exact source expressions. Keep the registered AST
                 # field explicit without projecting the derived duplicate.
-                source_fields.append(SourceField(
-                    (field_name,), _field_name(field_name), (NoSourceValue(),)))
+                source_fields.append(intern_source_field(
+                    (field_name,), _field_name(field_name), (_NO_SOURCE_VALUE,)))
                 continue
             if field_name in skip:
                 if field_name == "body" and syntax_class.value in _UNIT_SYNTAX_CLASSES:
@@ -2194,8 +2196,8 @@ def build_source_program(
                 # The legacy semantic expression may contain a transient
                 # SyntaxChoice. Its exact source authority is the typed native
                 # selector record appended below.
-                source_fields.append(SourceField(
-                    (field_name,), _field_name(field_name), (NoSourceValue(),)))
+                source_fields.append(intern_source_field(
+                    (field_name,), _field_name(field_name), (_NO_SOURCE_VALUE,)))
                 continue
             item: SourceSyntaxValue
             if (field_name == "params" and syntax_class in (
@@ -2212,7 +2214,7 @@ def build_source_program(
                                     (*structural_path, field_name), origin,
                                     arm_path)
             items = item.items if isinstance(item, SourceSequenceValue) else (item,)
-            source_fields.append(SourceField((field_name,), _field_name(field_name), items))
+            source_fields.append(intern_source_field((field_name,), _field_name(field_name), items))
         if lightweight_literal:
             source_fields.append(SourceField(
                 ("kind_syntax",), SourceFieldName.TOKENS,
@@ -2271,7 +2273,7 @@ def build_source_program(
         if value is None:
             return _NO_SOURCE_VALUE
         if isinstance(value, (str, int, bool, float)) and id(value) not in native_slots_by_projected:
-            return SourceScalarValue(value)
+            return intern_source_scalar_value(value)
         vt = type(value)
         if id(value) in native_slots_by_projected:
             native_value = native_expression_value(
@@ -2903,6 +2905,7 @@ def build_source_program(
         bundle.source_id, tuple(files), tuple(nodes.values()),
         bundle.macro_epochs, bundle.diagnostics, bundle.guard_domain,
         dag.macro_invocations, dag.normalization)
+    object.__setattr__(program, "_macro_candidate_diagnostics", dag.diagnostics)
     validate_source_program(program, syntax.guard_domain, _verified_canonical_dag=dag)
     # Break closure reference cycles across local scratch containers before returning.
     nodes.clear()

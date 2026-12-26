@@ -58,8 +58,7 @@ from alforce.lowering.bound_stmt import (
     BoundLoweringState,
     abi_target_for_program,
     collect_unit_assign_labels,
-    collect_unit_exit_labels,
-    collect_unit_format_labels,
+    collect_unit_labels,
     common_abi_symbol,
     lower_bound_body_item,
     lower_bound_implicit_decls,
@@ -520,6 +519,26 @@ def _lower_bound_program_impl(
         if isinstance(operation, CallPlan) and isinstance(plan_id.owner, OperationID):
             call_ops_by_file.setdefault(plan_id.owner.node_id.origin.file_id, []).append(operation)
 
+    cond_macro_names: set[str] = set()
+    for _aid_m, _dtext_m in program.arm_directives:
+        cond_macro_names.update(_value_referenced_macro_names(_dtext_m))
+
+    layouts_by_file: dict[FileID, list[TypeLayout]] = {}
+    for ly in program.layouts:
+        if ly.type_id.defining_entity.kind is EntityKind.DERIVED_TYPE:
+            layouts_by_file.setdefault(ly.type_id.defining_entity.scope.file_id, []).append(ly)
+
+    source_invalid_by_scope: dict[ScopeID, list[GuardID]] = {}
+    file_invalid_recs: dict[FileID, list[GuardID]] = {}
+    for rec in program.invalid_subdomains:
+        if rec.status is ConfigDomainStatus.SOURCE_INVALID:
+            source_invalid_by_scope.setdefault(rec.scope_id, []).append(rec.guard)
+        if rec.status in (
+            ConfigDomainStatus.INPUT_MISSING,
+            ConfigDomainStatus.SOURCE_INVALID,
+        ):
+            file_invalid_recs.setdefault(rec.scope_id.file_id, []).append(rec.guard)
+
     units: list[CppTranslationUnit] = []
     ordered_files: list[tuple[FileID, set[FileID], list[NodeID]]] = [
         (fid, {fid}, rids) for fid, rids in ext_by_file.items()
@@ -550,15 +569,12 @@ def _lower_bound_program_impl(
         has_module_unit = False
 
         if not is_ext_file:
-            _cond_macro_names: set[str] = set()
-            for _aid_m, _dtext_m in program.arm_directives:
-                _cond_macro_names.update(_value_referenced_macro_names(_dtext_m))
             _emitted_macro_lines: list[str] = []
             _seen_md: set[tuple[tuple[str, ...], str]] = set()
             _open_conds: list[str] = []
             for fid_u in tu_file_ids:
                 for md_conds, md_name, md_text in program.macro_directives_for_file(fid_u):
-                    if md_name not in _cond_macro_names and not program.is_macro_operand_name(md_name):
+                    if md_name not in cond_macro_names and not program.is_macro_operand_name(md_name):
                         continue
                     # Only emit when all enclosing conditions are standalone #if/#ifdef/#ifndef
                     # (skip #elif/#else arms whose preceding arm isn't reconstructed here).
@@ -991,12 +1007,11 @@ def _lower_bound_program_impl(
                 # own scope (e.g. unsupported imported kind on its result or a
                 # dummy parameter) has no valid ABI in this build target.
                 if proc.guard != arena.true():
-                    invalid = arena.or_(*(
-                        rec.guard for rec in program.invalid_subdomains
-                        if rec.scope_id == proc.owner and rec.status is ConfigDomainStatus.SOURCE_INVALID
-                    ))
-                    if invalid != arena.false() and arena.implies(proc.guard, invalid) is Proof.YES:
-                        continue
+                    inv_gs = source_invalid_by_scope.get(proc.owner)
+                    if inv_gs:
+                        invalid = arena.or_(*inv_gs)
+                        if invalid != arena.false() and arena.implies(proc.guard, invalid) is Proof.YES:
+                            continue
 
                 def _collect_entry_items() -> list[SourceChild]:
                     from alforce.hir.semantic_builder import (
@@ -1281,12 +1296,13 @@ def _lower_bound_program_impl(
             unit_name = source_scalar_str(unit_syntax, "name", "main").lower()
             spec_stmts: list[CppStatement] = []
             exec_stmts: list[CppStatement] = []
+            unit_assign_lbls, unit_format_lbls, unit_exit_lbls = collect_unit_labels(program, unit_syntax)
             state = BoundLoweringState(
                 unit_name=unit_name,
                 is_function=False,
-                assign_labels=collect_unit_assign_labels(program, unit_syntax),
-                format_labels=collect_unit_format_labels(program, unit_syntax),
-                reserved_exit_labels=collect_unit_exit_labels(program, unit_syntax),
+                assign_labels=unit_assign_lbls,
+                format_labels=unit_format_lbls,
+                reserved_exit_labels=unit_exit_lbls,
                 finit_local_zero=finit_local_zero,
                 scope_id=first_owner_by_node.get(root_id),
             )
@@ -1467,9 +1483,9 @@ def _lower_bound_program_impl(
                 )
             )
         file_layouts = [
-            ly for ly in program.layouts
-            if ly.type_id.defining_entity.kind is EntityKind.DERIVED_TYPE
-            and ly.type_id.defining_entity.scope.file_id in tu_file_ids
+            ly
+            for fid_l in tu_file_ids
+            for ly in layouts_by_file.get(fid_l, ())
         ]
         layout_by_tid = {ly.type_id: ly for ly in file_layouts}
         ordered_layouts: list[TypeLayout] = []
@@ -1904,17 +1920,15 @@ def _lower_bound_program_impl(
                     fmod = fnp.module_name
                     f_rank = 0
                     f_elem = False
-                    for _pid, op in program.operations:
-                        from alforce.hir.semantic_plans import ProcedurePlan
-                        if isinstance(op, ProcedurePlan) and op.procedure == feid:
-                            f_elem = op.is_elemental
-                            if op.formal_slots and op.formal_slots[0].cases:
-                                fd_eid = guarded_case_value(op.formal_slots[0], op.guard, program.guard_arena()).dummy_entity
-                                fd_decls = program.entity(fd_eid).declarations
-                                fd_shape = guarded_case_value_or_none(fd_decls[0].shape, op.guard, program.guard_arena()) if fd_decls else None
-                                if isinstance(fd_shape, ShapeSpec):
-                                    f_rank = len(fd_shape.dimensions)
-                            break
+                    f_op = program.procedure_plan_for_entity(feid)
+                    if f_op is not None and f_op.procedure == feid:
+                        f_elem = f_op.is_elemental
+                        if f_op.formal_slots and f_op.formal_slots[0].cases:
+                            fd_eid = guarded_case_value(f_op.formal_slots[0], f_op.guard, program.guard_arena()).dummy_entity
+                            fd_decls = program.entity(fd_eid).declarations
+                            fd_shape = guarded_case_value_or_none(fd_decls[0].shape, f_op.guard, program.guard_arena()) if fd_decls else None
+                            if isinstance(fd_shape, ShapeSpec):
+                                f_rank = len(fd_shape.dimensions)
                     if (f_rank == 0 or f_elem) and not scalar_final:
                         scalar_final = fname
                         scalar_final_mod = fmod
@@ -2090,20 +2104,14 @@ def _lower_bound_program_impl(
         }
         not_file_inv_g = arena.true()
         unknown_file_inv: set[GuardID] = set()
-        if program.invalid_subdomains:
+        if file_invalid_recs:
             inv_parts: list[GuardID] = []
-            for rec in program.invalid_subdomains:
-                if rec.status not in (
-                    ConfigDomainStatus.INPUT_MISSING,
-                    ConfigDomainStatus.SOURCE_INVALID,
-                ):
-                    continue
-                if rec.scope_id.file_id not in tu_file_ids:
-                    continue
-                if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
-                    unknown_file_inv.add(rec.guard)
-                else:
-                    inv_parts.append(arena.not_(rec.guard))
+            for fid_i in tu_file_ids:
+                for rec_g in file_invalid_recs.get(fid_i, ()):
+                    if arena.satisfiable(rec_g) is Proof.UNKNOWN:
+                        unknown_file_inv.add(rec_g)
+                    else:
+                        inv_parts.append(arena.not_(rec_g))
             if inv_parts:
                 not_file_inv_g = arena.and_(*inv_parts)
 

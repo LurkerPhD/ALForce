@@ -1193,27 +1193,23 @@ def lower_proc_target_expr(
             r_np = program.single_name_for(r_eid)
             return CppVariableRef(name=param_void_ptr_name(CppParam(name=r_np.emitted_name, cpp_name=r_np.emitted_name)))
         matched_pplan: ProcedurePlan | None = None
-        for _, op in program.operations:
-            if not isinstance(op, ProcedurePlan):
-                continue
-            if r_eid is not None and op.procedure == r_eid:
-                matched_pplan = op
-                break
-            if r_eid is None and program.has_entity(op.procedure):
-                if program.single_name_for(op.procedure).emitted_name.lower() == raw_rname.lower() or (
-                    op.fixed_abi_name.rstrip("_").lower() == raw_rname.lower()
-                ):
-                    matched_pplan = op
-                    break
+        if r_eid is not None:
+            cand = program.procedure_plan_for_entity(r_eid)
+            if cand is not None and cand.procedure == r_eid:
+                matched_pplan = cand
+        else:
+            raw_low = raw_rname.lower()
+            for op in program.procedure_plans():
+                if program.has_entity(op.procedure):
+                    if program.single_name_for(op.procedure).emitted_name.lower() == raw_low or (
+                        op.fixed_abi_name.rstrip("_").lower() == raw_low
+                    ):
+                        matched_pplan = op
+                        break
         if matched_pplan is None:
-            for _, op in program.operations:
-                if (
-                    isinstance(op, ProcedurePlan)
-                    and op.linkage is LinkageKind.BIND_C
-                    and op.fixed_abi_name.lower() == raw_rname.lower()
-                ):
-                    matched_pplan = op
-                    break
+            matched_pplan = program.bind_c_procedure_plan_by_abi(
+                raw_rname, case_insensitive=True
+            )
         if matched_pplan is not None:
             if matched_pplan.linkage is LinkageKind.INTERNAL:
                 p_np = program.single_name_for(matched_pplan.procedure)

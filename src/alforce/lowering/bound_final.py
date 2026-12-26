@@ -309,10 +309,8 @@ def has_finalizable_subcomp(
 
 
 def _final_proc_plan(program: BoundProgram, eid: EntityID) -> ProcedurePlan | None:
-    for _pid, op in program.operations:
-        if isinstance(op, ProcedurePlan) and op.procedure == eid:
-            return op
-    return None
+    plan = program.procedure_plan_for_entity(eid)
+    return plan if (plan is not None and plan.procedure == eid) else None
 
 
 def _select_applicable_final(

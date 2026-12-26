@@ -1836,15 +1836,9 @@ def lower_array_or_elemental_call(
             op_ref_id = next((r for r in op_bnode.records if isinstance(r, ReferenceID)), None)
             if op_ref_id is not None and program.reference(op_ref_id).targets.cases:
                 op_eid = guarded_case_value(program.reference(op_ref_id).targets, op_bnode.source_guard, program.guard_arena())
-        op_plan: ProcedurePlan | None = None
-        if op_eid is not None:
-            for _, _op in program.operations:
-                if isinstance(_op, ProcedurePlan) and (
-                    _op.procedure == op_eid
-                    or any(ec.value == op_eid for g in _op.entry_entities for ec in g.cases)
-                ):
-                    op_plan = _op
-                    break
+        op_plan: ProcedurePlan | None = (
+            program.procedure_plan_for_entity(op_eid) if op_eid is not None else None
+        )
 
         d_by_val = [False, False]
         is_char_buf_res = False

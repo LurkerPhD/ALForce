@@ -3075,8 +3075,8 @@ def _lower_subscript_tokens(
             return CppVariableRef(name=local_vars[low])
         if call_scope is not None:
             from alforce.hir.semantic_builder import source_scalar_str
-            for np in program.names:
-                if np.entity.scope == call_scope:
+            for ent_s in program.entities_in_scope(call_scope):
+                for np in program.names_for(ent_s.entity_id):
                     decl_nid = np.entity.declaration_node
                     try:
                         raw_n = source_scalar_str(program.node(decl_nid).syntax.source, "name").strip().lower()

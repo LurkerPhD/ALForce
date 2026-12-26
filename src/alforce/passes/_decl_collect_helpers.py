@@ -710,6 +710,8 @@ def _get_file_line_tokens(
         raw_by_fid: dict[FileID, dict[int, list[Any]]] = {}
         for sp in builder.source_programs():
             for sf in sp.files:
+                if sf.file_id in raw_by_fid:
+                    continue
                 lmap = raw_by_fid.setdefault(sf.file_id, {})
                 fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
                 for _ev, tokens in program_text_events(sf, fixed_form=fixed_form):
@@ -738,6 +740,8 @@ def _get_file_event_index(
         by_fid = {}
         for sp in builder.source_programs():
             for sf in sp.files:
+                if sf.file_id in by_fid:
+                    continue
                 items: list[tuple[int, int, tuple[Any, ...]]] = []
                 fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
                 for ev, tokens in program_text_events(sf, fixed_form=fixed_form):

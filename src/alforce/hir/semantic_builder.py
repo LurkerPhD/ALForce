@@ -2432,6 +2432,8 @@ class SemanticBuilder:
     _derived_types: list[CollectedDerivedTypeRecord] = field(default_factory=list)
     _derived_types_by_id: dict[TypeID, CollectedDerivedTypeRecord] = field(default_factory=dict)
     _derived_types_by_entity: dict[EntityID, CollectedDerivedTypeRecord] = field(default_factory=dict)
+    _derived_types_by_scope_name: dict[tuple[ScopeID, str], list[CollectedDerivedTypeRecord]] = field(default_factory=dict)
+    _procedure_plans_cache: tuple[ProcedurePlan, ...] | None = None
     _external_file_ids: set[FileID] = field(default_factory=set)
     _file_compile_options: dict[FileID, FileCompileOptions] = field(default_factory=dict)
     _io_text_events_by_file: dict[FileID, tuple[list[int], list[tuple[int, int, tuple[Any, ...]]]]] | None = None
@@ -2749,6 +2751,8 @@ class SemanticBuilder:
     def add_operation(self, plan_id: PlanID, plan: PlanRecord) -> None:
         self._require_open_write("operations")
         self._operations[plan_id] = plan
+        if isinstance(plan, ProcedurePlan):
+            self._procedure_plans_cache = None
 
     def operations(self) -> tuple[tuple[PlanID, PlanRecord], ...]:
         self._require_open_read()
@@ -3084,7 +3088,10 @@ class SemanticBuilder:
         arms.append((arm_id, guard))
 
     def _scan_choice_guards(self, val: Any, prog_idx: int) -> None:
-        if isinstance(val, SourceChoice):
+        vt = type(val)
+        if vt in _REMAP_LEAF_TYPES:
+            return
+        if vt is SourceChoice:
             for alt in val.alternatives:
                 if isinstance(alt.arm_id, ArmID):
                     if alt.arm_id.is_implicit_else:
@@ -3096,8 +3103,9 @@ class SemanticBuilder:
                             self.remap_guard(alt.guard, prog_idx),
                         )
                 for item in alt.items:
-                    self._scan_choice_guards(item, prog_idx)
-        elif isinstance(val, SourceFieldValueChoice):
+                    if type(item) not in _REMAP_LEAF_TYPES:
+                        self._scan_choice_guards(item, prog_idx)
+        elif vt is SourceFieldValueChoice:
             for fv_alt in val.alternatives:
                 if isinstance(fv_alt.arm_id, ArmID):
                     if fv_alt.arm_id.is_implicit_else:
@@ -3108,17 +3116,20 @@ class SemanticBuilder:
                             fv_alt.arm_id,
                             self.remap_guard(fv_alt.guard, prog_idx),
                         )
-        elif isinstance(val, SourceUnitBodySyntax):
+        elif vt is SourceUnitBodySyntax:
             for body_item in val.source_order:
-                self._scan_choice_guards(body_item.child, prog_idx)
-        elif isinstance(val, SourceActual) and isinstance(val.value, GuardedExpressionActual):
+                if type(body_item.child) not in _REMAP_LEAF_TYPES:
+                    self._scan_choice_guards(body_item.child, prog_idx)
+        elif vt is SourceActual and type(val.value) is GuardedExpressionActual:
             self._scan_choice_guards(val.value.choice, prog_idx)
-        elif isinstance(val, SourceSequenceValue):
+        elif vt is SourceSequenceValue:
             for seq_item in val.items:
-                self._scan_choice_guards(seq_item, prog_idx)
-        elif isinstance(val, SourceMappingValue):
+                if type(seq_item) not in _REMAP_LEAF_TYPES:
+                    self._scan_choice_guards(seq_item, prog_idx)
+        elif vt is SourceMappingValue:
             for entry in val.entries:
-                self._scan_choice_guards(entry.value, prog_idx)
+                if type(entry.value) not in _REMAP_LEAF_TYPES:
+                    self._scan_choice_guards(entry.value, prog_idx)
 
     def register_source_programs(
         self,
@@ -3278,6 +3289,8 @@ class SemanticBuilder:
             grouped: dict[FileID, list[tuple[int, int, tuple[Any, ...]]]] = {}
             for sp in self._source_programs:
                 for sf in sp.files:
+                    if sf.file_id in grouped:
+                        continue
                     bucket = grouped.setdefault(sf.file_id, [])
                     for ev in sf.events:
                         tev = ev if isinstance(ev, SourceTextEvent) else getattr(ev, "payload", None)
@@ -3567,7 +3580,11 @@ class SemanticBuilder:
 
     def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
         self._require_open_read()
-        return tuple(plan for plan in self._operations.values() if isinstance(plan, ProcedurePlan))
+        cached = self._procedure_plans_cache
+        if cached is None:
+            cached = tuple(plan for plan in self._operations.values() if isinstance(plan, ProcedurePlan))
+            self._procedure_plans_cache = cached
+        return cached
 
     def add_block(self, record: Any) -> None:
         self._require_open_write("entities")
@@ -3810,6 +3827,7 @@ class SemanticBuilder:
         self._derived_types.append(record)
         self._derived_types_by_id[record.type_id] = record
         self._derived_types_by_entity[record.entity_id] = record
+        self._derived_types_by_scope_name.setdefault((record.scope_id, record.name), []).append(record)
 
     def derived_types(self) -> tuple[CollectedDerivedTypeRecord, ...]:
         self._require_open_read()
@@ -3850,16 +3868,15 @@ class SemanticBuilder:
         while walk is not None and walk not in visited:
             visited.add(walk)
             found_in_scope: dict[TypeID, tuple[GuardID, CollectedDerivedTypeRecord]] = {}
-            for dt in self._derived_types:
-                if dt.scope_id == walk and dt.name == low:
-                    inter = arena.and_(guard, dt.guard)
-                    if arena.satisfiable(inter) is Proof.NO:
-                        continue
-                    if dt.type_id in found_in_scope:
-                        prev_g, prev_dt = found_in_scope[dt.type_id]
-                        found_in_scope[dt.type_id] = (arena.or_(prev_g, inter), prev_dt)
-                    else:
-                        found_in_scope[dt.type_id] = (inter, dt)
+            for dt in self._derived_types_by_scope_name.get((walk, low), ()):
+                inter = arena.and_(guard, dt.guard)
+                if arena.satisfiable(inter) is Proof.NO:
+                    continue
+                if dt.type_id in found_in_scope:
+                    prev_g, prev_dt = found_in_scope[dt.type_id]
+                    found_in_scope[dt.type_id] = (arena.or_(prev_g, inter), prev_dt)
+                else:
+                    found_in_scope[dt.type_id] = (inter, dt)
             if found_in_scope:
                 return tuple(found_in_scope.values())
             walk = self.parent_scope_of(walk)
@@ -4770,6 +4787,7 @@ class SemanticBuilder:
     def add_procedure_plan(self, plan_id: PlanID, plan: ProcedurePlan) -> None:
         self._require_open_write("operations")
         self._operations[plan_id] = plan
+        self._procedure_plans_cache = None
         if plan.owner not in self._procedure_plans:
             self._procedure_plans[plan.owner] = plan
 
@@ -4813,22 +4831,40 @@ class SemanticBuilder:
         if vtype is GuardID:
             return self.remap_guard(value, prog_idx)
         if vtype is tuple:
-            if not value:
+            n_val = len(value)
+            if n_val == 0:
                 return value
+            if n_val == 1:
+                it0 = value[0]
+                if type(it0) in _REMAP_LEAF_TYPES:
+                    return value
+                new0 = self._remap_source_value(it0, prog_idx, owner_guard=owner_guard)
+                return value if new0 is it0 else (new0,)
             remap_val = self._remap_source_value
+            leaf_types = _REMAP_LEAF_TYPES
             changed = False
-            out_list = []
-            for item in value:
+            out_list: list[Any] | None = None
+            for idx, item in enumerate(value):
+                if type(item) in leaf_types:
+                    if out_list is not None:
+                        out_list.append(item)
+                    continue
                 new_item = remap_val(item, prog_idx, owner_guard=owner_guard)
                 if new_item is not item:
+                    if out_list is None:
+                        out_list = list(value[:idx])
                     changed = True
-                out_list.append(new_item)
-            return tuple(out_list) if changed else value
+                if out_list is not None:
+                    out_list.append(new_item)
+            return tuple(out_list) if changed and out_list is not None else value
         if vtype is SourceField:
+            items = value.items
+            if not items or (len(items) == 1 and type(items[0]) in _REMAP_LEAF_TYPES):
+                return value
             new_items = self._remap_source_value(
-                value.items, prog_idx, owner_guard=owner_guard
+                items, prog_idx, owner_guard=owner_guard
             )
-            if new_items is value.items:
+            if new_items is items:
                 return value
             return SourceField(field_key=value.field_key, name=value.name, items=new_items)
         if vtype is SourceNode:
@@ -4897,7 +4933,14 @@ class SemanticBuilder:
                 ),
             )
             if remapped_node.source_guard != remapped_guard:
-                remapped_node = replace(remapped_node, source_guard=remapped_guard)
+                remapped_node = SourceNode(
+                    node_id=remapped_node.node_id,
+                    kind=remapped_node.kind,
+                    origin=remapped_node.origin,
+                    source_guard=remapped_guard,
+                    fields=remapped_node.fields,
+                    syntax_class=remapped_node.syntax_class,
+                )
             syntax = wrap_bound_syntax(remapped_node)
             recs = node_record_ids.get(node_id)
             records: BoundAssociations = tuple(recs) if recs else NoBoundAssociations()
@@ -4949,4 +4992,6 @@ class SemanticBuilder:
         self._bound_declarations.clear()
         self._decl_arms_by_scope.clear()
         self._scope_decls_by_key_cache = None
+        self._derived_types_by_scope_name.clear()
+        self._procedure_plans_cache = None
         self._guard_map.clear()

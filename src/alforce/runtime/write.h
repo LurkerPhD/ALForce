@@ -2371,6 +2371,8 @@ template<> struct is_fstring_dyn<fortran_char> : std::true_type {};
 // fortran_string.h) IS a fortran_char with split record storage, so it has
 // the same read-only surface and shares the same output paths.
 template<> struct is_fstring_dyn<char_component_ref> : std::true_type {};
+template<typename SA, typename SB>
+struct is_fstring_dyn<_fstr_concat<SA, SB>> : std::true_type {};
 
 // Whether an operand STATES AN ARRAY SHAPE.  One member answers it —
 // ``extent(d)`` — and no scalar shape in this runtime has one, so this is

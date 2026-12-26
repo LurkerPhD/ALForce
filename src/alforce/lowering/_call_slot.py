@@ -1306,9 +1306,14 @@ def _adapt_section_or_copy_in(
     ):
         return expr, False, False
 
+    from alforce.hir.semantic_values import DerivedTypeExpr, UnlimitedPolymorphicTypeExpr
+
+    is_poly_actual = isinstance(arg.actual_type, UnlimitedPolymorphicTypeExpr) or (
+        isinstance(arg.actual_type, DerivedTypeExpr) and arg.actual_type.polymorphic
+    )
     if (
         arg.actual_is_noncontiguous
-        and arg.actual_is_section
+        and (arg.actual_is_section or (eff_actual_is_descriptor and not is_poly_actual))
         and not binding.parenthesized
         and not arg.actual_is_substring
         and not arg.actual_is_char_array

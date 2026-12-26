@@ -806,8 +806,19 @@ struct arr {
     // ``extent()`` feeds ``UBOUND`` (lbound + extent - 1, i.e. 1:0 for the
     // empty pair) and every runtime walk, so a negative count would report
     // a negative upper bound instead of the reference compiler's 0.
-    void _normalize_dims() {
-        for (int& d : _dims) if (d < 0) d = 0;
+    template<std::size_t... Is>
+    __attribute__((always_inline)) void _normalize_dims_unrolled(std::index_sequence<Is...>) {
+        ((_dims[Is] = _dims[Is] < 0 ? 0 : _dims[Is]), ...);
+    }
+    __attribute__((always_inline)) void _normalize_dims() {
+        _normalize_dims_unrolled(std::make_index_sequence<N>{});
+    }
+    template<std::size_t... Is>
+    __attribute__((always_inline)) void _fill_lb_one_unrolled(std::index_sequence<Is...>) {
+        ((_lb[Is] = 1), ...);
+    }
+    __attribute__((always_inline)) void _fill_lb_one() {
+        _fill_lb_one_unrolled(std::make_index_sequence<N>{});
     }
 
     arr() { _lb.fill(1); _p = _data.data(); }
@@ -1175,10 +1186,10 @@ struct arr {
     }
 
     // Non-owning: construct from non-const pointer + dims (view, no copy)
-    arr(T* src, std::array<int, N> dims)
-        : _view_ptr(src), _dims(dims) {
+    __attribute__((always_inline)) arr(T* src, std::array<int, N> dims)
+        : _view_ptr(src), _owns(false), _p(src), _dims(dims) {
         _normalize_dims();
-        _lb.fill(1); _p = _view_ptr; _owns = false;
+        _fill_lb_one();
     }
 
     // Non-owning 1D view over a raw C array section: arr(base + lo - 1, cnt)
@@ -1348,17 +1359,22 @@ struct arr {
     // the variadic form must too) and their count must equal the array
     // rank.  The negative-index sink is kept only for the owning 1-D path,
     // matching the historical behavior of the dedicated 1-D overload.
+    template<int D, typename Idx, typename A0, typename... An>
+    __attribute__((always_inline)) Idx _flat_off(A0 a0, An... an) const {
+        if constexpr (sizeof...(An) == 0) {
+            return static_cast<Idx>(a0) - static_cast<Idx>(_lb[D]);
+        } else {
+            return (static_cast<Idx>(a0) - static_cast<Idx>(_lb[D]))
+                   + static_cast<Idx>(_dims[D]) * _flat_off<D + 1, Idx>(an...);
+        }
+    }
+
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
-    T& operator()(I... idx) {
+    __attribute__((always_inline)) T& operator()(I... idx) {
         using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
-        Idx is[] = {static_cast<Idx>(idx)...};
-        Idx _idx = 0, _stride = 1;
-        for (int d = 0; d < (int)sizeof...(I); ++d) {
-            _idx += (is[d] - _lb[d]) * _stride;
-            _stride *= _dims[d];
-        }
+        const Idx _idx = _flat_off<0, Idx>(idx...);
         if (__builtin_expect(_owns, 0)) {
             if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
         }
@@ -1367,14 +1383,9 @@ struct arr {
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
-    const T& operator()(I... idx) const {
+    __attribute__((always_inline)) const T& operator()(I... idx) const {
         using Idx = std::conditional_t<((sizeof(std::decay_t<I>) > sizeof(int)) || ...), std::ptrdiff_t, int>;
-        Idx is[] = {static_cast<Idx>(idx)...};
-        Idx _idx = 0, _stride = 1;
-        for (int d = 0; d < (int)sizeof...(I); ++d) {
-            _idx += (is[d] - _lb[d]) * _stride;
-            _stride *= _dims[d];
-        }
+        const Idx _idx = _flat_off<0, Idx>(idx...);
         if (__builtin_expect(_owns, 0)) {
             if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
         }

@@ -1902,38 +1902,39 @@ public:
         // to a section selector needs (F2018 11.1.3: inside the construct
         // the name denotes that array; measured: gap_dg_select_type_42's
         // ``associate_name(2)`` over ``bag%component_array(1,:)``).
+        template<int K, typename A0, typename... An>
+        __attribute__((always_inline)) ptrdiff_t _sv_off(A0 a0, An... an) const {
+            const int d = _dim[K];
+#ifdef F2C_ABI_IFORT
+            const ptrdiff_t cur = (_start[K] + (static_cast<ptrdiff_t>(a0) - 1) * _step[K]
+                                   - _arr->_lbound(d)) * _arr->_dims()[d].stride_bytes;
+#else
+            const ptrdiff_t cur = (_start[K] + (static_cast<ptrdiff_t>(a0) - 1) * _step[K]
+                                   - _arr->_lbound(d)) * _arr->_dims()[d].stride;
+#endif
+            if constexpr (sizeof...(An) == 0) return cur;
+            else return cur + _sv_off<K + 1>(an...);
+        }
+
         template<typename... I,
                  std::enable_if_t<(sizeof...(I) >= 1)
                      && ((sizeof...(I) == R) || sizeof...(I) == 1)
                      && (std::is_convertible_v<std::decay_t<I>, int> && ...),
                      int> = 0>
-        decltype(auto) operator()(I... idx) const {
-            int is[] = {static_cast<int>(idx)...};
-            int n = static_cast<int>(sizeof...(I));
-            if (n == 1) return flat_elem(is[0] - 1);
-            // Multi-subscript: one subscript per SECTION dimension, in
-            // Fortran order (column-major within the section's own shape —
-            // the same order ``flat_elem`` walks).
-#ifdef F2C_ABI_IFORT
-            ptrdiff_t byte_off = _base_byte_off;
-            for (int k = 0; k < R; ++k) {
-                int d = _dim[k];
-                byte_off += (_start[k] + (is[k] - 1) * _step[k]
-                             - _arr->_lbound(d)) * _arr->_dims()[d].stride_bytes;
-            }
-#else
-            ptrdiff_t elem_off = 0;
-            for (int k = 0; k < R; ++k) {
-                int d = _dim[k];
-                elem_off += (_start[k] + (is[k] - 1) * _step[k]
-                             - _arr->_lbound(d)) * _arr->_dims()[d].stride;
-            }
-            ptrdiff_t byte_off = _base_byte_off + elem_off * _arr->_elem_span();
-#endif
-            if constexpr (_is_char_marker) {
-                return _arr->_marker_elem_bytes(byte_off);
+        __attribute__((always_inline)) decltype(auto) operator()(I... idx) const {
+            if constexpr (sizeof...(I) == 1) {
+                return flat_elem((static_cast<int>(idx) + ...) - 1);
             } else {
-                return *_arr->_elem_ptr_bytes_unchecked(byte_off);
+#ifdef F2C_ABI_IFORT
+                const ptrdiff_t byte_off = _base_byte_off + _sv_off<0>(idx...);
+#else
+                const ptrdiff_t byte_off = _base_byte_off + _sv_off<0>(idx...) * _arr->_elem_span();
+#endif
+                if constexpr (_is_char_marker) {
+                    return _arr->_marker_elem_bytes(byte_off);
+                } else {
+                    return *_arr->_elem_ptr_bytes_unchecked(byte_off);
+                }
             }
         }
 
@@ -1971,7 +1972,10 @@ public:
         __attribute__((always_inline)) bool _linear_span(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
             return _linear(p0, stride, cnt);
         }
-        __attribute__((always_inline)) bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+        template<std::size_t... Ks>
+        __attribute__((always_inline)) bool _linear_unrolled(
+            const T*& p0, std::ptrdiff_t& stride, int& cnt,
+            std::index_sequence<Ks...>) const {
             cnt = 0; p0 = nullptr; stride = 1;
             if (_empty()) return true;
             if (!_arr->is_allocated()) return false;
@@ -1983,7 +1987,7 @@ public:
             long long n = 1;
             int active = 0;
             bool dense = true;
-            for (int k = 0; k < R; ++k) {
+            auto step_k = [&](int k) __attribute__((always_inline)) {
                 const int d = _dim[k];
                 const ptrdiff_t sb = _arr->_dims()[d].stride_bytes;
                 const ptrdiff_t c = _count(k);
@@ -1995,7 +1999,8 @@ public:
                     if (st_bytes != run_bytes) dense = false;
                     run_bytes *= c;
                 }
-            }
+            };
+            (step_k(static_cast<int>(Ks)), ...);
             p0 = _arr->_elem_ptr_bytes_unchecked(byte_off);
             cnt = static_cast<int>(n);
             if (active <= 1) {
@@ -2012,7 +2017,7 @@ public:
             long long n = 1;
             int active = 0;
             bool dense = true;
-            for (int k = 0; k < R; ++k) {
+            auto step_k = [&](int k) __attribute__((always_inline)) {
                 const int d = _dim[k];
                 const ptrdiff_t sd = _arr->_dims()[d].stride;
                 const ptrdiff_t c = _count(k);
@@ -2024,13 +2029,17 @@ public:
                     if (st != run) dense = false;
                     run *= c;
                 }
-            }
+            };
+            (step_k(static_cast<int>(Ks)), ...);
             p0 = _arr->_elem_ptr_bytes_unchecked(_base_byte_off + elem_off * es);
             cnt = static_cast<int>(n);
             if (active <= 1) { stride = active ? active_step : 1; return true; }
             if (dense) return true;
             return false;
 #endif
+        }
+        __attribute__((always_inline)) bool _linear(const T*& p0, std::ptrdiff_t& stride, int& cnt) const {
+            return _linear_unrolled(p0, stride, cnt, std::make_index_sequence<R>{});
         }
 
         // The section as a leaf of a lazy element-wise expression (see the
@@ -3713,20 +3722,25 @@ public:
     // Fortran-style 1-based element access: one variadic template replaces
     // the per-rank overloads (Fortran allows up to 7 dimensions); the byte
     // offset sums (index - lbound) * stride_bytes over the argument dimensions.
+    template<int D, typename A0, typename... An>
+    __attribute__((always_inline)) ptrdiff_t _desc_off(A0 a0, An... an) const {
+#ifdef F2C_ABI_IFORT
+        const ptrdiff_t cur = (static_cast<ptrdiff_t>(a0) - _lbound(D)) * _dims()[D].stride_bytes;
+#else
+        const ptrdiff_t cur = (static_cast<ptrdiff_t>(a0) - _lbound(D)) * _dims()[D].stride;
+#endif
+        if constexpr (sizeof...(An) == 0) return cur;
+        else return cur + _desc_off<D + 1>(an...);
+    }
+
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
-    decltype(auto) operator()(I... idx) {
-        int is[] = {static_cast<int>(idx)...};
+    __attribute__((always_inline)) decltype(auto) operator()(I... idx) {
 #ifdef F2C_ABI_IFORT
-        ptrdiff_t byte_off = 0;
-        for (int d = 0; d < (int)sizeof...(I); ++d)
-            byte_off += (is[d] - _lbound(d)) * _dims()[d].stride_bytes;
+        const ptrdiff_t byte_off = _desc_off<0>(idx...);
 #else
-        ptrdiff_t elem_off = 0;
-        for (int d = 0; d < (int)sizeof...(I); ++d)
-            elem_off += (is[d] - _lbound(d)) * _dims()[d].stride;
-        ptrdiff_t byte_off = elem_off * _elem_span();
+        const ptrdiff_t byte_off = _desc_off<0>(idx...) * _elem_span();
 #endif
         if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
         else return *_elem_ptr_bytes_unchecked(byte_off);
@@ -3734,17 +3748,11 @@ public:
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
-    decltype(auto) operator()(I... idx) const {
-        int is[] = {static_cast<int>(idx)...};
+    __attribute__((always_inline)) decltype(auto) operator()(I... idx) const {
 #ifdef F2C_ABI_IFORT
-        ptrdiff_t byte_off = 0;
-        for (int d = 0; d < (int)sizeof...(I); ++d)
-            byte_off += (is[d] - _lbound(d)) * _dims()[d].stride_bytes;
+        const ptrdiff_t byte_off = _desc_off<0>(idx...);
 #else
-        ptrdiff_t elem_off = 0;
-        for (int d = 0; d < (int)sizeof...(I); ++d)
-            elem_off += (is[d] - _lbound(d)) * _dims()[d].stride;
-        ptrdiff_t byte_off = elem_off * _elem_span();
+        const ptrdiff_t byte_off = _desc_off<0>(idx...) * _elem_span();
 #endif
         if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
         else return *_elem_ptr_bytes_unchecked(byte_off);

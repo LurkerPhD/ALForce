@@ -18,6 +18,7 @@ from alforce.abi.names import (
     range_type_name,
     read_tuple_fn_name,
     real_cast_type_name,
+    value_of_fn_name,
 )
 from alforce.abi.types import type_to_string
 from alforce.lowering.bound_guards import (
@@ -1647,17 +1648,30 @@ def _materialize_rank_sensitive_arg(
     return expr
 
 
+def _is_direct_section_expr(expr: CppExpression) -> bool:
+    return (
+        isinstance(expr, CppSliceRef)
+        or (isinstance(expr, CppMemberAccess) and expr.is_section)
+        or (isinstance(expr, CppMethodCall) and expr.method in ("slice", "slice_stride"))
+    )
+
+
 def _materialize_section_if_needed(
     program: BoundProgram,
     nid: NodeID,
     expr: CppExpression,
     rank: int | None = None,
 ) -> CppExpression:
-    if _expr_may_erase_rank(expr):
+    if _is_direct_section_expr(expr):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)
         if rk > 1:
             return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
         return CppMethodCall(target=expr, method="to_arr", args=[])
+    if _expr_may_erase_rank(expr):
+        rk = rank if rank is not None else expr_rank_in_domain(program, nid)
+        if rk >= 1:
+            return CppFunctionCall(name=value_of_fn_name(rk), args=[expr])
+        return CppFunctionCall(name=value_of_fn_name(), args=[expr])
     return expr
 
 
@@ -2137,10 +2151,13 @@ def lower_array_or_elemental_call(
         for nid in value_nodes
     ]
     if fn_name in ELEMENTAL_ARRAY_DIRECT:
-        dir_args = [
-            _materialize_section_if_needed(program, nid, arg_e)
-            for nid, arg_e in zip(value_nodes, lowered_args)
-        ]
+        if fn_name in ("ABS", "IABS", "CABS", "CDABS", "ZABS"):
+            dir_args = lowered_args
+        else:
+            dir_args = [
+                _materialize_section_if_needed(program, nid, arg_e)
+                for nid, arg_e in zip(value_nodes, lowered_args)
+            ]
         return CppFunctionCall(
             name=runtime_name(fn_name, int_width, real_width),
             args=dir_args,

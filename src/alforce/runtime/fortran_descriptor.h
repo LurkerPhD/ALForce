@@ -3419,13 +3419,78 @@ public:
     // ``bag%component_array(1, :)`` — a fixed first subscript beside an
     // elided second — had no candidate at all, so a whole section of a
     // native descriptor failed to compile (gap_dg_select_type_42).
+    // Fast 1-D column/row views for rank-2 arithmetic descriptors (e.g.
+    // ``xyz(:, kat)``, ``trans(:, ktr)``).  Returns a 24-byte section_view_1d
+    // directly instead of an 88-byte slice_view<1>.  Restricted to arithmetic
+    // T (where sizeof(T) == alignof(T) on x86_64) so byte-stride / sizeof(T)
+    // is exact even for derived-type component array descriptors.
+    template<typename U = T>
+    static constexpr bool _fast_2d_desc_elem_v =
+        std::is_arithmetic_v<U> && !std::is_same_v<U, bool>;
+
+    __attribute__((always_inline)) ptrdiff_t _fast_elem_stride(int k) const noexcept {
+#ifdef F2C_ABI_IFORT
+        return _dims()[k].stride_bytes / static_cast<ptrdiff_t>(sizeof(T));
+#else
+        const ptrdiff_t es = _elem_span();
+        if (es == static_cast<ptrdiff_t>(sizeof(T)) || es == 0)
+            return _dims()[k].stride;
+        return (_dims()[k].stride * es) / static_cast<ptrdiff_t>(sizeof(T));
+#endif
+    }
+
+    template<typename A0, typename A1, int _R = Rank, typename _U = T,
+             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>
+                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0, A1 x2) {
+        const ptrdiff_t c0 = _extent(0);
+        const int cnt = c0 > 0 ? static_cast<int>(c0) : 0;
+        const ptrdiff_t st0 = _fast_elem_stride(0);
+        const ptrdiff_t st1 = _fast_elem_stride(1);
+        T* p0 = (cnt > 0 && is_allocated())
+            ? (base() + (static_cast<ptrdiff_t>(x2) - _lbound(1)) * st1)
+            : nullptr;
+        return section_view_1d<T, 2, false>(p0, cnt, static_cast<int>(st0));
+    }
+    template<typename A0, typename A1, int _R = Rank, typename _U = T,
+             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>
+                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0, A1 x2) const {
+        return const_cast<fortran_array*>(this)->operator()(all_bound{}, x2);
+    }
+    template<typename A0, typename A1, int _R = Rank, typename _U = T,
+             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
+                 && std::is_integral_v<std::decay_t<A0>>
+                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0 x1, A1) {
+        const ptrdiff_t c1 = _extent(1);
+        const int cnt = c1 > 0 ? static_cast<int>(c1) : 0;
+        const ptrdiff_t st0 = _fast_elem_stride(0);
+        const ptrdiff_t st1 = _fast_elem_stride(1);
+        T* p0 = (cnt > 0 && is_allocated())
+            ? (base() + (static_cast<ptrdiff_t>(x1) - _lbound(0)) * st0)
+            : nullptr;
+        return section_view_1d<T, 2, false>(p0, cnt, static_cast<int>(st1));
+    }
+    template<typename A0, typename A1, int _R = Rank, typename _U = T,
+             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
+                 && std::is_integral_v<std::decay_t<A0>>
+                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0 x1, A1) const {
+        return const_cast<fortran_array*>(this)->operator()(x1, all_bound{});
+    }
+
     template<typename... Ts>
     auto operator()(Ts... args)
         -> std::enable_if_t<(Rank == 0 || static_cast<int>(sizeof...(Ts)) == Rank)
                                 && ((std::is_convertible_v<std::decay_t<Ts>, int>
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
-                                && (is_section_tag_v<std::decay_t<Ts>> || ...),
+                                && (is_section_tag_v<std::decay_t<Ts>> || ...)
+                                && !(Rank == 2 && _fast_2d_desc_elem_v<T>
+                                     && _is_fast_2d_slice<std::decay_t<Ts>...>::value),
                             slice_view<_slice_range_count<Ts...>>> {
         return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
     }
@@ -3435,7 +3500,9 @@ public:
                                 && ((std::is_convertible_v<std::decay_t<Ts>, int>
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
-                                && (is_section_tag_v<std::decay_t<Ts>> || ...),
+                                && (is_section_tag_v<std::decay_t<Ts>> || ...)
+                                && !(Rank == 2 && _fast_2d_desc_elem_v<T>
+                                     && _is_fast_2d_slice<std::decay_t<Ts>...>::value),
                             slice_view<_slice_range_count<Ts...>>> {
         return const_cast<fortran_array*>(this)->_slice_desc_impl(
             std::index_sequence_for<Ts...>{}, args...);
@@ -4907,15 +4974,30 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& 
 }
 
 // Mirror of ptr_array_bind_section (array_v2.h) for a native-Fortran pointer
-// array descriptor component (``p => a(lo:hi:st)``).  The descriptor records
-// the section's base pointer, extent, lower bound 1, and stride directly.
-template <typename T>
-inline void ptr_array_bind_section(
-        fortran_array<T, 1>& p, typename arr<T, 1>::slice_proxy target) {
-    ptrdiff_t extents[1] = {static_cast<ptrdiff_t>(target._count)};
+// array descriptor component (``p => a(lo:hi:st)`` or ``p => a(:, k)``).
+template<typename T, int ParentRank, bool Contiguous>
+inline fortran_array<T, 1> section_view_1d<T, ParentRank, Contiguous>::to_descriptor() const {
+    ptrdiff_t extents[1] = {static_cast<ptrdiff_t>(this->_count)};
     ptrdiff_t lbs[1] = {1};
-    ptrdiff_t steps[1] = {static_cast<ptrdiff_t>(target._stride)};
-    p.rebind_from(fortran_array<T, 1>::from_strides(
+    ptrdiff_t steps[1] = {static_cast<ptrdiff_t>(this->_step())};
+    return fortran_array<T, 1>::from_strides(this->_start, extents, lbs, steps);
+}
+
+template <typename T, int N, int PR, bool C>
+inline void ptr_array_bind_section(
+        fortran_array<T, N>& p, section_view_1d<T, PR, C> target) {
+    ptrdiff_t extents[N];
+    ptrdiff_t lbs[N];
+    ptrdiff_t steps[N];
+    const ptrdiff_t base_step = static_cast<ptrdiff_t>(target._step());
+    ptrdiff_t run = base_step;
+    for (int k = 0; k < N; ++k) {
+        extents[k] = (k == 0) ? static_cast<ptrdiff_t>(target._count) : 1;
+        lbs[k] = 1;
+        steps[k] = run;
+        run *= extents[k];
+    }
+    p.rebind_from(fortran_array<T, N>::from_strides(
         target._start, extents, lbs, steps));
 }
 

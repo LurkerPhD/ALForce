@@ -211,6 +211,9 @@ template<typename I> struct _is_fast_2d_slice<I, all_bound>
     : std::bool_constant<std::is_integral_v<I>> {};
 template<> struct _is_fast_2d_slice<all_bound, all_bound> : std::false_type {};
 
+template<typename... Ts> struct _is_fast_1d_all : std::false_type {};
+template<> struct _is_fast_1d_all<all_bound> : std::true_type {};
+
 // A writable SECTION of a column-major array (defined at the end of this
 // header, where both array types are complete).  Forward-declared here
 // because the brace-subscript overloads inside those classes return one.
@@ -1528,8 +1531,12 @@ struct arr {
     // section.  (An arity-1 brace list is the overload below.)
     template<typename A1,
              std::enable_if_t<_is_open_tag<std::decay_t<A1>>::value, int> = 0>
-    auto operator()(A1 x1) {
-        return this->slice(_as_range(x1));
+    __attribute__((always_inline)) auto operator()(A1 x1) {
+        if constexpr (N == 1 && std::is_same_v<std::decay_t<A1>, all_bound>) {
+            return slice_proxy(_p, _dims[0], _owns ? 1 : _step);
+        } else {
+            return this->slice(_as_range(x1));
+        }
     }
 
     // A section whose dims are all BARE — no braced bound anywhere, at least
@@ -1579,42 +1586,42 @@ struct arr {
         return r.step == 1 ? this->slice(r) : this->slice_stride(r);
     }
 
-    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2) {
+    __attribute__((always_inline)) auto operator()(F2C_SEC_B x1, F2C_SEC_B x2) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
 
     template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
-    auto operator()(F2C_SEC_B x1, A2 x2) {
+    __attribute__((always_inline)) auto operator()(F2C_SEC_B x1, A2 x2) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
 
     template<typename A1, std::enable_if_t<_is_sec_slot<std::decay_t<A1>>::value, int> = 0>
-    auto operator()(A1 x1, F2C_SEC_B x2) {
+    __attribute__((always_inline)) auto operator()(A1 x1, F2C_SEC_B x2) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
 
-    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3) {
+    __attribute__((always_inline)) auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, F2C_SEC_B x3) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
 
     template<typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
-    auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3) {
+    __attribute__((always_inline)) auto operator()(F2C_SEC_B x1, F2C_SEC_B x2, A3 x3) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
 
     template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0>
-    auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3) {
+    __attribute__((always_inline)) auto operator()(F2C_SEC_B x1, A2 x2, F2C_SEC_B x3) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
 
     template<typename A2, std::enable_if_t<_is_sec_slot<std::decay_t<A2>>::value, int> = 0, typename A3, std::enable_if_t<_is_sec_slot<std::decay_t<A3>>::value, int> = 0>
-    auto operator()(F2C_SEC_B x1, A2 x2, A3 x3) {
+    __attribute__((always_inline)) auto operator()(F2C_SEC_B x1, A2 x2, A3 x3) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, N>(_p, _o, _s, _c, _e); }
@@ -2845,6 +2852,8 @@ private:
 //  ptr_array::slice_view.  Contiguous=true stores only {_start, _count}
 //  with constexpr stride 1 so column hot paths carry zero stride multiply.
 // ═══════════════════════════════════════════════════════════════════
+template<typename T, int Rank> struct fortran_array;
+
 template<typename T, bool Contiguous>
 struct _section_view_1d_storage;
 
@@ -2955,6 +2964,8 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
         return result;
     }
 
+    fortran_array<T, 1> to_descriptor() const;
+
     section_view_1d& operator=(std::initializer_list<T> il) {
         const int n = static_cast<int>(il.size()) < this->_count
             ? static_cast<int>(il.size()) : this->_count;
@@ -2998,24 +3009,34 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
         const int m = n < e._n() ? n : e._n();
         if (m <= 0) return true;
         T* d = this->_start;
-        const std::ptrdiff_t dstep = Contiguous ? 1 : static_cast<std::ptrdiff_t>(this->_step());
-        const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
-        const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(
-            d + static_cast<std::ptrdiff_t>(m - 1) * dstep);
-        if (e._clash(first < last ? first : last, first < last ? last : first, first, dstep))
-            return false;
-        if (e._lin()) {
-            if constexpr (Contiguous) {
-                for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
-            } else if (dstep == 1) {
+        if constexpr (Contiguous) {
+            const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
+            const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(d + (m - 1));
+            if (e._clash(first, last, first, 1)) return false;
+            if (e._lin()) {
                 for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
             } else {
-                for (int i = 0; i < m; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(e._at(i));
+                for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._atg(i));
             }
+            return true;
         } else {
-            for (int i = 0; i < m; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(e._atg(i));
+            const std::ptrdiff_t dstep = static_cast<std::ptrdiff_t>(this->_step());
+            const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
+            const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(
+                d + static_cast<std::ptrdiff_t>(m - 1) * dstep);
+            if (e._clash(first < last ? first : last, first < last ? last : first, first, dstep))
+                return false;
+            if (e._lin()) {
+                if (dstep == 1) {
+                    for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
+                } else {
+                    for (int i = 0; i < m; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(e._at(i));
+                }
+            } else {
+                for (int i = 0; i < m; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(e._atg(i));
+            }
+            return true;
         }
-        return true;
     }
 
     template<typename SliceLike>
@@ -3906,6 +3927,19 @@ public:
     // what keeps this clear of the element accessor (whose slots all convert
     // to int).  The braced family above cannot serve a call with no brace at
     // all, so without this overload the call fell to the element accessor.
+    template<typename A0, int M = R,
+             std::enable_if_t<M == 1 && _is_ew_elem_v<T>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 1, true> operator()(A0) {
+        return section_view_1d<T, 1, true>(_buf, _spec[0]);
+    }
+    template<typename A0, int M = R,
+             std::enable_if_t<M == 1 && _is_ew_elem_v<T>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 1, true> operator()(A0) const {
+        return section_view_1d<T, 1, true>(const_cast<T*>(_buf), _spec[0]);
+    }
+
     template<typename A0, typename A1, int M = R,
              std::enable_if_t<M == 2 && _is_ew_elem_v<T>
                  && std::is_same_v<std::decay_t<A0>, all_bound>
@@ -3939,6 +3973,7 @@ public:
              std::enable_if_t<(sizeof...(A) == R)
                  && (_is_sec_slot<std::decay_t<A>>::value && ...)
                  && (_is_open_tag<std::decay_t<A>>::value || ...)
+                 && !(R == 1 && _is_ew_elem_v<T> && _is_fast_1d_all<std::decay_t<A>...>::value)
                  && !(R == 2 && _is_ew_elem_v<T> && _is_fast_2d_slice<std::decay_t<A>...>::value), int> = 0>
     auto operator()(A... a) {
         int _o[R], _s[R], _c[R], _e[R];
@@ -3948,6 +3983,7 @@ public:
              std::enable_if_t<(sizeof...(A) == R)
                  && (_is_sec_slot<std::decay_t<A>>::value && ...)
                  && (_is_open_tag<std::decay_t<A>>::value || ...)
+                 && !(R == 1 && _is_ew_elem_v<T> && _is_fast_1d_all<std::decay_t<A>...>::value)
                  && !(R == 2 && _is_ew_elem_v<T> && _is_fast_2d_slice<std::decay_t<A>...>::value), int> = 0>
     auto operator()(A... a) const {
         int _o[R], _s[R], _c[R], _e[R];
@@ -7075,13 +7111,92 @@ public:
     // an operand's storage overlaps it other than element-for-element — the
     // caller then materializes the right-hand side first, which is always
     // correct.
+    // Extract an exact 2-D sub-plane (base, c0, s0, c1, s1) when exactly 2
+    // dimensions of this section are active (_step[d] != 0).  Covers both
+    // rank-2 sub-blocks like a(1:m, 1:n) and rank-3+ slices like tot(1:m, 1:n, k).
+    __attribute__((always_inline)) bool _plane2d(
+        T*& base, int& c0, int& s0, int& c1, int& s1) const {
+        if constexpr (R < 2) {
+            (void)base; (void)c0; (void)s0; (void)c1; (void)s1;
+            return false;
+        } else {
+            int active = 0;
+            long long base_off = 0;
+            int cc[2] = {0, 0}, ss[2] = {0, 0};
+            for (int d = 0; d < R; ++d) {
+                base_off += _off[d];
+                if (_step[d] != 0) {
+                    if (active >= 2) return false;
+                    cc[active] = _cnt[d];
+                    ss[active] = _step[d];
+                    ++active;
+                }
+            }
+            if (active != 2) return false;
+            base = _p + base_off;
+            c0 = cc[0]; s0 = ss[0]; c1 = cc[1]; s1 = ss[1];
+            return true;
+        }
+    }
+
     template<typename V, typename = void>
     struct _ew_has_at2 : std::false_type {};
     template<typename V>
     struct _ew_has_at2<V, std::void_t<decltype(std::declval<const V&>()._at2(0, 0))>> : std::true_type {};
 
+    template<typename V, typename = void>
+    struct _ew_has_can_at2 : std::false_type {};
+    template<typename V>
+    struct _ew_has_can_at2<V, std::void_t<decltype(std::declval<const V&>()._can_at2(0, 0))>> : std::true_type {};
+
+    template<typename V, typename = void>
+    struct _ew_has_clash2d : std::false_type {};
+    template<typename V>
+    struct _ew_has_clash2d<V, std::void_t<decltype(std::declval<const V&>()._clash2d(
+        std::uintptr_t{0}, std::uintptr_t{0}, std::uintptr_t{0}, 0, 0, 0, 0))>> : std::true_type {};
+
     template<typename V>
     __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+        if constexpr (R >= 2 && _ew_has_at2<V>::value && _ew_has_can_at2<V>::value) {
+            T* base = nullptr;
+            int c0 = 0, s0 = 0, c1 = 0, s1 = 0;
+            if (_plane2d(base, c0, s0, c1, s1)) {
+                if (c0 <= 0 || c1 <= 0) return true;
+                if (e0._can_at2(c0, c1)) {
+                    const long long sp0 = static_cast<long long>(c0 - 1) * s0;
+                    const long long sp1 = static_cast<long long>(c1 - 1) * s1;
+                    const long long mn = (sp0 < 0 ? sp0 : 0) + (sp1 < 0 ? sp1 : 0);
+                    const long long mx = (sp0 > 0 ? sp0 : 0) + (sp1 > 0 ? sp1 : 0);
+                    const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(base + mn);
+                    const std::uintptr_t hi = reinterpret_cast<std::uintptr_t>(base + mx);
+                    const std::uintptr_t bp = reinterpret_cast<std::uintptr_t>(base);
+                    bool clash = false;
+                    if constexpr (_ew_has_clash2d<V>::value) {
+                        clash = e0._clash2d(lo, hi, bp, c0, s0, c1, s1);
+                    } else {
+                        clash = e0._clash(lo, hi, 0, 0);
+                    }
+                    if (!clash) {
+                        const V e = e0;
+                        if (s0 == 1) {
+                            for (int j = 0; j < c1; ++j) {
+                                T* col = base + static_cast<std::ptrdiff_t>(j) * s1;
+                                for (int i = 0; i < c0; ++i)
+                                    col[i] = static_cast<T>(e._at2(i, j));
+                            }
+                        } else {
+                            for (int j = 0; j < c1; ++j) {
+                                T* col = base + static_cast<std::ptrdiff_t>(j) * s1;
+                                for (int i = 0; i < c0; ++i)
+                                    col[static_cast<std::ptrdiff_t>(i) * s0] = static_cast<T>(e._at2(i, j));
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
         int ds = 0, dstep = 1;
         if (!_linear(ds, dstep)) return false;
         const int n = _count();
@@ -7151,6 +7266,36 @@ private:
 //    to_arr()             flat rank-1 one-pass materialization
 //    to_arr_ranked<SR>()  rank-preserving one-pass materialization
 // ═══════════════════════════════════════════════════════════════
+template<typename X, typename = void>
+struct _ew_node_has_at2 : std::false_type {};
+template<typename X>
+struct _ew_node_has_at2<X, std::void_t<decltype(std::declval<const X&>()._at2(0, 0))>> : std::true_type {};
+
+template<typename X, typename = void>
+struct _ew_node_has_can_at2 : std::false_type {};
+template<typename X>
+struct _ew_node_has_can_at2<X, std::void_t<decltype(std::declval<const X&>()._can_at2(0, 0))>> : std::true_type {};
+
+template<typename X, typename = void>
+struct _ew_node_has_clash2d : std::false_type {};
+template<typename X>
+struct _ew_node_has_clash2d<X, std::void_t<decltype(std::declval<const X&>()._clash2d(
+    std::uintptr_t{0}, std::uintptr_t{0}, std::uintptr_t{0}, 0, 0, 0, 0))>> : std::true_type {};
+
+template<typename X>
+__attribute__((always_inline)) inline bool _ew_can_at2_of(const X& x, int c0, int c1) {
+    if constexpr (_ew_node_has_can_at2<X>::value) return x._can_at2(c0, c1);
+    else return false;
+}
+
+template<typename X>
+__attribute__((always_inline)) inline bool _ew_clash2d_of(
+    const X& x, std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+    int c0, int s0, int c1, int s1) {
+    if constexpr (_ew_node_has_clash2d<X>::value) return x._clash2d(lo, hi, base, c0, s0, c1, s1);
+    else return x._clash(lo, hi, 0, 0);
+}
+
 template<typename T, int R>
 struct _ew_sec {
     using _f2c_ew_tag = void;
@@ -7159,14 +7304,23 @@ struct _ew_sec {
     // Stored BY VALUE (tiny POD geometry + raw pointer to parent storage), so
     // temporary ``arrs_section`` objects never leave a dangling pointer.
     arrs_section<T, R> _lf;
-    const T* _p0 = nullptr;     // first element of the arithmetic run
+    const T* _p0 = nullptr;     // first element of arithmetic run or 2D plane
     int _stride = 1, _cnt = 0;
+    int _c0 = 0, _s0 = 0, _c1 = 0, _s1 = 0;
     bool _ln = false;
+    bool _is2d = false;
     __attribute__((always_inline)) explicit _ew_sec(const arrs_section<T, R>& s) : _lf(s) {
         _cnt = _lf._count();
         int start = 0;
         _ln = _lf._linear(start, _stride);
         _p0 = _lf._base() + start;
+        if constexpr (R >= 2) {
+            T* base2 = nullptr;
+            if (_lf._plane2d(base2, _c0, _s0, _c1, _s1)) {
+                _is2d = true;
+                if (!_ln) _p0 = base2;
+            }
+        }
     }
     __attribute__((always_inline)) bool _lin() const { return _ln; }
     __attribute__((always_inline)) int _n() const { return _cnt; }
@@ -7176,7 +7330,14 @@ struct _ew_sec {
     __attribute__((always_inline)) int _parent_extent(int d) const {
         return (d >= 0 && d < R) ? _lf._cnt_ptr()[d] : 0;
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        if constexpr (R >= 2) return _is2d && _c0 == c0 && _c1 == c1;
+        else { (void)c0; (void)c1; return false; }
+    }
     __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+    __attribute__((always_inline)) T _at2(int i0, int i1) const {
+        return _p0[static_cast<std::ptrdiff_t>(i0) * _s0 + static_cast<std::ptrdiff_t>(i1) * _s1];
+    }
     T _atg(int i) const { return _lf._base()[_lf._flat_at(i)]; }
     __attribute__((always_inline)) T flat_elem(int i) const { return _ln ? _at(i) : _atg(i); }
     __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
@@ -7196,6 +7357,29 @@ struct _ew_sec {
         if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
             return false;
         return true;
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1) const {
+        if (_cnt <= 0) return false;
+        std::uintptr_t l = 0, h = 0;
+        if constexpr (R >= 2) {
+            if (_is2d) {
+                const long long sp0 = static_cast<long long>(_c0 - 1) * _s0;
+                const long long sp1 = static_cast<long long>(_c1 - 1) * _s1;
+                const long long mn = (sp0 < 0 ? sp0 : 0) + (sp1 < 0 ? sp1 : 0);
+                const long long mx = (sp0 > 0 ? sp0 : 0) + (sp1 > 0 ? sp1 : 0);
+                l = reinterpret_cast<std::uintptr_t>(_p0 + mn);
+                h = reinterpret_cast<std::uintptr_t>(_p0 + mx);
+                if (h < lo || l > hi) return false;
+                if (reinterpret_cast<std::uintptr_t>(_p0) == base
+                    && _c0 == c0 && _s0 == s0 && _c1 == c1 && _s1 == s1)
+                    return false;
+                return true;
+            }
+        }
+        _lf._mem_range(l, h);
+        return !(l > h || h < lo || l > hi);
     }
     arr<T, 1> to_arr() const {
         arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{_cnt});
@@ -7225,8 +7409,17 @@ struct _ew_flat {
     __attribute__((always_inline)) int _parent_extent(int d) const {
         return (d >= 0 && d < R) ? _dims[d] : 0;
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        if constexpr (R == 2) return _dims[0] == c0 && _dims[1] == c1;
+        else { (void)c0; (void)c1; return false; }
+    }
     __attribute__((always_inline)) T _at(int i) const {
         return _p0[static_cast<std::ptrdiff_t>(i) * _stride];
+    }
+    __attribute__((always_inline)) T _at2(int i0, int i1) const {
+        const std::ptrdiff_t idx = static_cast<std::ptrdiff_t>(i0)
+            + static_cast<std::ptrdiff_t>(i1) * static_cast<std::ptrdiff_t>(_dims[0]);
+        return _p0[idx * _stride];
     }
     __attribute__((always_inline)) T _atg(int i) const { return _at(i); }
     __attribute__((always_inline)) T flat_elem(int i) const { return _at(i); }
@@ -7235,13 +7428,35 @@ struct _ew_flat {
                 std::uintptr_t base, std::ptrdiff_t stride) const {
         if (_cnt <= 0) return false;
         const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+        if (_stride == 1) {
+            const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(_p0 + (_cnt - 1));
+            if (b < lo || a > hi) return false;
+            return !(a == base && stride == 1);
+        }
         const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
             _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
         const std::uintptr_t l = a < b ? a : b;
         const std::uintptr_t h = a < b ? b : a;
         if (h < lo || l > hi) return false;
-        if (reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
+        if (a == base && _stride == stride)
             return false;
+        return true;
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1) const {
+        if (_cnt <= 0) return false;
+        const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+        const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+            _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
+        const std::uintptr_t l = a < b ? a : b;
+        const std::uintptr_t h = a < b ? b : a;
+        if (h < lo || l > hi) return false;
+        if constexpr (R == 2) {
+            if (a == base && _dims[0] == c0 && _dims[1] == c1
+                && s0 == _stride && s1 == static_cast<int>(_dims[0] * _stride))
+                return false;
+        }
         return true;
     }
     arr<T, R> to_arr() const {
@@ -7298,9 +7513,17 @@ struct _ew_spread_1d {
         const int idx = _dim == 1 ? (i / _ncopies) : (i % _src_n);
         return _src[static_cast<std::ptrdiff_t>(idx) * _src_step];
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        return _parent_extent(0) == c0 && _parent_extent(1) == c1;
+    }
     __attribute__((always_inline)) T _at2(int i0, int i1) const {
         const int idx = _dim == 1 ? i1 : i0;
         return _src[static_cast<std::ptrdiff_t>(idx) * _src_step];
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int, int, int, int) const {
+        return _clash(lo, hi, base, 1);
     }
     __attribute__((always_inline)) T _atg(int i) const { return _at(i); }
     __attribute__((always_inline)) T flat_elem(int i) const { return _at(i); }
@@ -7380,10 +7603,12 @@ struct _ew_scl {
     S _v;
     __attribute__((always_inline)) bool _lin() const { return true; }
     __attribute__((always_inline)) int _n() const { return __INT_MAX__; }
+    __attribute__((always_inline)) bool _can_at2(int, int) const { return true; }
     __attribute__((always_inline)) S _at(int) const { return _v; }
     __attribute__((always_inline)) S _at2(int, int) const { return _v; }
     S _atg(int) const { return _v; }
     __attribute__((always_inline)) bool _clash(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::ptrdiff_t) const { return false; }
+    __attribute__((always_inline)) bool _clash2d(std::uintptr_t, std::uintptr_t, std::uintptr_t, int, int, int, int) const { return false; }
 };
 
 template<int Op, typename A, typename B>
@@ -7444,6 +7669,9 @@ struct _ew_bin {
     __attribute__((always_inline)) value_type operator()(I... idx) const {
         return flat_elem(_ew_idx<0>(idx...));
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        return _ew_can_at2_of(_l, c0, c1) && _ew_can_at2_of(_r, c0, c1);
+    }
     __attribute__((always_inline)) value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
     template<typename LL = L, typename RR = Rt,
              typename = std::void_t<decltype(std::declval<const LL&>()._at2(0, 0)),
@@ -7455,6 +7683,12 @@ struct _ew_bin {
     __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                 std::ptrdiff_t stride) const {
         return _l._clash(lo, hi, base, stride) || _r._clash(lo, hi, base, stride);
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1) const {
+        return _ew_clash2d_of(_l, lo, hi, base, c0, s0, c1, s1)
+            || _ew_clash2d_of(_r, lo, hi, base, c0, s0, c1, s1);
     }
     static constexpr int _static_out_rank =
         (is_f2c_array_v<L> && f2c_result_rank_v<L> > 1)
@@ -7530,6 +7764,9 @@ struct _ew_neg {
     __attribute__((always_inline)) value_type operator()(I... idx) const {
         return flat_elem(_ew_idx<0>(idx...));
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        return _ew_can_at2_of(_e, c0, c1);
+    }
     __attribute__((always_inline)) value_type _at(int i) const { return static_cast<value_type>(-_e._at(i)); }
     template<typename EE = E,
              typename = std::void_t<decltype(std::declval<const EE&>()._at2(0, 0))>>
@@ -7538,6 +7775,11 @@ struct _ew_neg {
     __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
                 std::ptrdiff_t stride) const {
         return _e._clash(lo, hi, base, stride);
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1) const {
+        return _ew_clash2d_of(_e, lo, hi, base, c0, s0, c1, s1);
     }
     static constexpr int _static_out_rank =
         (is_f2c_array_v<E> && f2c_result_rank_v<E> > 1) ? f2c_result_rank_v<E> : 1;
@@ -7605,8 +7847,15 @@ struct _ew_own {
     __attribute__((always_inline)) int _parent_extent(int d) const {
         return (d >= 0 && d < N) ? _a._dims[static_cast<std::size_t>(d)] : 0;
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        if constexpr (N == 2) return _a._dims[0] == c0 && _a._dims[1] == c1;
+        else { (void)c0; (void)c1; return false; }
+    }
     __attribute__((always_inline)) T _at(int i) const {
         return _stride == 1 ? _p[i] : _p[static_cast<std::ptrdiff_t>(i) * _stride];
+    }
+    __attribute__((always_inline)) T _at2(int i0, int i1) const {
+        return _at(i0 + i1 * _a._dims[0]);
     }
     __attribute__((always_inline)) T _atg(int i) const { return _at(i); }
     __attribute__((always_inline)) T flat_elem(int i) const { return _at(i); }
@@ -7619,6 +7868,11 @@ struct _ew_own {
         const std::uintptr_t l = a < b ? a : b;
         const std::uintptr_t h = a < b ? b : a;
         return !(h < lo || l > hi);
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int, int, int, int) const {
+        return _clash(lo, hi, base, 1);
     }
     arr<T, N> to_arr() const { return _a; }
     template<int SR = N>
@@ -7690,11 +7944,28 @@ struct _ew_map : private Fn {
     }
 
     template<std::size_t... Is>
+    __attribute__((always_inline)) bool _can_at2_impl(int c0, int c1, std::index_sequence<Is...>) const {
+        return (... && _ew_can_at2_of(std::get<Is>(_args), c0, c1));
+    }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        return _can_at2_impl(c0, c1, std::index_sequence_for<Args...>{});
+    }
+
+    template<std::size_t... Is>
     __attribute__((always_inline)) value_type _at_impl(int i, std::index_sequence<Is...>) const {
         return static_cast<const Fn&>(*this)(std::get<Is>(_args)._at(i)...);
     }
     __attribute__((always_inline)) value_type _at(int i) const {
         return _at_impl(i, std::index_sequence_for<Args...>{});
+    }
+
+    template<std::size_t... Is>
+    __attribute__((always_inline)) value_type _at2_impl(int i0, int i1, std::index_sequence<Is...>) const {
+        return static_cast<const Fn&>(*this)(std::get<Is>(_args)._at2(i0, i1)...);
+    }
+    template<bool Ok = (... && _ew_node_has_at2<Args>::value), std::enable_if_t<Ok, int> = 0>
+    __attribute__((always_inline)) value_type _at2(int i0, int i1) const {
+        return _at2_impl(i0, i1, std::index_sequence_for<Args...>{});
     }
 
     template<std::size_t... Is>
@@ -7731,6 +8002,17 @@ struct _ew_map : private Fn {
         std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
         std::ptrdiff_t stride) const {
         return _clash_impl(lo, hi, base, stride, std::index_sequence_for<Args...>{});
+    }
+    template<std::size_t... Is>
+    __attribute__((always_inline)) bool _clash2d_impl(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1, std::index_sequence<Is...>) const {
+        return (... || _ew_clash2d_of(std::get<Is>(_args), lo, hi, base, c0, s0, c1, s1));
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1) const {
+        return _clash2d_impl(lo, hi, base, c0, s0, c1, s1, std::index_sequence_for<Args...>{});
     }
 
     arr<value_type, _static_out_rank> to_arr() const {
@@ -8259,7 +8541,7 @@ __attribute__((always_inline)) inline auto _ew_wrap_sec(const X& x) {
     return x._ew_leaf();
 }
 template<typename T, int R>
-inline _ew_sec<T, R> _ew_wrap_sec(const arrs_section<T, R>& x) {
+__attribute__((always_inline)) inline _ew_sec<T, R> _ew_wrap_sec(const arrs_section<T, R>& x) {
     return _ew_sec<T, R>(x);
 }
 template<typename S>
@@ -8269,7 +8551,7 @@ inline constexpr bool _is_ew_scalar_v =
     || std::is_same_v<std::decay_t<S>, f2c_c16>;
 
 template<typename X>
-inline auto _ew_wrap(const X& x) {
+__attribute__((always_inline)) inline auto _ew_wrap(const X& x) {
     if constexpr (_is_ew_scalar_v<X>) return _ew_scl<X>{x};
     else if constexpr (_is_ew_expr<X>::value) return x;
     else return _ew_wrap_sec(x);

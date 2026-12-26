@@ -51,5 +51,22 @@ int main() {
         CHECK_EQ(m(1, 1), 42);
     }
 
+    // 4. 1D bool array (_bool_buffer): shrink and regrow within capacity must preserve data().
+    {
+        f2c::arr<bool, 1> flags(32);
+        flags(1) = true;
+        flags(8) = true;
+        const bool* orig = flags.data();
+        CHECK_EQ(flags.resize(8), 0);
+        CHECK(flags.data() == orig);
+        CHECK_EQ(flags.size(), 8);
+        CHECK_EQ(flags(1), true);
+        CHECK_EQ(flags(8), true);
+        CHECK_EQ(flags.resize(16), 0);
+        CHECK(flags.data() == orig);
+        CHECK_EQ(flags(1), true);
+        CHECK_EQ(flags(12), false);
+    }
+
     return rt_check::done();
 }

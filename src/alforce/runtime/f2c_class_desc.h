@@ -143,6 +143,47 @@ struct poly_binding {
     void* addr;
 };
 
+// Compile-time FNV-1a 64-bit hash for O(1) dynamic binding dispatch (0 reserved
+// for empty hash-table slots).
+constexpr uint64_t poly_hash_fnv1a(const char* s, size_t n) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<unsigned char>(s[i]);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+struct poly_binding_key {
+    const char* name;
+    size_t len;
+    uint64_t hash;
+
+    template<size_t M>
+    constexpr poly_binding_key(const char (&lit)[M]) noexcept
+        : name(lit), len(M - 1), hash(poly_hash_fnv1a(lit, M - 1)) {}
+
+    template<typename P,
+             std::enable_if_t<std::is_same_v<P, const char*>
+                              || std::is_same_v<P, char*>, int> = 0>
+    poly_binding_key(P p) noexcept
+        : name(p),
+          len(p != nullptr ? std::strlen(p) : 0),
+          hash(p != nullptr ? poly_hash_fnv1a(p, len) : 0) {}
+};
+
+struct poly_binding_slot {
+    uint64_t hash;
+    const char* name;
+    size_t len;
+    void* addr;
+};
+
+struct poly_binding_index {
+    const poly_binding_slot* slots;
+    size_t mask;
+};
+
 // The STORAGE element of a polymorphic array.  A CHARACTER element is a raw
 // ``char``: the array's storage is the FLAT CHARACTER BUFFER a native
 // descriptor points at, with the element length beside it — the layout
@@ -324,6 +365,7 @@ struct poly_type {
 #else
     const void* native_vtab;
 #endif
+    const poly_binding_index* binding_index;
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -530,21 +572,34 @@ inline void poly_register_ifort_dyntype(const ifort_dyntype_t* dt,
 
 inline const poly_type* poly_lookup_ifort_dyntype(const void* raw_dt) {
     if (raw_dt == nullptr) return nullptr;
-    const auto* dt = static_cast<const ifort_dyntype_t*>(raw_dt);
-    std::lock_guard<std::mutex> lk(poly_ifort_registry_mutex());
-    const auto& reg = poly_ifort_registry();
-    for (const auto& e : reg) {
-        if (e.dt == dt) return e.tag;
+    struct cache_entry { const void* key; const poly_type* val; };
+    thread_local cache_entry tls_cache[4] = {};
+    const size_t slot_i = (reinterpret_cast<uintptr_t>(raw_dt) >> 4) & 3u;
+    if (tls_cache[slot_i].key == raw_dt && tls_cache[slot_i].val != nullptr) {
+        return tls_cache[slot_i].val;
     }
-    if (dt->name != nullptr && dt->name[0] != '\0') {
+    const auto* dt = static_cast<const ifort_dyntype_t*>(raw_dt);
+    const poly_type* found = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(poly_ifort_registry_mutex());
+        const auto& reg = poly_ifort_registry();
         for (const auto& e : reg) {
-            if (e.dt->name != nullptr && e.dt->name[0] != '\0'
-                    && std::strcmp(e.dt->name, dt->name) == 0) {
-                return e.tag;
+            if (e.dt == dt) { found = e.tag; break; }
+        }
+        if (found == nullptr && dt->name != nullptr && dt->name[0] != '\0') {
+            for (const auto& e : reg) {
+                if (e.dt->name != nullptr && e.dt->name[0] != '\0'
+                        && std::strcmp(e.dt->name, dt->name) == 0) {
+                    found = e.tag;
+                    break;
+                }
             }
         }
     }
-    return nullptr;
+    if (found != nullptr) {
+        tls_cache[slot_i] = {raw_dt, found};
+    }
+    return found;
 }
 #else
 template<typename T>
@@ -579,11 +634,23 @@ inline void poly_register_native_vtab(const void* nv, const poly_type* tag) {
 
 inline const poly_type* poly_lookup_native_vtab(const void* nv) {
     if (nv == nullptr) return nullptr;
-    std::lock_guard<std::mutex> lk(poly_native_vtab_mutex());
-    for (const auto& e : poly_native_vtab_registry()) {
-        if (e.nv == nv) return e.tag;
+    struct cache_entry { const void* key; const poly_type* val; };
+    thread_local cache_entry tls_cache[4] = {};
+    const size_t slot_i = (reinterpret_cast<uintptr_t>(nv) >> 4) & 3u;
+    if (tls_cache[slot_i].key == nv && tls_cache[slot_i].val != nullptr) {
+        return tls_cache[slot_i].val;
     }
-    return nullptr;
+    const poly_type* found = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(poly_native_vtab_mutex());
+        for (const auto& e : poly_native_vtab_registry()) {
+            if (e.nv == nv) { found = e.tag; break; }
+        }
+    }
+    if (found != nullptr) {
+        tls_cache[slot_i] = {nv, found};
+    }
+    return found;
 }
 #endif
 
@@ -631,6 +698,7 @@ inline const poly_type* poly_tag_scalar() {
 #else
         nullptr,
 #endif
+        nullptr,
     };
     return &tag;
 }
@@ -1296,6 +1364,40 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
 }
 #endif
 
+// Build a flat immutable open-addressing hash table over *own* bindings plus
+// all inherited bindings along *parent*'s EXTENDS chain (child overrides win).
+inline const poly_binding_index* poly_build_binding_index(
+    const poly_binding* own, size_t own_n, const poly_type* parent) {
+    std::vector<poly_binding_slot> entries;
+    auto add_binding = [&](const poly_binding& b) {
+        if (b.name == nullptr || b.addr == nullptr) return;
+        const size_t len = std::strlen(b.name);
+        const uint64_t h = poly_hash_fnv1a(b.name, len);
+        for (const auto& e : entries) {
+            if (e.hash == h && e.len == len
+                    && (e.name == b.name || std::memcmp(e.name, b.name, len) == 0)) {
+                return;
+            }
+        }
+        entries.push_back({h, b.name, len, b.addr});
+    };
+    for (size_t k = 0; k < own_n; ++k) add_binding(own[k]);
+    for (const poly_type* t = parent; t != nullptr; t = t->extends) {
+        for (size_t k = 0; k < t->n_bindings; ++k) add_binding(t->bindings[k]);
+    }
+    if (entries.empty()) return nullptr;
+    size_t cap = 4;
+    while (cap < entries.size() * 2) cap <<= 1;
+    auto* slots = new poly_binding_slot[cap]();
+    const size_t mask = cap - 1;
+    for (const auto& e : entries) {
+        size_t i = static_cast<size_t>(e.hash) & mask;
+        while (slots[i].hash != 0) i = (i + 1) & mask;
+        slots[i] = e;
+    }
+    return new poly_binding_index{slots, mask};
+}
+
 // One token per derived type.  ``extends`` is part of the DECLARATION's
 // trait, so every site that tags a value of this type gets the same chain.
 template<typename T>
@@ -1303,6 +1405,8 @@ inline const poly_type* poly_tag_derived() {
     size_t nb = 0;
     const poly_binding* bt = poly_bindings<T>::table(nb);
     const poly_type* parent = poly_tag_derived_parent<T>();
+    static const poly_binding_index* const bidx =
+        poly_build_binding_index(bt, nb, parent);
 #ifdef F2C_ABI_IFORT
     const ifort_dyntype_t* dt = poly_ifort_dyntype<T>(parent);
     const void* const* tbl = poly_ifort_tbplist<T>(parent, bt, nb);
@@ -1328,6 +1432,7 @@ inline const poly_type* poly_tag_derived() {
 #else
         nv,
 #endif
+        bidx,
     };
 #ifdef F2C_ABI_IFORT
     static const bool _reg = (poly_register_ifort_dyntype(dt, &tag), true);
@@ -4796,40 +4901,59 @@ inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
 // One lookup for every polymorphic representation, because the question —
 // "the object's dynamic type" — is one question and each representation
 // keeps the tag in its own field.
-inline void* poly_binding_addr(const poly_type* raw_tag, const char* name) {
-    if (raw_tag == nullptr || name == nullptr) return nullptr;
-    const poly_type* tag = resolve_poly_tag(raw_tag);
-    if (tag == nullptr) {
-        poly_abort_foreign_tag();
-        return nullptr;
+inline void* poly_binding_addr_resolved(const poly_type* tag,
+                                        poly_binding_key key) {
+    if (tag == nullptr || key.name == nullptr) return nullptr;
+    if (const poly_binding_index* idx = tag->binding_index) {
+        const size_t mask = idx->mask;
+        const poly_binding_slot* slots = idx->slots;
+        for (size_t i = static_cast<size_t>(key.hash) & mask; ; i = (i + 1) & mask) {
+            const poly_binding_slot& s = slots[i];
+            if (s.hash == 0) return nullptr;
+            if (s.hash == key.hash && s.len == key.len
+                    && (s.name == key.name
+                        || std::memcmp(s.name, key.name, key.len) == 0)) {
+                return s.addr;
+            }
+        }
     }
     for (const poly_type* t = tag; t != nullptr; t = t->extends) {
         for (size_t k = 0; k < t->n_bindings; ++k) {
             if (t->bindings[k].name != nullptr
                     && t->bindings[k].addr != nullptr
-                    && std::strcmp(t->bindings[k].name, name) == 0)
+                    && std::strcmp(t->bindings[k].name, key.name) == 0)
                 return t->bindings[k].addr;
         }
     }
     return nullptr;
 }
 
-inline void* poly_binding_addr(const poly& p, const char* name) {
+inline void* poly_binding_addr(const poly_type* raw_tag, poly_binding_key key) {
+    if (raw_tag == nullptr || key.name == nullptr) return nullptr;
+    const poly_type* tag = resolve_poly_tag(raw_tag);
+    if (tag == nullptr) {
+        poly_abort_foreign_tag();
+        return nullptr;
+    }
+    return poly_binding_addr_resolved(tag, key);
+}
+
+inline void* poly_binding_addr(const poly& p, poly_binding_key key) {
     const poly_type* tag = p.resolved_tag();
     if (tag == nullptr) {
         if (p.has_foreign_tag()) poly_abort_foreign_tag();
         return nullptr;
     }
-    return poly_binding_addr(tag, name);
+    return poly_binding_addr_resolved(tag, key);
 }
 
 template<int N, typename T>
-inline void* poly_binding_addr(const poly_array<N, T>& p, const char* name) {
-    return poly_binding_addr(p.type, name);
+inline void* poly_binding_addr(const poly_array<N, T>& p, poly_binding_key key) {
+    return poly_binding_addr(p.type, key);
 }
 
 template<typename T>
-inline void* poly_binding_addr(const class_desc<T>& p, const char* name) {
+inline void* poly_binding_addr(const class_desc<T>& p, poly_binding_key key) {
     // An untagged descriptor's dynamic type IS its declared type — the only
     // type such a descriptor knows (see ``class_desc::assign_from``).
     const poly_type* tag = p.resolved_tag();
@@ -4837,7 +4961,7 @@ inline void* poly_binding_addr(const class_desc<T>& p, const char* name) {
         if (p.has_foreign_tag()) poly_abort_foreign_tag();
         tag = tag_of<T>();
     }
-    return poly_binding_addr(tag, name);
+    return poly_binding_addr_resolved(tag, key);
 }
 
 // ── Intrinsic support ──────────────────────────────────────────

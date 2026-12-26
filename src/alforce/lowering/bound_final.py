@@ -56,6 +56,7 @@ from alforce.hir.semantic_values import (
     EntityID,
     GuardedValue,
     GuardID,
+    IntrinsicTypeExpr,
     Role,
     ScopeID,
     TypeExpr,
@@ -1131,7 +1132,12 @@ def emit_scope_exit_cleanup(
                 continue
             for tc in decl.type.cases:
                 texpr = tc.value
-                if not isinstance(texpr, (DerivedTypeExpr, UnlimitedPolymorphicTypeExpr)):
+                is_intrinsic_alloc = (
+                    role.allocatable and isinstance(texpr, IntrinsicTypeExpr)
+                )
+                if not isinstance(
+                    texpr, (DerivedTypeExpr, UnlimitedPolymorphicTypeExpr)
+                ) and not is_intrinsic_alloc:
                     continue
                 g_rt = arena.and_(g_r, tc.guard)
                 if arena.satisfiable(g_rt) is Proof.NO:
@@ -1160,33 +1166,36 @@ def emit_scope_exit_cleanup(
                         continue
                     vname = program.name_for(eid, g_rts, arena).emitted_name
                     vref = CppVariableRef(name=vname)
-                    item_stmts = emit_finalize_object(
-                        program,
-                        vref,
-                        texpr,
-                        rank,
-                        is_alloc=role.allocatable,
-                        is_poly=is_poly,
-                        expr_is_abi_desc=False,
-                        guard=g_rts,
-                        int_width=int_width,
-                        real_width=real_width,
-                        counter=ctr,
-                    )
-                    if isinstance(texpr, DerivedTypeExpr) and not is_poly:
-                        item_stmts.extend(
-                            emit_finalize_and_dealloc_subcomponents(
-                                program,
-                                vref,
-                                texpr.type_id,
-                                rank,
-                                is_alloc_outer=(role.allocatable and rank == 0),
-                                guard=g_rts,
-                                int_width=int_width,
-                                real_width=real_width,
-                                counter=ctr,
-                            )
+                    if is_intrinsic_alloc:
+                        item_stmts: list[CppStatement] = []
+                    else:
+                        item_stmts = emit_finalize_object(
+                            program,
+                            vref,
+                            texpr,
+                            rank,
+                            is_alloc=role.allocatable,
+                            is_poly=is_poly,
+                            expr_is_abi_desc=False,
+                            guard=g_rts,
+                            int_width=int_width,
+                            real_width=real_width,
+                            counter=ctr,
                         )
+                        if isinstance(texpr, DerivedTypeExpr) and not is_poly:
+                            item_stmts.extend(
+                                emit_finalize_and_dealloc_subcomponents(
+                                    program,
+                                    vref,
+                                    texpr.type_id,
+                                    rank,
+                                    is_alloc_outer=(role.allocatable and rank == 0),
+                                    guard=g_rts,
+                                    int_width=int_width,
+                                    real_width=real_width,
+                                    counter=ctr,
+                                )
+                            )
                     arm_stmts: list[CppStatement] = []
                     if role.allocatable:
                         item_stmts.append(

@@ -2261,9 +2261,6 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                 for e_idx in entry_start_map.pop(non_contained_idx):
                     execution.append(CppLabel(name=f'_f2c_entry_{e_idx}'))
             non_contained_idx += 1
-            dest: list[CppStatement] = []
-            lower_bound_body_item(program, arena, item.child, int_width, real_width,
-                                  emitted, dest, state=state, enclosing_guard=active_plan.guard)
             is_spec_data_assign = False
             if (
                 item.phase is SourceUnitBodyPhase.SPECIFICATION
@@ -2276,29 +2273,35 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                     and str(p_sp[1]) == "DataStmt"
                     and is_assignment_shaped_data_stmt(p_syn)
                 )
-            if item.phase is not SourceUnitBodyPhase.SPECIFICATION or is_spec_data_assign:
-                if not exit_cleanup_computed:
-                    has_exit_cleanup = bool(
-                        emit_scope_exit_cleanup(
-                            program,
-                            arena,
-                            active_plan.owner,
-                            list(emitted),
-                            int_width,
-                            real_width,
-                            hoisted_save_entities=set(hoisted_save_entities or ()),
-                        )
+            if (
+                not exit_cleanup_computed
+                and (item.phase is not SourceUnitBodyPhase.SPECIFICATION or is_spec_data_assign)
+            ):
+                has_exit_cleanup = bool(
+                    emit_scope_exit_cleanup(
+                        program,
+                        arena,
+                        active_plan.owner,
+                        list(emitted),
+                        int_width,
+                        real_width,
+                        hoisted_save_entities=set(hoisted_save_entities or ()),
                     )
-                    if has_exit_cleanup:
-                        base_exit = "_f2c_proc_exit"
-                        cand = base_exit
-                        suffix = 1
-                        while cand.lower() in state.reserved_exit_labels:
-                            cand = f"{base_exit}_{suffix}"
-                            suffix += 1
-                        state.exit_cleanup_label = cand
-                        state.reserved_exit_labels.add(cand.lower())
-                    exit_cleanup_computed = True
+                )
+                if has_exit_cleanup:
+                    base_exit = "_f2c_proc_exit"
+                    cand = base_exit
+                    suffix = 1
+                    while cand.lower() in state.reserved_exit_labels:
+                        cand = f"{base_exit}_{suffix}"
+                        suffix += 1
+                    state.exit_cleanup_label = cand
+                    state.reserved_exit_labels.add(cand.lower())
+                exit_cleanup_computed = True
+            dest: list[CppStatement] = []
+            lower_bound_body_item(program, arena, item.child, int_width, real_width,
+                                  emitted, dest, state=state, enclosing_guard=active_plan.guard)
+            if item.phase is not SourceUnitBodyPhase.SPECIFICATION or is_spec_data_assign:
                 execution.extend(dest)
             elif (dest and all(isinstance(stmt, CppPreprocDirective)
                                or (isinstance(stmt, CppVarDecl) and (stmt.is_const or stmt.is_constexpr))

@@ -60,12 +60,15 @@ end subroutine gapallocstatvariant
         ]
         assert len(alloc_assigns) == 1, f"expected first target 'ierr = (... a.resize(3))'; body={fn.body}"
 
-        guards = [s for s in fn.body if isinstance(s, CppIf)]
+        guards = [
+            s for s in fn.body
+            if isinstance(s, CppIf)
+            and isinstance(s.cond_obj, CppBinaryOp)
+            and s.cond_obj.op.strip() == "=="
+            and _render(s.cond_obj.left).strip().lower() == "ierr"
+        ]
         assert len(guards) == 1, f"expected 'if (ierr == 0)' guard for second target; body={fn.body}"
         guard = guards[0]
-        cond = guard.cond_obj
-        assert isinstance(cond, CppBinaryOp) and cond.op.strip() == "=="
-        assert _render(cond.left).strip().lower() == "ierr"
         inner = guard.then_body[0]
         assert isinstance(inner, CppExprStmt) and isinstance(inner.expr_obj, CppBinaryOp)
         assert _render(inner.expr_obj.left).strip().lower() == "ierr"

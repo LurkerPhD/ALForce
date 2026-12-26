@@ -582,6 +582,7 @@ def _lower_elemental_loop_call(
                     init_expr=el_wrapped,
                 )
             )
+            arg_exprs.append(CppVariableRef(name=sname))
         elif act_slot.representation is PassingKind.BY_VALUE:
             dummy_cpp = _cpp_type(act_slot.dummy_type, int_width, real_width, program=program)
             if target_is_bind_c and (
@@ -603,6 +604,7 @@ def _lower_elemental_loop_call(
             per_elem_stmts.append(
                 CppVarDecl(name=sname, type=CppFundamentalType("auto", 0), init_expr=val_arg_init)
             )
+            arg_exprs.append(CppVariableRef(name=sname))
         elif is_scalar_desc_to_non_desc:
             tobj = CppFunctionCall(name=target_object_fn_name(), args=[raw_el], is_intrinsic=True)
             slot_init: CppExpression = (
@@ -611,27 +613,21 @@ def _lower_elemental_loop_call(
                 else tobj
             )
             per_elem_stmts.append(CppVarDecl(name=sname, type=CppFundamentalType("auto", 0), init_expr=slot_init))
+            arg_exprs.append(CppVariableRef(name=sname))
         elif opt_cond is not None:
-            per_elem_stmts.append(
-                CppVarDecl(
-                    name=sname,
-                    type=CppFundamentalType("auto", 0),
-                    init_expr=CppConditional(
-                        condition=opt_cond,
-                        when_true=CppF2CArg(inner=raw_el, int_width=int_width, real_width=real_width),
-                        when_false=CppLiteral(value="nullptr"),
-                    ),
+            # Keep ``f2c_arg(raw_el)`` inside the call's full-expression so any
+            # prvalue returned by a lazy element expression (``_ew_*::operator()``)
+            # stays alive until the elemental callee returns (runtime/common.h).
+            arg_exprs.append(
+                CppConditional(
+                    condition=opt_cond,
+                    when_true=CppF2CArg(inner=raw_el, int_width=int_width, real_width=real_width),
+                    when_false=CppLiteral(value="nullptr"),
                 )
             )
         else:
-            per_elem_stmts.append(
-                CppVarDecl(
-                    name=sname,
-                    type=CppFundamentalType("auto", 0),
-                    init_expr=CppF2CArg(inner=raw_el, int_width=int_width, real_width=real_width),
-                )
-            )
-        arg_exprs.append(CppVariableRef(name=sname))
+            # Same full-expression lifetime contract as ``bound_call.py``.
+            arg_exprs.append(CppF2CArg(inner=raw_el, int_width=int_width, real_width=real_width))
         if act_slot.hidden_presence_needed:
             if is_scalar_desc_to_non_desc:
                 flag_exprs.append(

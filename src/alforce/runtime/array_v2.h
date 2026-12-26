@@ -521,11 +521,12 @@ class _bool_buffer {
 public:
     using value_type = bool;
     _bool_buffer() = default;
-    _bool_buffer(const _bool_buffer& o) : _n(o._n) {
+    _bool_buffer(const _bool_buffer& o) : _n(o._n), _cap(o._n) {
         if (_n) { _p.reset(new bool[_n]); std::copy(o._p.get(), o._p.get() + _n, _p.get()); }
     }
-    _bool_buffer(_bool_buffer&& o) noexcept : _p(std::move(o._p)), _n(o._n) {
+    _bool_buffer(_bool_buffer&& o) noexcept : _p(std::move(o._p)), _n(o._n), _cap(o._cap) {
         o._n = 0;
+        o._cap = 0;
     }
     _bool_buffer& operator=(const _bool_buffer& o) {
         if (this == &o) return *this;
@@ -536,26 +537,42 @@ public:
     _bool_buffer& operator=(_bool_buffer&& o) noexcept {
         _p = std::move(o._p);
         _n = o._n;
+        _cap = o._cap;
         o._n = 0;
+        o._cap = 0;
         return *this;
     }
     // Shrinking and same-size requests keep the address, exactly as
     // std::vector does: ``arr`` hands out views and ``_p`` into this buffer,
     // and moving the storage out from under a live pointer is heap
     // corruption, not a reallocation.
-    void resize_uninit(std::size_t n) { resize(n); }
-    void resize(std::size_t n) {
-        if (n == _n) return;
-        std::unique_ptr<bool[]> q(n ? new bool[n] : nullptr);
-        const std::size_t k = n < _n ? n : _n;
-        if (k) std::copy(_p.get(), _p.get() + k, q.get());
+    void resize_uninit(std::size_t n) {
+        if (n <= _cap) {
+            _n = n;
+            return;
+        }
+        std::unique_ptr<bool[]> q(new bool[n]);
+        if (_n) std::copy(_p.get(), _p.get() + _n, q.get());
         _p = std::move(q);
         _n = n;
+        _cap = n;
+    }
+    void resize(std::size_t n) {
+        if (n <= _cap) {
+            if (n > _n) std::fill(_p.get() + _n, _p.get() + n, false);
+            _n = n;
+            return;
+        }
+        std::unique_ptr<bool[]> q(new bool[n]());
+        if (_n) std::copy(_p.get(), _p.get() + _n, q.get());
+        _p = std::move(q);
+        _n = n;
+        _cap = n;
     }
     bool* data() noexcept { return _p.get(); }
     const bool* data() const noexcept { return _p.get(); }
     std::size_t size() const noexcept { return _n; }
-    std::size_t capacity() const noexcept { return _n; }
+    std::size_t capacity() const noexcept { return _cap; }
     bool* begin() noexcept { return _p.get(); }
     bool* end() noexcept { return _p ? _p.get() + _n : nullptr; }
     const bool* begin() const noexcept { return _p.get(); }
@@ -564,6 +581,7 @@ public:
 private:
     std::unique_ptr<bool[]> _p{};
     std::size_t _n = 0;
+    std::size_t _cap = 0;
 };
 
 // Backing storage with an INLINE buffer for the small arrays that dominate

@@ -11,7 +11,7 @@ from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
     CollectedInterfaceProcedure,
     SemanticBuilder,
-    interface_type_str_to_expr,
+    interface_type_str_to_expr_cases,
     make_guarded_value,
     source_actual_nodes,
     source_actual_variants,
@@ -903,7 +903,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                             dummy_type_cases = [(case.guard, case.value)
                                                 for case in sf_target.dummy_types[position].cases]
                         elif cur_iface is not None and iface_dname and cur_iface.param_types.get(iface_dname):
-                            iface_dt = interface_type_str_to_expr(
+                            iface_dt_cases = interface_type_str_to_expr_cases(
                                 cur_iface.param_types[iface_dname],
                                 cur_iface.param_lengths.get(iface_dname, 0),
                                 builder=builder,
@@ -911,7 +911,9 @@ def _plan_calls(state: OperationPlanState) -> None:
                                 guard=ent_active,
                                 iface_uses=cur_iface.uses,
                             )
-                            dummy_type_cases = [(ent_active, iface_dt)] if iface_dt is not None else actual_type_cases
+                            dummy_type_cases = (
+                                [(g, t) for g, t in iface_dt_cases] if iface_dt_cases else actual_type_cases
+                            )
                         else:
                             dummy_type_cases = actual_type_cases
                         role_cases: list[tuple[GuardID, Any]] = (
@@ -1119,8 +1121,8 @@ def _plan_calls(state: OperationPlanState) -> None:
                 has_ip_alloc = bool(ip_opt is not None and "ALLOCATABLE" in ip_opt.result_attrs)
                 has_ip_ptr = bool(ip_opt is not None and "POINTER" in ip_opt.result_attrs)
                 caller_arms_e = decls_by_key.get((call.scope_id, call.callee_name), ())
-                ip_ret_t = (
-                    interface_type_str_to_expr(
+                ip_ret_cases = (
+                    interface_type_str_to_expr_cases(
                         ip_opt.return_type,
                         char_len=ip_rlen,
                         builder=builder,
@@ -1129,17 +1131,18 @@ def _plan_calls(state: OperationPlanState) -> None:
                         iface_uses=ip_opt.uses,
                     )
                     if ip_opt is not None and ip_opt.return_type
-                    else None
+                    else []
                 )
-                if ip_ret_t is not None:
+                if ip_ret_cases:
                     assert ip_opt is not None
+                    ip_ret_t = ip_ret_cases[0][1]
                     ret_eid_e = caller_arms_e[0].entity_id if caller_arms_e else EntityID(
                         EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
                     )
                     ret_gv_e = make_guarded_value(
                         arena,
                         ext_guard,
-                        (GuardedCase(ext_guard, ip_ret_t, (source.origin,)),),
+                        tuple(GuardedCase(g, t, (source.origin,)) for g, t in ip_ret_cases),
                         kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                         input_ids=(call_id,),
                     )

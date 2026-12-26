@@ -571,7 +571,9 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                 )
                 ov_deps = (ov_proc.plan_id,)
             elif ov.iface_proc is not None and ov.iface_proc.return_type:
-                ip_rt = interface_type_str_to_expr(
+                from alforce.hir.semantic_builder import interface_type_str_to_expr_cases
+
+                ip_rt_cases = interface_type_str_to_expr_cases(
                     ov.iface_proc.return_type,
                     char_len=ov_rlen,
                     builder=builder,
@@ -579,10 +581,14 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     guard=ov_guard,
                     iface_uses=ov.iface_proc.uses,
                 )
-                if ip_rt is not None:
+                if ip_rt_cases:
+                    ip_rt = ip_rt_cases[0][1]
                     ip_rt_gv = make_guarded_value(
-                        arena, ov_guard, (GuardedCase(ov_guard, ip_rt, (ov_node.origin,)),),
-                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                        arena,
+                        ov_guard,
+                        tuple(GuardedCase(g, t, (ov_node.origin,)) for g, t in ip_rt_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(ov_call_id,),
                     )
                     ip_res_attrs = {a.upper() for a in ov.iface_proc.result_attrs}
                     ip_is_alloc = "ALLOCATABLE" in ip_res_attrs
@@ -649,8 +655,10 @@ def plan_call_overrides(state: OperationPlanState) -> None:
             ov_target = ExternalContract(LinkageKind.FORTRAN_ABI, ov_abi, NoKnownProcedure())
             ov_result = NoResult()
             if ov.iface_proc is not None and ov.iface_proc.return_type:
+                from alforce.hir.semantic_builder import interface_type_str_to_expr_cases
+
                 dt_rlen, _ = _resolve_iface_result_char_len(ov.iface_proc, builder, ov_guard)
-                dt_rt = interface_type_str_to_expr(
+                dt_rt_cases = interface_type_str_to_expr_cases(
                     ov.iface_proc.return_type,
                     char_len=dt_rlen,
                     builder=builder,
@@ -658,10 +666,14 @@ def plan_call_overrides(state: OperationPlanState) -> None:
                     guard=ov_guard,
                     iface_uses=ov.iface_proc.uses,
                 )
-                if dt_rt is not None:
+                if dt_rt_cases:
+                    dt_rt = dt_rt_cases[0][1]
                     dt_rt_gv = make_guarded_value(
-                        arena, ov_guard, (GuardedCase(ov_guard, dt_rt, (ov_node.origin,)),),
-                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(ov_call_id,),
+                        arena,
+                        ov_guard,
+                        tuple(GuardedCase(g, t, (ov_node.origin,)) for g, t in dt_rt_cases),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(ov_call_id,),
                     )
                     dt_res_attrs = {a.upper() for a in ov.iface_proc.result_attrs}
                     dt_is_alloc = "ALLOCATABLE" in dt_res_attrs

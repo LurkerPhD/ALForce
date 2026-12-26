@@ -287,3 +287,34 @@ CREATE INDEX IF NOT EXISTS idx_alerts_status
 
 CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_active
     ON alerts (dedupe_key, status);
+
+-- Parallel engineering issue tracker (separate from the TDD ``todo`` gate).
+-- Tracks scanned memory/RSS anomalies, runtime/conversion performance hotspots,
+-- harness/protocol defects, and compiler/runtime issues without blocking or
+-- being auto-drained by ``EddWorkflow``/``TddWorkflow``.
+CREATE TABLE IF NOT EXISTS issues (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key    TEXT NOT NULL DEFAULT '',
+    title         TEXT NOT NULL,
+    category      TEXT NOT NULL,
+    severity      TEXT NOT NULL DEFAULT 'medium',
+    status        TEXT NOT NULL DEFAULT 'open',
+    corpus        TEXT NOT NULL DEFAULT '',
+    metric        TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    repro_case    TEXT NOT NULL DEFAULT '',
+    fix_commit    TEXT NOT NULL DEFAULT '',
+    resolution    TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    closed_at     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_issues_status
+    ON issues (status, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_issues_category
+    ON issues (category, status, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_issues_dedupe_active
+    ON issues (dedupe_key, status);

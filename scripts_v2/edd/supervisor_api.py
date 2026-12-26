@@ -147,6 +147,11 @@ def get_health(
         and critical_open == 0
     )
 
+    issues_summary = dict(snap.get('issues') or {
+        'total': 0, 'active': 0, 'open': 0, 'in_progress': 0,
+        'reproduced': 0, 'fixed': 0, 'wontfix': 0,
+    })
+
     return {
         'at': datetime.now().astimezone().isoformat(),
         'repo': str(eff_root),
@@ -163,6 +168,15 @@ def get_health(
             'acked': int(alert_summary.get('acked', 0)),
             'resolved': int(alert_summary.get('resolved', 0)),
             'critical_open': critical_open,
+        },
+        'issues': {
+            'total': int(issues_summary.get('total', 0)),
+            'active': int(issues_summary.get('active', 0)),
+            'open': int(issues_summary.get('open', 0)),
+            'in_progress': int(issues_summary.get('in_progress', 0)),
+            'reproduced': int(issues_summary.get('reproduced', 0)),
+            'fixed': int(issues_summary.get('fixed', 0)),
+            'wontfix': int(issues_summary.get('wontfix', 0)),
         },
         'healthy': healthy,
     }
@@ -224,6 +238,7 @@ def get_workflow_status(
         'corpora': snap.get('corpora') or {},
         'todo': snap.get('todo') or {},
         'alerts': snap.get('alerts') or {},
+        'issues': snap.get('issues') or {},
     }
     errors: dict[str, str] = {}
     if wf_err:
@@ -657,6 +672,156 @@ def resolve_alert(
     if row is None:
         return {'ok': False, 'error': f'alert {alert_id} not found'}
     return {'ok': True, 'alert': row}
+
+
+def get_issues(
+    root: Path,
+    *,
+    db_path: Path | str | None = None,
+    status: str = 'active',
+    category: str | None = None,
+    severity: str | None = None,
+    corpus: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """List issues from ``state.db`` filtered by status/category/severity/corpus."""
+    resolved_db = _resolve_db(root.resolve(), db_path)
+    if not resolved_db.is_file():
+        return {
+            'db_path': str(resolved_db),
+            'count': 0,
+            'counts': {
+                'total': 0, 'active': 0, 'open': 0, 'in_progress': 0,
+                'reproduced': 0, 'fixed': 0, 'wontfix': 0,
+            },
+            'issues': [],
+        }
+    with store.Store(resolved_db) as s:
+        try:
+            rows = s.issues.list(
+                status=status,
+                category=category,
+                severity=severity,
+                corpus=corpus,
+                limit=limit,
+            )
+            counts = s.issues.counts()
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc), 'db_path': str(resolved_db)}
+    return {
+        'db_path': str(resolved_db),
+        'count': len(rows),
+        'counts': counts,
+        'issues': rows,
+    }
+
+
+def create_issue(
+    root: Path,
+    *,
+    db_path: Path | str | None = None,
+    title: str,
+    category: str,
+    severity: str = 'medium',
+    status: str = 'open',
+    corpus: str = '',
+    metric: str = '',
+    evidence: dict[str, Any] | None = None,
+    repro_case: str = '',
+    dedupe_key: str = '',
+) -> dict[str, Any]:
+    """Create (or upsert by active ``dedupe_key``) an issue in ``state.db``."""
+    resolved_db = _resolve_db(root.resolve(), db_path)
+    if not resolved_db.is_file():
+        return {'ok': False, 'error': f'db not found: {resolved_db}'}
+    with store.Store(resolved_db) as s:
+        try:
+            row = s.issues.create(
+                title=title,
+                category=category,
+                severity=severity,
+                status=status,
+                corpus=corpus,
+                metric=metric,
+                evidence=evidence,
+                repro_case=repro_case,
+                dedupe_key=dedupe_key,
+            )
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc)}
+    return {'ok': True, 'issue': row}
+
+
+def update_issue(
+    root: Path,
+    *,
+    db_path: Path | str | None = None,
+    issue_id: int,
+    title: str | None = None,
+    category: str | None = None,
+    severity: str | None = None,
+    status: str | None = None,
+    corpus: str | None = None,
+    metric: str | None = None,
+    evidence: dict[str, Any] | None = None,
+    repro_case: str | None = None,
+    fix_commit: str | None = None,
+    resolution: str | None = None,
+) -> dict[str, Any]:
+    """Update fields on an existing issue in ``state.db``."""
+    resolved_db = _resolve_db(root.resolve(), db_path)
+    if not resolved_db.is_file():
+        return {'ok': False, 'error': f'db not found: {resolved_db}'}
+    with store.Store(resolved_db) as s:
+        try:
+            row = s.issues.update(
+                int(issue_id),
+                title=title,
+                category=category,
+                severity=severity,
+                status=status,
+                corpus=corpus,
+                metric=metric,
+                evidence=evidence,
+                repro_case=repro_case,
+                fix_commit=fix_commit,
+                resolution=resolution,
+            )
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc)}
+    if row is None:
+        return {'ok': False, 'error': f'issue {issue_id} not found'}
+    return {'ok': True, 'issue': row}
+
+
+def close_issue(
+    root: Path,
+    *,
+    db_path: Path | str | None = None,
+    issue_id: int,
+    status: str = 'fixed',
+    fix_commit: str = '',
+    resolution: str = '',
+    evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Close an issue in ``state.db`` as ``fixed`` or ``wontfix``."""
+    resolved_db = _resolve_db(root.resolve(), db_path)
+    if not resolved_db.is_file():
+        return {'ok': False, 'error': f'db not found: {resolved_db}'}
+    with store.Store(resolved_db) as s:
+        try:
+            row = s.issues.close(
+                int(issue_id),
+                status=status,
+                fix_commit=fix_commit,
+                resolution=resolution,
+                evidence=evidence,
+            )
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc)}
+    if row is None:
+        return {'ok': False, 'error': f'issue {issue_id} not found'}
+    return {'ok': True, 'issue': row}
 
 
 async def _signal_workflows_async(

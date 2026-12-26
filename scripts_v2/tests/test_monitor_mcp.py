@@ -281,7 +281,8 @@ def test_mcp_server_lists_and_executes_all_11_tools(
         assert names == {
             'get_health', 'get_alerts', 'get_workflow_status', 'get_agent_trace',
             'get_agent_usage', 'get_productivity', 'get_incident_evidence',
-            'ack_alert', 'resolve_alert', 'stop_workflow', 'abort_workflow',
+            'ack_alert', 'resolve_alert', 'get_issues', 'create_issue',
+            'update_issue', 'close_issue', 'stop_workflow', 'abort_workflow',
         }
 
         def _data(res: Any) -> dict[str, Any]:
@@ -290,6 +291,36 @@ def test_mcp_server_lists_and_executes_all_11_tools(
 
         h = _data(await srv.call_tool('get_health', {}))
         assert h['healthy'] is True
+        assert h['issues']['total'] == 0
+
+        ci = _data(await srv.call_tool('create_issue', {
+            'title': 'High RSS in demo',
+            'category': 'memory',
+            'severity': 'critical',
+            'corpus': 'demo',
+            'metric': 'rss=40x',
+            'dedupe_key': 'rss:demo',
+        }))
+        assert ci['ok'] is True and ci['issue']['is_new'] is True
+        issue_id = ci['issue']['id']
+
+        gi = _data(await srv.call_tool('get_issues', {'status': 'active', 'corpus': 'demo'}))
+        assert gi['count'] == 1 and gi['issues'][0]['id'] == issue_id
+
+        ui = _data(await srv.call_tool('update_issue', {
+            'issue_id': issue_id,
+            'status': 'reproduced',
+            'repro_case': 'tests/e2e_single/gap_demo_rss.f90',
+        }))
+        assert ui['ok'] is True and ui['issue']['status'] == 'reproduced'
+
+        cl = _data(await srv.call_tool('close_issue', {
+            'issue_id': issue_id,
+            'status': 'fixed',
+            'fix_commit': 'abcdef123',
+            'resolution': 'deallocate local allocatables',
+        }))
+        assert cl['ok'] is True and cl['issue']['status'] == 'fixed'
 
         al = _data(await srv.call_tool('get_alerts', {'status': 'active'}))
         assert al['count'] == 1

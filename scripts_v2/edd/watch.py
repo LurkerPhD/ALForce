@@ -202,6 +202,22 @@ def render_status_text(snapshot: dict[str, Any]) -> str:
             f" stem={item['stem'] or '-'} test={item['test'] or '-'}"
         )
 
+    issues = snapshot.get('issues') or {}
+    if issues.get('total', 0) > 0:
+        lines.append(
+            f"\nIssues: total={issues.get('total', 0)} active={issues.get('active', 0)}"
+            f" (open={issues.get('open', 0)} in_progress={issues.get('in_progress', 0)}"
+            f" reproduced={issues.get('reproduced', 0)} fixed={issues.get('fixed', 0)}"
+            f" wontfix={issues.get('wontfix', 0)})"
+        )
+        for item in (issues.get('active_items') or [])[:5]:
+            corpus_txt = f" corpus={item['corpus']}" if item.get('corpus') else ''
+            metric_txt = f" [{item['metric']}]" if item.get('metric') else ''
+            lines.append(
+                f"  - #{item['id']} [{item['severity']}/{item['category']}/{item['status']}]"
+                f"{corpus_txt} {item['title']}{metric_txt}"
+            )
+
     return '\n'.join(lines) + '\n'
 
 

@@ -273,6 +273,169 @@ def _cmd_supervise(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_json_arg(raw: str | None) -> dict[str, object] | None:
+    import json
+
+    if raw is None:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError('--evidence must be a JSON object')
+    return parsed
+
+
+def _print_issue_row(item: dict[str, object]) -> None:
+    corpus_s = f" corpus={item['corpus']}" if item.get('corpus') else ''
+    metric_s = f" [{item['metric']}]" if item.get('metric') else ''
+    repro_s = f" repro={item['repro_case']}" if item.get('repro_case') else ''
+    commit_s = f" commit={str(item['fix_commit'])[:10]}" if item.get('fix_commit') else ''
+    print(
+        f"#{item['id']} [{item['severity']}/{item['category']}/{item['status']}]"
+        f"{corpus_s} {item['title']}{metric_s}{repro_s}{commit_s}"
+    )
+
+
+def _cmd_issues_add(args: argparse.Namespace) -> int:
+    import json
+
+    try:
+        ev = _parse_json_arg(args.evidence)
+        with _open_store(args.db) as s:
+            row = s.issues.create(
+                title=args.title,
+                category=args.category,
+                severity=args.severity,
+                status=args.status,
+                corpus=args.corpus or '',
+                metric=args.metric or '',
+                evidence=ev,
+                repro_case=args.repro_case or '',
+                dedupe_key=args.dedupe_key or '',
+            )
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps(row, ensure_ascii=False, indent=2))
+    else:
+        verb = 'Created' if row.get('is_new') else 'Updated'
+        print(f"{verb} issue #{row['id']}: {row['title']}")
+    return 0
+
+
+def _cmd_issues_list(args: argparse.Namespace) -> int:
+    import json
+
+    try:
+        with _open_store(args.db) as s:
+            rows = s.issues.list(
+                status=args.status,
+                category=args.category,
+                severity=args.severity,
+                corpus=args.corpus,
+                limit=int(args.limit),
+            )
+            counts = s.issues.counts()
+    except ValueError as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps({'counts': counts, 'count': len(rows), 'issues': rows},
+                         ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"Issues: total={counts['total']} active={counts['active']} "
+        f"(open={counts['open']} in_progress={counts['in_progress']} "
+        f"reproduced={counts['reproduced']} fixed={counts['fixed']} "
+        f"wontfix={counts['wontfix']})"
+    )
+    if not rows:
+        print('  (none)')
+        return 0
+    for item in rows:
+        _print_issue_row(item)
+    return 0
+
+
+def _cmd_issues_show(args: argparse.Namespace) -> int:
+    import json
+
+    with _open_store(args.db) as s:
+        row = s.issues.get(int(args.id))
+    if row is None:
+        print(f'ERROR: issue {args.id} not found', file=sys.stderr)
+        return 1
+    if args.as_json:
+        print(json.dumps(row, ensure_ascii=False, indent=2))
+        return 0
+    _print_issue_row(row)
+    for k in ('dedupe_key', 'repro_case', 'fix_commit', 'resolution',
+              'created_at', 'updated_at', 'closed_at'):
+        if row.get(k):
+            print(f'  {k}: {row[k]}')
+    if row.get('evidence'):
+        print('  evidence:', json.dumps(row['evidence'], ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_issues_update(args: argparse.Namespace) -> int:
+    import json
+
+    try:
+        ev = _parse_json_arg(args.evidence)
+        with _open_store(args.db) as s:
+            row = s.issues.update(
+                int(args.id),
+                title=args.title,
+                category=args.category,
+                severity=args.severity,
+                status=args.status,
+                corpus=args.corpus,
+                metric=args.metric,
+                evidence=ev,
+                repro_case=args.repro_case,
+                fix_commit=args.fix_commit,
+                resolution=args.resolution,
+            )
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+    if row is None:
+        print(f'ERROR: issue {args.id} not found', file=sys.stderr)
+        return 1
+    if args.as_json:
+        print(json.dumps(row, ensure_ascii=False, indent=2))
+    else:
+        _print_issue_row(row)
+    return 0
+
+
+def _cmd_issues_close(args: argparse.Namespace) -> int:
+    import json
+
+    try:
+        ev = _parse_json_arg(args.evidence)
+        with _open_store(args.db) as s:
+            row = s.issues.close(
+                int(args.id),
+                status=args.status,
+                fix_commit=args.fix_commit or '',
+                resolution=args.resolution or '',
+                evidence=ev,
+            )
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+    if row is None:
+        print(f'ERROR: issue {args.id} not found', file=sys.stderr)
+        return 1
+    if args.as_json:
+        print(json.dumps(row, ensure_ascii=False, indent=2))
+    else:
+        _print_issue_row(row)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog='alforce',
@@ -364,6 +527,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_sup.add_argument('--discover', action='store_true',
                        help='Print name|target_dir|lines for each corpus with progress_graph.json')
     p_sup.set_defaults(func=_cmd_supervise)
+
+    p_iss = sub.add_parser('issues', help='Manage parallel engineering issues in state.db')
+    iss_sub = p_iss.add_subparsers(dest='issues_cmd', required=True)
+
+    p_ia = iss_sub.add_parser('add', help='Create (or upsert by active dedupe-key) an issue')
+    p_ia.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_ia.add_argument('--title', required=True, help='Short imperative issue summary')
+    p_ia.add_argument('--category', required=True, choices=sorted(store.ISSUE_CATEGORIES))
+    p_ia.add_argument('--severity', default='medium', choices=sorted(store.ISSUE_SEVERITIES))
+    p_ia.add_argument('--status', default='open', choices=sorted(store.ISSUE_STATUSES))
+    p_ia.add_argument('--corpus', default='', help='Affected corpus name (optional)')
+    p_ia.add_argument('--metric', default='', help='Key measured metric (e.g. rss=77.4x)')
+    p_ia.add_argument('--repro-case', default='', help='Path to reproduction test/perf case')
+    p_ia.add_argument('--dedupe-key', default='', help='Stable key for idempotent upsert')
+    p_ia.add_argument('--evidence', default=None, help='JSON object with measured evidence')
+    p_ia.add_argument('--json', dest='as_json', action='store_true', help='Emit JSON')
+    p_ia.set_defaults(func=_cmd_issues_add)
+
+    p_il = iss_sub.add_parser('list', help='List tracked issues')
+    p_il.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_il.add_argument('--status', default='active',
+                      help='Filter: active, open, in_progress, reproduced, fixed, wontfix, closed, all')
+    p_il.add_argument('--category', default=None, choices=sorted(store.ISSUE_CATEGORIES))
+    p_il.add_argument('--severity', default=None, choices=sorted(store.ISSUE_SEVERITIES))
+    p_il.add_argument('--corpus', default=None, help='Filter by corpus name')
+    p_il.add_argument('--limit', type=int, default=100)
+    p_il.add_argument('--json', dest='as_json', action='store_true', help='Emit JSON')
+    p_il.set_defaults(func=_cmd_issues_list)
+
+    p_is = iss_sub.add_parser('show', help='Show full details of one issue')
+    p_is.add_argument('id', type=int, help='Issue ID')
+    p_is.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_is.add_argument('--json', dest='as_json', action='store_true', help='Emit JSON')
+    p_is.set_defaults(func=_cmd_issues_show)
+
+    p_iu = iss_sub.add_parser('update', help='Update fields on an existing issue')
+    p_iu.add_argument('id', type=int, help='Issue ID')
+    p_iu.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_iu.add_argument('--title', default=None)
+    p_iu.add_argument('--category', default=None, choices=sorted(store.ISSUE_CATEGORIES))
+    p_iu.add_argument('--severity', default=None, choices=sorted(store.ISSUE_SEVERITIES))
+    p_iu.add_argument('--status', default=None, choices=sorted(store.ISSUE_STATUSES))
+    p_iu.add_argument('--corpus', default=None)
+    p_iu.add_argument('--metric', default=None)
+    p_iu.add_argument('--repro-case', default=None)
+    p_iu.add_argument('--fix-commit', default=None)
+    p_iu.add_argument('--resolution', default=None)
+    p_iu.add_argument('--evidence', default=None, help='JSON object merged into evidence')
+    p_iu.add_argument('--json', dest='as_json', action='store_true', help='Emit JSON')
+    p_iu.set_defaults(func=_cmd_issues_update)
+
+    p_ic = iss_sub.add_parser('close', help='Close an issue as fixed or wontfix')
+    p_ic.add_argument('id', type=int, help='Issue ID')
+    p_ic.add_argument('--db', default=None, help='Path to SQLite state.db')
+    p_ic.add_argument('--status', default='fixed', choices=sorted(store.ISSUE_CLOSED_STATUSES))
+    p_ic.add_argument('--fix-commit', default='', help='Commit hash that fixed the issue')
+    p_ic.add_argument('--resolution', default='', help='Summary of root cause and verification')
+    p_ic.add_argument('--evidence', default=None, help='JSON object merged into evidence')
+    p_ic.add_argument('--json', dest='as_json', action='store_true', help='Emit JSON')
+    p_ic.set_defaults(func=_cmd_issues_close)
 
     from orch.cli import register_orch_subcommands
     register_orch_subcommands(sub)

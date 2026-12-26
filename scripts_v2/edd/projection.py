@@ -721,6 +721,16 @@ def collect_snapshot(
         'corpora': {},
         'todo': {'total': 0, 'open': 0, 'pending': 0, 'done': 0, 'skip': 0, 'open_items': []},
         'alerts': {'open': 0, 'acked': 0, 'resolved': 0, 'recent': []},
+        'issues': {
+            'total': 0,
+            'active': 0,
+            'open': 0,
+            'in_progress': 0,
+            'reproduced': 0,
+            'fixed': 0,
+            'wontfix': 0,
+            'active_items': [],
+        },
     }
 
     conn = _open_readonly(resolved)
@@ -1179,6 +1189,33 @@ def collect_snapshot(
             'acked': acounts.get('acked', 0),
             'resolved': acounts.get('resolved', 0),
             'recent': [dict(r) for r in recent_alert_rows],
+        }
+
+        # 10. Issues summary (parallel tracker; table may not exist on older DBs)
+        issue_count_rows = _safe_rows(
+            conn,
+            'SELECT status, COUNT(*) AS n FROM issues GROUP BY status',
+        )
+        icounts = {str(r['status']): int(r['n']) for r in issue_count_rows}
+        i_open = icounts.get('open', 0)
+        i_in_prog = icounts.get('in_progress', 0)
+        i_repro = icounts.get('reproduced', 0)
+        active_issue_rows = _safe_rows(
+            conn,
+            'SELECT id, title, category, severity, status, corpus, metric, '
+            'repro_case, updated_at '
+            'FROM issues WHERE status IN ("open", "in_progress", "reproduced") '
+            'ORDER BY id DESC LIMIT 10',
+        )
+        snap['issues'] = {
+            'total': sum(icounts.values()),
+            'active': i_open + i_in_prog + i_repro,
+            'open': i_open,
+            'in_progress': i_in_prog,
+            'reproduced': i_repro,
+            'fixed': icounts.get('fixed', 0),
+            'wontfix': icounts.get('wontfix', 0),
+            'active_items': [dict(r) for r in active_issue_rows],
         }
 
         return snap

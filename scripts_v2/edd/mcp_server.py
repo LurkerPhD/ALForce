@@ -20,14 +20,14 @@ def create_mcp_server(
     mcp_host: str = supervisor_api.DEFAULT_MCP_HOST,
     mcp_port: int = supervisor_api.DEFAULT_MCP_PORT,
 ) -> MCPServer:
-    """Create the ALForce Supervisor ``MCPServer`` exposing 11 tools."""
+    """Create the ALForce Supervisor ``MCPServer`` exposing 15 tools."""
     eff_root = root.resolve()
     server = MCPServer(
         name='alforce-supervisor',
         instructions=(
             'ALForce Supervisor MCP server for inspecting health, persistent alerts, '
-            'workflows, agent traces/usage, productivity, incident evidence, and '
-            'cooperatively stopping or aborting workflows.'
+            'issues, workflows, agent traces/usage, productivity, incident evidence, '
+            'and cooperatively stopping or aborting workflows.'
         ),
     )
 
@@ -147,6 +147,102 @@ def create_mcp_server(
             db_path=db_path,
             alert_id=alert_id,
             resolution=resolution,
+        )
+
+    @server.tool()
+    def get_issues(
+        status: str = 'active',
+        category: Optional[str] = None,
+        severity: Optional[str] = None,
+        corpus: Optional[str] = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """List issues from state.db (status: active, open, in_progress, reproduced, fixed, wontfix, closed, or all)."""
+        return supervisor_api.get_issues(
+            eff_root,
+            db_path=db_path,
+            status=status,
+            category=category,
+            severity=severity,
+            corpus=corpus,
+            limit=limit,
+        )
+
+    @server.tool()
+    def create_issue(
+        title: str,
+        category: str,
+        severity: str = 'medium',
+        status: str = 'open',
+        corpus: str = '',
+        metric: str = '',
+        evidence: Optional[dict[str, Any]] = None,
+        repro_case: str = '',
+        dedupe_key: str = '',
+    ) -> dict[str, Any]:
+        """Create (or upsert by active dedupe_key) an engineering issue in state.db."""
+        return supervisor_api.create_issue(
+            eff_root,
+            db_path=db_path,
+            title=title,
+            category=category,
+            severity=severity,
+            status=status,
+            corpus=corpus,
+            metric=metric,
+            evidence=evidence,
+            repro_case=repro_case,
+            dedupe_key=dedupe_key,
+        )
+
+    @server.tool()
+    def update_issue(
+        issue_id: int,
+        title: Optional[str] = None,
+        category: Optional[str] = None,
+        severity: Optional[str] = None,
+        status: Optional[str] = None,
+        corpus: Optional[str] = None,
+        metric: Optional[str] = None,
+        evidence: Optional[dict[str, Any]] = None,
+        repro_case: Optional[str] = None,
+        fix_commit: Optional[str] = None,
+        resolution: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Update fields on an existing issue in state.db."""
+        return supervisor_api.update_issue(
+            eff_root,
+            db_path=db_path,
+            issue_id=issue_id,
+            title=title,
+            category=category,
+            severity=severity,
+            status=status,
+            corpus=corpus,
+            metric=metric,
+            evidence=evidence,
+            repro_case=repro_case,
+            fix_commit=fix_commit,
+            resolution=resolution,
+        )
+
+    @server.tool()
+    def close_issue(
+        issue_id: int,
+        status: str = 'fixed',
+        fix_commit: str = '',
+        resolution: str = '',
+        evidence: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Close an issue in state.db as fixed or wontfix with commit and resolution."""
+        return supervisor_api.close_issue(
+            eff_root,
+            db_path=db_path,
+            issue_id=issue_id,
+            status=status,
+            fix_commit=fix_commit,
+            resolution=resolution,
+            evidence=evidence,
         )
 
     @server.tool()

@@ -26,6 +26,14 @@ DB_ENV_VAR = 'ALFORCE_DB_PATH'
 DEFAULT_TODO_GENERATOR = 'scripts_v2/test.py run'
 BASELINE_KEY = 'baseline/baseline'
 
+ISSUE_CATEGORIES = frozenset({
+    'compiler', 'runtime', 'perf', 'memory', 'harness', 'protocol',
+})
+ISSUE_SEVERITIES = frozenset({'critical', 'high', 'medium', 'low'})
+ISSUE_ACTIVE_STATUSES = frozenset({'open', 'in_progress', 'reproduced'})
+ISSUE_CLOSED_STATUSES = frozenset({'fixed', 'wontfix'})
+ISSUE_STATUSES = ISSUE_ACTIVE_STATUSES | ISSUE_CLOSED_STATUSES
+
 _SCHEMA_PATH = Path(__file__).resolve().parent / 'store_schema.sql'
 
 # Process-local store cache keyed by (pid, resolved_db_path).
@@ -1652,6 +1660,319 @@ class _PerfProfilesRepo:
         return rows[0] if rows else None
 
 
+class _IssuesRepo:
+    """Parallel issue tracker stored in ``state.db`` alongside ``todo``.
+
+    Unlike ``todo``, rows here are NOT auto-drained by ``TddWorkflow`` or
+    ``EddWorkflow`` and do NOT block workflow completion gates.  The table is
+    created on first use (matching ``_PerfProfilesRepo``) so existing
+    databases gain it without a ``SCHEMA_VERSION`` bump.
+    """
+
+    def __init__(self, store: 'Store'):
+        self._s = store
+        self._ready = False
+
+    def _ensure_table(self) -> None:
+        if self._ready:
+            return
+        for stmt in _split_sql(_SCHEMA_PATH.read_text(encoding='utf-8')):
+            if ' issues ' in stmt or 'idx_issues_' in stmt:
+                self._s.conn.execute(stmt)
+        self._ready = True
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_ev = d.pop('evidence_json', '{}')
+        try:
+            parsed = json.loads(raw_ev) if raw_ev else {}
+            d['evidence'] = parsed if isinstance(parsed, dict) else {'value': parsed}
+        except json.JSONDecodeError:
+            d['evidence'] = {}
+        return d
+
+    @staticmethod
+    def _validate(
+        *,
+        category: str | None = None,
+        severity: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        if category is not None and category not in ISSUE_CATEGORIES:
+            raise ValueError(
+                f'invalid issue category {category!r}; expected one of '
+                f'{sorted(ISSUE_CATEGORIES)}'
+            )
+        if severity is not None and severity not in ISSUE_SEVERITIES:
+            raise ValueError(
+                f'invalid issue severity {severity!r}; expected one of '
+                f'{sorted(ISSUE_SEVERITIES)}'
+            )
+        if status is not None and status not in ISSUE_STATUSES:
+            raise ValueError(
+                f'invalid issue status {status!r}; expected one of '
+                f'{sorted(ISSUE_STATUSES)}'
+            )
+
+    def create(
+        self,
+        *,
+        title: str,
+        category: str,
+        severity: str = 'medium',
+        status: str = 'open',
+        corpus: str = '',
+        metric: str = '',
+        evidence: dict[str, Any] | None = None,
+        repro_case: str = '',
+        dedupe_key: str = '',
+        fix_commit: str = '',
+        resolution: str = '',
+        ts: str | None = None,
+    ) -> dict[str, Any]:
+        clean_title = str(title or '').strip()
+        if not clean_title:
+            raise ValueError('issue title must be non-empty')
+        self._validate(category=category, severity=severity, status=status)
+        stamp = ts or log.now_str()
+        cname = canonical_corpus_name(corpus) if corpus else ''
+        dkey = str(dedupe_key or '').strip()
+        ev_dict = dict(evidence or {})
+        closed_at = stamp if status in ISSUE_CLOSED_STATUSES else ''
+
+        with self._s.tx():
+            self._ensure_table()
+            if dkey:
+                existing = self._s.conn.execute(
+                    'SELECT * FROM issues WHERE dedupe_key = ? '
+                    "AND status IN ('open', 'in_progress', 'reproduced') "
+                    'ORDER BY id DESC LIMIT 1',
+                    (dkey,),
+                ).fetchone()
+                if existing is not None:
+                    iid = int(existing['id'])
+                    cur_dict = self._row_to_dict(existing)
+                    merged_ev = dict(cur_dict['evidence'])
+                    merged_ev.update(ev_dict)
+                    self._s.conn.execute(
+                        'UPDATE issues SET title = ?, category = ?, severity = ?, '
+                        'corpus = ?, metric = ?, evidence_json = ?, repro_case = ?, '
+                        'updated_at = ? WHERE id = ?',
+                        (
+                            clean_title,
+                            category,
+                            severity,
+                            cname or str(existing['corpus'] or ''),
+                            metric if metric else str(existing['metric'] or ''),
+                            json.dumps(merged_ev, ensure_ascii=False, sort_keys=True),
+                            repro_case if repro_case else str(existing['repro_case'] or ''),
+                            stamp,
+                            iid,
+                        ),
+                    )
+                    row = self._s.conn.execute(
+                        'SELECT * FROM issues WHERE id = ?', (iid,),
+                    ).fetchone()
+                    out = self._row_to_dict(row)
+                    out['is_new'] = False
+                    return out
+
+            cur = self._s.conn.execute(
+                'INSERT INTO issues ('
+                'dedupe_key, title, category, severity, status, corpus, metric, '
+                'evidence_json, repro_case, fix_commit, resolution, '
+                'created_at, updated_at, closed_at'
+                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    dkey,
+                    clean_title,
+                    category,
+                    severity,
+                    status,
+                    cname,
+                    str(metric or ''),
+                    json.dumps(ev_dict, ensure_ascii=False, sort_keys=True),
+                    str(repro_case or ''),
+                    str(fix_commit or ''),
+                    str(resolution or ''),
+                    stamp,
+                    stamp,
+                    closed_at,
+                ),
+            )
+            iid = int(cur.lastrowid or 0)
+            row = self._s.conn.execute(
+                'SELECT * FROM issues WHERE id = ?', (iid,),
+            ).fetchone()
+            out = self._row_to_dict(row)
+            out['is_new'] = True
+            return out
+
+    def get(self, issue_id: int) -> dict[str, Any] | None:
+        with self._s.tx():
+            self._ensure_table()
+            row = self._s.conn.execute(
+                'SELECT * FROM issues WHERE id = ?',
+                (int(issue_id),),
+            ).fetchone()
+        return self._row_to_dict(row) if row is not None else None
+
+    def list(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        corpus: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if category is not None:
+            self._validate(category=category)
+        if severity is not None:
+            self._validate(severity=severity)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status == 'active':
+            clauses.append("status IN ('open', 'in_progress', 'reproduced')")
+        elif status == 'closed':
+            clauses.append("status IN ('fixed', 'wontfix')")
+        elif status is not None and status != 'all':
+            self._validate(status=status)
+            clauses.append('status = ?')
+            params.append(status)
+        if category is not None:
+            clauses.append('category = ?')
+            params.append(category)
+        if severity is not None:
+            clauses.append('severity = ?')
+            params.append(severity)
+        if corpus is not None:
+            clauses.append('corpus = ?')
+            params.append(canonical_corpus_name(corpus))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+        params.append(max(1, int(limit)))
+        with self._s.tx():
+            self._ensure_table()
+            rows = self._s.conn.execute(
+                f'SELECT * FROM issues {where_sql} ORDER BY id DESC LIMIT ?',
+                params,
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def update(
+        self,
+        issue_id: int,
+        *,
+        title: str | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        status: str | None = None,
+        corpus: str | None = None,
+        metric: str | None = None,
+        evidence: dict[str, Any] | None = None,
+        repro_case: str | None = None,
+        fix_commit: str | None = None,
+        resolution: str | None = None,
+        ts: str | None = None,
+    ) -> dict[str, Any] | None:
+        self._validate(category=category, severity=severity, status=status)
+        if title is not None and not str(title).strip():
+            raise ValueError('issue title must be non-empty')
+        stamp = ts or log.now_str()
+        with self._s.tx():
+            self._ensure_table()
+            row = self._s.conn.execute(
+                'SELECT * FROM issues WHERE id = ?',
+                (int(issue_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            cur = self._row_to_dict(row)
+            eff_title = str(title).strip() if title is not None else cur['title']
+            eff_category = category if category is not None else cur['category']
+            eff_severity = severity if severity is not None else cur['severity']
+            eff_status = status if status is not None else cur['status']
+            eff_corpus = (
+                canonical_corpus_name(corpus) if corpus is not None else cur['corpus']
+            )
+            eff_metric = str(metric) if metric is not None else cur['metric']
+            eff_repro = str(repro_case) if repro_case is not None else cur['repro_case']
+            eff_commit = str(fix_commit) if fix_commit is not None else cur['fix_commit']
+            eff_res = str(resolution) if resolution is not None else cur['resolution']
+            eff_ev = dict(cur['evidence'])
+            if evidence is not None:
+                eff_ev.update(evidence)
+            if eff_status in ISSUE_CLOSED_STATUSES:
+                eff_closed = str(cur.get('closed_at') or '') or stamp
+            else:
+                eff_closed = ''
+            self._s.conn.execute(
+                'UPDATE issues SET title = ?, category = ?, severity = ?, status = ?, '
+                'corpus = ?, metric = ?, evidence_json = ?, repro_case = ?, '
+                'fix_commit = ?, resolution = ?, updated_at = ?, closed_at = ? '
+                'WHERE id = ?',
+                (
+                    eff_title, eff_category, eff_severity, eff_status,
+                    eff_corpus, eff_metric,
+                    json.dumps(eff_ev, ensure_ascii=False, sort_keys=True),
+                    eff_repro, eff_commit, eff_res, stamp, eff_closed,
+                    int(issue_id),
+                ),
+            )
+            updated = self._s.conn.execute(
+                'SELECT * FROM issues WHERE id = ?',
+                (int(issue_id),),
+            ).fetchone()
+            return self._row_to_dict(updated) if updated is not None else None
+
+    def close(
+        self,
+        issue_id: int,
+        *,
+        status: str = 'fixed',
+        fix_commit: str = '',
+        resolution: str = '',
+        evidence: dict[str, Any] | None = None,
+        ts: str | None = None,
+    ) -> dict[str, Any] | None:
+        if status not in ISSUE_CLOSED_STATUSES:
+            raise ValueError(
+                f'close status must be one of {sorted(ISSUE_CLOSED_STATUSES)}, '
+                f'got {status!r}'
+            )
+        return self.update(
+            issue_id,
+            status=status,
+            fix_commit=fix_commit if fix_commit else None,
+            resolution=resolution if resolution else None,
+            evidence=evidence,
+            ts=ts,
+        )
+
+    def counts(self) -> dict[str, int]:
+        with self._s.tx():
+            self._ensure_table()
+            rows = self._s.conn.execute(
+                'SELECT status, COUNT(*) AS n FROM issues GROUP BY status',
+            ).fetchall()
+        by_status = {str(r['status']): int(r['n']) for r in rows}
+        open_n = by_status.get('open', 0)
+        in_prog_n = by_status.get('in_progress', 0)
+        repro_n = by_status.get('reproduced', 0)
+        fixed_n = by_status.get('fixed', 0)
+        wontfix_n = by_status.get('wontfix', 0)
+        return {
+            'total': sum(by_status.values()),
+            'active': open_n + in_prog_n + repro_n,
+            'open': open_n,
+            'in_progress': in_prog_n,
+            'reproduced': repro_n,
+            'fixed': fixed_n,
+            'wontfix': wontfix_n,
+        }
+
+
 class Store:
     """SQLite domain store with WAL mode and explicit short transactions."""
 
@@ -1672,6 +1993,7 @@ class Store:
         self.bench_runs = _BenchRunsRepo(self)
         self.perf_profiles = _PerfProfilesRepo(self)
         self.alerts = _AlertsRepo(self)
+        self.issues = _IssuesRepo(self)
 
     def _connect_and_init(self) -> sqlite3.Connection:
         conn = sqlite3.connect(

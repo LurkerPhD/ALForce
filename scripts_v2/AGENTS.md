@@ -39,6 +39,7 @@ python3 scripts_v2/alforce_cli.py stop            # graceful stop at next unit b
 python3 scripts_v2/alforce_cli.py abort           # cancel active unit, salvage patch, revert
 python3 scripts_v2/alforce_cli.py status [--json] # one-shot snapshot from state.db
 python3 scripts_v2/alforce_cli.py watch           # live read-only Rich dashboard
+python3 scripts_v2/alforce_cli.py issues add|list|show|update|close  # parallel issue tracker
 python3 scripts_v2/alforce_cli.py db check
 python3 scripts_v2/alforce_cli.py db init          # new DB only, after an authorized reset
 ```
@@ -116,7 +117,8 @@ CLI help and update the relevant tests and operating instructions.
   The monitor persists deduplicated `alerts` in `state.db`, and the Supervisor
   consumes them through MCP (`get_health`, `get_alerts`, `get_workflow_status`,
   `get_agent_trace`, `get_agent_usage`, `get_productivity`,
-  `get_incident_evidence`, `ack_alert`, `resolve_alert`, `stop_workflow`,
+  `get_incident_evidence`, `ack_alert`, `resolve_alert`, `get_issues`,
+  `create_issue`, `update_issue`, `close_issue`, `stop_workflow`,
   `abort_workflow`). Confirm new commits, failure patterns and measured progress
   against logs. A live heartbeat or a Temporal completion alone cannot establish
   success. Audit the workflow exit and four configurations before advancing.

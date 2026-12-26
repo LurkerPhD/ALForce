@@ -301,25 +301,34 @@ def validate_bound_program(
                     program.operation(rec_id)
 
     _file_inv_cache: dict[FileID, tuple[GuardID, set[GuardID]]] = {}
+    _inv_by_file: dict[FileID, list[GuardID]] = {}
+    _inv_by_node: dict[NodeID, list[GuardID]] = {}
+    for rec in program.invalid_subdomains:
+        if rec.status not in (
+            ConfigDomainStatus.SOURCE_INVALID,
+            ConfigDomainStatus.INPUT_MISSING,
+        ):
+            continue
+        _inv_by_file.setdefault(rec.scope_id.file_id, []).append(rec.guard)
+        if rec.node_id is not None:
+            _inv_by_node.setdefault(rec.node_id, []).append(rec.guard)
 
     def _file_invalid_guards(file_id: FileID) -> tuple[GuardID, set[GuardID]]:
         cached = _file_inv_cache.get(file_id)
         if cached is not None:
             return cached
+        guards_for_file = _inv_by_file.get(file_id)
+        if not guards_for_file:
+            result: tuple[GuardID, set[GuardID]] = (arena.true(), set())
+            _file_inv_cache[file_id] = result
+            return result
         parts: list[GuardID] = []
         unknowns: set[GuardID] = set()
-        for rec in program.invalid_subdomains:
-            if rec.status not in (
-                ConfigDomainStatus.SOURCE_INVALID,
-                ConfigDomainStatus.INPUT_MISSING,
-            ):
-                continue
-            if rec.scope_id.file_id != file_id:
-                continue
-            if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
-                unknowns.add(rec.guard)
+        for g in guards_for_file:
+            if arena.satisfiable(g) is Proof.UNKNOWN:
+                unknowns.add(g)
             else:
-                parts.append(arena.not_(rec.guard))
+                parts.append(arena.not_(g))
         result = (arena.and_(*parts) if parts else arena.true(), unknowns)
         _file_inv_cache[file_id] = result
         return result
@@ -549,27 +558,45 @@ def validate_bound_program(
 
         not_plan_inv_g = arena.true()
         file_unknown_inv_guards: set[GuardID] = set()
-        if isinstance(_plan_id.owner, _PlanOpID):
+        if isinstance(_plan_id.owner, _PlanOpID) and (_inv_by_file or _inv_by_node):
             op_nid = _plan_id.owner.node_id
-            plan_file_ids = {op_nid.origin.file_id}
+            op_fid = op_nid.origin.file_id
+            plan_file_ids: set[FileID] | None = None
             if isinstance(plan, CallPlan):
                 for _cc in plan.variant.cases:
                     _ct = _cc.value.target
                     if isinstance(_ct, (BoundProcedureTarget, StatementFunctionTarget)):
-                        plan_file_ids.add(_ct.entity.scope.file_id)
-            inv_parts: list[GuardID] = []
-            for rec in program.invalid_subdomains:
-                if rec.status not in (
-                    ConfigDomainStatus.SOURCE_INVALID,
-                    ConfigDomainStatus.INPUT_MISSING,
-                ):
-                    continue
-                if rec.node_id == op_nid or rec.scope_id.file_id in plan_file_ids:
-                    if arena.satisfiable(rec.guard) is Proof.UNKNOWN:
-                        file_unknown_inv_guards.add(rec.guard)
-                    inv_parts.append(arena.not_(rec.guard))
-            if inv_parts:
-                not_plan_inv_g = arena.and_(*inv_parts)
+                        tfid = _ct.entity.scope.file_id
+                        if tfid != op_fid:
+                            if plan_file_ids is None:
+                                plan_file_ids = {op_fid}
+                            plan_file_ids.add(tfid)
+            node_invs = _inv_by_node.get(op_nid)
+            if plan_file_ids is None and not node_invs:
+                not_plan_inv_g, file_unknown_inv_guards = _file_invalid_guards(op_fid)
+                if file_unknown_inv_guards:
+                    not_plan_inv_g = arena.and_(
+                        not_plan_inv_g,
+                        *(arena.not_(g) for g in file_unknown_inv_guards),
+                    )
+            else:
+                inv_parts: list[GuardID] = []
+                fids_iter = plan_file_ids if plan_file_ids is not None else (op_fid,)
+                for fid_p in fids_iter:
+                    f_not_inv, f_unk = _file_invalid_guards(fid_p)
+                    if f_not_inv != arena.true():
+                        inv_parts.append(f_not_inv)
+                    if f_unk:
+                        file_unknown_inv_guards.update(f_unk)
+                        for g in f_unk:
+                            inv_parts.append(arena.not_(g))
+                if node_invs:
+                    for g in node_invs:
+                        if arena.satisfiable(g) is Proof.UNKNOWN:
+                            file_unknown_inv_guards.add(g)
+                        inv_parts.append(arena.not_(g))
+                if inv_parts:
+                    not_plan_inv_g = arena.and_(*inv_parts)
         for value in values:
             if value.domain in file_unknown_inv_guards or value.missing in file_unknown_inv_guards:
                 continue

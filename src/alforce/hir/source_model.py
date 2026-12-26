@@ -6,8 +6,9 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
+import sys
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from alforce.hir.semantic_values import (
     ExpansionID,
@@ -596,6 +597,20 @@ class SourceUnitBodySyntax:
         )
 
 
+def _make_source_token(
+    spelling: str,
+    origin: OriginID,
+    macro_epoch: MacroEpochID,
+    contributing_origins: tuple[OriginID, ...] = (),
+) -> "SourceToken":
+    return SourceToken(
+        sys.intern(spelling) if type(spelling) is str else spelling,
+        origin,
+        macro_epoch,
+        contributing_origins,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SourceToken(_CachedHash):
     spelling: str
@@ -606,13 +621,17 @@ class SourceToken(_CachedHash):
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_h", _HASH_UNSET)
+        if type(self.spelling) is str:
+            interned = sys.intern(self.spelling)
+            if interned is not self.spelling:
+                object.__setattr__(self, "spelling", interned)
 
     def _compute_hash(self) -> int:
         return hash((self.spelling, self.origin, self.macro_epoch, self.contributing_origins))
 
-    def __reduce__(self) -> tuple[type[SourceToken], tuple[Any, ...]]:
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
         return (
-            type(self),
+            _make_source_token,
             (self.spelling, self.origin, self.macro_epoch, self.contributing_origins),
         )
 
@@ -849,20 +868,83 @@ class SourceChoice:
 SourceItem = SourceToken | SourceChild | SourceChoice
 
 
+_SCALAR_VALUE_INTERN: dict[tuple[type, Any], "SourceScalarValue"] = {}
+_SCALAR_VALUE_INTERN_LIMIT = 50_000
+
+
+def _scalar_intern_key(value: str | int | float | bool) -> tuple[type, Any] | None:
+    vt = type(value)
+    if vt is bool:
+        return (bool, value)
+    if vt is int:
+        if -16 <= value <= 256:  # type: ignore[operator]
+            return (int, value)
+        return None
+    if vt is str:
+        if len(value) <= 32:  # type: ignore[arg-type]
+            return (str, value)
+        return None
+    return None
+
+
+def intern_source_scalar_value(value: str | int | float | bool) -> "SourceScalarValue":
+    key = _scalar_intern_key(value)
+    if key is not None:
+        cached = _SCALAR_VALUE_INTERN.get(key)
+        if cached is not None:
+            return cached
+        if type(value) is str:
+            value = sys.intern(value)
+            key = (str, value)
+        obj = SourceScalarValue(value)
+        if len(_SCALAR_VALUE_INTERN) >= _SCALAR_VALUE_INTERN_LIMIT:
+            _SCALAR_VALUE_INTERN.clear()
+        _SCALAR_VALUE_INTERN[key] = obj
+        return obj
+    return SourceScalarValue(value)
+
+
 @dataclass(frozen=True, slots=True)
 class SourceScalarValue:
     value: str | int | float | bool
 
-    def __reduce__(self) -> tuple[type[SourceScalarValue], tuple[Any, ...]]:
-        return (type(self), (self.value,))
+    def __post_init__(self) -> None:
+        key = _scalar_intern_key(self.value)
+        if key is not None:
+            if type(self.value) is str:
+                interned = sys.intern(self.value)
+                if interned is not self.value:
+                    object.__setattr__(self, "value", interned)
+                key = (str, interned)
+            if key not in _SCALAR_VALUE_INTERN:
+                if len(_SCALAR_VALUE_INTERN) >= _SCALAR_VALUE_INTERN_LIMIT:
+                    _SCALAR_VALUE_INTERN.clear()
+                _SCALAR_VALUE_INTERN[key] = self
+
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        return (intern_source_scalar_value, (self.value,))
+
+
+_EMPTY_SOURCE_SEQUENCE_VALUE: "SourceSequenceValue | None" = None
+
+
+def _make_source_sequence_value(
+    items: tuple["SourceSyntaxValue", ...],
+) -> "SourceSequenceValue":
+    if not items and _EMPTY_SOURCE_SEQUENCE_VALUE is not None:
+        return _EMPTY_SOURCE_SEQUENCE_VALUE
+    return SourceSequenceValue(items)
 
 
 @dataclass(frozen=True, slots=True)
 class SourceSequenceValue:
     items: tuple["SourceSyntaxValue", ...]
 
-    def __reduce__(self) -> tuple[type[SourceSequenceValue], tuple[Any, ...]]:
-        return (type(self), (self.items,))
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        return (_make_source_sequence_value, (self.items,))
+
+
+_EMPTY_SOURCE_SEQUENCE_VALUE = SourceSequenceValue(())
 
 
 @dataclass(frozen=True, slots=True)
@@ -1078,14 +1160,83 @@ SourceSyntaxValue = (
 SourceRootItem = SourceChild | SourceChoice
 
 
+_FIELD_KEY_INTERN: dict[str, tuple[str]] = {}
+_SOURCE_FIELD_INTERN: dict[tuple[Any, ...], "SourceField"] = {}
+_SOURCE_FIELD_INTERN_LIMIT = 50_000
+
+
+def _intern_field_key(field_key: tuple[str | int, ...]) -> tuple[str | int, ...]:
+    if len(field_key) == 1 and type(field_key[0]) is str:
+        k0 = field_key[0]
+        cached = _FIELD_KEY_INTERN.get(k0)
+        if cached is not None:
+            return cached
+        s = sys.intern(k0)
+        tup = (s,)
+        _FIELD_KEY_INTERN[s] = tup
+        return tup
+    return field_key
+
+
+def _source_field_intern_key(
+    field_key: tuple[str | int, ...],
+    name: SourceFieldName,
+    items: tuple[SourceSyntaxValue, ...],
+) -> tuple[Any, ...] | None:
+    if len(field_key) != 1 or type(field_key[0]) is not str:
+        return None
+    if not items:
+        return (field_key[0], name, "empty")
+    if len(items) == 1:
+        it0 = items[0]
+        if isinstance(it0, NoSourceValue):
+            return (field_key[0], name, "none")
+        if isinstance(it0, SourceSequenceValue) and not it0.items:
+            return (field_key[0], name, "empty_seq")
+        if isinstance(it0, SourceScalarValue):
+            skey = _scalar_intern_key(it0.value)
+            if skey is not None:
+                return (field_key[0], name, "scalar", skey)
+    return None
+
+
+def intern_source_field(
+    field_key: tuple[str | int, ...],
+    name: SourceFieldName,
+    items: tuple[SourceSyntaxValue, ...],
+) -> "SourceField":
+    fk = _intern_field_key(field_key)
+    ikey = _source_field_intern_key(fk, name, items)
+    if ikey is not None:
+        cached = _SOURCE_FIELD_INTERN.get(ikey)
+        if cached is not None:
+            return cached
+        obj = SourceField(fk, name, items)
+        if len(_SOURCE_FIELD_INTERN) >= _SOURCE_FIELD_INTERN_LIMIT:
+            _SOURCE_FIELD_INTERN.clear()
+        _SOURCE_FIELD_INTERN[ikey] = obj
+        return obj
+    return SourceField(fk, name, items)
+
+
 @dataclass(frozen=True, slots=True)
 class SourceField:
     field_key: tuple[str | int, ...]
     name: SourceFieldName
     items: tuple[SourceSyntaxValue, ...]
 
-    def __reduce__(self) -> tuple[type[SourceField], tuple[Any, ...]]:
-        return (type(self), (self.field_key, self.name, self.items))
+    def __post_init__(self) -> None:
+        fk = _intern_field_key(self.field_key)
+        if fk is not self.field_key:
+            object.__setattr__(self, "field_key", fk)
+        ikey = _source_field_intern_key(fk, self.name, self.items)
+        if ikey is not None and ikey not in _SOURCE_FIELD_INTERN:
+            if len(_SOURCE_FIELD_INTERN) >= _SOURCE_FIELD_INTERN_LIMIT:
+                _SOURCE_FIELD_INTERN.clear()
+            _SOURCE_FIELD_INTERN[ikey] = self
+
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        return (intern_source_field, (self.field_key, self.name, self.items))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1229,8 +1380,36 @@ class SourceFile:
         )
 
 
+class _SourceProgramCacheSlots:
+    """Non-dataclass cached DAG diagnostics slot kept out of dataclasses.fields(SourceProgram)."""
+
+    __slots__ = ("_macro_candidate_diagnostics",)
+    if TYPE_CHECKING:
+        _macro_candidate_diagnostics: tuple["SourceMacroCandidateDiagnostic", ...] | None
+
+
+def _restore_source_program(
+    source_id: SourceID,
+    files: tuple[SourceFile, ...],
+    nodes: tuple[SourceNode, ...],
+    macro_epochs: tuple[MacroEpochSnapshot, ...],
+    diagnostics: tuple[SourceEventDiagnostic, ...],
+    guard_domain: GuardDomainSnapshot,
+    macro_invocations: tuple[SourceMacroInvocation, ...],
+    normalization: SourceNormalizationConfig,
+    macro_candidate_diagnostics: tuple["SourceMacroCandidateDiagnostic", ...] | None,
+) -> "SourceProgram":
+    program = SourceProgram(
+        source_id, files, nodes, macro_epochs, diagnostics,
+        guard_domain, macro_invocations, normalization,
+    )
+    if macro_candidate_diagnostics is not None:
+        object.__setattr__(program, "_macro_candidate_diagnostics", macro_candidate_diagnostics)
+    return program
+
+
 @dataclass(frozen=True, slots=True)
-class SourceProgram:
+class SourceProgram(_SourceProgramCacheSlots):
     source_id: SourceID
     files: tuple[SourceFile, ...]
     nodes: tuple[SourceNode, ...]
@@ -1239,6 +1418,25 @@ class SourceProgram:
     guard_domain: GuardDomainSnapshot
     macro_invocations: tuple[SourceMacroInvocation, ...]
     normalization: SourceNormalizationConfig
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_macro_candidate_diagnostics", None)
+
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        return (
+            _restore_source_program,
+            (
+                self.source_id,
+                self.files,
+                self.nodes,
+                self.macro_epochs,
+                self.diagnostics,
+                self.guard_domain,
+                self.macro_invocations,
+                self.normalization,
+                self._macro_candidate_diagnostics,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1438,6 +1636,7 @@ def _validate_type_parameter_sequence(sequence: SourceSequenceValue) -> None:
 
 _EXPECTED_SYNTAX_FIELDS: dict[SourceSyntaxClass, tuple[str, ...]] = {}
 _EXPECTED_FIELD_KEYS: dict[SourceSyntaxClass, tuple[tuple[str], ...]] = {}
+_EXPECTED_NATIVE_FIELD_KEYS: dict[SourceSyntaxClass, tuple[tuple[str], ...]] = {}
 
 
 def validate_source_node_schema(node: SourceNode) -> None:
@@ -1490,37 +1689,44 @@ def validate_source_node_schema(node: SourceNode) -> None:
             and n_fields == len(expected_keys)
             and all(f.field_key == k for f, k in zip(node_fields, expected_keys))):
         return
+    if syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
+        if syntax_class is SourceSyntaxClass.LITERAL:
+            if n_fields in (3, 4) and node_fields[0].field_key == ("value",) and node_fields[1].field_key == ("lit_type",):
+                last_fk = node_fields[-1].field_key
+                if (
+                    (n_fields == 3 and last_fk in (("kind_syntax",), ("character_kind_prefix",)))
+                    or (n_fields == 4 and node_fields[2].field_key == ("raw",) and last_fk == ("kind_syntax",))
+                ):
+                    lit_kind_name = last_fk[0]
+                    kind_field = node_fields[-1].items
+                    if (len(kind_field) != 1
+                            or not isinstance(kind_field[0], SourceLiteralKindSyntax)):
+                        raise ValueError("native literal is missing its typed source kind record")
+                    expected_site = (SourceLiteralKindSite.CHARACTER_PREFIX
+                                     if lit_kind_name == "character_kind_prefix"
+                                     else SourceLiteralKindSite.NONE
+                                     if kind_field[0].site is SourceLiteralKindSite.NONE
+                                     else SourceLiteralKindSite.SUFFIX)
+                    if kind_field[0].site is not expected_site:
+                        raise ValueError("native literal kind record is attached to the wrong field")
+                    return
+        elif syntax_class not in (SourceSyntaxClass.MEMBERARRAYREF,
+                                  SourceSyntaxClass.MEMBERACCESS,
+                                  SourceSyntaxClass.IDENTIFIER,
+                                  SourceSyntaxClass.BINARYOP,
+                                  SourceSyntaxClass.UNARYOP):
+            native_keys = _EXPECTED_NATIVE_FIELD_KEYS.get(syntax_class)
+            if native_keys is None:
+                native_keys = tuple((name,) for name in _NATIVE_SOURCE_NODE_FIELDS[syntax_class])
+                _EXPECTED_NATIVE_FIELD_KEYS[syntax_class] = native_keys
+            if n_fields == len(native_keys) and all(
+                f.field_key == k for f, k in zip(node_fields, native_keys)
+            ):
+                return
     actual = tuple(
         field.field_key[0] if len(field.field_key) == 1 else None
         for field in node_fields
     )
-    if syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
-        if syntax_class is SourceSyntaxClass.LITERAL:
-            if actual in (
-                ("value", "lit_type", "raw", "kind_syntax"),
-                ("value", "lit_type", "kind_syntax"),
-                ("value", "lit_type", "character_kind_prefix"),
-            ):
-                lit_kind_name = actual[-1]
-                kind_field = node_fields[-1].items
-                if (len(kind_field) != 1
-                        or not isinstance(kind_field[0], SourceLiteralKindSyntax)):
-                    raise ValueError("native literal is missing its typed source kind record")
-                expected_site = (SourceLiteralKindSite.CHARACTER_PREFIX
-                                 if lit_kind_name == "character_kind_prefix"
-                                 else SourceLiteralKindSite.NONE
-                                 if kind_field[0].site is SourceLiteralKindSite.NONE
-                                 else SourceLiteralKindSite.SUFFIX)
-                if kind_field[0].site is not expected_site:
-                    raise ValueError("native literal kind record is attached to the wrong field")
-                return
-        elif actual == _NATIVE_SOURCE_NODE_FIELDS[syntax_class]:
-            if syntax_class not in (SourceSyntaxClass.MEMBERARRAYREF,
-                                    SourceSyntaxClass.MEMBERACCESS,
-                                    SourceSyntaxClass.IDENTIFIER,
-                                    SourceSyntaxClass.BINARYOP,
-                                    SourceSyntaxClass.UNARYOP):
-                return
     if n_fields > 1 and len(set(actual)) != n_fields:
         raise ValueError(
             f"source node schema contains duplicate fields for {syntax_class.value}: "

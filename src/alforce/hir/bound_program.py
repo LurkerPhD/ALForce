@@ -555,6 +555,66 @@ class BoundProgram:
                     return rec
         return None
 
+    def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
+        """Return all ProcedurePlans in this BoundProgram (cached O(1) after first call)."""
+        return self.cached_analysis(
+            "_procedure_plans",
+            lambda: tuple(
+                op for _pid, op in self.operations if isinstance(op, ProcedurePlan)
+            ),
+        )
+
+    def _procedure_plan_indexes(
+        self,
+    ) -> tuple[
+        dict[EntityID, ProcedurePlan],
+        dict[str, ProcedurePlan],
+        dict[str, ProcedurePlan],
+    ]:
+        def _build() -> tuple[
+            dict[EntityID, ProcedurePlan],
+            dict[str, ProcedurePlan],
+            dict[str, ProcedurePlan],
+        ]:
+            by_entity: dict[EntityID, ProcedurePlan] = {}
+            bind_c_with_formals: dict[str, ProcedurePlan] = {}
+            bind_c_by_abi_low: dict[str, ProcedurePlan] = {}
+            for op in self.procedure_plans():
+                by_entity.setdefault(op.procedure, op)
+                for entry_gv in op.entry_entities:
+                    for ec in entry_gv.cases:
+                        by_entity.setdefault(ec.value, op)
+                if op.linkage is LinkageKind.BIND_C:
+                    if op.formal_slots:
+                        bind_c_with_formals.setdefault(op.fixed_abi_name, op)
+                    bind_c_by_abi_low.setdefault(op.fixed_abi_name.lower(), op)
+            return (by_entity, bind_c_with_formals, bind_c_by_abi_low)
+
+        return self.cached_analysis("_procedure_plan_indexes", _build)
+
+    def procedure_plan_for_entity(self, entity_id: EntityID) -> ProcedurePlan | None:
+        """Return the ProcedurePlan defining *entity_id* (or an ENTRY thereof) in O(1)."""
+        return self._procedure_plan_indexes()[0].get(entity_id)
+
+    def bind_c_procedure_plan_by_abi(
+        self,
+        abi_name: str,
+        *,
+        require_formal_slots: bool = False,
+        case_insensitive: bool = False,
+    ) -> ProcedurePlan | None:
+        """Return a BIND(C) ProcedurePlan by fixed ABI name in O(1)."""
+        _by_entity, with_formals, by_low = self._procedure_plan_indexes()
+        if require_formal_slots:
+            return with_formals.get(abi_name)
+        if case_insensitive:
+            return by_low.get(abi_name.lower())
+        p = with_formals.get(abi_name)
+        if p is not None:
+            return p
+        cand = by_low.get(abi_name.lower())
+        return cand if (cand is not None and cand.fixed_abi_name == abi_name) else None
+
     def cached_analysis(self, key: str, factory: Callable[[], _T_LAZY]) -> _T_LAZY:
         """Return a derived analysis cached per sealed BoundProgram instance."""
         val = self._lazy.get(key, _MISSING_LAZY)
@@ -1206,43 +1266,86 @@ def _bound_id_file(value: Any) -> FileID | None:
     return None
 
 
+_FILE_REF_ATOM_TYPES: frozenset[type] = frozenset({
+    type(None), str, int, float, bool, bytes, complex, Decimal, GuardID,
+})
+_FILE_REF_DC_GETTERS: dict[type, tuple[Any, ...] | None] = {}
+
+
 def _collect_record_file_refs(value: Any, out: set[FileID]) -> None:
     """Collect every FileID owned by a file-scoped ID reachable from *value*."""
     seen: set[int] = set()
+    seen_add = seen.add
+    out_add = out.add
+    atoms = _FILE_REF_ATOM_TYPES
+    id_types = _FILE_BEARING_ID_TYPES
+    dc_getters = _FILE_REF_DC_GETTERS
     stack: list[Any] = [value]
+    stack_pop = stack.pop
+    stack_append = stack.append
     while stack:
-        cur = stack.pop()
-        if isinstance(cur, _FILE_BEARING_ID_TYPES):
+        cur = stack_pop()
+        vtype = type(cur)
+        if vtype in atoms:
+            continue
+        if isinstance(cur, id_types):
             fid = _bound_id_file(cur)
             if fid is not None:
-                out.add(fid)
+                out_add(fid)
             continue
-        if cur is None or isinstance(
-            cur, (str, int, float, bool, bytes, complex, Decimal, Enum, GuardID)
-        ):
-            continue
-        if isinstance(cur, Mapping):
+        if vtype is tuple or vtype is list:
+            if not cur:
+                continue
             oid = id(cur)
             if oid in seen:
                 continue
-            seen.add(oid)
-            stack.extend(cur.keys())
-            stack.extend(cur.values())
+            seen_add(oid)
+            for item in cur:
+                if type(item) not in atoms:
+                    stack_append(item)
             continue
-        if isinstance(cur, (tuple, list, set, frozenset)):
+        if isinstance(cur, Enum):
+            continue
+        if vtype is set or vtype is frozenset:
+            if not cur:
+                continue
             oid = id(cur)
             if oid in seen:
                 continue
-            seen.add(oid)
-            stack.extend(cur)
+            seen_add(oid)
+            for item in cur:
+                if type(item) not in atoms:
+                    stack_append(item)
             continue
-        if is_dataclass(cur) and not isinstance(cur, type):
+        if vtype is dict or isinstance(cur, Mapping):
+            if not cur:
+                continue
             oid = id(cur)
             if oid in seen:
                 continue
-            seen.add(oid)
-            for f in fields(cur):
-                stack.append(getattr(cur, f.name))
+            seen_add(oid)
+            for k, v in cur.items():
+                if type(k) not in atoms:
+                    stack_append(k)
+                if type(v) not in atoms:
+                    stack_append(v)
+            continue
+        getters = dc_getters.get(vtype)
+        if getters is None and vtype not in dc_getters:
+            if is_dataclass(vtype):
+                getters = tuple(operator.attrgetter(f.name) for f in fields(vtype))
+            else:
+                getters = ()
+            dc_getters[vtype] = getters
+        if getters:
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen_add(oid)
+            for getter in getters:
+                fv = getter(cur)
+                if type(fv) not in atoms:
+                    stack_append(fv)
 
 
 def _excluded_file_closure(

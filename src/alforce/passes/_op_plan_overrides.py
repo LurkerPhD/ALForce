@@ -798,18 +798,16 @@ def plan_intrinsic_calls(state: OperationPlanState) -> None:
         while _idx_stack:
             val, cur_scope = _idx_stack.pop()
             if isinstance(val, SourceChild):
-                if not builder.has_source_node(val.node_id):
+                nid_c = val.node_id
+                if nid_c in node_to_unit_scope or not builder.has_source_node(nid_c):
                     continue
-                next_scope = unit_scope_by_node.get(val.node_id, cur_scope)
-                node_to_unit_scope[val.node_id] = next_scope
-                _sn = builder.source_node(val.node_id)
+                next_scope = unit_scope_by_node.get(nid_c, cur_scope)
+                node_to_unit_scope[nid_c] = next_scope
+                _sn = builder.source_node(nid_c)
                 for _fld in _sn.fields:
                     for _it in _fld.items:
-                        _idx_stack.append((_it, next_scope))
-            elif hasattr(val, "source_order"):
-                for _bi in getattr(val, "source_order"):
-                    if hasattr(_bi, "child"):
-                        _idx_stack.append((getattr(_bi, "child"), cur_scope))
+                        if isinstance(_it, (SourceChild, SourceSequenceValue, SourceChoice, SourceFieldValueChoice)) or hasattr(_it, "source_order") or hasattr(_it, "entries"):
+                            _idx_stack.append((_it, next_scope))
             elif isinstance(val, SourceSequenceValue):
                 for _it in val.items:
                     _idx_stack.append((_it, cur_scope))
@@ -820,6 +818,10 @@ def plan_intrinsic_calls(state: OperationPlanState) -> None:
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
                     _idx_stack.append((_valt.value, cur_scope))
+            elif hasattr(val, "source_order"):
+                for _bi in getattr(val, "source_order"):
+                    if hasattr(_bi, "child"):
+                        _idx_stack.append((getattr(_bi, "child"), cur_scope))
             elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
                 for _ent in getattr(val, "entries"):
                     if hasattr(_ent, "value"):

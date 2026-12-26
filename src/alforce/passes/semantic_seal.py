@@ -108,9 +108,11 @@ class SemanticSealPass(Pass):
             return PassResult.success(input_data, diagnostics=dc)
         finally:
             ctx._pending_f2cmods.clear()
+            from alforce.passes._decl_collect_helpers import _STRIPPED_LINE_TOKENS_CACHE
             from alforce.passes.declaration_collect import _EVENT_INDEX_CACHE, _LINE_TOKENS_CACHE
             from alforce.passes.scope_collect import _LOGICAL_EVENT_INDEX_CACHE
 
             _EVENT_INDEX_CACHE.clear()
             _LINE_TOKENS_CACHE.clear()
+            _STRIPPED_LINE_TOKENS_CACHE.clear()
             _LOGICAL_EVENT_INDEX_CACHE.clear()

@@ -1421,7 +1421,7 @@ def run_parse(
         results = []
         try:
             mp_ctx = multiprocessing.get_context(start_method)
-            mtpc = None if use_fork else 64
+            mtpc = 16 if use_fork else 64
             with mp_ctx.Pool(processes=effective_jobs, maxtasksperchild=mtpc) as pool:
                 for f, (res, prog) in zip(
                     files,

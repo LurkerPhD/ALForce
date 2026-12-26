@@ -85,6 +85,8 @@ def _get_logical_event_index(
         raw_by_fid: dict[FileID, list[tuple[int, int, int, tuple[SourceToken, ...], GuardID]]] = {}
         for prog_idx, sp_prog in enumerate(builder.source_programs()):
             for sf in sp_prog.files:
+                if sf.file_id in raw_by_fid:
+                    continue
                 fixed_form = builder.source_form_for_file(sf.file_id) is SourceForm.FIXED
                 bucket = raw_by_fid.setdefault(sf.file_id, [])
                 for ev, tokens in program_text_events(sf, fixed_form=fixed_form):
@@ -1303,16 +1305,20 @@ class ScopeCollectPass(Pass):
             )
             if env is not None and env.candidate_universe_complete:
                 continue
-            macro_diags = canonical_normalized_dag(
-                SourceEventBundle(
-                    prog.source_id,
-                    prog.files,
-                    prog.macro_epochs,
-                    prog.diagnostics,
-                    prog.guard_domain,
-                ),
-                prog.normalization,
-            ).diagnostics
+            cached_macro_diags = getattr(prog, "_macro_candidate_diagnostics", None)
+            if cached_macro_diags is not None:
+                macro_diags = cached_macro_diags
+            else:
+                macro_diags = canonical_normalized_dag(
+                    SourceEventBundle(
+                        prog.source_id,
+                        prog.files,
+                        prog.macro_epochs,
+                        prog.diagnostics,
+                        prog.guard_domain,
+                    ),
+                    prog.normalization,
+                ).diagnostics
             if not macro_diags:
                 continue
             prog_file_ids = {sf.file_id for sf in prog.files}

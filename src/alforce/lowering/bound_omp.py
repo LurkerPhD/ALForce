@@ -1517,10 +1517,11 @@ def _build_unit_scope_context(
             else:
                 var_names.add(cpp_lower)
 
-    for rid, ref in program.references:
+    from alforce.lowering._stmt_decls import _program_ref_index
+
+    refs_by_file = _program_ref_index(program)[1]
+    for rid, ref in refs_by_file.get(unit_file, ()):
         nid = rid.node_id
-        if nid.origin.file_id != unit_file:
-            continue
         r_sp = nid.structural_path
         if len(r_sp) < 2 + len(owner_path):
             continue
@@ -1584,7 +1585,7 @@ def _build_unit_scope_context(
         dummy_proc_names=safe_dummy_procs,
         abi_companions={},
     )
-    if len(_OMP_UNIT_SYMBOLS_CACHE) > 64:
+    if len(_OMP_UNIT_SYMBOLS_CACHE) > 2048:
         _OMP_UNIT_SYMBOLS_CACHE.clear()
     _OMP_UNIT_SYMBOLS_CACHE[key] = result
     return result
@@ -1630,20 +1631,37 @@ def omp_constant_names_for_scope(
 _OMP_PRIVATE_ENTITY_CACHE: dict[tuple[object, object], frozenset["EntityID"]] = {}
 
 
+def _omp_scope_indexes(
+    program: "BoundProgram",
+) -> "tuple[dict[NodeID, ScopeID], dict[ScopeID | None, list[ScopeID]]]":
+    """Return cached (unit_scopes_by_node, child_scopes_by_parent) for *program*."""
+    def _build() -> "tuple[dict[NodeID, ScopeID], dict[ScopeID | None, list[ScopeID]]]":
+        from alforce.hir.semantic_values import ScopeKind
+
+        unit_kinds = (
+            ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.MODULE,
+            ScopeKind.SUBMODULE, ScopeKind.BLOCK_DATA,
+        )
+        unit_scopes: dict[NodeID, ScopeID] = {}
+        seen_scopes: set[ScopeID] = set()
+        children_by_parent: dict[ScopeID | None, list[ScopeID]] = {}
+        for ent in program.entities:
+            sc = ent.entity_id.scope
+            if sc.kind in unit_kinds and sc.owner_node not in unit_scopes:
+                unit_scopes[sc.owner_node] = sc
+            cur: ScopeID | None = sc
+            while cur is not None and cur not in seen_scopes:
+                seen_scopes.add(cur)
+                children_by_parent.setdefault(cur.parent, []).append(cur)
+                cur = cur.parent
+        return (unit_scopes, children_by_parent)
+
+    return program.cached_analysis("_omp_scope_indexes", _build)
+
+
 def _omp_unit_scopes(program: "BoundProgram") -> "dict[NodeID, ScopeID]":
     """Map each program-unit owner node to its ScopeID."""
-    from alforce.hir.semantic_values import ScopeKind
-
-    unit_kinds = (
-        ScopeKind.PROCEDURE, ScopeKind.PROGRAM, ScopeKind.MODULE,
-        ScopeKind.SUBMODULE, ScopeKind.BLOCK_DATA,
-    )
-    out: dict[NodeID, ScopeID] = {}
-    for ent in program.entities:
-        sc = ent.entity_id.scope
-        if sc.kind in unit_kinds and sc.owner_node not in out:
-            out[sc.owner_node] = sc
-    return out
+    return _omp_scope_indexes(program)[0]
 
 
 def _omp_unit_private_tokens(
@@ -1725,15 +1743,24 @@ def omp_private_entity_ids(
     if cached is not None:
         return cached
 
-    unit_scopes = _omp_unit_scopes(program)
+    unit_scopes, children_by_parent = _omp_scope_indexes(program)
     unit_node = _scope_unit_node(scope_id)
     target_scope = unit_scopes.get(unit_node) if unit_node is not None else None
     if target_scope is None:
         return frozenset()
 
+    # Traverse only scopes descending from target_scope via cached parent->children index.
+    descendant_scopes: list[ScopeID] = []
+    pending_sc: list[ScopeID] = [target_scope]
+    while pending_sc:
+        cur_sc = pending_sc.pop()
+        descendant_scopes.append(cur_sc)
+        pending_sc.extend(children_by_parent.get(cur_sc, ()))
+
+    unit_scope_set = set(unit_scopes.values())
     tokens: set[str] = set()
-    for scope in unit_scopes.values():
-        if _scope_is_descendant_scope(scope, target_scope):
+    for scope in descendant_scopes:
+        if scope in unit_scope_set:
             tokens |= _omp_unit_private_tokens(program, scope)
     frozen: frozenset[EntityID]
     if not tokens:
@@ -1741,14 +1768,11 @@ def omp_private_entity_ids(
     else:
         # Candidate entities: the unit's own locals, host-associated entities
         # in enclosing scopes, and block-local entities nested inside the unit.
-        candidate_scopes: set[ScopeID] = set()
-        cur: ScopeID | None = target_scope
+        candidate_scopes: set[ScopeID] = set(descendant_scopes)
+        cur: ScopeID | None = target_scope.parent
         while cur is not None:
             candidate_scopes.add(cur)
             cur = cur.parent
-        for ent in program.entities:
-            if _scope_is_descendant_scope(ent.entity_id.scope, target_scope):
-                candidate_scopes.add(ent.entity_id.scope)
         found: set[EntityID] = set()
         for cscope in candidate_scopes:
             for ent in program.entities_in_scope(cscope):
@@ -1757,7 +1781,7 @@ def omp_private_entity_ids(
                     found.add(eid)
         frozen = frozenset(found)
 
-    if len(_OMP_PRIVATE_ENTITY_CACHE) > 64:
+    if len(_OMP_PRIVATE_ENTITY_CACHE) > 2048:
         _OMP_PRIVATE_ENTITY_CACHE.clear()
     _OMP_PRIVATE_ENTITY_CACHE[key] = frozen
     return frozen

@@ -373,10 +373,15 @@ class NameExportPlanPass(Pass):
                     else:
                         leaf_tokens.add(repr(g.expression_key))
                 joined_guards = "\n".join(leaf_tokens)
-                event_slice = tuple(
-                    ep for ep in unit_epochs
-                    if ep.predecessor is None or repr(ep.event_origin) in joined_guards
-                )
+                if "OriginID(" not in joined_guards:
+                    event_slice = tuple(
+                        ep for ep in unit_epochs if ep.predecessor is None
+                    )
+                else:
+                    event_slice = tuple(
+                        ep for ep in unit_epochs
+                        if ep.predecessor is None or repr(ep.event_origin) in joined_guards
+                    )
             else:
                 event_slice = ()
             builder.add_export_plan(

@@ -1396,8 +1396,8 @@ def _find_defined_assign_proc(
     cand_names = _defined_assign_proc_names(program, comp_tid)
     if not cand_names:
         return None
-    for _op_id, op in program.operations:
-        if not isinstance(op, ProcedurePlan) or len(op.formal_slots) != 2:
+    for op in program.procedure_plans():
+        if len(op.formal_slots) != 2:
             continue
         res_v = guarded_case_value_or_none(op.result, op.guard, program.guard_arena())
         if res_v is not None and not isinstance(res_v, NoResult):

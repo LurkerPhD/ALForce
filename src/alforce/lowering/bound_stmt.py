@@ -92,6 +92,7 @@ from alforce.hir.source_model import (
     SourceChoice,
     SourceFieldValueChoice,
     SourceNode,
+    SourceNodeKind,
     SourceSequenceValue,
     SourceSyntaxClass,
     SourceUnitBodyPhase,
@@ -171,6 +172,7 @@ __all__ = [
     "collect_unit_assign_labels",
     "collect_unit_exit_labels",
     "collect_unit_format_labels",
+    "collect_unit_labels",
     "common_abi_symbol",
     "emit_use_module_var_aliases",
     "fuse_alloc_zero_stmts",
@@ -232,101 +234,52 @@ class BoundLoweringState:
     reserved_exit_labels: set[str] = field(default_factory=set)
 
 
-def collect_unit_assign_labels(
+_LABEL_WALK_SKIP_KINDS = frozenset({
+    SourceNodeKind.DECLARATION,
+    SourceNodeKind.EXPRESSION,
+    SourceNodeKind.DESIGNATOR,
+    SourceNodeKind.TYPE_SPECIFICATION,
+    SourceNodeKind.INTERFACE_BLOCK,
+    SourceNodeKind.USE_STATEMENT,
+    SourceNodeKind.DIRECTIVE,
+})
+_LABEL_WALK_STOP_CLASSES = frozenset({
+    SourceSyntaxClass.SUBROUTINE,
+    SourceSyntaxClass.FUNCTION,
+    SourceSyntaxClass.MODULE,
+    SourceSyntaxClass.SUBMODULE,
+    SourceSyntaxClass.BLOCKDATA,
+})
+
+
+def collect_unit_labels(
     program: BoundProgram,
     unit: SourceNode,
-) -> dict[str, tuple[int, ...]]:
-    """Collect ``ASSIGN label TO var`` label targets per variable within *unit*."""
+) -> tuple[dict[str, tuple[int, ...]], dict[int, str], set[str]]:
+    """Collect ASSIGN, FORMAT, and construct-exit labels in one pass, skipping decl/expr subtrees."""
     ub = source_single_field(unit, "unit_body")
     if not isinstance(ub, SourceUnitBodySyntax):
-        return {}
+        return ({}, {}, set())
     labels_by_var: dict[str, list[int]] = {}
-    visited: set[NodeID] = set()
-
-    def _walk_val(val: object) -> None:
-        if isinstance(val, SourceChild):
-            _walk_node(val.node_id)
-        elif isinstance(val, SourceSequenceValue):
-            for el in val.items:
-                _walk_val(el)
-        elif isinstance(val, SourceChoice):
-            for alt in val.alternatives:
-                for sub in alt.items:
-                    _walk_val(sub)
-        elif isinstance(val, SourceFieldValueChoice):
-            for fv_arm in val.alternatives:
-                _walk_val(fv_arm.value)
-
-    def _walk_node(nid: NodeID) -> None:
-        if nid in visited:
-            return
-        visited.add(nid)
-        sn = program.node(nid).syntax.source
-        if sn.syntax_class in (
-            SourceSyntaxClass.SUBROUTINE,
-            SourceSyntaxClass.FUNCTION,
-            SourceSyntaxClass.MODULE,
-            SourceSyntaxClass.SUBMODULE,
-            SourceSyntaxClass.BLOCKDATA,
-        ):
-            return
-        sp = sn.node_id.structural_path
-        stag = str(sp[1]) if len(sp) > 1 else ""
-        if stag == "Assignment" and source_scalar_bool(sn, "is_assign_stmt", False):
-            tf = source_single_field(sn, "target")
-            vf = source_single_field(sn, "value")
-            if isinstance(tf, SourceChild) and isinstance(vf, SourceChild):
-                tn = program.node(tf.node_id).syntax.source
-                vn = program.node(vf.node_id).syntax.source
-                vname = source_scalar_str(tn, "name").strip().lower()
-                vv = source_single_field(vn, "value")
-                lbl_val: int | None = None
-                if isinstance(vv, SourceScalarValue) and isinstance(vv.value, int) and not isinstance(vv.value, bool):
-                    lbl_val = vv.value
-                else:
-                    lit_s = source_scalar_str(vn, "literal").strip()
-                    if lit_s.isdigit():
-                        lbl_val = int(lit_s)
-                if vname and lbl_val is not None:
-                    bucket = labels_by_var.setdefault(vname, [])
-                    if lbl_val not in bucket:
-                        bucket.append(lbl_val)
-            return
-        for fld in sn.fields:
-            for it in fld.items:
-                _walk_val(it)
-
-    for bi in ub.source_order:
-        if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
-            continue
-        _walk_val(bi.child)
-
-    return {k: tuple(v) for k, v in labels_by_var.items()}
-
-
-def collect_unit_format_labels(
-    program: BoundProgram,
-    unit: SourceNode,
-) -> dict[int, str]:
-    """Collect ``FORMAT`` label -> C++ format string mappings within *unit*."""
-    ub = source_single_field(unit, "unit_body")
-    if not isinstance(ub, SourceUnitBodySyntax):
-        return {}
     formats_by_label: dict[int, str] = {}
+    reserved: set[str] = set()
     visited: set[NodeID] = set()
+    skip_kinds = _LABEL_WALK_SKIP_KINDS
+    stop_classes = _LABEL_WALK_STOP_CLASSES
 
     def _walk_val(val: object) -> None:
-        if isinstance(val, SourceChild):
-            _walk_node(val.node_id)
-        elif isinstance(val, SourceSequenceValue):
-            for el in val.items:
+        vt = type(val)
+        if vt is SourceChild:
+            _walk_node(val.node_id)  # type: ignore[attr-defined]
+        elif vt is SourceSequenceValue:
+            for el in val.items:  # type: ignore[attr-defined]
                 _walk_val(el)
-        elif isinstance(val, SourceChoice):
-            for alt in val.alternatives:
+        elif vt is SourceChoice:
+            for alt in val.alternatives:  # type: ignore[attr-defined]
                 for sub in alt.items:
                     _walk_val(sub)
-        elif isinstance(val, SourceFieldValueChoice):
-            for fv_arm in val.alternatives:
+        elif vt is SourceFieldValueChoice:
+            for fv_arm in val.alternatives:  # type: ignore[attr-defined]
                 _walk_val(fv_arm.value)
 
     def _walk_node(nid: NodeID) -> None:
@@ -334,74 +287,37 @@ def collect_unit_format_labels(
             return
         visited.add(nid)
         sn = program.node(nid).syntax.source
-        if sn.syntax_class in (
-            SourceSyntaxClass.SUBROUTINE,
-            SourceSyntaxClass.FUNCTION,
-            SourceSyntaxClass.MODULE,
-            SourceSyntaxClass.SUBMODULE,
-            SourceSyntaxClass.BLOCKDATA,
-        ):
+        if sn.kind in skip_kinds or sn.syntax_class in stop_classes:
             return
         sp = sn.node_id.structural_path
         stag = str(sp[1]) if len(sp) > 1 else ""
+        if stag == "Assignment":
+            if source_scalar_bool(sn, "is_assign_stmt", False):
+                tf = source_single_field(sn, "target")
+                vf = source_single_field(sn, "value")
+                if isinstance(tf, SourceChild) and isinstance(vf, SourceChild):
+                    tn = program.node(tf.node_id).syntax.source
+                    vn = program.node(vf.node_id).syntax.source
+                    vname = source_scalar_str(tn, "name").strip().lower()
+                    vv = source_single_field(vn, "value")
+                    lbl_val: int | None = None
+                    if isinstance(vv, SourceScalarValue) and isinstance(vv.value, int) and not isinstance(vv.value, bool):
+                        lbl_val = vv.value
+                    else:
+                        lit_s = source_scalar_str(vn, "literal").strip()
+                        if lit_s.isdigit():
+                            lbl_val = int(lit_s)
+                    if vname and lbl_val is not None:
+                        bucket = labels_by_var.setdefault(vname, [])
+                        if lbl_val not in bucket:
+                            bucket.append(lbl_val)
+            return
         if stag == "Format":
             lbl = source_scalar_int(sn, "label", 0)
             fmt_s = source_scalar_str(sn, "format_string")
             if lbl > 0 and fmt_s:
                 formats_by_label[lbl] = _fortran_fmt_to_cpp(fmt_s, from_format_stmt=True)
             return
-        for fld in sn.fields:
-            for it in fld.items:
-                _walk_val(it)
-
-    for bi in ub.source_order:
-        if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
-            continue
-        _walk_val(bi.child)
-
-    return formats_by_label
-
-
-def collect_unit_exit_labels(
-    program: BoundProgram,
-    unit: SourceNode,
-) -> set[str]:
-    """Collect pre-existing ``f2c_exit_<name>`` construct labels within *unit*."""
-    ub = source_single_field(unit, "unit_body")
-    if not isinstance(ub, SourceUnitBodySyntax):
-        return set()
-    reserved: set[str] = set()
-    visited: set[NodeID] = set()
-
-    def _walk_val(val: object) -> None:
-        if isinstance(val, SourceChild):
-            _walk_node(val.node_id)
-        elif isinstance(val, SourceSequenceValue):
-            for el in val.items:
-                _walk_val(el)
-        elif isinstance(val, SourceChoice):
-            for alt in val.alternatives:
-                for sub in alt.items:
-                    _walk_val(sub)
-        elif isinstance(val, SourceFieldValueChoice):
-            for fv_arm in val.alternatives:
-                _walk_val(fv_arm.value)
-
-    def _walk_node(nid: NodeID) -> None:
-        if nid in visited:
-            return
-        visited.add(nid)
-        sn = program.node(nid).syntax.source
-        if sn.syntax_class in (
-            SourceSyntaxClass.SUBROUTINE,
-            SourceSyntaxClass.FUNCTION,
-            SourceSyntaxClass.MODULE,
-            SourceSyntaxClass.SUBMODULE,
-            SourceSyntaxClass.BLOCKDATA,
-        ):
-            return
-        sp = sn.node_id.structural_path
-        stag = str(sp[1]) if len(sp) > 1 else ""
         cname = source_scalar_str(sn, "construct_name").strip()
         if not cname and stag == "Block":
             cname = source_scalar_str(sn, "name").strip()
@@ -410,14 +326,41 @@ def collect_unit_exit_labels(
             reserved.add(f"f2c_continue_{cname}".lower())
         for fld in sn.fields:
             for it in fld.items:
-                _walk_val(it)
+                if isinstance(it, SourceChild):
+                    _walk_node(it.node_id)
+                elif isinstance(it, (SourceSequenceValue, SourceChoice, SourceFieldValueChoice)):
+                    _walk_val(it)
 
     for bi in ub.source_order:
         if bi.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
             continue
         _walk_val(bi.child)
 
-    return reserved
+    return ({k: tuple(v) for k, v in labels_by_var.items()}, formats_by_label, reserved)
+
+
+def collect_unit_assign_labels(
+    program: BoundProgram,
+    unit: SourceNode,
+) -> dict[str, tuple[int, ...]]:
+    """Collect ``ASSIGN label TO var`` label targets per variable within *unit*."""
+    return collect_unit_labels(program, unit)[0]
+
+
+def collect_unit_format_labels(
+    program: BoundProgram,
+    unit: SourceNode,
+) -> dict[int, str]:
+    """Collect ``FORMAT`` label -> C++ format string mappings within *unit*."""
+    return collect_unit_labels(program, unit)[1]
+
+
+def collect_unit_exit_labels(
+    program: BoundProgram,
+    unit: SourceNode,
+) -> set[str]:
+    """Collect pre-existing ``f2c_exit_<name>`` construct labels within *unit*."""
+    return collect_unit_labels(program, unit)[2]
 
 
 def lower_bound_body_item(

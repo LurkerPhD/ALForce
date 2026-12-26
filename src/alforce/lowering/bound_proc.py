@@ -49,9 +49,7 @@ from alforce.lowering.bound_context import OptionalBindings
 from alforce.lowering.bound_expr import lower_bound_expr
 from alforce.lowering.bound_stmt import (
     BoundLoweringState,
-    collect_unit_assign_labels,
-    collect_unit_exit_labels,
-    collect_unit_format_labels,
+    collect_unit_labels,
     lower_bound_body_item,
     lower_bound_implicit_decls,
     lower_scope_data_initializations,
@@ -474,11 +472,13 @@ def direct_internal_subroutine_specs(
     host_nodes = _host_body_node_ids(program, parent_scope_id.owner_node)
     if not call_plan_nodes.issubset(host_nodes):
         return None
-    for ref_id, ref in program.references:
-        if any(tc.value == proc_plan.procedure for tc in ref.targets.cases):
-            # Reference to the callee inside its own CallStmt is allowed; anything else escapes.
-            if ref_id.node_id not in call_plan_nodes:
-                return None
+    from alforce.lowering._stmt_decls import _program_ref_index
+
+    refs_by_eid = _program_ref_index(program)[0]
+    for ref_id, _ref in refs_by_eid.get(proc_plan.procedure, ()):
+        # Reference to the callee inside its own CallStmt is allowed; anything else escapes.
+        if ref_id.node_id not in call_plan_nodes:
+            return None
 
     specs: list[DirectInternalDummy] = []
     for slot_group in proc_plan.formal_slots:
@@ -2191,13 +2191,14 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
             fn = guard_function_if_partial_return(program, arena, domain, fn, guarded_return_cases)
         return fn
 
+    proc_assign_lbls, proc_format_lbls, proc_exit_lbls = collect_unit_labels(program, unit)
     state = BoundLoweringState(unit_name=unit_name, is_function=return_name is not None,
                                return_var_name=return_name, optional_bindings=optional,
                                has_alternate_returns=bool(active_plan.alternate_return_count),
                                hoisted_save_entities=hoisted_save_entities or {},
-                               assign_labels=collect_unit_assign_labels(program, unit),
-                               format_labels=collect_unit_format_labels(program, unit),
-                               reserved_exit_labels=collect_unit_exit_labels(program, unit),
+                               assign_labels=proc_assign_lbls,
+                               format_labels=proc_format_lbls,
+                               reserved_exit_labels=proc_exit_lbls,
                                finit_local_zero=finit_local_zero,
                                res_tmp_counter=proc_res_tmp_counter,
                                scope_id=active_plan.owner)

@@ -324,6 +324,10 @@ arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected,
 // cap has one statement.
 inline constexpr int f2c_max_rank = 15;
 
+// Forward declaration of lazy element-wise leaf for fortran_array<T, Rank>.
+template <typename T, int R>
+struct _ew_fa;
+
 template <typename T, int Rank>
 struct fortran_array {
     // The descriptor's RANK, mirroring ``f2c::arr``'s constant so a helper
@@ -1010,6 +1014,13 @@ public:
                 const ptrdiff_t es = _elem_span();
                 if (es == static_cast<ptrdiff_t>(sizeof(T))) {
                     T* __restrict dst = reinterpret_cast<T*>(p);
+                    if constexpr (std::is_trivially_copyable_v<T>) {
+                        static const unsigned char _zero_bytes[sizeof(T)] = {};
+                        if (std::memcmp(&val_copy, _zero_bytes, sizeof(T)) == 0) {
+                            std::memset(dst, 0, static_cast<size_t>(n) * sizeof(T));
+                            return;
+                        }
+                    }
                     for (ptrdiff_t i = 0; i < n; ++i) dst[i] = val_copy;
                 } else {
                     for (ptrdiff_t i = 0; i < n; ++i)
@@ -1238,6 +1249,13 @@ public:
                 const ptrdiff_t es = _elem_span();
                 if (es == static_cast<ptrdiff_t>(sizeof(T))) {
                     T* __restrict dst = reinterpret_cast<T*>(p);
+                    if constexpr (std::is_trivially_copyable_v<T>) {
+                        static const unsigned char _zero_bytes[sizeof(T)] = {};
+                        if (std::memcmp(&val_copy, _zero_bytes, sizeof(T)) == 0) {
+                            std::memset(dst, 0, static_cast<size_t>(n) * sizeof(T));
+                            return *this;
+                        }
+                    }
                     for (ptrdiff_t i = 0; i < n; ++i) dst[i] = val_copy;
                 } else {
                     for (ptrdiff_t i = 0; i < n; ++i)
@@ -1324,20 +1342,8 @@ public:
         decltype(std::declval<const S&>().extent(0)),
         decltype(std::declval<const S&>().lbound(0))>> : std::true_type {};
 
-    template <typename A,
-              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
-                  && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
-    fortran_array& operator=(const A& other) {
-        // The SHAPE comes from the OPERAND — an allocatable takes its
-        // source's bounds (F2018 10.2.1.3) — while ``to_arr()`` supplies the
-        // VALUES.  ``to_arr()`` is deliberately 1-based (it is the flat
-        // materialization every value context wants), so taking the shape
-        // from it discarded an operand whose bounds are not 1.  That matters
-        // here specifically because a descriptor source of a DIFFERENT
-        // element type reaches this template rather than the copy assignment
-        // below: ``x = st(ia)`` with an INTEGER(8) ``ia`` gave the INTEGER(4)
-        // member 1-based bounds where gfortran keeps ``-1:2`` (measured:
-        // gap_dg_alloc_comp_bounds_1's STOP 10).
+    template <typename A>
+    __attribute__((noinline)) fortran_array& _assign_from_to_arr(const A& other) {
         auto av = other.to_arr();
         if constexpr (_has_extent_lbound<std::decay_t<A>>::value) {
             _assign_arr_like(other, av);
@@ -1345,6 +1351,72 @@ public:
             _assign_arr_like(av, av);
         }
         return *this;
+    }
+
+    template <typename A>
+    __attribute__((noinline)) fortran_array& _assign_conforming_from_to_arr(const A& other) {
+        auto av = other.to_arr();
+        _store_arr_values(av, /*conform=*/true);
+        return *this;
+    }
+
+    template <typename E>
+    __attribute__((always_inline)) bool _assign_ew(const E& e0, bool conform) {
+        if constexpr (_is_char_marker || Rank <= 0 || !_is_ew_elem_v<T>) {
+            (void)e0;
+            (void)conform;
+            return false;
+        } else {
+            const E e = e0;
+            if (!e._lin()) return false;
+            const int en = e._n();
+            if (!is_allocated()) {
+                if (conform) return false;
+                if (array_traits<E>::runtime_rank(e) != Rank) return false;
+                ptrdiff_t edims[Rank];
+                for (int k = 0; k < Rank; ++k)
+                    edims[k] = static_cast<ptrdiff_t>(array_traits<E>::extent(e, k));
+                _resize_impl(edims, Rank);
+                T* __restrict dst = reinterpret_cast<T*>(_data_ptr());
+                const int m = static_cast<int>(size());
+                const int cnt = m < en ? m : en;
+                for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at(i));
+                return true;
+            }
+            if (!conform) {
+                if (array_traits<E>::runtime_rank(e) != Rank) return false;
+                for (int k = 0; k < Rank; ++k) {
+                    if (_extent(k) != static_cast<ptrdiff_t>(array_traits<E>::extent(e, k)))
+                        return false;
+                }
+            }
+            if (!contiguous() || _elem_span() != static_cast<ptrdiff_t>(sizeof(T)))
+                return false;
+            const int m = static_cast<int>(size());
+            if (m <= 0) return true;
+            const int cnt = m < en ? m : en;
+            T* dst = reinterpret_cast<T*>(_data_ptr());
+            const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(dst);
+            const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(dst + (cnt - 1))
+                                      + static_cast<std::uintptr_t>(sizeof(T) - 1);
+            if (e._clash(first, last, first, 1)) return false;
+            for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at(i));
+            return true;
+        }
+    }
+
+    template <typename U = T,
+              std::enable_if_t<(Rank > 0) && _is_ew_elem_v<U>, int> = 0>
+    __attribute__((always_inline)) _ew_fa<T, Rank> _ew_leaf() const;
+
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                  && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
+    __attribute__((always_inline)) fortran_array& operator=(const A& other) {
+        if constexpr (_is_ew_expr<std::decay_t<A>>::value) {
+            if (_assign_ew(other, /*conform=*/false)) return *this;
+        }
+        return _assign_from_to_arr(other);
     }
 
     // ── CONFORMING intrinsic assignment (F2018 10.2.2) ──
@@ -1366,10 +1438,11 @@ public:
     template <typename A,
               typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value,
                                         int> = 0>
-    fortran_array& assign_conforming(const A& other) {
-        auto av = other.to_arr();
-        _store_arr_values(av, /*conform=*/true);
-        return *this;
+    __attribute__((always_inline)) fortran_array& assign_conforming(const A& other) {
+        if constexpr (_is_ew_expr<std::decay_t<A>>::value) {
+            if (_assign_ew(other, /*conform=*/true)) return *this;
+        }
+        return _assign_conforming_from_to_arr(other);
     }
 
     // Intrinsic assignment to a pointer object (mirror of
@@ -1620,13 +1693,39 @@ public:
         if (!is_allocated()) return arr<_Out, Rank>{};
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
+        ptrdiff_t ntot = 1;
+        for (int k = 0; k < Rank; ++k) ntot *= dims[k];
+        if constexpr (!_is_char_marker && std::is_trivially_copyable_v<_Out>) {
+            arr<_Out, Rank> r(typename arr<_Out, Rank>::_uninit_tag{}, dims);
+            if (ntot <= 0) return r;
+            _Out* dst = r.data();
+            if (contiguous() && _elem_span() == static_cast<ptrdiff_t>(sizeof(T))) {
+                std::memcpy(dst, _data_ptr(), static_cast<size_t>(ntot) * sizeof(T));
+                return r;
+            }
+            ptrdiff_t n = 0;
+            ptrdiff_t idx[Rank];
+            for (int k = 0; k < Rank; ++k) idx[k] = _lbound(k);
+            while (true) {
+                ptrdiff_t byte_off = 0;
+                for (int k = 0; k < Rank; ++k)
+                    byte_off += (idx[k] - _lbound(k)) * _stride_bytes(k);
+                dst[n++] = *_elem_ptr_bytes(byte_off);
+                int k = 0;
+                while (k < Rank) {
+                    if (++idx[k] < _lbound(k) + _extent(k)) break;
+                    idx[k] = _lbound(k);
+                    ++k;
+                }
+                if (k == Rank) break;
+            }
+            return r;
+        }
         arr<_Out, Rank> r(dims);
         // A ZERO-SIZE array has no elements to copy: the walk below is a
         // do-while (it reads one element before it can decide to stop), so it
         // would read element 0 of a buffer that holds none — measured as the
         // SIGSEGV in gap_dg_zero_sized_3's ``mm = 0`` on an ``ALLOCATE(mm(-2))``.
-        ptrdiff_t ntot = 1;
-        for (int k = 0; k < Rank; ++k) ntot *= dims[k];
         if (ntot <= 0) return r;
         _Out* dst = r.data();
         ptrdiff_t n = 0;
@@ -2193,8 +2292,7 @@ public:
             };
         };
         template <typename U = T,
-                  std::enable_if_t<R == 1 && std::is_arithmetic_v<U>
-                                   && !std::is_same_v<U, bool>
+                  std::enable_if_t<R == 1 && _is_ew_elem_v<U>
                                    && !_is_char_marker, int> = 0>
         __attribute__((always_inline)) _ew_leaf_t _ew_leaf() const { return _ew_leaf_t(*this); }
 
@@ -2616,7 +2714,7 @@ public:
             return result;
         }
 
-        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
+        template <typename U = T, std::enable_if_t<!(R == 1 && _is_ew_elem_v<U> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator+(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() + b.to_arr();
@@ -2624,17 +2722,17 @@ public:
         friend auto operator!(const slice_view& a) {
             return !a.to_arr();
         }
-        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
+        template <typename U = T, std::enable_if_t<!(R == 1 && _is_ew_elem_v<U> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator-(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() - b.to_arr();
         }
-        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
+        template <typename U = T, std::enable_if_t<!(R == 1 && _is_ew_elem_v<U> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator*(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() * b.to_arr();
         }
-        template <typename U = T, std::enable_if_t<!(R == 1 && std::is_arithmetic_v<U> && !std::is_same_v<U, bool> && !_is_char_marker), int> = 0>
+        template <typename U = T, std::enable_if_t<!(R == 1 && _is_ew_elem_v<U> && !_is_char_marker), int> = 0>
         friend arr<_value_elem_t, R> operator/(const slice_view& a,
                                                const slice_view& b) {
             return a.to_arr() / b.to_arr();
@@ -2643,32 +2741,32 @@ public:
         // scalar overload (static_cast<T>(arr) is invalid); the
         // array-operand overloads below are selected instead.
         template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
+                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator+(const slice_view& a, S s) {
             return a.to_arr() + static_cast<T>(s);
         }
         template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
+                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator-(const slice_view& a, S s) {
             return a.to_arr() - static_cast<T>(s);
         }
         template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
+                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator*(const slice_view& a, S s) {
             return a.to_arr() * static_cast<T>(s);
         }
         template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
+                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator/(const slice_view& a, S s) {
             return a.to_arr() / static_cast<T>(s);
         }
         template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
+                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator+(S s, const slice_view& a) {
             return static_cast<T>(s) + a.to_arr();
         }
         template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !_is_char_marker), int> = 0>
+                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
         friend arr<T, R> operator*(S s, const slice_view& a) {
             return static_cast<T>(s) * a.to_arr();
         }
@@ -3390,6 +3488,20 @@ public:
     int resize(D... ds) {
         ptrdiff_t dims[sizeof...(D)] = {static_cast<ptrdiff_t>(ds)...};
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
+    }
+
+    // Zero-initialized ALLOCATE (calloc): fused ALLOCATE(a(...)) + a = 0 so
+    // large zero-initialized buffers stay demand-paged in the OS (matching
+    // gfortran's malloc+memset -> calloc fusion) with 0 page faults for
+    // untouched pages.
+    template<typename... D,
+             std::enable_if_t<(sizeof...(D) >= 1)
+                 && (sizeof...(D) <= (Rank > 0 ? Rank : f2c_max_rank))
+                 && (std::is_convertible_v<D, ptrdiff_t> && ...), int> = 0>
+    int resize_zero(D... ds) {
+        ptrdiff_t dims[sizeof...(D)] = {static_cast<ptrdiff_t>(ds)...};
+        return _resize_impl(dims, static_cast<int>(sizeof...(D)),
+                            static_cast<size_t>(sizeof(T)), true);
     }
 
     // ALLOCATE of a SCALAR object with no shape.  A scalar ALLOCATABLE of a
@@ -4309,7 +4421,7 @@ public:
     // Only the owning face of ``fstrs_view`` (fortran_string.h) calls this;
     // every other ALLOCATE goes through the one-argument form above and is
     // byte-identical to what it was.
-    int _resize_impl(const ptrdiff_t* dims, int rank, size_t esz) {
+    int _resize_impl(const ptrdiff_t* dims, int rank, size_t esz, bool zero_init = false) {
         // ALLOCATE of an object that is ALREADY ALLOCATED is an error
         // condition (F2018 7.5.6.3): under a STAT= statement it is REPORTED
         // and NOTHING ELSE CHANGES — the descriptor keeps its data pointer,
@@ -4374,9 +4486,11 @@ public:
         // writes below then overwrite.
         deallocate();
 #ifdef F2C_ABI_IFORT
-        void* mem = detail::ifort_alloc_block(bytes);
+        void* mem = zero_init ? detail::ifort_calloc_block(bytes)
+                              : detail::ifort_alloc_block(bytes);
 #else
-        void* mem = std::malloc(bytes);
+        void* mem = zero_init ? std::calloc(1, bytes)
+                              : std::malloc(bytes);
 #endif
         if (!mem) return 1;
         // Fortran ALLOCATE of a derived-type/CHARACTER array default-
@@ -4391,11 +4505,13 @@ public:
         // smallbin path reuses the dirty block verbatim).  Value-init the
         // elements: zeroes POD components (fortran_array descriptor fields)
         // and default-constructs f2c::arr members — the same unallocated
-        // state native code produces.  Intrinsic element values are
-        // undefined by Fortran, so arithmetic types keep malloc's untouched
-        // bytes — mirroring gfortran and f2c::arr's resize path,
-        // which do not zero intrinsic arrays either.
-        if constexpr (!std::is_arithmetic_v<T>) {
+        // state native code produces.  Intrinsic element values (including
+        // COMPLEX f2c_c8 / f2c_c16, for which std::is_arithmetic_v is false)
+        // are undefined by Fortran (F2018 19.6.6), so intrinsic numeric types
+        // keep malloc's untouched pages without faulting virtual memory.
+        if constexpr (!std::is_arithmetic_v<T>
+                      && !std::is_same_v<T, f2c_c8>
+                      && !std::is_same_v<T, f2c_c16>) {
             if (esz == sizeof(T)) {
                 T* first = static_cast<T*>(mem);
                 for (ptrdiff_t i = 0; i < total; ++i)
@@ -4546,6 +4662,180 @@ public:
 // ambiguity for every ``p => a(lo:hi)`` (measured: gap_dg_is_contiguous_4).
 // The constraint that actually distinguishes the two is the descriptor the
 // view walks (``_arr``), which only a ``fortran_array`` section has.
+// ── Lazy element-wise leaf for fortran_array<T, Rank> ─────────────────
+// Self-contained value leaf (holds base pointer, dimensions, and byte strides
+// by value — never a pointer to the descriptor object) so whole-array
+// expressions like ``a = a + s * b`` or ``z = z - w * u`` over allocatable or
+// assumed-shape descriptors evaluate in a single fused loop without
+// allocating temporary arrays.
+template <typename T, int R>
+struct _ew_fa {
+    using _f2c_ew_tag = void;
+    using value_type = T;
+    static constexpr int _f2c_rank = R;
+    const T* _p0 = nullptr;
+    std::ptrdiff_t _stride0 = 1;
+    int _cnt = 0;
+    bool _ln = true;
+    std::array<int, R> _dims{};
+    std::array<std::ptrdiff_t, R> _bstrides{};
+    __attribute__((always_inline)) bool _lin() const { return _ln; }
+    __attribute__((always_inline)) int _n() const { return _cnt; }
+    __attribute__((always_inline)) int size() const { return _cnt; }
+    __attribute__((always_inline)) int _parent_extent(int d) const {
+        return (d >= 0 && d < R) ? _dims[d] : 0;
+    }
+    __attribute__((always_inline)) T _at(int i) const {
+        return _stride0 == 1 ? _p0[i] : _p0[static_cast<std::ptrdiff_t>(i) * _stride0];
+    }
+    __attribute__((always_inline)) T _atg(int i) const {
+        if (_ln) return _at(i);
+        std::ptrdiff_t boff = 0;
+        int rem = i;
+        for (int k = 0; k < R; ++k) {
+            const int d = _dims[k];
+            const int coord = d > 0 ? (rem % d) : 0;
+            if (d > 0) rem /= d;
+            boff += static_cast<std::ptrdiff_t>(coord) * _bstrides[k];
+        }
+        return *reinterpret_cast<const T*>(
+            reinterpret_cast<const char*>(_p0) + boff);
+    }
+    __attribute__((always_inline)) T flat_elem(int i) const {
+        return _ln ? _at(i) : _atg(i);
+    }
+    __attribute__((always_inline)) T operator()(int i) const { return flat_elem(i - 1); }
+    __attribute__((always_inline)) bool _clash(
+        std::uintptr_t lo, std::uintptr_t hi,
+        std::uintptr_t base, std::ptrdiff_t stride) const {
+        if (_cnt <= 0 || !_p0) return false;
+        if (_ln) {
+            const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+            const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+                _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride0);
+            const std::uintptr_t l = a < b ? a : b;
+            const std::uintptr_t h = (a < b ? b : a)
+                                   + static_cast<std::uintptr_t>(sizeof(T) - 1);
+            if (h < lo || l > hi) return false;
+            if (a == base && _stride0 == stride) return false;
+            return true;
+        }
+        std::ptrdiff_t omin = 0, omax = 0;
+        for (int k = 0; k < R; ++k) {
+            if (_dims[k] > 1) {
+                const std::ptrdiff_t span =
+                    static_cast<std::ptrdiff_t>(_dims[k] - 1) * _bstrides[k];
+                if (span < 0) omin += span;
+                else omax += span;
+            }
+        }
+        const std::uintptr_t l = reinterpret_cast<std::uintptr_t>(
+            reinterpret_cast<const char*>(_p0) + omin);
+        const std::uintptr_t h = reinterpret_cast<std::uintptr_t>(
+            reinterpret_cast<const char*>(_p0) + omax)
+            + static_cast<std::uintptr_t>(sizeof(T) - 1);
+        return !(h < lo || l > hi);
+    }
+    arr<T, R> to_arr() const {
+        arr<T, R> r(typename arr<T, R>::_uninit_tag{}, _dims);
+        T* o = r.data();
+        if (_ln) {
+            if (_stride0 == 1) { for (int i = 0; i < _cnt; ++i) o[i] = _p0[i]; }
+            else               { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
+        } else {
+            for (int i = 0; i < _cnt; ++i) o[i] = _atg(i);
+        }
+        return r;
+    }
+    template<int SR = R>
+    arr<T, SR> to_arr_ranked() const {
+        if constexpr (SR == R) {
+            return to_arr();
+        } else {
+            std::array<int, SR> d{};
+            for (int k = 0; k < SR; ++k) d[k] = k < R ? _dims[k] : 1;
+            arr<T, SR> r(typename arr<T, SR>::_uninit_tag{}, d);
+            T* o = r.data();
+            const int m = _cnt < r.capacity() ? _cnt : r.capacity();
+            if (_ln && _stride0 == 1) { for (int i = 0; i < m; ++i) o[i] = _p0[i]; }
+            else if (_ln)             { for (int i = 0; i < m; ++i) o[i] = _at(i); }
+            else                      { for (int i = 0; i < m; ++i) o[i] = _atg(i); }
+            return r;
+        }
+    }
+    operator arr<T, R>() const { return to_arr(); }
+};
+
+template <typename T, int R>
+struct _ew_kind<_ew_fa<T, R>> { static constexpr int value = 1; };
+
+template <typename T, int R>
+struct array_traits<_ew_fa<T, R>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = R;
+    static constexpr int static_result_rank = R;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static int runtime_rank(const _ew_fa<T, R>&) { return R; }
+    static std::size_t size(const _ew_fa<T, R>& a) {
+        return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_fa<T, R>& a, int d) {
+        return (d >= 0 && d < R) ? static_cast<std::ptrdiff_t>(a._dims[d]) : 0;
+    }
+    static std::ptrdiff_t lbound(const _ew_fa<T, R>&, int) { return 1; }
+    static bool runtime_contiguous(const _ew_fa<T, R>& a) { return a._ln && a._stride0 == 1; }
+    static T flat_elem(const _ew_fa<T, R>& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const _ew_fa<T, R>& a) {
+        arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{a._cnt});
+        T* o = r.data();
+        if (a._ln && a._stride0 == 1) { for (int i = 0; i < a._cnt; ++i) o[i] = a._p0[i]; }
+        else if (a._ln)               { for (int i = 0; i < a._cnt; ++i) o[i] = a._at(i); }
+        else                          { for (int i = 0; i < a._cnt; ++i) o[i] = a._atg(i); }
+        return r;
+    }
+};
+
+template <typename T, int Rank>
+template <typename U, std::enable_if_t<(Rank > 0) && _is_ew_elem_v<U>, int>>
+__attribute__((always_inline)) inline _ew_fa<T, Rank> fortran_array<T, Rank>::_ew_leaf() const {
+    _ew_fa<T, Rank> leaf{};
+    if (!is_allocated()) return leaf;
+    ptrdiff_t tot = 1;
+    for (int k = 0; k < Rank; ++k) {
+        const ptrdiff_t e = _extent(k);
+        leaf._dims[k] = static_cast<int>(e > 0 ? e : 0);
+        leaf._bstrides[k] = _stride_bytes(k);
+        tot *= leaf._dims[k];
+    }
+    leaf._cnt = static_cast<int>(tot);
+    leaf._p0 = reinterpret_cast<const T*>(_data_ptr());
+    const ptrdiff_t es = _elem_span();
+    if (contiguous() && es == static_cast<ptrdiff_t>(sizeof(T))) {
+        leaf._ln = true;
+        leaf._stride0 = 1;
+    } else if constexpr (Rank == 1) {
+        if (es == static_cast<ptrdiff_t>(sizeof(T))
+            && (leaf._bstrides[0] % static_cast<ptrdiff_t>(sizeof(T)) == 0)) {
+            leaf._ln = true;
+            leaf._stride0 = leaf._bstrides[0] / static_cast<ptrdiff_t>(sizeof(T));
+        } else {
+            leaf._ln = false;
+            leaf._stride0 = 1;
+        }
+    } else {
+        leaf._ln = false;
+        leaf._stride0 = 1;
+    }
+    return leaf;
+}
+
 template <int PtrRank, typename SV, typename = decltype(std::declval<SV&>()._arr)>
 __attribute__((always_inline))
 inline void ptr_array_bind_section(ptr_array<typename SV::value_type, PtrRank>& p,
@@ -5263,6 +5553,36 @@ inline ptrdiff_t ac_value_count(const fortran_array<T, N>& v) { return v.size();
 
 template <typename T, typename... Pieces>
 inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
+    if constexpr (_is_array_elem_v<T> && !std::is_same_v<T, bool>
+                  && std::is_trivially_copyable_v<T>) {
+        // Direct-into-arr small-buffer path: writes elements straight into
+        // arr's inline _small_buffer (zero std::vector, zero heap allocs for
+        // <= K elements, zero redundant memcpy).
+        arr<T, 1> r;
+        r._data.reserve_uninit(1);
+        auto push_elems_fast = [&](const auto* d, std::ptrdiff_t n) {
+            if (n <= 0) return;
+            r._data.reserve_uninit(r._data.size() + static_cast<std::size_t>(n));
+            for (std::ptrdiff_t i = 0; i < n; ++i)
+                r._data.push_back_fast(static_cast<T>(d[i]));
+        };
+        std::apply([&](const Pieces&... p) {
+            (visit_implied_value(p, [&](auto&& v) {
+                if constexpr (is_ac_array_value_v<decltype(v)>) {
+                    push_elems_fast(ac_value_data(v),
+                                    static_cast<std::ptrdiff_t>(ac_value_count(v)));
+                } else if constexpr (_has_to_arr<std::decay_t<decltype(v)>>::value) {
+                    auto av = v.to_arr();
+                    push_elems_fast(av.data(), static_cast<std::ptrdiff_t>(av.capacity()));
+                } else {
+                    r._data.push_back_fast(static_cast<T>(v));
+                }
+            }), ...);
+        }, pieces);
+        r._dims[0] = static_cast<int>(r._data.size());
+        r._p = r._data.data();
+        return r;
+    }
     std::vector<T> buf;
     // A CHARACTER element whose LENGTH is a run-time value (``fstring_dyn``)
     // starts out ZERO wide, and its assignment copies while PADDING/TRUNCATING
@@ -5473,7 +5793,9 @@ inline R len(const SV& s) {
 // temporary's data buffer — matching Fortran's actual-argument-temporary
 // semantics for an array expression (flang: expression bufferized into a
 // temporary before the call).
-template<typename T, int Rank, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
+template<typename T, int Rank,
+         std::enable_if_t<_is_array_elem_v<T>
+                          && !((Rank > 0) && _is_ew_elem_v<T>), int> = 0>
 inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
     return -a.to_arr();
 }

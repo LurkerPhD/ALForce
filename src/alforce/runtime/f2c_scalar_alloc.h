@@ -36,6 +36,19 @@ inline void* ifort_alloc_block(size_t bytes) {
     return aligned;
 }
 
+inline void* ifort_calloc_block(size_t bytes) {
+    constexpr size_t align = 32;
+    const size_t total = bytes + align + sizeof(void*);
+    if (total < bytes) return nullptr;
+    void* raw = std::calloc(1, total);
+    if (!raw) return nullptr;
+    const uintptr_t addr =
+        (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + (align - 1)) & ~(align - 1);
+    void* aligned = reinterpret_cast<void*>(addr);
+    reinterpret_cast<void**>(aligned)[-1] = raw;
+    return aligned;
+}
+
 inline void ifort_free_block(void* ptr) {
     if (!ptr) return;
     std::free(reinterpret_cast<void**>(ptr)[-1]);

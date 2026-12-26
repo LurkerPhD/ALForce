@@ -1402,6 +1402,14 @@ def _lower_bound_program_impl(
                 exec_stmts,
                 scope_ctx=build_omp_scope_context(program, state.scope_id),
             )
+            from alforce.lowering.bound_stmt import (
+                collect_numeric_alloc_array_names,
+                fuse_alloc_zero_stmts,
+            )
+            exec_stmts = fuse_alloc_zero_stmts(
+                exec_stmts,
+                collect_numeric_alloc_array_names(program, emitted_entities),
+            )
 
             implicit_stmts = lower_bound_implicit_decls(
                 program, root_id, int_width, real_width, emitted_entities, state=state

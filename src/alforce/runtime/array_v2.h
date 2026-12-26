@@ -303,11 +303,27 @@ template<typename A, typename B> struct _ew_pair_ok;
 template<typename T, int R> struct _ew_flat;
 template<typename T> struct _ew_spread_1d;
 
+// ── Trait: element types the whole-array operators are defined for ──────
+// These are the types `arr` may back with a numeric kernel: the intrinsic
+// integer/real kinds, the two COMPLEX structs, and f2c_l4.  It is NOT a
+// statement about storage — `arr` stores every element type in the same
+// std::vector — but about which element types the array-wise arithmetic and
+// comparison operators below can be instantiated for.
+template<typename T>
+constexpr bool _is_array_elem_v = std::is_arithmetic_v<T> ||
+    std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
+    std::is_same_v<T, f2c_l4>;
+
+// Element types eligible for lazy element-wise expression trees (`_ew_*`):
+// every numeric intrinsic type (integer, real, complex), excluding `bool`.
+template<typename T>
+inline constexpr bool _is_ew_elem_v =
+    _is_array_elem_v<T> && !std::is_same_v<T, bool>;
+
 template<typename X, typename = void> struct _ew_kind { static constexpr int value = 0; };
 template<typename T, int R>
 struct _ew_kind<arrs_section<T, R>> {
-    static constexpr int value =
-        (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) ? 3 : 0;
+    static constexpr int value = _is_ew_elem_v<T> ? 3 : 0;
 };
 template<typename X>
 struct _ew_kind<X, std::void_t<decltype(std::declval<const X&>()._ew_leaf())>> {
@@ -319,17 +335,6 @@ inline constexpr bool _ew_operand_v =
     _is_ew_expr<std::decay_t<X>>::value
     || _ew_kind<std::decay_t<X>>::value == 3
     || _ew_kind<std::decay_t<X>>::value == 4;
-
-// ── Trait: element types the whole-array operators are defined for ──────
-// These are the types `arr` may back with a numeric kernel: the intrinsic
-// integer/real kinds, the two COMPLEX structs, and f2c_l4.  It is NOT a
-// statement about storage — `arr` stores every element type in the same
-// std::vector — but about which element types the array-wise arithmetic and
-// comparison operators below can be instantiated for.
-template<typename T>
-constexpr bool _is_array_elem_v = std::is_arithmetic_v<T> ||
-    std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
-    std::is_same_v<T, f2c_l4>;
 
 // ── Trait: element types that can be COMPARED for equality ──────────────
 // Fortran defines array equality for any pair of arrays whose elements are
@@ -662,6 +667,22 @@ public:
     }
     void clear() noexcept { _sz = 0; }
     void release() noexcept { _release(); }
+    __attribute__((always_inline)) void push_back_fast(const T& v) {
+        if (__builtin_expect(_sz < _cap, 1)) {
+            _ptr[_sz++] = v;
+            return;
+        }
+        _push_back_slow(v);
+    }
+    __attribute__((always_inline)) void reserve_uninit(std::size_t need) {
+        if (__builtin_expect(need <= _cap, 1)) return;
+        if (_ptr == nullptr && need <= K) {
+            _ptr = _inline_ptr();
+            _cap = K;
+            return;
+        }
+        _reserve_slow(need);
+    }
     T* data() noexcept { return _ptr; }
     const T* data() const noexcept { return _ptr; }
     std::size_t size() const noexcept { return _sz; }
@@ -673,6 +694,27 @@ public:
     const T* end() const noexcept { return _ptr ? _ptr + _sz : nullptr; }
 
 private:
+    __attribute__((noinline)) void _push_back_slow(const T& v) {
+        if (_ptr == nullptr) {
+            _ptr = _inline_ptr();
+            _cap = K;
+            _ptr[_sz++] = v;
+            return;
+        }
+        const std::size_t ncap = _cap < K ? K : (_cap * 2);
+        _reserve_slow(ncap);
+        _ptr[_sz++] = v;
+    }
+    __attribute__((noinline)) void _reserve_slow(std::size_t ncap) {
+        if (ncap > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
+            throw std::bad_alloc();
+        T* p = static_cast<T*>(std::malloc(ncap * sizeof(T)));
+        if (!p) throw std::bad_alloc();
+        if (_ptr != nullptr && _sz > 0)
+            std::memcpy(static_cast<void*>(p), static_cast<const void*>(_ptr), _sz * sizeof(T));
+        if (_ptr != nullptr && _ptr != _inline_ptr()) std::free(_ptr);
+        _ptr = p; _cap = ncap;
+    }
     __attribute__((noinline)) void _resize_slow(std::size_t n) {
         if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
             throw std::bad_alloc();
@@ -1138,13 +1180,23 @@ struct arr {
     arr(std::array<int, N> dims, const V& value) : _dims(dims) {
         _lb.fill(1);
         _normalize_dims();
-        int s = 1; for (auto d : _dims) s *= d;
-        _data.resize(static_cast<std::size_t>(s));
+        const int s = _extent_count(_dims);
+        _resize_data_uninit(static_cast<std::size_t>(s));
         _p = _data.data();
+        if constexpr (is_implied_do<std::decay_t<V>>::value) {
+            T* dst = _data.data();
+            int i = 0;
+            value.for_each([&](auto&& elem) {
+                if (i < s) dst[i++] = static_cast<T>(elem);
+            });
+            for (; i < s; ++i) dst[i] = T{};
+            return;
+        }
         AV av = value.to_arr();
         const int n = static_cast<int>(av.capacity());
         const int k = n < s ? n : s;
         for (int i = 0; i < k; ++i) _data.data()[i] = static_cast<T>(av.data()[i]);
+        for (int i = k; i < s; ++i) _data.data()[i] = T{};
     }
 
     // Initializer-list constructor (1D)
@@ -2100,7 +2152,7 @@ struct arr {
 
     // Lazy element-wise leaf for arithmetic non-bool arr<T, N>.
     template<typename U = T,
-             std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int> = 0>
+             std::enable_if_t<_is_ew_elem_v<U>, int> = 0>
     __attribute__((always_inline)) inline _ew_flat<T, N> _ew_leaf() const;
 
     // ── Fused accumulator: ``arr +/- <lazy _ew_* expression>`` ─────────
@@ -2109,7 +2161,7 @@ struct arr {
     template<typename E,
              std::enable_if_t<_is_ew_expr<std::decay_t<E>>::value
                               && _is_array_elem_v<T>
-                              && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                              && !_is_ew_elem_v<T>
                               && _arr_accum_elem<T, typename std::decay_t<E>::value_type, 0>::ok,
                               int> = 0>
     arr_accum_section<T, N, std::decay_t<E>, 0>
@@ -2120,7 +2172,7 @@ struct arr {
     template<typename E,
              std::enable_if_t<_is_ew_expr<std::decay_t<E>>::value
                               && _is_array_elem_v<T>
-                              && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                              && !_is_ew_elem_v<T>
                               && _arr_accum_elem<T, typename std::decay_t<E>::value_type, 1>::ok,
                               int> = 0>
     arr_accum_section<T, N, std::decay_t<E>, 1>
@@ -2274,6 +2326,21 @@ struct arr {
             return alloc_stat_already_allocated;
         try { _data.resize(n); _dims[0] = n; _p = _data.data(); return 0; }
         catch (...) { return 1; }
+    }
+    int resize_zero(int n) {
+        if (_is_view()) return 1;
+        if (alloc_stat_has_stat && _is_allocated())
+            return alloc_stat_already_allocated;
+        _release_storage();
+        return resize(n);
+    }
+    template<typename... Dims>
+    int resize_zero(int first, Dims... rest) {
+        if (_is_view()) return 1;
+        if (alloc_stat_has_stat && _is_allocated())
+            return alloc_stat_already_allocated;
+        _release_storage();
+        return resize(first, rest...);
     }
     // Fortran automatic-length CHARACTER array
     // (``CHARACTER(LEN=<run-time expr>) :: A(n)``): every element's declared
@@ -2939,7 +3006,7 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
     }
 
     template<typename U = T,
-             std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int> = 0>
+             std::enable_if_t<_is_ew_elem_v<U>, int> = 0>
     __attribute__((always_inline)) inline _ew_flat<T, 1> _ew_leaf() const;
 
     // Mirror of ``arrs_section::assign_elements`` for 1-D section views of
@@ -3040,7 +3107,7 @@ private:
 
 // ── section_view_1d arithmetic operators (non-arithmetic e.g. COMPLEX) ──
 template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator+(const section_view_1d<T, PR1, C1>& a,
                            const section_view_1d<T, PR2, C2>& b) {
     const int n = std::min(a._count, b._count);
@@ -3049,7 +3116,7 @@ inline arr<T, 1> operator+(const section_view_1d<T, PR1, C1>& a,
     return r;
 }
 template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator-(const section_view_1d<T, PR1, C1>& a,
                            const section_view_1d<T, PR2, C2>& b) {
     const int n = std::min(a._count, b._count);
@@ -3058,7 +3125,7 @@ inline arr<T, 1> operator-(const section_view_1d<T, PR1, C1>& a,
     return r;
 }
 template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator*(const section_view_1d<T, PR1, C1>& a,
                            const section_view_1d<T, PR2, C2>& b) {
     const int n = std::min(a._count, b._count);
@@ -3067,7 +3134,7 @@ inline arr<T, 1> operator*(const section_view_1d<T, PR1, C1>& a,
     return r;
 }
 template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator/(const section_view_1d<T, PR1, C1>& a,
                            const section_view_1d<T, PR2, C2>& b) {
     const int n = std::min(a._count, b._count);
@@ -3077,7 +3144,7 @@ inline arr<T, 1> operator/(const section_view_1d<T, PR1, C1>& a,
 }
 
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator+(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
     const int n = std::min(a._count, b.capacity());
     arr<T, 1> r(n);
@@ -3085,7 +3152,7 @@ inline arr<T, 1> operator+(const section_view_1d<T, PR, C>& a, const arr<T, 1>& 
     return r;
 }
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator-(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
     const int n = std::min(a._count, b.capacity());
     arr<T, 1> r(n);
@@ -3093,7 +3160,7 @@ inline arr<T, 1> operator-(const section_view_1d<T, PR, C>& a, const arr<T, 1>& 
     return r;
 }
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator*(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
     const int n = std::min(a._count, b.capacity());
     arr<T, 1> r(n);
@@ -3101,7 +3168,7 @@ inline arr<T, 1> operator*(const section_view_1d<T, PR, C>& a, const arr<T, 1>& 
     return r;
 }
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator/(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
     const int n = std::min(a._count, b.capacity());
     arr<T, 1> r(n);
@@ -3110,7 +3177,7 @@ inline arr<T, 1> operator/(const section_view_1d<T, PR, C>& a, const arr<T, 1>& 
 }
 
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator+(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
     const int n = std::min(a.capacity(), b._count);
     arr<T, 1> r(n);
@@ -3118,7 +3185,7 @@ inline arr<T, 1> operator+(const arr<T, 1>& a, const section_view_1d<T, PR, C>& 
     return r;
 }
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator-(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
     const int n = std::min(a.capacity(), b._count);
     arr<T, 1> r(n);
@@ -3126,7 +3193,7 @@ inline arr<T, 1> operator-(const arr<T, 1>& a, const section_view_1d<T, PR, C>& 
     return r;
 }
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator*(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
     const int n = std::min(a.capacity(), b._count);
     arr<T, 1> r(n);
@@ -3134,7 +3201,7 @@ inline arr<T, 1> operator*(const arr<T, 1>& a, const section_view_1d<T, PR, C>& 
     return r;
 }
 template<typename T, int PR, bool C,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, 1> operator/(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
     const int n = std::min(a.capacity(), b._count);
     arr<T, 1> r(n);
@@ -3149,7 +3216,7 @@ inline constexpr bool _sv1d_scalar_ok_v =
     || std::is_same_v<std::decay_t<S>, f2c_c16>;
 
 template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator+(const section_view_1d<T, PR, C>& a, S s)
     -> arr<std::decay_t<decltype(std::declval<T>() + s)>, 1> {
     using R = std::decay_t<decltype(std::declval<T>() + s)>;
@@ -3158,7 +3225,7 @@ inline auto operator+(const section_view_1d<T, PR, C>& a, S s)
     return r;
 }
 template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator-(const section_view_1d<T, PR, C>& a, S s)
     -> arr<std::decay_t<decltype(std::declval<T>() - s)>, 1> {
     using R = std::decay_t<decltype(std::declval<T>() - s)>;
@@ -3167,7 +3234,7 @@ inline auto operator-(const section_view_1d<T, PR, C>& a, S s)
     return r;
 }
 template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator*(const section_view_1d<T, PR, C>& a, S s)
     -> arr<std::decay_t<decltype(std::declval<T>() * s)>, 1> {
     using R = std::decay_t<decltype(std::declval<T>() * s)>;
@@ -3176,7 +3243,7 @@ inline auto operator*(const section_view_1d<T, PR, C>& a, S s)
     return r;
 }
 template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator/(const section_view_1d<T, PR, C>& a, S s)
     -> arr<std::decay_t<decltype(std::declval<T>() / s)>, 1> {
     using R = std::decay_t<decltype(std::declval<T>() / s)>;
@@ -3185,7 +3252,7 @@ inline auto operator/(const section_view_1d<T, PR, C>& a, S s)
     return r;
 }
 template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator+(S s, const section_view_1d<T, PR, C>& a)
     -> arr<std::decay_t<decltype(s + std::declval<T>())>, 1> {
     using R = std::decay_t<decltype(s + std::declval<T>())>;
@@ -3194,7 +3261,7 @@ inline auto operator+(S s, const section_view_1d<T, PR, C>& a)
     return r;
 }
 template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator-(S s, const section_view_1d<T, PR, C>& a)
     -> arr<std::decay_t<decltype(s - std::declval<T>())>, 1> {
     using R = std::decay_t<decltype(s - std::declval<T>())>;
@@ -3203,7 +3270,7 @@ inline auto operator-(S s, const section_view_1d<T, PR, C>& a)
     return r;
 }
 template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator*(S s, const section_view_1d<T, PR, C>& a)
     -> arr<std::decay_t<decltype(s * std::declval<T>())>, 1> {
     using R = std::decay_t<decltype(s * std::declval<T>())>;
@@ -3212,7 +3279,7 @@ inline auto operator*(S s, const section_view_1d<T, PR, C>& a)
     return r;
 }
 template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator/(S s, const section_view_1d<T, PR, C>& a)
     -> arr<std::decay_t<decltype(s / std::declval<T>())>, 1> {
     using R = std::decay_t<decltype(s / std::declval<T>())>;
@@ -3606,7 +3673,7 @@ public:
     arr<T, R> to_arr() const { return _as_arr(); }
     arr<T, R> to_arr() { return _as_arr(); }
     template<typename U = T,
-             std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int> = 0>
+             std::enable_if_t<_is_ew_elem_v<U>, int> = 0>
     __attribute__((always_inline)) inline _ew_flat<T, R> _ew_leaf() const;
     template<typename... Rs>
     auto slice(Rs... rs) { return _as_arr().slice(rs...); }
@@ -3937,7 +4004,7 @@ public:
     arr<T, R> to_arr() const { return _as_arr(); }
     arr<T, R> to_arr() { return _as_arr(); }
     template<typename U = T,
-             std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int> = 0>
+             std::enable_if_t<_is_ew_elem_v<U>, int> = 0>
     __attribute__((always_inline)) inline _ew_flat<T, R> _ew_leaf() const;
     template<typename... Rs>
     auto slice(Rs... rs) { return _as_arr().slice(rs...); }
@@ -4767,7 +4834,7 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
 #define F2C_ARR_SCALAR_OP(OP)                                                 \
     template<typename T, int N, typename S,                                   \
              std::enable_if_t<_is_array_elem_v<T>                             \
-                 && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)    \
+                 && !_is_ew_elem_v<T>    \
                  && (std::is_same_v<S, T>                                     \
                      || (std::is_arithmetic_v<S>                              \
                          && !std::is_arithmetic_v<T>)),                       \
@@ -4822,13 +4889,13 @@ F2C_ARR_SCALAR_OP(/)
 // `is_arithmetic_v<S> || is_same_v<S, T>` admits the same-type scalar
 // (f2c_c8/f2c_c16) while still refusing an unrelated type.
 template<typename T, int N, typename S,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+         std::enable_if_t<!_is_ew_elem_v<T>
                           && (std::is_same_v<S, T>
                               || (std::is_arithmetic_v<S>
                                   && !std::is_arithmetic_v<T>)), int> = 0>
 inline arr<T,N> operator+(S s, const arr<T,N>& a) { return a + static_cast<T>(s); }
 template<typename T, int N, typename S,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+         std::enable_if_t<!_is_ew_elem_v<T>
                           && (std::is_same_v<S, T>
                               || (std::is_arithmetic_v<S>
                                   && !std::is_arithmetic_v<T>)), int> = 0>
@@ -4874,7 +4941,7 @@ template<typename T, int N, typename S,
          std::enable_if_t<
              (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>)
              && !std::is_same_v<S, T>
-             && !(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+             && !_is_ew_elem_v<T>, int> = 0>
 inline auto operator*(S s, const arr<T,N>& a)
     -> arr<std::decay_t<decltype(std::declval<S>() * std::declval<T>())>, N> {
     using R = std::decay_t<decltype(std::declval<S>() * std::declval<T>())>;
@@ -4894,7 +4961,7 @@ inline auto operator*(S s, const arr<T,N>& a)
 #define F2C_ARR_COMPLEX_MIXED_OP(NAME, OP)                                    \
     template<typename T, int N, typename S,                                   \
              std::enable_if_t<                                                \
-                 _is_array_elem_v<T>                                          \
+                 _is_array_elem_v<T> && !_is_ew_elem_v<T>                     \
                  && (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>) \
                  && !std::is_same_v<S, T>, int> = 0>                          \
     inline auto operator OP(const arr<T,N>& a, S s)                           \
@@ -4921,7 +4988,7 @@ F2C_ARR_COMPLEX_MIXED_OP(_cmplx_div, /)
 #define F2C_ARR_COMPLEX_MIXED_LHS(OP)                                         \
     template<typename T, int N, typename S,                                   \
              std::enable_if_t<                                                \
-                 _is_array_elem_v<T>                                          \
+                 _is_array_elem_v<T> && !_is_ew_elem_v<T>                     \
                  && (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>) \
                  && !std::is_same_v<S, T>, int> = 0>                          \
     inline auto operator OP(S s, const arr<T,N>& a)                           \
@@ -5276,7 +5343,7 @@ inline arr<f2c_l4, N> operator!=(S s, const arr<T,N>& a) { return a != static_ca
 // 9.5.3.2).  Without it ``merge(array, -array, mask)`` had no candidate
 // (measured: gap_dg_merge_init_expr).
 template<typename T, int N,
-         std::enable_if_t<!(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>), int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, N> operator-(const arr<T,N>& a) {
     arr<T, N> r(a.dims());
     const int n = a.capacity();
@@ -7213,7 +7280,7 @@ struct _ew_spread_1d {
 };
 
 template<typename T, int N>
-template<typename U, std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int>>
+template<typename U, std::enable_if_t<_is_ew_elem_v<U>, int>>
 __attribute__((always_inline)) inline _ew_flat<T, N> arr<T, N>::_ew_leaf() const {
     return {_is_view() ? _view_ptr : _data.data(),
             static_cast<std::ptrdiff_t>(_owns ? 1 : _step),
@@ -7221,14 +7288,14 @@ __attribute__((always_inline)) inline _ew_flat<T, N> arr<T, N>::_ew_leaf() const
 }
 
 template<typename T, int ParentRank, bool Contiguous>
-template<typename U, std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int>>
+template<typename U, std::enable_if_t<_is_ew_elem_v<U>, int>>
 __attribute__((always_inline)) inline _ew_flat<T, 1> section_view_1d<T, ParentRank, Contiguous>::_ew_leaf() const {
     return {this->_start, static_cast<std::ptrdiff_t>(Contiguous ? 1 : this->_step()),
             this->_count, std::array<int, 1>{this->_count}};
 }
 
 template<typename T, int... Spec>
-template<typename U, std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int>>
+template<typename U, std::enable_if_t<_is_ew_elem_v<U>, int>>
 __attribute__((always_inline)) inline _ew_flat<T, farrs<T, Spec...>::R> farrs<T, Spec...>::_ew_leaf() const {
     std::array<int, R> d{};
     for (int k = 0; k < R; ++k) d[k] = _spec[k];
@@ -7236,7 +7303,7 @@ __attribute__((always_inline)) inline _ew_flat<T, farrs<T, Spec...>::R> farrs<T,
 }
 
 template<typename T, int... Spec>
-template<typename U, std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, bool>, int>>
+template<typename U, std::enable_if_t<_is_ew_elem_v<U>, int>>
 __attribute__((always_inline)) inline _ew_flat<T, farrs_view<T, Spec...>::R> farrs_view<T, Spec...>::_ew_leaf() const {
     std::array<int, R> d{};
     for (int k = 0; k < R; ++k) d[k] = _spec[k];

@@ -137,11 +137,15 @@ def capture_finalizable_result_temp(
         or isinstance(type_expr, UnlimitedPolymorphicTypeExpr)
         or (isinstance(type_expr, DerivedTypeExpr) and type_expr.polymorphic)
     )
-    needs_fin = poly_flag or (
-        isinstance(type_expr, DerivedTypeExpr)
-        and (
-            is_finalizable_type(program, type_expr.type_id)
-            or (is_alloc and has_alloc_or_finalizable_subcomp(program, type_expr.type_id))
+    needs_fin = (
+        poly_flag
+        or (is_alloc and rank > 0)
+        or (
+            isinstance(type_expr, DerivedTypeExpr)
+            and (
+                is_finalizable_type(program, type_expr.type_id)
+                or (is_alloc and has_alloc_or_finalizable_subcomp(program, type_expr.type_id))
+            )
         )
     )
     if not needs_fin:

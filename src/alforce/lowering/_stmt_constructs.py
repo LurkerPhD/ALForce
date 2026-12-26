@@ -355,6 +355,49 @@ def _wrap_construct_name_while(stmts: list[CppStatement], cname: str) -> list[Cp
     ]
 
 
+def _lower_condition_with_result_cleanup(
+    program: BoundProgram,
+    arena: GuardArena,
+    cond_fld: object,
+    domain_g: GuardID,
+    int_width: int,
+    real_width: int,
+    state: BoundLoweringState,
+) -> tuple[list[CppStatement], CppExpression]:
+    """Lower a control-flow condition in its own statement result-temporary scope.
+
+    F2018 9.7.3.2(4) deallocates allocatable function results once evaluation of
+    the innermost executable statement completes.  For IF / ELSE IF conditions,
+    cleanup must run immediately after evaluating the condition (before branch
+    bodies that may RETURN/EXIT/CYCLE) and only when that arm is reached; for
+    DO WHILE conditions, evaluation and cleanup must execute on every iteration.
+    """
+    from alforce.lowering.bound_final import stmt_result_temp_scope
+
+    with stmt_result_temp_scope(active=True, counter=state.res_tmp_counter) as cond_scope:
+        cond_expr = lower_bound_field_expr(
+            program, arena, cond_fld, domain_g, int_width, real_width,
+            local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
+            non_ptr_shadows=state.non_ptr_shadows,
+        )
+    pre_stmts = list(cond_scope.pre_stmts) if cond_scope is not None else []
+    post_stmts = list(cond_scope.post_stmts) if cond_scope is not None else []
+    if not pre_stmts and not post_stmts:
+        return [], cond_expr
+    state.res_tmp_counter[0] += 1
+    cond_name = f"_f2c_cond_res_{state.res_tmp_counter[0]}"
+    guard_stmts: list[CppStatement] = [
+        *pre_stmts,
+        CppVarDecl(
+            name=cond_name,
+            type=CppFundamentalType("bool", 0),
+            init_expr=CppStaticCast(target_type="bool", inner=cond_expr),
+        ),
+        *post_stmts,
+    ]
+    return guard_stmts, CppVariableRef(name=cond_name)
+
+
 def _lower_if_block(
     program: BoundProgram,
     arena: GuardArena,
@@ -366,10 +409,8 @@ def _lower_if_block(
 ) -> list[CppStatement]:
     domain_g = program.node(syntax.node_id).source_guard
     cond_fld = source_single_field(syntax, "condition")
-    cond = lower_bound_field_expr(
-        program, arena, cond_fld, domain_g, int_width, real_width,
-        local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
-        non_ptr_shadows=state.non_ptr_shadows,
+    cond_setup, cond = _lower_condition_with_result_cleanup(
+        program, arena, cond_fld, domain_g, int_width, real_width, state,
     )
     then_body = _lower_body_fields(
         program, arena, source_field(syntax, "then_body"), int_width, real_width, emitted_entities, state
@@ -384,18 +425,17 @@ def _lower_if_block(
         eif_syntax = program.node(eif_item.node_id).syntax.source
         eif_cond_fld = source_single_field(eif_syntax, "condition")
         eif_g = program.node(eif_item.node_id).source_guard
-        eif_cond = lower_bound_field_expr(
-            program, arena, eif_cond_fld, eif_g, int_width, real_width,
-            local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
-            non_ptr_shadows=state.non_ptr_shadows,
+        eif_setup, eif_cond = _lower_condition_with_result_cleanup(
+            program, arena, eif_cond_fld, eif_g, int_width, real_width, state,
         )
         eif_body = _lower_body_fields(
             program, arena, source_field(eif_syntax, "then_body"), int_width, real_width, emitted_entities, state
         )
-        else_body = [CppIf(cond_obj=eif_cond, then_body=eif_body, else_body=else_body)]
+        else_body = [*eif_setup, CppIf(cond_obj=eif_cond, then_body=eif_body, else_body=else_body)]
 
     result: list[CppStatement] = [
-        CppIf(cond_obj=cond, then_body=then_body, else_body=else_body)
+        *cond_setup,
+        CppIf(cond_obj=cond, then_body=then_body, else_body=else_body),
     ]
     endif_label = source_scalar_int(syntax, "endif_label", 0)
     if endif_label > 0:
@@ -909,15 +949,24 @@ def _lower_do_loop_impl(
 
     if is_while:
         wcond_fld = source_single_field(syntax, "while_condition")
-        cond_expr = (
-            lower_bound_field_expr(
-                program, arena, wcond_fld, do_domain_g, int_width, real_width,
-                local_vars=state.local_vars or None, optional_bindings=state.optional_bindings,
-                non_ptr_shadows=state.non_ptr_shadows,
+        if isinstance(wcond_fld, (SourceChild, SourceChoice)):
+            w_setup, cond_expr = _lower_condition_with_result_cleanup(
+                program, arena, wcond_fld, do_domain_g, int_width, real_width, state,
             )
-            if isinstance(wcond_fld, (SourceChild, SourceChoice))
-            else CppLiteral(value="true")
-        )
+            if w_setup:
+                loop_body: list[CppStatement] = [
+                    *w_setup,
+                    CppIf(
+                        cond_obj=CppUnaryOp(op="!", operand=cond_expr),
+                        then_body=[CppBreak()],
+                    ),
+                    *body,
+                ]
+                return _wrap_construct_name_while(
+                    [CppWhile(cond_obj=CppLiteral(value="true"), body=loop_body)], cname
+                )
+        else:
+            cond_expr = CppLiteral(value="true")
         return _wrap_construct_name_while([CppWhile(cond_obj=cond_expr, body=body)], cname)
 
     var_name = source_scalar_str(syntax, "var_name").strip()

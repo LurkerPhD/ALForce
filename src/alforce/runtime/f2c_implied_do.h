@@ -183,6 +183,14 @@ struct implied_do {
     leaf_type* data() const {
         if (!_materialized) {
             _buf.clear();
+            if constexpr (!is_ac_array_value<value_type>::value
+                          && !is_tuple<value_type>::value) {
+                if (step > 0 && start <= end) {
+                    _buf.reserve(static_cast<std::size_t>((end - start) / step + 1));
+                } else if (step < 0 && start >= end) {
+                    _buf.reserve(static_cast<std::size_t>((start - end) / (-step) + 1));
+                }
+            }
             for_each([&](auto&& v) {
                 _buf.push_back(static_cast<leaf_type>(v));
             });

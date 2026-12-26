@@ -2517,6 +2517,13 @@ public:
             return *this;
         }
 
+        // Mirror of ``arrs_section::assign_elements`` and
+        // ``fortran_array::assign_elements``: pointer-component section
+        // assignments lower through ``.assign_elements(rhs)``, and this
+        // view's ``operator=`` writes in place with overlap safety.
+        template <typename Src>
+        void assign_elements(const Src& src) { *this = src; }
+
         // Read as a 1-based arr<T,R> in column-major element order — the
         // rank-R mirror of fortran_array::to_arr() (audit 3.14/3.14a: both
         // array types materialize shape-preserving).  A rank-1 slice

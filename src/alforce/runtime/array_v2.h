@@ -2856,6 +2856,11 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
         return _assign_from_ptr(av.data(), static_cast<int>(av.size()), av.elem_step());
     }
 
+    // Mirror of ``arrs_section::assign_elements`` for 1-D section views of
+    // pointer arrays; ``operator=`` writes in place with overlap safety.
+    template<typename Src>
+    void assign_elements(const Src& src) { *this = src; }
+
     template<typename Src, std::enable_if_t<!std::is_arithmetic_v<std::decay_t<Src>>, int> = 0>
     section_view_1d& operator+=(const Src& src) {
         const int n = static_cast<int>(src.size()) < this->_count

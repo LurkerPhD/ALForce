@@ -108,7 +108,7 @@ end subroutine convert
     )
     assert ok, errs
     assert "f2c::cmplx_double(scalar)" in cpp
-    assert "f2c::cmplx_double(_f2c_ea0.flat_elem(_f2c_ei))" in cpp
+    assert "f2c::cmplx_double(_f2c_ea0)" in cpp
     assert "f2c::cmplx_double(widened)" in cpp
 
 

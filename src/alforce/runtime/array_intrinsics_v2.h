@@ -16,7 +16,25 @@ template<> struct _abs_result<f2c_c8> { using type = f2c_r4; };
 template<> struct _abs_result<f2c_c16> { using type = f2c_r8; };
 #endif
 
-template<typename T, int N>
+struct _ew_abs_fn {
+    template<typename T>
+    __attribute__((always_inline)) auto operator()(const T& x) const {
+        if constexpr (std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16>) {
+            return std::hypot(x.r, x.i);
+        } else {
+            return std::abs(x);
+        }
+    }
+};
+
+template<typename A,
+         std::enable_if_t<_ew_operand_v<std::decay_t<A>>, int> = 0>
+__attribute__((always_inline)) inline auto abs(A&& a) {
+    return f2c::ew_map<0>(_ew_abs_fn{}, std::forward<A>(a));
+}
+
+template<typename T, int N,
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<typename _abs_result<T>::type, N> abs(const arr<T, N>& a) {
     using R = typename _abs_result<T>::type;
     arr<R, N> r; int n = a.capacity();
@@ -31,8 +49,8 @@ inline arr<typename _abs_result<T>::type, N> abs(const arr<T, N>& a) {
     return r;
 }
 template<typename V,
-         std::enable_if_t<(_is_ew_expr<std::decay_t<V>>::value
-                           || _has_to_arr<std::decay_t<V>>::value)
+         std::enable_if_t<!_ew_operand_v<std::decay_t<V>>
+                          && _has_to_arr<std::decay_t<V>>::value
                           && !_is_arr_type<std::decay_t<V>>::value, int> = 0>
 inline auto abs(const V& e) { return abs(e.to_arr()); }
 
@@ -5094,39 +5112,73 @@ inline auto _pow_materialize(const A& a) {
     return _cmp_operand<R>(a);
 }
 
-// Integer exponent: Fortran keeps the base's type here, and the scalar call
-// agrees.  ``pow_int`` stays the shared body (repeated multiplication, which
-// is what the standard's INTEGER**INTEGER means).
+// Lazy element-wise power over any _ew-capable array/view/expression and scalar
+// exponent: avoids materializing temporary arrays in hot loops such as
+// ``sum(vec(:, 2)**2)`` (dftd4/damping/atm.cpp, prima/bobyqb.cpp).
+template<typename S>
+struct _ew_pow_scalar_fn {
+    S y;
+    template<typename T>
+    __attribute__((always_inline)) auto operator()(const T& x) const {
+        if constexpr (std::is_integral_v<S>) {
+            if constexpr (sizeof(S) > 4 && (std::is_same_v<T, f2c_i8> || std::is_same_v<T, f2c_r4>
+                          || std::is_same_v<T, f2c_r8> || std::is_same_v<T, f2c_r16>
+                          || std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16>)) {
+                return f2c::pow(x, y);
+            } else {
+                return f2c::pow_int(x, static_cast<f2c_i4>(y));
+            }
+        } else {
+            return f2c::pow(x, y);
+        }
+    }
+};
+
+struct _ew_pow_pair_fn {
+    template<typename T, typename U>
+    __attribute__((always_inline)) auto operator()(const T& x, const U& y) const {
+        return f2c::pow(x, y);
+    }
+};
+
+template<typename A, typename S,
+         std::enable_if_t<_ew_operand_v<std::decay_t<A>>
+                          && _is_ew_scalar_v<std::decay_t<S>>
+                          && !_is_pow_array_v<S>, int> = 0>
+__attribute__((always_inline)) inline auto pow(A&& a, S y) {
+    return f2c::ew_map<0>(_ew_pow_scalar_fn<std::decay_t<S>>{y}, std::forward<A>(a));
+}
+
+template<typename A, typename B,
+         std::enable_if_t<_ew_operand_v<std::decay_t<A>>
+                          && _ew_operand_v<std::decay_t<B>>, int> = 0>
+__attribute__((always_inline)) inline auto pow(A&& a, B&& b) {
+    return f2c::ew_map<0>(_ew_pow_pair_fn{}, std::forward<A>(a), std::forward<B>(b));
+}
+
+// Integer exponent fallback for non-_ew arrays.
 template<typename T, int N, typename I,
-         std::enable_if_t<std::is_integral_v<I>, int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T> && std::is_integral_v<I>, int> = 0>
 inline arr<T, N> pow(const arr<T, N>& a, I m) {
     return pow_int(a, static_cast<f2c_i4>(m));
 }
 
 template<typename T, int N, typename U,
-         typename std::enable_if_t<!std::is_integral_v<std::decay_t<U>>
+         typename std::enable_if_t<!_is_ew_elem_v<T>
+                                   && !std::is_integral_v<std::decay_t<U>>
                                    && !_is_pow_array_v<U>, int> = 0>
 inline arr<_pow_scalar_t<T, U>, N> pow(const arr<T, N>& a, U y) {
     using R = _pow_scalar_t<T, U>;
     int n = a.capacity(); auto* d = a.data();
     arr<R, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
-    // The element is the SCALAR power of the same pair, so its result type
-    // and its arithmetic are the ones that rule already states — including
-    // the COMPLEX cases: a COMPLEX base raised to a REAL exponent stays
-    // COMPLEX and keeps its imaginary part (F2018 10.1.4), and R is deduced
-    // from exactly that call (``_pow_scalar_t``).  A ``static_cast<R>(double)``
-    // could not express it: it is AMBIGUOUS for a complex R and the only
-    // conversion that does exist, ``operator f2c_r4``, would DISCARD the
-    // imaginary part.
     for (int i = 0; i < n; i++) r._data.data()[i] = f2c::pow(d[i], y);
     return r;
 }
 
-// Element-wise array ** array (F2018 7.1.5 / 10.1.5): delegates each element
-// pair to scalar ``f2c::pow``, so the result element type and arithmetic
-// follow the single scalar authority (``_pow_scalar_t``).
+// Element-wise array ** array fallback for non-_ew arrays.
 template<typename T, typename U, int N, int M,
-         std::enable_if_t<N == M || N == 1 || M == 1, int> = 0>
+         std::enable_if_t<(!_is_ew_elem_v<T> || !_is_ew_elem_v<U>)
+                          && (N == M || N == 1 || M == 1), int> = 0>
 inline auto pow(const arr<T, N>& a, const arr<U, M>& b)
     -> arr<_pow_scalar_t<T, U>, (N == 1 && M > 1) ? M : N> {
     using R = _pow_scalar_t<T, U>;
@@ -5148,6 +5200,7 @@ inline auto pow(const arr<T, N>& a, const arr<U, M>& b)
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
                           && _has_to_arr<std::decay_t<B>>::value
+                          && !(_ew_operand_v<std::decay_t<A>> && _ew_operand_v<std::decay_t<B>>)
                           && !(_is_arr_type<std::decay_t<A>>::value
                                && _is_arr_type<std::decay_t<B>>::value),
                           int> = 0>
@@ -5164,14 +5217,8 @@ inline arr<T, N> pow_int(const arr<T, N>& a, f2c_i4 m) {
     return r;
 }
 
-// The same two over a NATIVE-Fortran descriptor (``f2c::array<T,R,f2c::abi>``
-// — the assumed-shape actual ``a ** 2`` is often bound as one).  The
-// descriptor is not an ``arr``, so the overloads above never saw it and the
-// element-wise power of an assumed-shape array had no candidate at all
-// (measured: gap_dg_bound_8's ``SIZE(a ** 2)``).  The result is the owning
-// ``arr`` the element-wise operators return, shaped like the descriptor.
 template<typename T, int R, typename I,
-         std::enable_if_t<std::is_integral_v<I>, int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T> && std::is_integral_v<I>, int> = 0>
 inline arr<T, R> pow(const fortran_array<T, R>& a, I m) {
     std::array<int, R> dims;
     for (int k = 0; k < R; ++k) dims[k] = a.extent(k);
@@ -5182,14 +5229,14 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, I m) {
     return r;
 }
 
-template<typename T, int R>
+template<typename T, int R,
+         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
 inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
     std::array<int, R> dims;
     for (int k = 0; k < R; ++k) dims[k] = a.extent(k);
     arr<T, R> r(dims);
     const int n = static_cast<int>(a.size());
     for (int i = 0; i < n; i++) {
-        // Same COMPLEX rule as the ``arr`` overload above.
         if constexpr (std::is_same_v<T, f2c_c8>)
             r.data()[i] = f2c::pow(a.flat_elem(i), static_cast<f2c_r4>(y));
         else if constexpr (std::is_same_v<T, f2c_c16>)
@@ -5202,13 +5249,14 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
 }
 
 template<typename T, int R, typename S,
-         std::enable_if_t<!_is_pow_array_v<S>, int> = 0>
+         std::enable_if_t<!_is_ew_elem_v<T> && !_is_pow_array_v<S>, int> = 0>
 inline auto pow(const arrs_section<T, R>& a, S y) {
     return f2c::pow(_pow_materialize(a), y);
 }
 
 template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
+         std::enable_if_t<!_ew_operand_v<std::decay_t<A>>
+                          && _has_to_arr<A>::value
                           && !_is_arr_type<std::decay_t<A>>::value
                           && !is_abi_descriptor<std::decay_t<A>>::value
                           && !_is_pow_array_v<S>, int> = 0>

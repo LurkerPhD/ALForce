@@ -1394,7 +1394,12 @@ inline f2c_r4 tand(f2c_r4 x) {
 // which affects rounding at intermediate steps.
 template<typename T>
 inline constexpr T pow_int(T x, f2c_i4 m) {
+    if (m == 2) return x * x;
+    if (m == 1) return x;
+    if (m == 3) return x * x * x;
     if (m == 0) return static_cast<T>(1.0);
+    if (m == -1) return static_cast<T>(1.0) / x;
+    if (m == -2) return static_cast<T>(1.0) / (x * x);
     bool neg = m < 0;
     // |INT_MIN| is not representable in f2c_i4: negating it would
     // overflow (UB) and the resulting negative n never reaches 0 via

@@ -200,6 +200,17 @@ struct _is_sec_slot
     : std::integral_constant<bool, _is_open_tag<V>::value
                                    || std::is_convertible_v<V, int>> {};
 
+// True iff a 2D bare section call is exactly (all_bound, integral) or
+// (integral, all_bound) — routed to the lightweight 1D section_view_1d
+// overloads instead of the generic arrs_section path.  Explicit
+// <all_bound, all_bound> specialization disambiguates a(:,:).
+template<typename... Ts> struct _is_fast_2d_slice : std::false_type {};
+template<typename I> struct _is_fast_2d_slice<all_bound, I>
+    : std::bool_constant<std::is_integral_v<I>> {};
+template<typename I> struct _is_fast_2d_slice<I, all_bound>
+    : std::bool_constant<std::is_integral_v<I>> {};
+template<> struct _is_fast_2d_slice<all_bound, all_bound> : std::false_type {};
+
 // A writable SECTION of a column-major array (defined at the end of this
 // header, where both array types are complete).  Forward-declared here
 // because the brace-subscript overloads inside those classes return one.
@@ -1532,10 +1543,27 @@ struct arr {
     // (ints and tags alike), constrained so that at least one tag is present
     // — which is also what keeps it clear of element access, whose slots must
     // all be convertible to int.
+    template<typename A0, typename A1, int M = N,
+             std::enable_if_t<M == 2 && _is_ew_elem_v<T>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>
+                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
+    __attribute__((always_inline)) auto operator()(A0, A1 x2) {
+        return this->col(static_cast<int>(x2));
+    }
+
+    template<typename A0, typename A1, int M = N,
+             std::enable_if_t<M == 2 && _is_ew_elem_v<T>
+                 && std::is_integral_v<std::decay_t<A0>>
+                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
+    __attribute__((always_inline)) auto operator()(A0 x1, A1) {
+        return this->row(static_cast<int>(x1));
+    }
+
     template<typename... A,
              std::enable_if_t<(sizeof...(A) == N)
                  && (_is_sec_slot<std::decay_t<A>>::value && ...)
-                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+                 && (_is_open_tag<std::decay_t<A>>::value || ...)
+                 && !(N == 2 && _is_ew_elem_v<T> && _is_fast_2d_slice<std::decay_t<A>...>::value), int> = 0>
     auto operator()(A... a) {
         int _o[N], _s[N], _c[N], _e[N];
         _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
@@ -2868,6 +2896,11 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
     bool contiguous() const { return this->_step() == 1; }
     int extent(int d) const { return d == 0 ? this->_count : 0; }
     int elem_stride(int d) const { return d == 0 ? this->_step() : 0; }
+    T* first_elem() const { return this->_start; }
+    int section_rank() const { return 1; }
+    std::ptrdiff_t section_step(int d) const {
+        return d == 1 ? static_cast<std::ptrdiff_t>(this->_step()) : 0;
+    }
     int lbound(int) const { return 1; }
     T* data() { return this->_start; }
     const T* data() const { return this->_start; }
@@ -2959,10 +2992,9 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
     }
 
     template<typename V>
-    __attribute__((always_inline)) bool _assign_ew(const V& e0) {
+    __attribute__((always_inline)) bool _assign_ew(V e) {
         const int n = this->_count;
         if (n <= 0) return true;
-        const V e = e0;
         const int m = n < e._n() ? n : e._n();
         if (m <= 0) return true;
         T* d = this->_start;
@@ -3874,10 +3906,40 @@ public:
     // what keeps this clear of the element accessor (whose slots all convert
     // to int).  The braced family above cannot serve a call with no brace at
     // all, so without this overload the call fell to the element accessor.
+    template<typename A0, typename A1, int M = R,
+             std::enable_if_t<M == 2 && _is_ew_elem_v<T>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>
+                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, true> operator()(A0, A1 x2) {
+        return section_view_1d<T, 2, true>(_buf + (static_cast<int>(x2) - _spec[3]) * _spec[0], _spec[0]);
+    }
+    template<typename A0, typename A1, int M = R,
+             std::enable_if_t<M == 2 && _is_ew_elem_v<T>
+                 && std::is_same_v<std::decay_t<A0>, all_bound>
+                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, true> operator()(A0, A1 x2) const {
+        return section_view_1d<T, 2, true>(const_cast<T*>(_buf) + (static_cast<int>(x2) - _spec[3]) * _spec[0], _spec[0]);
+    }
+    template<typename A0, typename A1, int M = R,
+             std::enable_if_t<M == 2 && _is_ew_elem_v<T>
+                 && std::is_integral_v<std::decay_t<A0>>
+                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0 x1, A1) {
+        return section_view_1d<T, 2, false>(_buf + (static_cast<int>(x1) - _spec[2]), _spec[1], _spec[0]);
+    }
+    template<typename A0, typename A1, int M = R,
+             std::enable_if_t<M == 2 && _is_ew_elem_v<T>
+                 && std::is_integral_v<std::decay_t<A0>>
+                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0 x1, A1) const {
+        return section_view_1d<T, 2, false>(const_cast<T*>(_buf) + (static_cast<int>(x1) - _spec[2]), _spec[1], _spec[0]);
+    }
+
     template<typename... A,
              std::enable_if_t<(sizeof...(A) == R)
                  && (_is_sec_slot<std::decay_t<A>>::value && ...)
-                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+                 && (_is_open_tag<std::decay_t<A>>::value || ...)
+                 && !(R == 2 && _is_ew_elem_v<T> && _is_fast_2d_slice<std::decay_t<A>...>::value), int> = 0>
     auto operator()(A... a) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
@@ -3885,7 +3947,8 @@ public:
     template<typename... A,
              std::enable_if_t<(sizeof...(A) == R)
                  && (_is_sec_slot<std::decay_t<A>>::value && ...)
-                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+                 && (_is_open_tag<std::decay_t<A>>::value || ...)
+                 && !(R == 2 && _is_ew_elem_v<T> && _is_fast_2d_slice<std::decay_t<A>...>::value), int> = 0>
     auto operator()(A... a) const {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
@@ -7513,6 +7576,275 @@ struct _ew_neg {
     operator arr<value_type, _static_out_rank>() const { return to_arr(); }
 };
 
+template<typename T, int N>
+struct _ew_own {
+    using _f2c_ew_tag = void;
+    using value_type = T;
+    static constexpr int _f2c_rank = N;
+    arr<T, N> _a;
+    const T* _p;
+    std::ptrdiff_t _stride;
+    int _cnt;
+    explicit _ew_own(arr<T, N>&& a) noexcept
+        : _a(std::move(a)), _p(_a.data()),
+          _stride(static_cast<std::ptrdiff_t>(_a._is_view() ? _a.elem_step() : 1)),
+          _cnt(_a.capacity()) {}
+    _ew_own(const _ew_own& o)
+        : _a(o._a), _p(_a.data()),
+          _stride(static_cast<std::ptrdiff_t>(_a._is_view() ? _a.elem_step() : 1)),
+          _cnt(_a.capacity()) {}
+    _ew_own(_ew_own&& o) noexcept
+        : _a(std::move(o._a)), _p(_a.data()),
+          _stride(static_cast<std::ptrdiff_t>(_a._is_view() ? _a.elem_step() : 1)),
+          _cnt(_a.capacity()) {}
+    __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) int _n() const { return _cnt; }
+    __attribute__((always_inline)) int size() const { return _cnt; }
+    __attribute__((always_inline)) int extent(int d) const { return _parent_extent(d); }
+    __attribute__((always_inline)) int lbound(int) const { return 1; }
+    __attribute__((always_inline)) int _parent_extent(int d) const {
+        return (d >= 0 && d < N) ? _a._dims[static_cast<std::size_t>(d)] : 0;
+    }
+    __attribute__((always_inline)) T _at(int i) const {
+        return _stride == 1 ? _p[i] : _p[static_cast<std::ptrdiff_t>(i) * _stride];
+    }
+    __attribute__((always_inline)) T _atg(int i) const { return _at(i); }
+    __attribute__((always_inline)) T flat_elem(int i) const { return _at(i); }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi,
+                                               std::uintptr_t, std::ptrdiff_t) const {
+        if (!_p || _cnt <= 0) return false;
+        const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p);
+        const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+            _p + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
+        const std::uintptr_t l = a < b ? a : b;
+        const std::uintptr_t h = a < b ? b : a;
+        return !(h < lo || l > hi);
+    }
+    arr<T, N> to_arr() const { return _a; }
+    template<int SR = N>
+    arr<T, SR> to_arr_ranked() const {
+        if constexpr (SR == N) return _a;
+        std::array<int, SR> dims{};
+        for (int d = 0; d < SR; ++d) dims[d] = _parent_extent(d);
+        arr<T, SR> r(typename arr<T, SR>::_uninit_tag{}, dims);
+        const int cap = r.capacity();
+        const int m = _cnt < cap ? _cnt : cap;
+        T* o = r.data();
+        for (int i = 0; i < m; ++i) o[i] = _at(i);
+        return r;
+    }
+};
+
+template<std::size_t I, typename... Ts>
+constexpr std::size_t _ew_first_arr_idx() {
+    if constexpr (I >= sizeof...(Ts)) return 0;
+    else if constexpr (is_f2c_array_v<std::tuple_element_t<I, std::tuple<Ts...>>>) return I;
+    else return _ew_first_arr_idx<I + 1, Ts...>();
+}
+
+template<int ExplicitRank, typename Fn, typename... Args>
+struct _ew_map : private Fn {
+    using _f2c_ew_tag = void;
+    static constexpr std::size_t _lead_idx = _ew_first_arr_idx<0, Args...>();
+    using _lead_t = std::tuple_element_t<_lead_idx, std::tuple<Args...>>;
+    using value_type = std::decay_t<decltype(std::declval<const Fn&>()(
+        std::declval<typename Args::value_type>()...))>;
+    static constexpr int _f2c_rank =
+        (ExplicitRank > 0) ? ExplicitRank : f2c_parent_rank_v<_lead_t>;
+    static constexpr int _static_out_rank =
+        (ExplicitRank > 0)
+            ? ExplicitRank
+            : ((is_f2c_array_v<_lead_t> && f2c_result_rank_v<_lead_t> > 1)
+                ? f2c_result_rank_v<_lead_t>
+                : 1);
+
+    std::tuple<Args...> _args;
+
+    __attribute__((always_inline)) _ew_map(Fn fn, std::tuple<Args...> args)
+        : Fn(std::move(fn)), _args(std::move(args)) {}
+
+    template<std::size_t... Is>
+    __attribute__((always_inline)) bool _lin_impl(std::index_sequence<Is...>) const {
+        return (... && std::get<Is>(_args)._lin());
+    }
+    __attribute__((always_inline)) bool _lin() const {
+        return _lin_impl(std::index_sequence_for<Args...>{});
+    }
+
+    template<std::size_t... Is>
+    __attribute__((always_inline)) int _n_impl(std::index_sequence<Is...>) const {
+        int m = __INT_MAX__;
+        ((m = std::get<Is>(_args)._n() < m ? std::get<Is>(_args)._n() : m), ...);
+        return m;
+    }
+    __attribute__((always_inline)) int _n() const {
+        return _n_impl(std::index_sequence_for<Args...>{});
+    }
+    __attribute__((always_inline)) int size() const { return _n(); }
+    __attribute__((always_inline)) int extent(int d) const {
+        return static_cast<int>(array_traits<_ew_map>::extent(*this, d));
+    }
+    __attribute__((always_inline)) int lbound(int) const { return 1; }
+    __attribute__((always_inline)) int _parent_extent(int d) const {
+        return _ew_node_parent_extent(std::get<_lead_idx>(_args), d);
+    }
+
+    template<std::size_t... Is>
+    __attribute__((always_inline)) value_type _at_impl(int i, std::index_sequence<Is...>) const {
+        return static_cast<const Fn&>(*this)(std::get<Is>(_args)._at(i)...);
+    }
+    __attribute__((always_inline)) value_type _at(int i) const {
+        return _at_impl(i, std::index_sequence_for<Args...>{});
+    }
+
+    template<std::size_t... Is>
+    value_type _atg_impl(int i, std::index_sequence<Is...>) const {
+        return static_cast<const Fn&>(*this)(std::get<Is>(_args)._atg(i)...);
+    }
+    value_type _atg(int i) const {
+        return _atg_impl(i, std::index_sequence_for<Args...>{});
+    }
+
+    __attribute__((always_inline)) value_type flat_elem(int i) const {
+        return _lin() ? _at(i) : _atg(i);
+    }
+    template<int D, typename A0, typename... An>
+    __attribute__((always_inline)) int _ew_idx(A0 a0, An... an) const {
+        if constexpr (sizeof...(An) == 0) return static_cast<int>(a0) - 1;
+        else return (static_cast<int>(a0) - 1) + _parent_extent(D) * _ew_idx<D + 1>(an...);
+    }
+    __attribute__((always_inline)) value_type operator()(int i) const { return flat_elem(i - 1); }
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 2)
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
+    __attribute__((always_inline)) value_type operator()(I... idx) const {
+        return flat_elem(_ew_idx<0>(idx...));
+    }
+
+    template<std::size_t... Is>
+    __attribute__((always_inline)) bool _clash_impl(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        std::ptrdiff_t stride, std::index_sequence<Is...>) const {
+        return (... || std::get<Is>(_args)._clash(lo, hi, base, stride));
+    }
+    __attribute__((always_inline)) bool _clash(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        std::ptrdiff_t stride) const {
+        return _clash_impl(lo, hi, base, stride, std::index_sequence_for<Args...>{});
+    }
+
+    arr<value_type, _static_out_rank> to_arr() const {
+        if constexpr (_static_out_rank > 1) {
+            return to_arr_ranked<_static_out_rank>();
+        } else {
+            const int n = _n();
+            arr<value_type, 1> r(typename arr<value_type, 1>::_uninit_tag{}, std::array<int, 1>{n});
+            value_type* o = r.data();
+            if (_lin()) { for (int i = 0; i < n; ++i) o[i] = _at(i); }
+            else        { for (int i = 0; i < n; ++i) o[i] = _atg(i); }
+            return r;
+        }
+    }
+    template<int SR = (_f2c_rank > 0 ? _f2c_rank : 1)>
+    arr<value_type, SR> to_arr_ranked() const {
+        std::array<int, SR> dims{};
+        const int rr = array_traits<_ew_map>::runtime_rank(*this);
+        if (rr == SR) {
+            for (int d = 0; d < SR; ++d)
+                dims[d] = static_cast<int>(array_traits<_ew_map>::extent(*this, d));
+        } else {
+            for (int d = 0; d < SR; ++d)
+                dims[d] = _parent_extent(d);
+        }
+        arr<value_type, SR> r(typename arr<value_type, SR>::_uninit_tag{}, dims);
+        const int n = _n();
+        const int cap = r.capacity();
+        const int m = n < cap ? n : cap;
+        value_type* o = r.data();
+        if (_lin()) { for (int i = 0; i < m; ++i) o[i] = _at(i); }
+        else        { for (int i = 0; i < m; ++i) o[i] = _atg(i); }
+        return r;
+    }
+    operator arr<value_type, _static_out_rank>() const { return to_arr(); }
+};
+
+template<typename T, int N>
+struct array_traits<_ew_own<T, N>> {
+    static constexpr bool is_array = true;
+    using value_type = T;
+    static constexpr int static_parent_rank = N;
+    static constexpr int static_result_rank = N;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static constexpr array_value_policy value_policy =
+        (N > 1) ? array_value_policy::materialize_own_rank : array_value_policy::materialize_at_rank;
+    static int runtime_rank(const _ew_own<T, N>&) { return N; }
+    static std::size_t size(const _ew_own<T, N>& a) {
+        return a._cnt > 0 ? static_cast<std::size_t>(a._cnt) : 0;
+    }
+    static std::ptrdiff_t extent(const _ew_own<T, N>& a, int d) {
+        return static_cast<std::ptrdiff_t>(a._parent_extent(d));
+    }
+    static std::ptrdiff_t lbound(const _ew_own<T, N>&, int) { return 1; }
+    static bool runtime_contiguous(const _ew_own<T, N>& a) { return a._stride == 1; }
+    static T flat_elem(const _ew_own<T, N>& a, std::size_t i) {
+        return a._at(static_cast<int>(i));
+    }
+    static arr<T, 1> copy_owned_flat(const _ew_own<T, N>& a) {
+        return a.template to_arr_ranked<1>();
+    }
+};
+
+template<int ExplicitRank, typename Fn, typename... Args>
+struct array_traits<_ew_map<ExplicitRank, Fn, Args...>> {
+    using _M = _ew_map<ExplicitRank, Fn, Args...>;
+    using _L = typename _M::_lead_t;
+    static constexpr bool is_array = true;
+    using value_type = typename _M::value_type;
+    static constexpr int static_parent_rank = _M::_f2c_rank;
+    static constexpr int static_result_rank =
+        (ExplicitRank > 0) ? ExplicitRank : f2c_result_rank_v<_L>;
+    static constexpr bool is_contiguous_static = false;
+    static constexpr bool has_data = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_section = false;
+    static constexpr bool is_lazy_expr = true;
+    static constexpr array_value_policy value_policy =
+        (static_result_rank > 1)
+            ? array_value_policy::materialize_own_rank
+            : array_value_policy::materialize_at_rank;
+    static int runtime_rank(const _M& a) {
+        if constexpr (ExplicitRank > 0) return ExplicitRank;
+        else if constexpr (is_f2c_array_v<_L>)
+            return array_traits<std::decay_t<_L>>::runtime_rank(std::get<_M::_lead_idx>(a._args));
+        else return 1;
+    }
+    static std::size_t size(const _M& a) {
+        const int n = a.size();
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    static std::ptrdiff_t extent(const _M& a, int d) {
+        if constexpr (is_f2c_array_v<_L>)
+            return array_traits<std::decay_t<_L>>::extent(std::get<_M::_lead_idx>(a._args), d);
+        else return d == 0 ? static_cast<std::ptrdiff_t>(a.size()) : 0;
+    }
+    static std::ptrdiff_t lbound(const _M& a, int d) {
+        if constexpr (is_f2c_array_v<_L>)
+            return array_traits<std::decay_t<_L>>::lbound(std::get<_M::_lead_idx>(a._args), d);
+        else return 1;
+    }
+    static bool runtime_contiguous(const _M&) { return false; }
+    static value_type flat_elem(const _M& a, std::size_t i) {
+        return a.flat_elem(static_cast<int>(i));
+    }
+    static arr<value_type, 1> copy_owned_flat(const _M& a) {
+        return a.template to_arr_ranked<1>();
+    }
+};
+
 // ── array_traits for arrs_section, vector_subscript_proxy, and _ew_* nodes ──
 template<typename A, int Rank>
 struct array_traits<vector_subscript_proxy<A, Rank>> {
@@ -7848,6 +8180,9 @@ template<typename T> struct _ew_kind<_ew_spread_1d<T>> { static constexpr int va
 template<typename S> struct _ew_kind<_ew_scl<S>> { static constexpr int value = 1; };
 template<typename L, typename Rt, int Op> struct _ew_kind<_ew_bin<L, Rt, Op>> { static constexpr int value = 1; };
 template<typename E> struct _ew_kind<_ew_neg<E>> { static constexpr int value = 1; };
+template<typename T, int N> struct _ew_kind<_ew_own<T, N>> { static constexpr int value = 1; };
+template<int ExplicitRank, typename Fn, typename... Args>
+struct _ew_kind<_ew_map<ExplicitRank, Fn, Args...>> { static constexpr int value = 1; };
 
 template<typename A, typename B>
 struct _ew_pair_ok {
@@ -7904,6 +8239,93 @@ F2C_EW_OPERATOR(-, 1)
 F2C_EW_OPERATOR(*, 2)
 F2C_EW_OPERATOR(/, 3)
 #undef F2C_EW_OPERATOR
+
+// ── Generic lazy N-ary elemental map: f2c::ew_map<OutR>(fn, args...) ──
+template<typename X>
+inline constexpr bool _ew_map_arg_ok_v =
+    _is_ew_scalar_v<std::decay_t<X>> || _ew_operand_v<std::decay_t<X>>;
+
+template<typename X>
+__attribute__((always_inline)) inline auto _ew_map_wrap(X&& x) {
+    using D = std::decay_t<X>;
+    if constexpr (_is_ew_scalar_v<D>) {
+        return _ew_scl<D>{x};
+    } else if constexpr (_is_ew_expr<D>::value) {
+        return std::forward<X>(x);
+    } else if constexpr (_is_arr_type<D>::value && !std::is_lvalue_reference_v<X>) {
+        return _ew_own<typename D::value_type, D::_f2c_rank>(std::move(x));
+    } else {
+        return _ew_wrap_sec(x);
+    }
+}
+
+template<typename X>
+inline auto _ew_fallback_prep(X&& x) {
+    using D = std::decay_t<X>;
+    if constexpr (_is_ew_scalar_v<D>) return x;
+    else if constexpr (_is_arr_type<D>::value) return std::forward<X>(x);
+    else return x.to_arr();
+}
+
+template<typename X>
+inline auto _ew_fallback_elem(const X& x, int i) {
+    using D = std::decay_t<X>;
+    if constexpr (_is_ew_scalar_v<D>) return x;
+    else return x.flat_elem(i);
+}
+
+template<int OutR = 0, typename Fn, typename... Args>
+__attribute__((always_inline)) inline auto ew_map(Fn&& fn, Args&&... args) {
+    if constexpr ((_ew_map_arg_ok_v<Args> && ...)) {
+        return _ew_map<OutR, std::decay_t<Fn>,
+                       decltype(_ew_map_wrap(std::forward<Args>(args)))...>{
+            std::forward<Fn>(fn),
+            std::tuple<decltype(_ew_map_wrap(std::forward<Args>(args)))...>(
+                _ew_map_wrap(std::forward<Args>(args))...)};
+    } else {
+        auto prepped = std::make_tuple(_ew_fallback_prep(std::forward<Args>(args))...);
+        constexpr std::size_t LI = _ew_first_arr_idx<0, decltype(_ew_fallback_prep(std::forward<Args>(args)))...>();
+        const auto& lead = std::get<LI>(prepped);
+        constexpr int R = OutR > 0 ? OutR : std::decay_t<decltype(lead)>::_f2c_rank;
+        using ValT = std::decay_t<decltype(fn(
+            _ew_fallback_elem(std::declval<const decltype(_ew_fallback_prep(std::forward<Args>(args)))&>(), 0)...))>;
+        std::array<int, R> dims{};
+        for (int d = 0; d < R; ++d) dims[d] = lead.extent(d);
+        arr<ValT, R> r(typename arr<ValT, R>::_uninit_tag{}, dims);
+        const int n = lead.capacity();
+        ValT* o = r.data();
+        for (int i = 0; i < n; ++i) {
+            o[i] = std::apply(
+                [&](const auto&... xs) { return fn(_ew_fallback_elem(xs, i)...); }, prepped);
+        }
+        return r;
+    }
+}
+
+// ── Lazy comparisons on _ew_* expressions (returns _ew_map<0, ..., f2c_l4>) ──
+// Gated strictly on at least one operand being an _ew_* tree node so existing
+// eager arr / fortran_array comparison overloads stay unambiguous.
+#define F2C_EW_CMP_OP(SYM, NAME)                                                        \
+    struct _ew_cmp_##NAME {                                                             \
+        template<typename X, typename Y>                                                \
+        __attribute__((always_inline)) f2c_l4 operator()(const X& x, const Y& y) const {\
+            return static_cast<f2c_l4>(x SYM y);                                        \
+        }                                                                               \
+    };                                                                                  \
+    template<typename A, typename B,                                                    \
+             std::enable_if_t<(_is_ew_expr<std::decay_t<A>>::value                      \
+                               || _is_ew_expr<std::decay_t<B>>::value)                  \
+                              && _ew_map_arg_ok_v<A> && _ew_map_arg_ok_v<B>, int> = 0>  \
+    __attribute__((always_inline)) inline auto operator SYM(A&& a, B&& b) {             \
+        return f2c::ew_map<0>(_ew_cmp_##NAME{}, std::forward<A>(a), std::forward<B>(b));\
+    }
+F2C_EW_CMP_OP(<, lt)
+F2C_EW_CMP_OP(<=, le)
+F2C_EW_CMP_OP(>, gt)
+F2C_EW_CMP_OP(>=, ge)
+F2C_EW_CMP_OP(==, eq)
+F2C_EW_CMP_OP(!=, ne)
+#undef F2C_EW_CMP_OP
 
 // ── Rvalue arr<T, N>&& eager/in-place operators ────────────────────────
 // An rvalue arr temporary (e.g. ``a.to_arr() - b`` inside a forwarding

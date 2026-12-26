@@ -119,6 +119,26 @@ def test_requires_covers_ctx_reads():
     )
 
 
+def test_one_pass_per_file():
+    """Every file under src/alforce/passes/ defines at most one Pass subclass."""
+    violations = []
+    for pyfile in sorted(SRC.glob("*.py")):
+        tree = ast.parse(pyfile.read_text(encoding="utf-8"), filename=str(pyfile))
+        pass_classes = []
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            bases = [ast.unparse(b) for b in node.bases]
+            if any(b == "Pass" or b.endswith(".Pass") for b in bases):
+                pass_classes.append(node.name)
+        if len(pass_classes) > 1:
+            violations.append(f"{pyfile.name}: {pass_classes}")
+    assert not violations, (
+        "Each file in src/alforce/passes/ must contain at most one Pass subclass.  "
+        "Violations:\n" + "\n".join(violations)
+    )
+
+
 def _make_requiring_pass(name: str, requires) -> Pass:
     class _P(Pass):
         def run(self, ctx, input_data):

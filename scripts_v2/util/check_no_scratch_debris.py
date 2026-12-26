@@ -54,6 +54,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Directory names that only ever hold generated output.
 BAD_DIRS = {"out", "_out", "ref"}
+# Directory prefixes created by ad-hoc scratch/probe experiments inside the checkout.
+BAD_DIR_PREFIXES = ("_scratch", ".scratch", "_probe", ".probe", "_tmp", ".tmp")
 # Build/generated extensions that are gitignored elsewhere but must never be
 # an untracked surprise at a path we are about to read as source.
 BAD_SUFFIXES = {".mod", ".smod", ".o", ".obj", ".a", ".so", ".gch", ".pch"}
@@ -64,12 +66,19 @@ FORT_UNIT_RE = re.compile(r"^fort\.\d+$")
 
 
 def _untracked() -> list[str]:
+    # Prefer `git ls-files --others`: unlike `git status`, it does not fail
+    # with non-zero exit when a submodule path is symlinked inside a worktree.
     r = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "--", ".", ":!.pi"],
+        cwd=ROOT, capture_output=True, text=True)
+    if r.returncode == 0:
+        return [line for line in r.stdout.splitlines() if line]
+    r2 = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all", "--", ".", ":!.pi"],
         cwd=ROOT, capture_output=True, text=True)
-    if r.returncode != 0:
+    if r2.returncode != 0:
         return []
-    return [line[3:] for line in r.stdout.splitlines() if line.startswith("?? ")]
+    return [line[3:] for line in r2.stdout.splitlines() if line.startswith("?? ")]
 
 
 def _is_elf(path: Path) -> bool:
@@ -160,13 +169,23 @@ def find_debris(paths: list[str] | None = None) -> list[tuple[str, str]]:
         if not p.is_absolute():
             p = ROOT / rel
         parts = p.parts
-        hit = BAD_DIRS.intersection(parts)
+        rel_parts = p.relative_to(ROOT).parts if p.is_relative_to(ROOT) else parts
+        hit = BAD_DIRS.intersection(rel_parts[:-1] if len(rel_parts) > 1 else rel_parts)
         if hit:
             found.append((rel, f"generated-output directory {sorted(hit)[0]!r}"))
             seen.add(rel)
             continue
+        bad_pref = [seg for seg in rel_parts[:-1] if seg.startswith(BAD_DIR_PREFIXES)]
+        if bad_pref:
+            found.append((rel, f"scratch/probe directory {bad_pref[0]!r}"))
+            seen.add(rel)
+            continue
         if p.suffix in BAD_SUFFIXES:
             found.append((rel, f"build artifact {p.suffix!r}"))
+            seen.add(rel)
+            continue
+        if p.is_file() and _is_elf(p):
+            found.append((rel, "compiled ELF binary in checkout"))
             seen.add(rel)
             continue
         if len(parts) == len(ROOT.parts) + 1:

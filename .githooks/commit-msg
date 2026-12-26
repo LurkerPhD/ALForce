@@ -1,35 +1,78 @@
 #!/usr/bin/env bash
-# Enforce, for every MERGE commit: the incoming branch must contain HEAD.
+# Enforce commit-message and merge invariants:
+#   1. For MERGE commits: the incoming branch must contain HEAD (rebase first).
+#   2. For normal commits:
+#      - English only (no CJK characters in subject or body).
+#      - Subject uses conventional prefix (fix:/refactor:/feat:/gap:/upd:/...).
+#      - `gap:` commits must not stage `src/` files (one commit, one layer).
 #
-# Why: a stale branch merges cleanly only by luck.  It was developed and
-# measured against an older tree, so a clean textual merge says nothing about
-# whether its behaviour still holds against today's `src/` — and a conflict
-# says even less, because the conflict is resolved by hand on neither side's
-# evidence.  A branch that already contains HEAD has been rebased onto the
-# current tip, so its own verification ran against the tree it is joining.
-#
-# Rebase first (in the branch's own worktree), then merge:
-#     git -C <worktree> rebase master     # re-run its verification there
-#     git merge --no-ff <branch>
-#
-# Deliberate bypass (absorbing an old release branch on purpose):
+# Deliberate bypass:
 #     git commit --no-verify
 set -u
 
-merge_head=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null) || exit 0
-[ -n "$merge_head" ] || exit 0
+msg_file="${1:-}"
+merge_head=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null) || merge_head=""
 
-head=$(git rev-parse HEAD)
-git merge-base --is-ancestor "$head" "$merge_head" && exit 0
+if [ -n "$merge_head" ]; then
+    head=$(git rev-parse HEAD)
+    git merge-base --is-ancestor "$head" "$merge_head" && exit 0
 
-echo "commit-msg: refusing a merge of a branch that does not contain HEAD." >&2
-echo "  HEAD             $(git rev-parse --short "$head")" >&2
-echo "  incoming tip     $(git rev-parse --short "$merge_head")" >&2
-echo "  common ancestor  $(git merge-base "$head" "$merge_head" | cut -c1-8)" >&2
-echo "" >&2
-echo "  Rebase it onto HEAD first, verify it THERE, then merge:" >&2
-echo "    git -C <branch-worktree> rebase $(git rev-parse --short "$head")" >&2
-echo "    git merge --no-ff <branch>" >&2
-echo "" >&2
-echo "  To abandon this merge:  git merge --abort" >&2
-exit 1
+    echo "commit-msg: refusing a merge of a branch that does not contain HEAD." >&2
+    echo "  HEAD             $(git rev-parse --short "$head")" >&2
+    echo "  incoming tip     $(git rev-parse --short "$merge_head")" >&2
+    echo "  common ancestor  $(git merge-base "$head" "$merge_head" | cut -c1-8)" >&2
+    echo "" >&2
+    echo "  Rebase it onto HEAD first, verify it THERE, then merge:" >&2
+    echo "    git -C <branch-worktree> rebase $(git rev-parse --short "$head")" >&2
+    echo "    git merge --no-ff <branch>" >&2
+    echo "" >&2
+    echo "  To abandon this merge:  git merge --abort" >&2
+    exit 1
+fi
+
+if [ -n "$msg_file" ] && [ -f "$msg_file" ]; then
+    staged=$(git diff --cached --name-only 2>/dev/null || true)
+    python3 - "$msg_file" "$staged" <<'PY' || exit 1
+import re
+import sys
+from pathlib import Path
+
+msg_path = Path(sys.argv[1])
+staged_files = [line.strip() for line in sys.argv[2].splitlines() if line.strip()]
+raw_lines = msg_path.read_text(encoding="utf-8", errors="replace").splitlines()
+lines = [line for line in raw_lines if not line.startswith("#")]
+while lines and not lines[0].strip():
+    lines.pop(0)
+if not lines:
+    sys.exit(0)
+
+subject = lines[0].strip()
+body_text = "\n".join(lines)
+
+if re.search(r"[\u4e00-\u9fff]", body_text):
+    print("commit-msg: commit messages must be in English (found CJK characters).", file=sys.stderr)
+    print(f"  subject: {subject}", file=sys.stderr)
+    sys.exit(1)
+
+if not subject.startswith(("Merge ", "Revert ", "fixup!", "squash!")):
+    prefix_re = re.compile(
+        r"^(fix|refactor|feat|gap|upd|chore|docs|test|ci|perf|build|style)(\([^)]+\))?: .+"
+    )
+    if not prefix_re.match(subject):
+        print(
+            "commit-msg: subject must start with a conventional prefix "
+            "(fix:/refactor:/feat:/gap:/upd:/test:/docs:/chore:/ci:/perf:).",
+            file=sys.stderr,
+        )
+        print(f"  got: {subject!r}", file=sys.stderr)
+        sys.exit(1)
+
+if subject.startswith("gap:") and any(p.startswith("src/") for p in staged_files):
+    src_hits = [p for p in staged_files if p.startswith("src/")]
+    print("commit-msg: 'gap:' commits must only touch tests/, not src/ (one commit, one layer).", file=sys.stderr)
+    print(f"  staged src/ files: {src_hits[:10]}", file=sys.stderr)
+    sys.exit(1)
+PY
+fi
+
+exit 0

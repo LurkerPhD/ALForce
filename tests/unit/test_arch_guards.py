@@ -544,3 +544,83 @@ def test_legacy_modules_are_removed_from_src():
         if (root / (mod.replace(".", "/") + ".py")).exists()
     ]
     assert not lingering, f"Deleted legacy modules reappeared in src/: {lingering}"
+
+
+def test_no_broad_except_return_none():
+    """Broad ``except: return None`` / ``except Exception: return None`` swallows bugs."""
+    violations = []
+    for pyfile in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(pyfile.read_text(encoding="utf-8"), filename=str(pyfile))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            is_broad = node.type is None or (
+                isinstance(node.type, ast.Name)
+                and node.type.id in ("Exception", "BaseException")
+            )
+            if is_broad and len(node.body) == 1 and isinstance(node.body[0], ast.Return):
+                val = node.body[0].value
+                if val is None or (isinstance(val, ast.Constant) and val.value is None):
+                    rel = pyfile.relative_to(SRC).as_posix()
+                    violations.append(f"{rel}:{node.lineno}")
+    assert not violations, (
+        "Broad 'except [Exception]: return None' silently swallows failures.  "
+        "Catch a specific exception or surface a diagnostic.  Violations:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_emitter_no_global_mutable_state():
+    """The CppIR emitter must stay stateless (no ``global`` mutations)."""
+    emitter_py = SRC / "cpp_ir" / "emitter.py"
+    tree = ast.parse(emitter_py.read_text(encoding="utf-8"), filename=str(emitter_py))
+    globals_found = [
+        f"emitter.py:{node.lineno}: global {', '.join(node.names)}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Global)
+    ]
+    assert not globals_found, (
+        "src/alforce/cpp_ir/emitter.py must remain stateless (no global statements).  "
+        "Violations:\n" + "\n".join(globals_found)
+    )
+
+
+def test_no_debugger_calls_in_src():
+    """No debugger breakpoints or pdb imports left in src/alforce/."""
+    violations = []
+    for pyfile in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(pyfile.read_text(encoding="utf-8"), filename=str(pyfile))
+        rel = pyfile.relative_to(SRC).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "breakpoint":
+                    violations.append(f"{rel}:{node.lineno}: breakpoint()")
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == "set_trace":
+                    violations.append(f"{rel}:{node.lineno}: .set_trace()")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in ("pdb", "ipdb"):
+                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module in ("pdb", "ipdb"):
+                violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
+    assert not violations, (
+        "Debugger statements must not be committed under src/alforce/.  "
+        "Violations:\n" + "\n".join(violations)
+    )
+
+
+def test_no_cjk_in_src_and_runtime():
+    """Python and C++ source/comments under src/alforce/ must be in English."""
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    violations = []
+    for pattern in ("**/*.py", "runtime/*.h"):
+        for path in sorted(SRC.glob(pattern)):
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if cjk_re.search(line):
+                    rel = path.relative_to(SRC).as_posix()
+                    violations.append(f"{rel}:{lineno}")
+                    break
+    assert not violations, (
+        "Comments and code under src/alforce/ must be English-only.  "
+        "Violations:\n" + "\n".join(violations)
+    )

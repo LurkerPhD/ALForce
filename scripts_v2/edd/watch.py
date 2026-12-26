@@ -1452,7 +1452,7 @@ def _populate_overview_layers_tree(
                     'dependency_layers': dep,
                 },
             },
-            expand=(c_key not in collapsed),
+            expand=(c_key in expanded),
         )
 
         for layer in layers:
@@ -1925,6 +1925,9 @@ class AlforceWatchApp(App[None]):
         self._tool_order: list[str] = []
         self._tools_signature: list[tuple[str, str, str, str, str]] = []
         self._tools_lang: str | None = None
+        self._overview_sig: Any = None
+        self._units_sig: Any = None
+        self._corpus_summary_sig: Any = None
         self._units_first_open: bool = True
         self._tools_first_open: bool = True
 
@@ -1953,7 +1956,7 @@ class AlforceWatchApp(App[None]):
     def on_mount(self) -> None:
         self.refresh_snapshot()
         self.call_after_refresh(self._refresh_overview_tree)
-        self.set_interval(self.interval, self.refresh_snapshot)
+        self.set_interval(self.interval, self._poll_snapshot)
         self.query_one('#overview-tree', Tree).focus()
 
     def on_resize(self) -> None:
@@ -1969,13 +1972,101 @@ class AlforceWatchApp(App[None]):
             return max(24, int(self.size.width) - hover_w)
         return None
 
-    def _refresh_overview_tree(self) -> None:
+    def _compute_overview_sig(self, max_width: int | None) -> Any:
+        corpora = self.snapshot.get('corpora') or {}
+        items: list[Any] = []
+        for cname, info in sorted(corpora.items()):
+            dep = info.get('dependency_layers') or {}
+            layers = dep.get('layers') or []
+            layer_sig = tuple(
+                (
+                    int(layer.get('index', 0)),
+                    int(layer.get('total', 0)),
+                    int(layer.get('unprocessed', 0)),
+                    int(layer.get('converted', 0)),
+                    int(layer.get('built', 0)),
+                    int(layer.get('tested', 0)),
+                    tuple(
+                        (
+                            str(st.get('stem') or ''),
+                            str(st.get('state') or ''),
+                            str(st.get('raw_status') or ''),
+                            bool(st.get('in_cpp')),
+                        )
+                        for st in (layer.get('stems') or ())
+                    ),
+                )
+                for layer in layers
+            )
+            items.append((
+                cname,
+                int(dep.get('total', 0) or 0),
+                int(dep.get('unprocessed', 0) or 0),
+                int(dep.get('converted', 0) or 0),
+                int(dep.get('built', 0) or 0),
+                int(dep.get('tested', 0) or 0),
+                layer_sig,
+            ))
+        return (self.lang, max_width, tuple(items))
+
+    def _compute_corpus_summary_sig(self) -> Any:
+        corpora = self.snapshot.get('corpora') or {}
+        items = []
+        for cname, info in sorted(corpora.items()):
+            prog = info.get('progress') or {}
+            dep = info.get('dependency_layers') or {}
+            items.append((
+                cname,
+                int(info.get('total', 0) or 0),
+                int(prog.get('convert', 0) or 0),
+                int(prog.get('build', 0) or 0),
+                int(prog.get('runtime', 0) or 0),
+                int(dep.get('total', 0) or 0),
+                int(dep.get('unprocessed', 0) or 0),
+                int(dep.get('converted', 0) or 0),
+                int(dep.get('built', 0) or 0),
+                int(dep.get('tested', 0) or 0),
+            ))
+        return (self.lang, tuple(items))
+
+    def _compute_units_sig(self) -> Any:
+        def _u_key(u: dict[str, Any]) -> tuple[Any, ...]:
+            hb = u.get('heartbeat') if isinstance(u.get('heartbeat'), dict) else {}
+            usage = u.get('agent_usage') if isinstance(u.get('agent_usage'), dict) else {}
+            return (
+                u.get('id'),
+                str(u.get('unit_key') or ''),
+                str(u.get('status') or ''),
+                str(u.get('outcome') or ''),
+                str(u.get('started') or ''),
+                str(u.get('finished') or ''),
+                str(u.get('git_commit') or ''),
+                int(u.get('tool_calls_count') or 0),
+                str(hb.get('ts') or ''),
+                usage.get('total_cost_usd'),
+                u.get('elapsed_s') if u.get('status') == 'running' else None,
+            )
+
+        active = tuple(_u_key(u) for u in (self.snapshot.get('active_units') or ()))
+        recent = tuple(_u_key(u) for u in (self.snapshot.get('recent_units') or ()))
+        corpora_totals = tuple(
+            (cname, info.get('total'))
+            for cname, info in sorted((self.snapshot.get('corpora') or {}).items())
+        )
+        return (self.lang, active, recent, corpora_totals)
+
+    def _refresh_overview_tree(self, *, force: bool = False) -> None:
         ov_tree = self.query_one('#overview-tree', Tree)
+        eff_width = self._overview_effective_width(ov_tree)
+        sig = self._compute_overview_sig(eff_width)
+        if not force and sig == self._overview_sig and ov_tree.root.children:
+            return
+        self._overview_sig = sig
         _populate_overview_layers_tree(
             ov_tree,
             self.snapshot,
             lang=self.lang,
-            max_width=self._overview_effective_width(ov_tree),
+            max_width=eff_width,
         )
 
     def _active_tab_id(self) -> str:
@@ -2118,6 +2209,29 @@ class AlforceWatchApp(App[None]):
             empty_msg = '(暂无工具调用)' if self.lang == 'zh' else '(no tool calls yet)'
             table.add_row('-', '-', empty_msg, '')
 
+    def _poll_snapshot(self) -> None:
+        """Fetch a fresh snapshot on a background thread so UI input never blocks."""
+        self.run_worker(
+            self._fetch_snapshot_bg,
+            thread=True,
+            exclusive=True,
+            group='snapshot-poll',
+        )
+
+    def _fetch_snapshot_bg(self) -> None:
+        snap = collect_snapshot(
+            self.db_path,
+            corpus=self.corpus,
+            recent_units=self.unit_limit,
+            recent_tools=self.tool_limit,
+        )
+        if self.is_running:
+            self.call_from_thread(self._apply_polled_snapshot, snap)
+
+    def _apply_polled_snapshot(self, snap: dict[str, Any]) -> None:
+        self.snapshot = snap
+        self._apply_snapshot_render()
+
     def refresh_snapshot(self) -> None:
         self.snapshot = collect_snapshot(
             self.db_path,
@@ -2133,12 +2247,24 @@ class AlforceWatchApp(App[None]):
         header_bar.set_class(bool(self.snapshot.get('stop_requested')), 'stop-active')
 
         self._refresh_overview_tree()
-        _populate_workflow_tree(
-            self.query_one('#units-tree', Tree),
-            self.snapshot,
-            lang=self.lang,
-        )
-        self.query_one('#overview-corpus', Static).update(_build_corpus_text(self.snapshot, self.lang))
+
+        units_sig = self._compute_units_sig()
+        units_tree = self.query_one('#units-tree', Tree)
+        if units_sig != self._units_sig or not units_tree.root.children:
+            self._units_sig = units_sig
+            _populate_workflow_tree(
+                units_tree,
+                self.snapshot,
+                lang=self.lang,
+            )
+
+        corpus_sig = self._compute_corpus_summary_sig()
+        if corpus_sig != self._corpus_summary_sig:
+            self._corpus_summary_sig = corpus_sig
+            self.query_one('#overview-corpus', Static).update(
+                _build_corpus_text(self.snapshot, self.lang)
+            )
+
         self._populate_tools_table()
         self._render_tab_labels_and_footer()
         self._sync_hover_from_active()

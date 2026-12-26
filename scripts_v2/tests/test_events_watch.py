@@ -661,6 +661,9 @@ class TestWatchTreeScrollingAndBilingual:
                 ov = app.query_one('#overview-tree', Tree)
                 first_node = ov.cursor_node
                 assert first_node is ov.root.children[0]
+                assert first_node.is_expanded is False
+                first_node.expand()
+                await pilot.pause()
                 await pilot.press('j')
                 await pilot.pause()
                 assert ov.cursor_node is not first_node
@@ -2001,6 +2004,9 @@ def test_watch_overview_tab_jk_highlights_and_toggles_detail(tmp_path: Path):
 
             ov = app.query_one('#overview-tree', Tree)
             n0 = ov.cursor_node
+            assert n0 is not None and n0.is_expanded is False
+            n0.expand()
+            await pilot.pause()
             await pilot.press('j')
             await pilot.pause()
             assert ov.cursor_node is not n0
@@ -2923,12 +2929,15 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
             assert '依赖层 (消费者 -> 生产者)' in corp_txt
 
             ov = app.query_one('#overview-tree', Tree)
+            c_node = ov.root.children[0]
+            assert c_node.is_expanded is False
+            c_node.expand()
+            await pilot.pause()
             tree_txt = _textual_tree_text(ov)
             assert 'L0 (2 文件, 1/2 运行通过)' in tree_txt
             assert 'L1 (3 文件, 0/3 运行通过)' in tree_txt
             assert '■' in tree_txt
 
-            c_node = ov.root.children[0]
             l0_node = c_node.children[0]
             assert l0_node.is_expanded is False
             ov.move_cursor(l0_node, animate=False)
@@ -2942,6 +2951,8 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
             await pilot.pause()
             app.refresh_snapshot()
             await pilot.pause()
+            c_after = watch._find_node_by_key(ov.root, 'ov:corpus:demo')
+            assert c_after is not None and c_after.is_expanded is True
             l0_after = watch._find_node_by_key(ov.root, 'ov:layer:demo:0')
             assert l0_after is not None
             assert l0_after.is_expanded is True
@@ -3083,6 +3094,9 @@ def test_overview_layer_squares_wrap_into_multiple_rows(tmp_path: Path):
             await pilot.pause()
             await pilot.pause()
             ov = app.query_one('#overview-tree', Tree)
+            assert ov.root.children[0].is_expanded is False
+            ov.root.children[0].expand()
+            await pilot.pause()
             rows_l0 = _row_nodes(ov.root, 0)
             rows_l1 = _row_nodes(ov.root, 1)
 

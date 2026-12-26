@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -23,6 +24,34 @@ STAGE_ORDER = ('setup', 'convert', 'build', 'runtime')
 _BUILT_RAW_STATUSES = frozenset({'DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'})
 _NOT_BUILT_RAW_STATUSES = frozenset({'F2C_FAIL', 'CONVERT_FAIL', 'BUILD_FAIL'})
 _ABI_SHARD_RE = re.compile(r'^_abi_i\d+_r\d+/')
+_PROGRESS_GRAPH_CACHE: dict[str, tuple[int, int, list[list[str]], str]] = {}
+
+
+def _load_progress_graph_cached(target_dir: str) -> tuple[list[list[str]], str]:
+    """Read ``progress_graph.json`` with mtime+size cache to avoid per-tick re-parsing."""
+    gpath = os.path.join(target_dir, 'progress_graph.json')
+    try:
+        st = os.stat(gpath)
+    except OSError:
+        return [], ''
+    cached = _PROGRESS_GRAPH_CACHE.get(gpath)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], cached[3]
+    try:
+        gdata = json.loads(Path(gpath).read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return [], ''
+    if isinstance(gdata, dict) and isinstance(gdata.get('layers'), list):
+        candidate = [
+            [str(s) for s in grp if s]
+            for grp in gdata['layers']
+            if isinstance(grp, list)
+        ]
+        if candidate:
+            mode = str(gdata.get('mode') or 'target')
+            _PROGRESS_GRAPH_CACHE[gpath] = (st.st_mtime_ns, st.st_size, candidate, mode)
+            return candidate, mode
+    return [], ''
 
 
 def _compiled_cpp_stems(target_dir: str) -> set[str]:
@@ -35,39 +64,46 @@ def _compiled_cpp_stems(target_dir: str) -> set[str]:
     if not obj_dir.is_dir() or not cand_dir.is_dir():
         return set()
 
-    by_stem: dict[str, list[tuple[str, Path]]] = {}
+    cand_root = str(cand_dir)
+    obj_root = str(obj_dir)
+    prefix_len = len(cand_root) + (0 if cand_root.endswith(os.sep) else 1)
+    by_stem: dict[str, list[tuple[str, str]]] = {}
     try:
-        candidates = list(cand_dir.rglob('*.cpp'))
+        for dirpath, dirnames, filenames in os.walk(cand_root):
+            dirnames[:] = [d for d in dirnames if d != '.f2c_work']
+            rel_dir = dirpath[prefix_len:] if len(dirpath) > prefix_len else ''
+            rel_dir_posix = rel_dir.replace(os.sep, '/') if rel_dir else ''
+            for fname in filenames:
+                if not fname.endswith('.cpp') or fname == 'common_blocks.cpp':
+                    continue
+                rel_posix = f'{rel_dir_posix}/{fname}' if rel_dir_posix else fname
+                norm = _ABI_SHARD_RE.sub('', rel_posix)
+                stem_key = norm[:-4].lower()
+                by_stem.setdefault(stem_key, []).append(
+                    (rel_posix, os.path.join(dirpath, fname))
+                )
     except OSError:
         return set()
-
-    for cpp_path in candidates:
-        if '.f2c_work' in cpp_path.parts or cpp_path.name == 'common_blocks.cpp':
-            continue
-        try:
-            rel_posix = cpp_path.relative_to(cand_dir).as_posix()
-        except ValueError:
-            continue
-        norm = _ABI_SHARD_RE.sub('', rel_posix)
-        stem_key = Path(norm).with_suffix('').as_posix().lower()
-        by_stem.setdefault(stem_key, []).append((rel_posix, cpp_path))
 
     compiled: set[str] = set()
     for stem_key, items in by_stem.items():
         all_fresh = True
-        for rel_posix, cpp_path in items:
+        for rel_posix, cpp_full in items:
             try:
-                cpp_mtime = cpp_path.stat().st_mtime
+                cpp_mtime = os.stat(cpp_full).st_mtime
             except OSError:
                 all_fresh = False
                 break
-            rel_path = Path(rel_posix)
-            obj_cpp = obj_dir / rel_path.with_suffix('.cpp.o')
-            obj_stem = obj_dir / rel_path.with_suffix('.o')
+            rel_os = rel_posix.replace('/', os.sep) if os.sep != '/' else rel_posix
+            base_no_ext = rel_os[:-4]
             found_fresh = False
-            for obj_path in (obj_cpp, obj_stem):
+            for obj_full in (
+                os.path.join(obj_root, base_no_ext + '.cpp.o'),
+                os.path.join(obj_root, base_no_ext + '.o'),
+            ):
                 try:
-                    if obj_path.is_file() and obj_path.stat().st_mtime >= cpp_mtime:
+                    st = os.stat(obj_full)
+                    if st.st_mtime >= cpp_mtime:
                         found_fresh = True
                         break
                 except OSError:
@@ -413,6 +449,7 @@ def _corpus_dependency_layers(
     target_dir: str,
     *,
     compiled_stems: set[str] | None = None,
+    gate_flags: tuple[bool, bool] | None = None,
 ) -> dict[str, Any]:
     """Build consumer-to-producer dependency layer view for one corpus."""
     stem_rows = _safe_rows(
@@ -450,21 +487,7 @@ def _corpus_dependency_layers(
     raw_layers: list[list[str]] = []
     mode = ''
     if target_dir:
-        graph_path = Path(target_dir) / 'progress_graph.json'
-        if graph_path.is_file():
-            try:
-                gdata = json.loads(graph_path.read_text(encoding='utf-8'))
-                if isinstance(gdata, dict) and isinstance(gdata.get('layers'), list):
-                    candidate = [
-                        [str(s) for s in grp if s]
-                        for grp in gdata['layers']
-                        if isinstance(grp, list)
-                    ]
-                    if candidate:
-                        raw_layers = candidate
-                        mode = str(gdata.get('mode') or 'target')
-            except (OSError, json.JSONDecodeError):
-                pass
+        raw_layers, mode = _load_progress_graph_cached(target_dir)
 
     if not raw_layers and layer_queue:
         by_idx: dict[int, list[str]] = {}
@@ -498,11 +521,18 @@ def _corpus_dependency_layers(
             raw_layers = [ordered]
             mode = 'flat'
 
-    scanned, all_built = _corpus_gate_flags(conn, corpus, len(stem_raw))
+    scanned, all_built = (
+        gate_flags if gate_flags is not None else _corpus_gate_flags(conn, corpus, len(stem_raw))
+    )
+    has_todo_wip = any(st in ('TODO', 'WIP') for st in stem_raw.values())
     eff_compiled = (
         compiled_stems
         if compiled_stems is not None
-        else (_compiled_cpp_stems(target_dir) if (scanned and not all_built and target_dir) else set())
+        else (
+            _compiled_cpp_stems(target_dir)
+            if (scanned and not all_built and has_todo_wip and target_dir)
+            else set()
+        )
     )
 
     layers_out: list[dict[str, Any]] = []
@@ -520,26 +550,29 @@ def _corpus_dependency_layers(
         items: list[dict[str, Any]] = []
         for s in grp:
             raw_st = stem_raw.get(s, '')
-            s_key = Path(s).with_suffix('').as_posix().lower()
-            is_compiled = scanned and (
-                s_key in eff_compiled or s_key.removeprefix('build/') in eff_compiled
-            )
             if raw_st == 'PASS' or s in clean_set:
                 st_cat = 'tested'
                 l_tested += 1
-            elif (
-                raw_st in _BUILT_RAW_STATUSES
-                or (raw_st in ('TODO', 'WIP') and (all_built or is_compiled))
-                or (s in cur_converted_set and all_built and raw_st not in _NOT_BUILT_RAW_STATUSES)
-            ):
-                st_cat = 'built'
-                l_built += 1
-            elif raw_st == 'BUILD_FAIL' or (raw_st in ('TODO', 'WIP') and scanned and not all_built):
-                st_cat = 'converted'
-                l_converted += 1
             else:
-                st_cat = 'unprocessed'
-                l_unprocessed += 1
+                is_compiled = False
+                if scanned and eff_compiled and raw_st in ('TODO', 'WIP'):
+                    s_key = os.path.splitext(s)[0].replace('\\', '/').lower()
+                    is_compiled = (
+                        s_key in eff_compiled or s_key.removeprefix('build/') in eff_compiled
+                    )
+                if (
+                    raw_st in _BUILT_RAW_STATUSES
+                    or (raw_st in ('TODO', 'WIP') and (all_built or is_compiled))
+                    or (s in cur_converted_set and all_built and raw_st not in _NOT_BUILT_RAW_STATUSES)
+                ):
+                    st_cat = 'built'
+                    l_built += 1
+                elif raw_st == 'BUILD_FAIL' or (raw_st in ('TODO', 'WIP') and scanned and not all_built):
+                    st_cat = 'converted'
+                    l_converted += 1
+                else:
+                    st_cat = 'unprocessed'
+                    l_unprocessed += 1
             items.append({
                 'stem': s,
                 'state': st_cat,
@@ -625,7 +658,8 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
                      counts: dict[str, int],
                      target_dir: str = '',
                      *,
-                     compiled_stems: set[str] | None = None) -> dict[str, int]:
+                     compiled_stems: set[str] | None = None,
+                     gate_flags: tuple[bool, bool] | None = None) -> dict[str, int]:
     """Count stems with evidence for each phase, excluding the baseline."""
     total = sum(counts.values())
     runtime = counts.get('PASS', 0)
@@ -633,7 +667,9 @@ def _corpus_progress(conn: sqlite3.Connection, corpus: str,
     converted = built + counts.get('BUILD_FAIL', 0)
     # TODO and WIP alone say nothing about conversion. After a completed
     # scan they are candidates, and after the all-C++ gate they also built.
-    scanned, all_built = _corpus_gate_flags(conn, corpus, total)
+    scanned, all_built = (
+        gate_flags if gate_flags is not None else _corpus_gate_flags(conn, corpus, total)
+    )
     if scanned or all_built:
         converted += counts.get('TODO', 0) + counts.get('WIP', 0)
     if all_built:
@@ -764,15 +800,30 @@ def collect_snapshot(
         u_cnt = _safe_rows(conn, 'SELECT COUNT(*) AS n FROM units')
         snap['units_total'] = int(u_cnt[0]['n']) if u_cnt else 0
 
-        recent_unit_rows = _safe_rows(
+        recent_id_rows = _safe_rows(
             conn,
-            'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
-            'parent_unit_key, corpus, stage, kind, status, outcome, '
-            'attempt, result_json, git_commit, started, finished '
-            'FROM units ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, '
-            'id DESC LIMIT ? OFFSET ?',
+            'SELECT id FROM units '
+            'ORDER BY COALESCE(NULLIF(finished, ""), started) DESC, id DESC '
+            'LIMIT ? OFFSET ?',
             (int(recent_units), max(0, int(unit_offset))),
         )
+        recent_unit_rows: list[sqlite3.Row] = []
+        if recent_id_rows:
+            id_order = [int(r['id']) for r in recent_id_rows]
+            by_id: dict[int, sqlite3.Row] = {}
+            for chunk_start in range(0, len(id_order), 900):
+                chunk = id_order[chunk_start : chunk_start + 900]
+                iph = ','.join('?' for _ in chunk)
+                for row in _safe_rows(
+                    conn,
+                    'SELECT id, unit_key, workflow_id, run_id, parent_workflow_id, '
+                    'parent_unit_key, corpus, stage, kind, status, outcome, '
+                    'attempt, result_json, git_commit, started, finished '
+                    f'FROM units WHERE id IN ({iph})',
+                    tuple(chunk),
+                ):
+                    by_id[int(row['id'])] = row
+            recent_unit_rows = [by_id[uid] for uid in id_order if uid in by_id]
         recent_units_list: list[dict[str, Any]] = []
         for r in recent_unit_rows:
             d = dict(r)
@@ -1126,10 +1177,11 @@ def collect_snapshot(
             latest_bench = dict(br_rows[0]) if br_rows else None
             target_dir = str(cr['target_dir'] or '')
             total_stems = sum(scounts.values())
+            has_todo_wip = (scounts.get('TODO', 0) + scounts.get('WIP', 0)) > 0
             scanned, all_built = _corpus_gate_flags(conn, cname, total_stems)
             compiled_stems = (
                 _compiled_cpp_stems(target_dir)
-                if (scanned and not all_built and target_dir)
+                if (scanned and not all_built and has_todo_wip and target_dir)
                 else set()
             )
             corpora[cname] = {
@@ -1139,11 +1191,13 @@ def collect_snapshot(
                     conn, cname, scounts,
                     target_dir=target_dir,
                     compiled_stems=compiled_stems,
+                    gate_flags=(scanned, all_built),
                 ),
                 'target_dir': target_dir,
                 'dependency_layers': _corpus_dependency_layers(
                     conn, cname, target_dir,
                     compiled_stems=compiled_stems,
+                    gate_flags=(scanned, all_built),
                 ),
                 'origin_ok': bool(cr['origin_ok']),
                 'updated': cr['updated'],

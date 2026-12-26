@@ -72,6 +72,13 @@ staged=$(git diff --cached --name-only)
 py_changed=$(echo "$staged" | grep '\.py$' || true)
 src_changed=$(echo "$staged" | grep '^src/' || true)
 
+# ── blacklist immutability guard (user-controlled only) ──
+if echo "$staged" | grep -qx 'tests/blacklist.json' && [ "${ALFORCE_ALLOW_BLACKLIST_EDIT:-0}" != "1" ]; then
+    echo "[pre-commit] FAILED: tests/blacklist.json is user-controlled only."
+    echo "[pre-commit] (override with: ALFORCE_ALLOW_BLACKLIST_EDIT=1 git commit ...)"
+    exit 1
+fi
+
 # ── scratch debris (runs on EVERY commit, Python staged or not) ──
 # Reproduction artifacts land in the checkout because run_pipeline.py's -o
 # and gfortran's -o resolve against the cwd, and the cwd resets to the repo
@@ -109,6 +116,38 @@ if [ -n "$src_changed" ]; then
         # shellcheck disable=SC2086
         if ! python3 scripts_v2/util/check_type_checking_runtime.py $src_changed; then
             echo "[pre-commit] FAILED: a TYPE_CHECKING-only name is used at runtime."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
+
+    if echo "$src_changed" | grep -q '^src/alforce/passes/' && [ -f scripts_v2/util/check_pass_metadata.py ]; then
+        echo "[pre-commit] pass metadata: running check_pass_metadata.py ..."
+        if ! python3 scripts_v2/util/check_pass_metadata.py; then
+            echo "[pre-commit] FAILED: pass produces/requires metadata mismatch."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
+
+    src_code_staged=$(echo "$src_changed" | grep -E '\.(py|h)$' || true)
+    if [ -n "$src_code_staged" ]; then
+        # shellcheck disable=SC2086
+        if ! python3 -c '
+import pathlib, re, sys
+bad = []
+for raw in sys.argv[1:]:
+    p = pathlib.Path(raw)
+    if not p.is_file():
+        continue
+    for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if re.search(r"[\u4e00-\u9fff]", line):
+            bad.append(f"{raw}:{lineno}")
+            break
+if bad:
+    print("[pre-commit] FAILED: Python/C++ comments in src/ must be English (found CJK in):", bad, file=sys.stderr)
+    sys.exit(1)
+' $src_code_staged; then
             echo "[pre-commit] (override with: git commit --no-verify)"
             exit 1
         fi
@@ -168,8 +207,8 @@ if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
     echo "[pre-commit] C++ runtime -Werror gate OK."
 fi
 
-# ── harness invariant gate (scripts_v2/, configs/(default_)?config.json, .github/skills/) ──
-if echo "$staged" | grep -qE '^(scripts_v2/|configs/(default_)?config\.json$|\.github/skills/)'; then
+# ── harness invariant gate (scripts_v2/, configs/(default_)?config.json, .github/skills/, AGENTS.md) ──
+if echo "$staged" | grep -qE '^(scripts_v2/|configs/(default_)?config\.json$|\.github/skills/|(.*/)?AGENTS\.md$)'; then
     if [ -f scripts_v2/util/check_harness_invariants.py ]; then
         echo "[pre-commit] harness resources/code changed — running check_harness_invariants.py..."
         if ! python3 scripts_v2/util/check_harness_invariants.py; then

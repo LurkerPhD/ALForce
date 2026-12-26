@@ -329,7 +329,7 @@ _MD_LINK_RE = re.compile(r'(?<!!)\[[^\]]+\]\(([^)]+)\)')
 
 
 def _check_skill_markdown_links(repo_root: Path, md_path: Path) -> list[str]:
-    """Return errors for broken relative links in a skill markdown file."""
+    """Return errors for broken relative links in a markdown file."""
     errors: list[str] = []
     rel = md_path.relative_to(repo_root).as_posix()
     in_fence = False
@@ -346,6 +346,9 @@ def _check_skill_markdown_links(repo_root: Path, md_path: Path) -> list[str]:
                 continue
             target_part = raw.split('#', 1)[0].strip()
             if not target_part:
+                continue
+            # docs/ignore/ is gitignored and absent in fresh checkouts/worktrees.
+            if rel == 'docs/AGENTS.md' and target_part.rstrip('/') == 'ignore':
                 continue
             resolved = (md_path.parent / target_part).resolve()
             if not resolved.exists():
@@ -478,6 +481,18 @@ def check_resources(repo_root: Path) -> list[str]:
                 )
         for md_file in sorted(skills_dir.rglob('*.md')):
             errors.extend(_check_skill_markdown_links(repo_root, md_file))
+
+    for agents_rel in (
+        'AGENTS.md',
+        'src/AGENTS.md',
+        'tests/AGENTS.md',
+        'scripts_v2/AGENTS.md',
+        'docs/AGENTS.md',
+        'src/alforce/runtime/AGENTS.md',
+    ):
+        agents_md = repo_root / agents_rel
+        if agents_md.is_file():
+            errors.extend(_check_skill_markdown_links(repo_root, agents_md))
 
     def_path = repo_root / 'configs' / 'default_config.json'
     def_cfg: dict | None = None

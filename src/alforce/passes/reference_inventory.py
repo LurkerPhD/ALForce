@@ -55,6 +55,7 @@ def _collect_refs_recursive(
     local_vars: frozenset[str] = frozenset(),
     in_array_ctor: bool = False,
     is_write_ctx: bool | None = None,
+    is_ptr_assoc_ctx: bool = False,
     stmt_func_dummies: Mapping[str, EntityID] | None = None,
     call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
@@ -327,6 +328,7 @@ def _collect_refs_recursive(
     if tag == "SubstringRef":
         sub_parts = source_substring_parts(node)
         write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
+        ptr_assoc_here = is_ptr_assoc_ctx if write_here else False
         if sub_parts is not None:
             base_name, base_target_id, lo_id, hi_id = sub_parts
             if base_name and base_name.lower() not in local_vars:
@@ -339,6 +341,7 @@ def _collect_refs_recursive(
                     guard=builder.node_guard(node_id),
                     origin=node.origin,
                     is_write=write_here,
+                    is_pointer_assoc=ptr_assoc_here,
                 )
                 builder.add_ref_record(rec)
                 builder.associate_node_record(node_id, ref_id)
@@ -347,6 +350,7 @@ def _collect_refs_recursive(
                     builder, scope_id, base_target_id, dc, seen,
                     decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
                     in_array_ctor=in_array_ctor, is_write_ctx=write_here,
+                    is_ptr_assoc_ctx=ptr_assoc_here,
                     stmt_func_dummies=stmt_func_dummies,
                 )
             for cid in (lo_id, hi_id):
@@ -362,6 +366,7 @@ def _collect_refs_recursive(
     if tag == "ArrayRef":
         arr_parts = source_array_subscripts(node)
         write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
+        ptr_assoc_here = is_ptr_assoc_ctx if write_here else False
         if arr_parts is not None:
             base_name, specs = arr_parts
             if base_name and base_name.lower() not in local_vars:
@@ -374,6 +379,7 @@ def _collect_refs_recursive(
                     guard=builder.node_guard(node_id),
                     origin=node.origin,
                     is_write=write_here,
+                    is_pointer_assoc=ptr_assoc_here,
                 )
                 builder.add_ref_record(rec)
                 builder.associate_node_record(node_id, ref_id)
@@ -567,15 +573,21 @@ def _collect_refs_recursive(
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
     elif tag in ("Allocate", "Deallocate"):
-        next_in_ac = False
-        next_local = local_vars
         seen_alloc_types: set[str] = set()
         alloc_node_guard = builder.node_guard(node_id)
+        alloc_read_items: list[object] = []
         for idx_a, item in enumerate(source_field(node, "allocations")):
             if isinstance(item, SourceMappingValue):
                 entries = {e.key: e.value for e in item.entries}
                 tgt_v = entries.get("target")
-                if not isinstance(tgt_v, SourceChild):
+                if isinstance(tgt_v, SourceChild):
+                    _collect_refs_recursive(
+                        builder, scope_id, tgt_v.node_id, dc, seen,
+                        decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                        in_array_ctor=False, is_write_ctx=True, is_ptr_assoc_ctx=True,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
+                else:
                     name_v = entries.get("name")
                     if isinstance(name_v, SourceScalarValue) and isinstance(name_v.value, str):
                         aname = name_v.value.strip().lower()
@@ -594,9 +606,13 @@ def _collect_refs_recursive(
                                     guard=alloc_node_guard,
                                     origin=node.origin,
                                     is_write=True,
+                                    is_pointer_assoc=True,
                                 )
                             )
                             builder.associate_node_record(node_id, ref_id)
+                for e in item.entries:
+                    if e.key != "target":
+                        alloc_read_items.append(e.value)
                 if tag == "Allocate":
                     at_v = entries.get("alloc_type")
                     if isinstance(at_v, SourceScalarValue) and isinstance(at_v.value, str):
@@ -625,6 +641,8 @@ def _collect_refs_recursive(
                                     )
                                 )
                                 builder.associate_node_record(node_id, at_ref_id)
+            else:
+                alloc_read_items.append(item)
         for fname in ("stat_var", "errmsg"):
             sval = source_scalar_str(node, fname).strip().lower()
             if sval and sval not in local_vars:
@@ -641,9 +659,64 @@ def _collect_refs_recursive(
                     )
                 )
                 builder.associate_node_record(node_id, ref_id)
+        for fld in node.fields:
+            if fld.name != "allocations":
+                alloc_read_items.extend(fld.items)
+        alloc_stack: list[object] = list(reversed(alloc_read_items))
+        while alloc_stack:
+            av = alloc_stack.pop()
+            if isinstance(av, SourceChild):
+                _collect_refs_recursive(
+                    builder, scope_id, av.node_id, dc, seen,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                    in_array_ctor=False, is_write_ctx=False,
+                    stmt_func_dummies=stmt_func_dummies,
+                )
+            elif isinstance(av, SourceActual):
+                alloc_stack.append(av.value)
+            elif hasattr(av, "choice") and isinstance(getattr(av, "choice"), SourceChoice):
+                alloc_stack.append(getattr(av, "choice"))
+            elif hasattr(av, "expression_node") and isinstance(getattr(av, "expression_node"), NodeID):
+                _collect_refs_recursive(
+                    builder, scope_id, getattr(av, "expression_node"), dc, seen,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                    in_array_ctor=False, is_write_ctx=False,
+                    stmt_func_dummies=stmt_func_dummies,
+                )
+            elif isinstance(av, SourceChoice):
+                for alt in reversed(av.alternatives):
+                    alloc_stack.extend(reversed(alt.items))
+            elif isinstance(av, SourceFieldValueChoice):
+                for val_alt in reversed(av.alternatives):
+                    alloc_stack.append(val_alt.value)
+            elif hasattr(av, "entries") and isinstance(getattr(av, "entries"), tuple):
+                for entry in reversed(getattr(av, "entries")):
+                    if hasattr(entry, "value"):
+                        alloc_stack.append(getattr(entry, "value"))
+            elif hasattr(av, "items") and isinstance(getattr(av, "items"), tuple):
+                alloc_stack.extend(reversed(getattr(av, "items")))
+            elif hasattr(av, "expression"):
+                alloc_stack.append(getattr(av, "expression"))
+        return
     elif tag == "NullifyStmt":
-        next_in_ac = False
-        next_local = local_vars
+        nullify_stack: list[object] = [
+            item for fld in reversed(node.fields) for item in reversed(fld.items)
+        ]
+        while nullify_stack:
+            nv = nullify_stack.pop()
+            if isinstance(nv, SourceChild):
+                _collect_refs_recursive(
+                    builder, scope_id, nv.node_id, dc, seen,
+                    decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                    in_array_ctor=False, is_write_ctx=True, is_ptr_assoc_ctx=True,
+                    stmt_func_dummies=stmt_func_dummies,
+                )
+            elif isinstance(nv, SourceChoice):
+                for alt in reversed(nv.alternatives):
+                    nullify_stack.extend(reversed(alt.items))
+            elif isinstance(nv, SourceSequenceValue):
+                nullify_stack.extend(reversed(nv.items))
+        return
     elif tag == "PointerAssignment":
         next_in_ac = False
         next_local = local_vars
@@ -652,7 +725,7 @@ def _collect_refs_recursive(
             _collect_refs_recursive(
                 builder, scope_id, tgt_f.node_id, dc, seen,
                 decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
-                in_array_ctor=False, is_write_ctx=True,
+                in_array_ctor=False, is_write_ctx=True, is_ptr_assoc_ctx=True,
                 stmt_func_dummies=stmt_func_dummies,
             )
         val_f = source_single_field(node, "value")
@@ -663,9 +736,18 @@ def _collect_refs_recursive(
                 in_array_ctor=False, is_write_ctx=False,
                 stmt_func_dummies=stmt_func_dummies,
             )
+        plb_f = source_single_field(node, "pointer_lower_bound")
+        if isinstance(plb_f, SourceChild):
+            _collect_refs_recursive(
+                builder, scope_id, plb_f.node_id, dc, seen,
+                decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
+                in_array_ctor=False, is_write_ctx=False,
+                stmt_func_dummies=stmt_func_dummies,
+            )
         return
     elif tag in ("MemberAccess", "MemberArrayRef"):
         write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
+        ptr_assoc_here = is_ptr_assoc_ctx if write_here else False
         cur_node: SourceNode | None = node
         root_name = ""
         while cur_node is not None:
@@ -689,6 +771,7 @@ def _collect_refs_recursive(
                 guard=builder.node_guard(node_id),
                 origin=node.origin,
                 is_write=write_here,
+                is_pointer_assoc=ptr_assoc_here,
             )
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
@@ -697,7 +780,7 @@ def _collect_refs_recursive(
             _collect_refs_recursive(
                 builder, scope_id, tgt_fld.node_id, dc, seen,
                 decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars,
-                in_array_ctor=in_array_ctor, is_write_ctx=write_here,
+                in_array_ctor=in_array_ctor, is_write_ctx=False,
                 stmt_func_dummies=stmt_func_dummies,
             )
         if tag == "MemberArrayRef":
@@ -749,6 +832,7 @@ def _collect_refs_recursive(
             ).cases
         ):
             return
+        write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
         ref_id = ReferenceID(owner=owner, node_id=node_id, field_path=("name",))
         rec = CollectedRefRecord(
             reference_id=ref_id,
@@ -757,7 +841,8 @@ def _collect_refs_recursive(
             name=raw_name.lower(),
             guard=builder.node_guard(node_id),
             origin=node.origin,
-            is_write=is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target"),
+            is_write=write_here,
+            is_pointer_assoc=is_ptr_assoc_ctx if write_here else False,
         )
         builder.add_ref_record(rec)
         builder.associate_node_record(node_id, ref_id)

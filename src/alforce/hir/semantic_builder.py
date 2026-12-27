@@ -2277,6 +2277,7 @@ class CollectedRefRecord:
     guard: GuardID
     origin: OriginID
     is_write: bool
+    is_pointer_assoc: bool = False
 
 
 @dataclass(frozen=True, slots=True)

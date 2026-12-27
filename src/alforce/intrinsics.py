@@ -697,6 +697,7 @@ CHARACTER_RESULT_INTRINSICS: dict = {
 ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "DABS", "SQRT", "DSQRT",
     "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN",
+    "COTAN", "DCOTAN", "CCOTAN", "ZCOTAN",
     "ASIN", "ACOS", "ATAN", "DATAN",
     # ATAN2/DATAN2 are elemental (F2018 16.9.22), and their runtime helpers
     # (``f2c::atan2`` / ``atan2_double``) take two REAL scalars only, so an
@@ -853,6 +854,10 @@ FORTRAN_INTRINSIC_TO_C = {
     "DCOS":   "std::cos",
     "TAN":    "std::tan",
     "DTAN":   "std::tan",
+    "COTAN":  "f2c::cotan",
+    "DCOTAN": "f2c::cotan",
+    "CCOTAN": "f2c::cotan",
+    "ZCOTAN": "f2c::cotan",
     "ACOS":   "std::acos",
     "ASIN":   "std::asin",
     "EXP":    "std::exp",
@@ -1933,7 +1938,7 @@ OPERAND_TYPE_INTRINSICS = frozenset({
     # operand's type and kind.  ATAN2's two operands are required to have the
     # same type, so folding ``_promote`` over them is the standard's answer
     # rather than a choice between them.
-    "SQRT", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
+    "SQRT", "SIN", "COS", "TAN", "COTAN", "ASIN", "ACOS", "ATAN", "ATAN2",
     "SINH", "COSH", "TANH", "EXP", "LOG", "LOG10",
     # MOD/MODULO: "the value of the result is ...; the type and kind type
     # parameter are those of the arguments" (F2018 16.9.117 / 16.9.130) — the
@@ -2303,6 +2308,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP",
     "LOG", "ALOG", "DLOG", "CLOG", "LOG10", "ALOG10", "DLOG10",
     "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS", "TAN", "DTAN",
+    "COTAN", "DCOTAN", "CCOTAN", "ZCOTAN",
     "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
     "IAND", "IOR", "IEOR", "ISHFT", "ISHFTC", "IBSET", "IBCLR", "BTEST",
     "IBITS", "NOT", "POPCNT", "POPPAR", "LEADZ", "TRAILZ",
@@ -2519,12 +2525,12 @@ INTRINSIC_PROCEDURE_SIGNATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     # REAL(4) → REAL(4): the elementary functions and the rounding ones.
     **{n: ("real", ("real",)) for n in (
         "ABS", "AINT", "ANINT", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN",
-        "ATANH", "COS", "SIN", "TAN", "COSH", "SINH", "TANH", "ALOG",
+        "ATANH", "COS", "SIN", "TAN", "COTAN", "COSH", "SINH", "TANH", "ALOG",
         "ALOG10", "EXP")},
     # DOUBLE PRECISION → DOUBLE PRECISION: the D-prefixed specifics.
     **{n: ("dbl", ("dbl",)) for n in (
         "DABS", "DINT", "DNINT", "DACOS", "DACOSH", "DASIN", "DASINH",
-        "DATAN", "DATANH", "DCOS", "DSIN", "DTAN", "DCOSH", "DSINH",
+        "DATAN", "DATANH", "DCOS", "DSIN", "DTAN", "DCOTAN", "DCOSH", "DSINH",
         "DTANH", "DLOG", "DLOG10", "DEXP")},
     # Two REAL operands.
     **{n: ("real", ("real", "real")) for n in ("SIGN", "AMOD", "DIM")},
@@ -2541,10 +2547,10 @@ INTRINSIC_PROCEDURE_SIGNATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "INDEX": ("int", ("char", "char")),
     # COMPLEX → COMPLEX.
     **{n: ("cplx", ("cplx",))
-       for n in ("CONJG", "CCOS", "CEXP", "CLOG", "CSIN", "CSQRT")},
+       for n in ("CONJG", "CCOS", "CEXP", "CLOG", "CSIN", "CSQRT", "CCOTAN")},
     **{n: ("dcplx", ("dcplx",))
        for n in ("DCONJG", "CDCOS", "CDEXP", "CDLOG", "CDSIN", "CDSQRT",
-                 "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT")},
+                 "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT", "ZCOTAN")},
     # COMPLEX → REAL (the modulus and the imaginary part).
     **{n: ("real", ("cplx",)) for n in ("CABS", "AIMAG")},
     **{n: ("dbl", ("dcplx",)) for n in ("CDABS", "ZABS", "DIMAG")},

@@ -1401,6 +1401,44 @@ inline f2c_r4 tand(f2c_r4 x) {
     return std::tan(x * M_PI / 180.0);
 }
 
+// ── Cotangent (COTAN, DCOTAN, CCOTAN, ZCOTAN) ────────────────
+// GNU/Intel extension: elemental cotangent in radians.
+// Real overloads compute 1 / tan(x) at X's own kind; complex overloads
+// compute cos(z) / sin(z), matching gfortran's gfc_conv_intrinsic_cotan.
+
+inline f2c_r4 cotan(f2c_r4 x) {
+    return 1.0f / std::tan(x);
+}
+
+inline f2c_r8 cotan(f2c_r8 x) {
+    return 1.0 / std::tan(x);
+}
+
+inline f2c_r16 cotan(f2c_r16 x) {
+    return 1.0L / std::tan(x);
+}
+
+inline f2c_c8 cotan(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::cos(cz) / std::sin(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+
+inline f2c_c16 cotan(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::cos(cz) / std::sin(cz);
+    return {r.real(), r.imag()};
+}
+
+inline f2c_c32 cotan(const f2c_c32& z) {
+    std::complex<f2c_r16> cz(z.r, z.i);
+    auto r = std::cos(cz) / std::sin(cz);
+    f2c_c32 out;
+    out.r = r.real();
+    out.i = r.imag();
+    return out;
+}
+
 // ── Fortran-style exponentiation: x**n with integer n ─────────
 // Uses binary exponentiation (exponentiation by squaring) to
 // match gfortran's __powidf2 / __powisf2 behavior.

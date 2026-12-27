@@ -1282,7 +1282,8 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
         if fn_name in (
             "SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP", "LOG", "ALOG", "DLOG", "CLOG",
             "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS",
-            "TAN", "DTAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
+            "TAN", "DTAN", "COTAN", "DCOTAN", "CCOTAN", "ZCOTAN",
+            "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
             "ASINH", "ACOSH", "ATANH", "SIND", "COSD", "TAND", "ATAND", "ATAN2D",
             "ERF", "ERFC", "GAMMA", "LGAMMA", "LOG_GAMMA",
             "FRACTION", "NEAREST", "RRSPACING", "SCALE", "SET_EXPONENT", "SPACING",

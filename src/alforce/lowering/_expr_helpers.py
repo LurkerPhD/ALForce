@@ -93,7 +93,7 @@ _UNARY_OP_MAP: dict[str, str] = {
 # even when the argument is constant: folding ``SQRT(4.0)`` to ``2.0f`` hides
 # the type-directed helper (real ``std::sqrt`` vs complex ``f2c::csqrt``).
 _EXECUTABLE_MATH_INTRINSICS: frozenset[str] = frozenset({
-    "SQRT", "EXP", "LOG", "LOG10", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN",
+    "SQRT", "EXP", "LOG", "LOG10", "SIN", "COS", "TAN", "COTAN", "ASIN", "ACOS", "ATAN",
     "ATAN2", "SINH", "COSH", "TANH",
 })
 

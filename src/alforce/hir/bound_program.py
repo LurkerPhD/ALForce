@@ -857,14 +857,24 @@ class BoundProgram:
         return tuple(rec for rec in self.invalid_subdomains if rec.scope_id == scope_id)
 
     def invalid_guard_for_node(self, node_id: NodeID, arena: GuardArena) -> GuardID:
-        guards = [
-            rec.guard
-            for rec in self.invalid_subdomains
-            if rec.node_id == node_id
-            and rec.status in (ConfigDomainStatus.SOURCE_INVALID, ConfigDomainStatus.INPUT_MISSING)
-        ]
+        if not self.invalid_subdomains:
+            return arena.false()
+
+        def _build_node_index() -> dict[NodeID, tuple[GuardID, ...]]:
+            by_node: dict[NodeID, list[GuardID]] = {}
+            for rec in self.invalid_subdomains:
+                if rec.node_id is not None and rec.status in (
+                    ConfigDomainStatus.SOURCE_INVALID,
+                    ConfigDomainStatus.INPUT_MISSING,
+                ):
+                    by_node.setdefault(rec.node_id, []).append(rec.guard)
+            return {nid: tuple(gs) for nid, gs in by_node.items()}
+
+        guards = self.cached_analysis("_invalid_guards_by_node", _build_node_index).get(node_id)
         if not guards:
             return arena.false()
+        if len(guards) == 1:
+            return guards[0]
         return arena.or_(*guards)
 
 

@@ -1107,7 +1107,7 @@ def _lower_bound_stmt_body(
                         real_width,
                         active_state=active_state,
                     ) or []
-                if not pair_stmts and tgt_tag_raw == "ArrayRef" and tag != "DataStmt":
+                if not pair_stmts and tgt_tag_raw in ("ArrayRef", "Identifier") and tag != "DataStmt":
                     from alforce.lowering._stmt_array_loop import try_lower_1d_slice_assign
 
                     eff_assign_g = active_g if active_g is not None else bnode.source_guard

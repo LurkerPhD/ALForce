@@ -38,12 +38,14 @@ from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import (
     source_array_subscripts,
+    source_field,
     source_scalar_str,
     source_single_field,
 )
 from alforce.hir.semantic_plans import NoStorage, StorageLifetime
 from alforce.hir.semantic_values import (
     EntityID,
+    EntityKind,
     GuardID,
     IntrinsicCategory,
     IntrinsicTypeExpr,
@@ -51,7 +53,14 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     Role,
 )
-from alforce.hir.source_model import SourceChild, SourceScalarValue
+from alforce.hir.source_model import (
+    ExpressionActual,
+    NoActualKeyword,
+    SourceActual,
+    SourceChild,
+    SourceScalarValue,
+    SourceSequenceValue,
+)
 from alforce.lowering._expr_helpers import _BINARY_OP_MAP, _UNARY_OP_MAP
 from alforce.lowering.bound_array import cray_pointee_info
 from alforce.lowering.bound_guards import expr_rank_in_domain, expr_type_in_domain
@@ -80,6 +89,7 @@ class _PlanState:
     lower_expr: Callable[[NodeID, bool], CppExpression]
     lhs_eid: EntityID
     lhs_key: _SliceSpecKey
+    lhs_is_dummy: bool
     slice_vars: dict[_SliceSpecKey, str]
     slice_decls: list[tuple[str, NodeID, CppExpression | None]]
     scalar_decls: list[tuple[str, NodeID]]
@@ -179,6 +189,8 @@ def _is_non_aliasing_entity(
     eid: EntityID,
     *,
     is_lhs: bool,
+    allow_dummy_lhs: bool = False,
+    forbid_dummy_rhs: bool = False,
 ) -> bool:
     role = _single_live_role(program, arena, guard, eid)
     if role is None:
@@ -186,14 +198,20 @@ def _is_non_aliasing_entity(
     if role.pointer or role.volatile or role.asynchronous or role.component:
         return False
     if is_lhs:
-        if role.target or role.dummy or role.parameter:
+        if role.target or role.parameter or role.optional:
             return False
-        if _has_alias_storage(program, arena, guard, eid):
+        if role.dummy:
+            if not allow_dummy_lhs or role.allocatable:
+                return False
+        elif _has_alias_storage(program, arena, guard, eid):
             return False
     else:
         if role.optional:
             return False
-        if not role.dummy and (role.target or _has_alias_storage(program, arena, guard, eid)):
+        if role.dummy:
+            if forbid_dummy_rhs:
+                return False
+        elif role.target or _has_alias_storage(program, arena, guard, eid):
             return False
     if cray_pointee_info(program, eid) is not None:
         return False
@@ -252,6 +270,55 @@ def _is_pure_expr_key(
             return False, None
         rok, rsub = _is_pure_expr_key(program, arena, guard, rf.node_id)
         return (True, ("b", _BINARY_OP_MAP[op], lsub, rsub)) if rok else (False, None)
+    if tag == "ArrayRef" and expr_rank_in_domain(program, nid) == 0:
+        eid = _single_live_entity(program, arena, guard, nid)
+        if eid is None or eid.kind is not EntityKind.DATA:
+            return False, None
+        arr_parts = source_array_subscripts(syn)
+        if arr_parts is None:
+            return False, None
+        _arr_name, subs = arr_parts
+        sub_keys: list[object] = []
+        for sub in subs:
+            if sub.is_range or sub.expr_node is None or expr_rank_in_domain(program, sub.expr_node) != 0:
+                return False, None
+            sok, sk = _is_pure_expr_key(program, arena, guard, sub.expr_node)
+            if not sok:
+                return False, None
+            sub_keys.append(sk)
+        return True, ("aref", eid, tuple(sub_keys))
+    if tag == "FunctionCall" and expr_rank_in_domain(program, nid) == 0:
+        if (
+            program.intrinsic_plan_for_node(nid) is not None
+            or program.stmt_func_plan_for_node(nid) is not None
+        ):
+            return False, None
+        eid = _single_live_entity(program, arena, guard, nid)
+        if eid is None or eid.kind is not EntityKind.DATA:
+            return False, None
+        act_items = source_field(syn, "actuals")
+        raw_acts: list[object] = []
+        for it in act_items:
+            if isinstance(it, SourceSequenceValue):
+                raw_acts.extend(it.items)
+            else:
+                raw_acts.append(it)
+        if not raw_acts:
+            return False, None
+        act_keys: list[object] = []
+        for act in raw_acts:
+            if not isinstance(act, SourceActual) or not isinstance(act.keyword, NoActualKeyword):
+                return False, None
+            if not isinstance(act.value, ExpressionActual):
+                return False, None
+            sub_nid = act.value.expression_node
+            if expr_rank_in_domain(program, sub_nid) != 0:
+                return False, None
+            sok, sk = _is_pure_expr_key(program, arena, guard, sub_nid)
+            if not sok:
+                return False, None
+            act_keys.append(sk)
+        return True, ("aref", eid, tuple(act_keys))
     return False, None
 
 
@@ -317,8 +384,44 @@ def _parse_1d_slice_node(
     *,
     is_lhs: bool,
     lower_expr: Callable[[NodeID, bool], CppExpression] | None = None,
+    lhs_is_dummy: bool = False,
+    lhs_eid: EntityID | None = None,
 ) -> tuple[EntityID | None, _SliceSpecKey, CppExpression | None, bool] | None:
     tag = _node_tag(program, nid)
+    if tag == "Identifier":
+        if expr_rank_in_domain(program, nid) != 1 or not _is_numeric_scalar_type(program, nid):
+            return None
+        syn = program.node(nid).syntax.source
+        id_arr_name = source_scalar_str(syn, "name").strip()
+        if not id_arr_name or id_arr_name.lower() in assoc_entities:
+            return None
+        eid = _single_live_entity(program, arena, guard, nid)
+        if eid is None:
+            return None
+        role = _single_live_role(program, arena, guard, eid)
+        if role is None:
+            return None
+        # Never bypass F2003 auto-reallocation on whole-array ALLOCATABLE LHS.
+        if is_lhs and role.allocatable:
+            return None
+        forbid_dummy_rhs = lhs_is_dummy and (eid != lhs_eid)
+        if not _is_non_aliasing_entity(
+            program,
+            arena,
+            guard,
+            eid,
+            is_lhs=is_lhs,
+            allow_dummy_lhs=True,
+            forbid_dummy_rhs=forbid_dummy_rhs,
+        ):
+            return None
+        needs_fb = bool(role.dummy or role.allocatable)
+        return (
+            eid,
+            _SliceSpecKey(base_key=("eid", eid), items=((True, (None, None, None)),)),
+            None,
+            needs_fb,
+        )
     if tag != "ArrayRef" and (is_lhs or tag != "MemberArrayRef"):
         return None
     if expr_rank_in_domain(program, nid) != 1:
@@ -336,7 +439,7 @@ def _parse_1d_slice_node(
     if items is None:
         return None
     if tag == "MemberArrayRef":
-        if lower_expr is None:
+        if lhs_is_dummy or lower_expr is None:
             return None
         lowered = lower_expr(nid, False)
         if (
@@ -354,10 +457,19 @@ def _parse_1d_slice_node(
     eid = _single_live_entity(program, arena, guard, nid)
     if eid is None:
         return None
-    if not _is_non_aliasing_entity(program, arena, guard, eid, is_lhs=is_lhs):
+    forbid_dummy_rhs = lhs_is_dummy and (eid != lhs_eid)
+    if not _is_non_aliasing_entity(
+        program,
+        arena,
+        guard,
+        eid,
+        is_lhs=is_lhs,
+        allow_dummy_lhs=True,
+        forbid_dummy_rhs=forbid_dummy_rhs,
+    ):
         return None
     role = _single_live_role(program, arena, guard, eid)
-    needs_fb = bool(role is not None and role.dummy)
+    needs_fb = bool(role is not None and (role.dummy or role.allocatable))
     return eid, _SliceSpecKey(base_key=("eid", eid), items=items), None, needs_fb
 
 
@@ -369,11 +481,29 @@ def _build_span_call(
     base_override: CppExpression | None = None,
 ) -> CppExpression:
     syn = state.program.node(nid).syntax.source
+    tag = _node_tag(state.program, nid)
+    if tag == "Identifier":
+        eid = _single_live_entity(state.program, state.arena, state.guard, nid)
+        assert eid is not None
+        np = state.program.single_name_for(eid)
+        safe_name = np.emitted_name
+        from alforce.lowering.bound_expr import local_mod_param_array_eids
+
+        is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(state.program)
+        mod_name = "" if is_local_mpa else np.module_name
+        id_arr_name = source_scalar_str(syn, "name").strip()
+        raw_base = safe_name if (mod_name or is_local_mpa) else (id_arr_name or safe_name)
+        base_ref: CppExpression = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
+        return CppFunctionCall(
+            name=slice_span_1d_fn_name(),
+            args=[base_ref, CppVariableRef(name=open_section_arg(None, None))],
+            is_intrinsic=True,
+        )
     arr_parts = source_array_subscripts(syn)
     assert arr_parts is not None
     arr_name, subs = arr_parts
     if base_override is not None:
-        base_ref: CppExpression = base_override
+        base_ref = base_override
     else:
         eid = _single_live_entity(state.program, state.arena, state.guard, nid)
         assert eid is not None
@@ -445,7 +575,7 @@ def _build_rhs_elem_expr(
 
     tag = _node_tag(state.program, nid)
     syn = state.program.node(nid).syntax.source
-    if tag in ("ArrayRef", "MemberArrayRef"):
+    if tag in ("ArrayRef", "MemberArrayRef", "Identifier"):
         parsed = _parse_1d_slice_node(
             state.program,
             state.arena,
@@ -455,6 +585,8 @@ def _build_rhs_elem_expr(
             nid,
             is_lhs=False,
             lower_expr=state.lower_expr,
+            lhs_is_dummy=state.lhs_is_dummy,
+            lhs_eid=state.lhs_eid,
         )
         if parsed is None:
             return None
@@ -541,10 +673,12 @@ def try_lower_1d_slice_assign(
     )
     if lhs_parsed is None:
         return None
-    lhs_eid, lhs_key, _lhs_base, _lhs_fb = lhs_parsed
+    lhs_eid, lhs_key, _lhs_base, lhs_fb = lhs_parsed
     assert lhs_eid is not None
     if expr_rank_in_domain(program, val_nid) != 1:
         return None
+    lhs_role = _single_live_role(program, arena, guard, lhs_eid)
+    lhs_is_dummy = bool(lhs_role is not None and lhs_role.dummy)
 
     idx_var = CppVariableRef(name="_f2c_i")
     unit_state = _PlanState(
@@ -558,9 +692,11 @@ def try_lower_1d_slice_assign(
         lower_expr=lower_expr,
         lhs_eid=lhs_eid,
         lhs_key=lhs_key,
+        lhs_is_dummy=lhs_is_dummy,
         slice_vars={lhs_key: "l0"},
         slice_decls=[],
         scalar_decls=[],
+        needs_fallback=lhs_fb,
     )
     rhs_unit = _build_rhs_elem_expr(unit_state, val_nid, idx_var, True)
     if rhs_unit is None or unit_state.rhs_slice_count == 0:
@@ -577,9 +713,11 @@ def try_lower_1d_slice_assign(
         lower_expr=lower_expr,
         lhs_eid=lhs_eid,
         lhs_key=lhs_key,
+        lhs_is_dummy=lhs_is_dummy,
         slice_vars={lhs_key: "l0"},
         slice_decls=[],
         scalar_decls=[],
+        needs_fallback=lhs_fb,
     )
     rhs_strided = _build_rhs_elem_expr(strided_state, val_nid, idx_var, False)
     if rhs_strided is None:

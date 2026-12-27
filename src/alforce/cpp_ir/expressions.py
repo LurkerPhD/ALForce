@@ -840,63 +840,75 @@ class CppSubstringRef(CppNamedBase):
                                          # substring uses, where a char value
                                          # would not be type-compatible.
 
+    base_expr: Optional[CppExpression] = None  # Arbitrary designator parent
+                                               # (e.g. derived-type component
+                                               # array element ``d.hdr(1)``).
+                                               # When set, ``render()`` uses
+                                               # this expression as the prefix
+                                               # instead of ``name``/``indices``.
+
     def __post_init__(self) -> None:
-        if not self.safe_name:
+        if self.base_expr is None and not self.safe_name:
             from alforce.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
-        sn = self._named_base(self.safe_name)
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else None
         step_s = self.step.render(emit_type) if self.step else None
 
-        # Build array index prefix: arr[i][j]... → prefix is "arr[i][j]"
-        # (C-style 0-based); fortran_style_indices → arr(i, j) 1-based
-        # operator(), matching CppFortranArrayRef for native-Fortran
-        # descriptor arrays (f2c::fortran_array has no operator[]).
-        prefix = sn
-        if self.indices:
-            idx_strs = [idx.render(emit_type) for idx in self.indices]
-            if self.fortran_style_indices:
-                prefix = f"{sn}({', '.join(idx_strs)})"
-            elif self.flat_0based_indices:
-                # Bare external-module C array: the lowering already
-                # flattened the multi-dim indices into one 0-based
-                # column-major subscript — use it as-is.
-                prefix = f"{sn}[{idx_strs[0]}]"
-            elif len(self.indices) > 1:
-                # Multi-dim local character array element: the runtime
-                # arr<T,N> wrapper only exposes operator() for N >= 2 — a
-                # chained [] would subscript the ELEMENT type (fstring::operator[]
-                # returns char), so .substr() after it cannot compile.  The
-                # exact mirror of CppSubstringWrite, keeping element substring
-                # READS and WRITES on the same subscripting form.
-                prefix = f"{sn}({', '.join(idx_strs)})"
-            elif self.elem_form == FLAT:
-                # The base has NO operator(): an assumed-size character
-                # array dummy (f2c::fstring_view — its ``[i]`` is the 0-based
-                # ELEMENT access while ``operator()(i)`` is a 1-based
-                # character index returning ``char``) or a raw C array
-                # (fixed-size derived-type member / external-module
-                # explicit-shape storage).  Flat ``[i - lb]``, lb from
-                # raw_array_lb.
-                _lb = self.raw_array_lb or "1"
-                c_indices = [f"({s}) - {_lb}" for s in idx_strs]
-                prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
-            else:
-                # Fortran index → the array's OWN lower bound.
-                #
-                # The runtime `f2c::arr<T,N>` CARRIES its lbound and its
-                # operator() subtracts it, so `sn(i)` is correct for any
-                # declared bound.  `sn[(i) - 1]` assumed the bound was 1 and
-                # silently read the wrong element otherwise: NASTRAN-95
-                # declares `character(len=80), dimension(11:21) :: ftn`, and
-                # `ftn(15)(1:4) == 'NONE'` was computed from element 5
-                # (index 14 - 1 = 4), so every unit whose name came from the
-                # /funits/ deck was mis-read as its default (T00-00-1A printed
-                # `(NONE )` where the golden has `(t00001a.ftn15 )`).
-                prefix = f"{sn}({', '.join(idx_strs)})"
+        if self.base_expr is not None:
+            prefix = self.base_expr.render(emit_type)
+            if isinstance(self.base_expr, (CppBinaryOp, CppUnaryOp, CppConditional)):
+                prefix = f"({prefix})"
+        else:
+            sn = self._named_base(self.safe_name)
+            # Build array index prefix: arr[i][j]... → prefix is "arr[i][j]"
+            # (C-style 0-based); fortran_style_indices → arr(i, j) 1-based
+            # operator(), matching CppFortranArrayRef for native-Fortran
+            # descriptor arrays (f2c::fortran_array has no operator[]).
+            prefix = sn
+            if self.indices:
+                idx_strs = [idx.render(emit_type) for idx in self.indices]
+                if self.fortran_style_indices:
+                    prefix = f"{sn}({', '.join(idx_strs)})"
+                elif self.flat_0based_indices:
+                    # Bare external-module C array: the lowering already
+                    # flattened the multi-dim indices into one 0-based
+                    # column-major subscript — use it as-is.
+                    prefix = f"{sn}[{idx_strs[0]}]"
+                elif len(self.indices) > 1:
+                    # Multi-dim local character array element: the runtime
+                    # arr<T,N> wrapper only exposes operator() for N >= 2 — a
+                    # chained [] would subscript the ELEMENT type (fstring::operator[]
+                    # returns char), so .substr() after it cannot compile.  The
+                    # exact mirror of CppSubstringWrite, keeping element substring
+                    # READS and WRITES on the same subscripting form.
+                    prefix = f"{sn}({', '.join(idx_strs)})"
+                elif self.elem_form == FLAT:
+                    # The base has NO operator(): an assumed-size character
+                    # array dummy (f2c::fstring_view — its ``[i]`` is the 0-based
+                    # ELEMENT access while ``operator()(i)`` is a 1-based
+                    # character index returning ``char``) or a raw C array
+                    # (fixed-size derived-type member / external-module
+                    # explicit-shape storage).  Flat ``[i - lb]``, lb from
+                    # raw_array_lb.
+                    _lb = self.raw_array_lb or "1"
+                    c_indices = [f"({s}) - {_lb}" for s in idx_strs]
+                    prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+                else:
+                    # Fortran index → the array's OWN lower bound.
+                    #
+                    # The runtime `f2c::arr<T,N>` CARRIES its lbound and its
+                    # operator() subtracts it, so `sn(i)` is correct for any
+                    # declared bound.  `sn[(i) - 1]` assumed the bound was 1 and
+                    # silently read the wrong element otherwise: NASTRAN-95
+                    # declares `character(len=80), dimension(11:21) :: ftn`, and
+                    # `ftn(15)(1:4) == 'NONE'` was computed from element 5
+                    # (index 14 - 1 = 4), so every unit whose name came from the
+                    # /funits/ deck was mis-read as its default (T00-00-1A printed
+                    # `(NONE )` where the golden has `(t00001a.ftn15 )`).
+                    prefix = f"{sn}({', '.join(idx_strs)})"
 
         if self.base_only:
             return prefix

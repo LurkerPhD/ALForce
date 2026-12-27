@@ -766,7 +766,7 @@ def lower_array_ref_or_call(
         tgt_st = tgt_syn.node_id.structural_path
         tgt_tag = str(tgt_st[1]) if len(tgt_st) > 1 else ""
         has_base_range_or_vec = False
-        if tgt_tag == "ArrayRef":
+        if tgt_tag in ("ArrayRef", "MemberArrayRef"):
             _ap_sub = source_array_subscripts(tgt_syn)
             has_base_range_or_vec = bool(
                 _ap_sub is not None
@@ -843,7 +843,7 @@ def lower_array_ref_or_call(
                 )
 
         const_sub = expr_const_in_domain(program, node_id)
-        if const_sub is not None and not isinstance(const_sub, ConstArrayValue):
+        if const_sub is not None and not isinstance(const_sub, ConstArrayValue) and not is_lhs:
             return lower_const_scalar(const_sub, expr_type_in_domain(program, node_id), real_width)
         parent = lower_expr(program, base_target_id, int_width, real_width, local_vars)
         base_rank = expr_rank_in_domain(program, base_target_id)
@@ -860,6 +860,18 @@ def lower_array_ref_or_call(
                 name=runtime_name("ELEM_SUBSTR_RANKED" if base_rank > 1 else "ELEM_SUBSTR", int_width, real_width),
                 args=[parent, lo_e, hi_e],
                 is_intrinsic=True,
+            )
+        from alforce.lowering._component_access import is_char_component_access_expr
+
+        if (
+            tgt_tag in ("MemberAccess", "MemberArrayRef")
+            and not source_scalar_bool(tgt_syn, "parenthesized", False)
+            and (isinstance(parent, CppMemberAccess) or is_char_component_access_expr(parent))
+        ):
+            return CppSubstringRef(
+                base_expr=parent,
+                lo=lo_e,
+                hi=hi_e,
             )
         if (
             isinstance(parent, CppStringLiteral)

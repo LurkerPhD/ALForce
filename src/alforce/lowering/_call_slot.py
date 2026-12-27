@@ -1176,8 +1176,15 @@ def _lower_scalar_substring_slot(
     """Lower a scalar CHARACTER substring actual without parentheses or pad temp."""
     from alforce.abi.call_lowering import substring_arg_parts
     from alforce.abi.names import default_int_type_name
-    from alforce.cpp_ir.cpp_types import CppFundamentalType
-    from alforce.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppLiteral, CppSubstringRef, CppVariableRef
+    from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
+    from alforce.cpp_ir.expressions import (
+        CppBinaryOp,
+        CppFunctionCall,
+        CppLiteral,
+        CppMemberAccess,
+        CppSubstringRef,
+        CppVariableRef,
+    )
     from alforce.cpp_ir.nodes import CppVarDecl
     from alforce.intrinsics import runtime_name
     from alforce.type_mapping import f2c_len_type_name
@@ -1194,12 +1201,15 @@ def _lower_scalar_substring_slot(
             return _is_pure_expr(e_p.left) and _is_pure_expr(e_p.right)
         if isinstance(e_p, CppStaticCast):
             return _is_pure_expr(e_p.inner)
+        if isinstance(e_p, CppMemberAccess):
+            return _is_pure_expr(e_p.target) and all(_is_pure_expr(idx_m) for idx_m in e_p.indices)
         return False
 
     before: list[CppStatement] = []
     after: list[CppStatement] = []
     if (
-        all(_is_pure_expr(idx_p) for idx_p in expr.indices)
+        (expr.base_expr is None or _is_pure_expr(expr.base_expr))
+        and all(_is_pure_expr(idx_p) for idx_p in expr.indices)
         and (expr.lo is None or _is_pure_expr(expr.lo))
         and (expr.hi is None or _is_pure_expr(expr.hi))
     ):
@@ -1219,20 +1229,43 @@ def _lower_scalar_substring_slot(
                 None,
             )
 
-    index_refs: list[CppExpression] = []
-    for index, subscript in enumerate(expr.indices):
-        index_name = f"{ctx.slot}_index_{index}"
-        before.append(CppVarDecl(name=index_name, type=CppFundamentalType("auto", 0), init_expr=subscript))
-        index_refs.append(CppVariableRef(name=index_name))
-    expr = replace(expr, indices=index_refs)
+    if expr.base_expr is not None:
+        base_name = f"{ctx.slot}_base"
+        before.append(
+            CppVarDecl(name=base_name, type=CppNamedType(name="decltype(auto)"), init_expr=expr.base_expr)
+        )
+        expr = replace(expr, base_expr=CppVariableRef(name=base_name))
+    else:
+        index_refs: list[CppExpression] = []
+        for index, subscript in enumerate(expr.indices):
+            index_name = f"{ctx.slot}_index_{index}"
+            before.append(CppVarDecl(name=index_name, type=CppFundamentalType("auto", 0), init_expr=subscript))
+            index_refs.append(CppVariableRef(name=index_name))
+        expr = replace(expr, indices=index_refs)
     lo = expr.lo or CppLiteral(value="1")
     hi = expr.hi or CppFunctionCall(name=runtime_name("LEN"), args=[replace(expr, base_only=True)])
     lo_name, hi_name = ctx.slot + "_lo", ctx.slot + "_hi"
     before.extend([
-        CppVarDecl(name=lo_name, type=CppFundamentalType("auto", 0), init_expr=lo),
-        CppVarDecl(name=hi_name, type=CppFundamentalType("auto", 0), init_expr=hi),
+        CppVarDecl(name=lo_name, type=CppFundamentalType("int", 0), init_expr=CppStaticCast(target_type="int", inner=lo)),
+        CppVarDecl(name=hi_name, type=CppFundamentalType("int", 0), init_expr=CppStaticCast(target_type="int", inner=hi)),
     ])
     lo_ref, hi_ref = CppVariableRef(name=lo_name), CppVariableRef(name=hi_name)
+    hoisted_sub = replace(expr, lo=lo_ref, hi=hi_ref)
+    sub_parts_hoisted = substring_arg_parts(hoisted_sub, ctx.int_width, ctx.real_width)
+    if sub_parts_hoisted is not None:
+        wrapped_sub, sec_len_sub = sub_parts_hoisted
+        return (
+            before,
+            wrapped_sub,
+            flag,
+            (
+                CppStaticCast(target_type=f2c_len_type_name(), inner=sec_len_sub)
+                if ctx.arg.hidden_char_len_needed
+                else None
+            ),
+            after,
+            None,
+        )
     address = replace(expr, lo=lo_ref, hi=hi_ref, address_mode=True)
     size = CppFunctionCall(
         name=f"std::max<{default_int_type_name(8)}>",
@@ -2978,7 +3011,15 @@ def _slot_parts(
     cray_res = _lower_cray_pointee_slot(ctx, flag, length)
     if cray_res is not None:
         return cray_res
-    if arg.actual_is_substring and arg.actual_rank == 0 and not binding.parenthesized and not arg.needs_char_pad_temp:
+    from alforce.cpp_ir.expressions import CppSubstringRef
+
+    if (
+        arg.actual_is_substring
+        and arg.actual_rank == 0
+        and not binding.parenthesized
+        and not arg.needs_char_pad_temp
+        and isinstance(expr, CppSubstringRef)
+    ):
         return _lower_scalar_substring_slot(ctx, expr, flag)
 
     # Stage 2: section/copy-in adaptation, materialization, and representation bridging.

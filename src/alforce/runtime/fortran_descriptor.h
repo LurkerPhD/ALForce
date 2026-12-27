@@ -433,7 +433,7 @@ struct fortran_array {
         return _dims()[k].lbound;
 #endif
     }
-    ptrdiff_t _extent(int k) const noexcept {
+    __attribute__((always_inline)) ptrdiff_t _extent(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
         return _dims()[k].extent;
 #else
@@ -564,10 +564,14 @@ struct fortran_array {
     // setting ``span``).  Fall back to ``dtype.elem_len`` when ``span == 0``;
     // zero-length ``character(0)`` arrays and unallocated descriptors
     // legitimately have both fields at 0 and still yield 0.
-    ptrdiff_t _elem_span() const noexcept {
+    __attribute__((always_inline)) ptrdiff_t _elem_span() const noexcept {
 #ifdef F2C_ABI_IFORT
         return static_cast<ptrdiff_t>(elem_len);
 #else
+        if constexpr (!std::is_void_v<T> && !_is_char_marker && std::is_arithmetic_v<T>) {
+            if (__builtin_expect(span == static_cast<ptrdiff_t>(sizeof(T)), 1))
+                return static_cast<ptrdiff_t>(sizeof(T));
+        }
         return span != 0 ? span : static_cast<ptrdiff_t>(dtype.elem_len);
 #endif
     }
@@ -3878,7 +3882,7 @@ public:
     // loop-invariant, so g++ hoists the guard out of hot loops and keeps the
     // fast addressing; strided/sliced views (span != sizeof(T) or stride != 1)
     // fall through to the byte-exact general path.
-    bool _contig_fast_ok() const noexcept {
+    __attribute__((always_inline)) bool _contig_fast_ok() const noexcept {
 #ifdef F2C_ABI_IFORT
         return static_cast<ptrdiff_t>(elem_len) == static_cast<ptrdiff_t>(sizeof(T))
             && _dims()[0].stride_bytes == static_cast<ptrdiff_t>(sizeof(T));
@@ -3887,7 +3891,7 @@ public:
             && _dims()[0].stride == 1;
 #endif
     }
-    decltype(auto) operator()(int i1) {
+    __attribute__((always_inline)) decltype(auto) operator()(int i1) {
         if constexpr (_is_char_marker) {
 #ifdef F2C_ABI_IFORT
             return _marker_elem_bytes((i1 - _lbound(0)) * _dims()[0].stride_bytes);

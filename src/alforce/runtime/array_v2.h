@@ -6854,6 +6854,89 @@ public:
         return *this;
     }
 
+    template<typename, int> friend class arrs_section;
+
+    template<typename U, int R2>
+    __attribute__((always_inline)) bool _assign_section(const arrs_section<U, R2>& src) {
+        if constexpr (std::is_arithmetic_v<T> && std::is_arithmetic_v<U>) {
+            const int n = _count();
+            if (n <= 0) return true;
+            if (n != src._count()) return false;
+            int ds = 0, dstep = 1, ss = 0, sstep = 1;
+            if (_linear(ds, dstep) && src._linear(ss, sstep)) {
+                T* d = _p + ds;
+                const U* s = src._p + ss;
+                const std::uintptr_t d0 = reinterpret_cast<std::uintptr_t>(d);
+                const std::uintptr_t d1 = reinterpret_cast<std::uintptr_t>(d + static_cast<std::ptrdiff_t>(n - 1) * dstep);
+                const std::uintptr_t s0 = reinterpret_cast<std::uintptr_t>(s);
+                const std::uintptr_t s1 = reinterpret_cast<std::uintptr_t>(s + static_cast<std::ptrdiff_t>(n - 1) * sstep);
+                const std::uintptr_t dlo = d0 < d1 ? d0 : d1, dhi = d0 < d1 ? d1 : d0;
+                const std::uintptr_t slo = s0 < s1 ? s0 : s1, shi = s0 < s1 ? s1 : s0;
+                if (dhi < slo || shi < dlo || (d0 == s0 && dstep == sstep)) {
+                    if (dstep == 1 && sstep == 1) {
+                        for (int i = 0; i < n; ++i) d[i] = static_cast<T>(s[i]);
+                    } else if (dstep == 1) {
+                        for (int i = 0; i < n; ++i) d[i] = static_cast<T>(s[static_cast<std::ptrdiff_t>(i) * sstep]);
+                    } else if (sstep == 1) {
+                        for (int i = 0; i < n; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(s[i]);
+                    } else {
+                        for (int i = 0; i < n; ++i)
+                            d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(s[static_cast<std::ptrdiff_t>(i) * sstep]);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            if constexpr (R >= 2 && R2 >= 2) {
+                T* db = nullptr;
+                int dc0 = 0, ds0 = 0, dc1 = 0, ds1 = 0;
+                U* sb = nullptr;
+                int sc0 = 0, ss0 = 0, sc1 = 0, ss1 = 0;
+                if (_plane2d(db, dc0, ds0, dc1, ds1) && src._plane2d(sb, sc0, ss0, sc1, ss1)
+                    && dc0 == sc0 && dc1 == sc1) {
+                    const long long dsp0 = static_cast<long long>(dc0 - 1) * ds0;
+                    const long long dsp1 = static_cast<long long>(dc1 - 1) * ds1;
+                    const long long dmn = (dsp0 < 0 ? dsp0 : 0) + (dsp1 < 0 ? dsp1 : 0);
+                    const long long dmx = (dsp0 > 0 ? dsp0 : 0) + (dsp1 > 0 ? dsp1 : 0);
+                    const long long ssp0 = static_cast<long long>(sc0 - 1) * ss0;
+                    const long long ssp1 = static_cast<long long>(sc1 - 1) * ss1;
+                    const long long smn = (ssp0 < 0 ? ssp0 : 0) + (ssp1 < 0 ? ssp1 : 0);
+                    const long long smx = (ssp0 > 0 ? ssp0 : 0) + (ssp1 > 0 ? ssp1 : 0);
+                    const std::uintptr_t dlo = reinterpret_cast<std::uintptr_t>(db + dmn);
+                    const std::uintptr_t dhi = reinterpret_cast<std::uintptr_t>(db + dmx);
+                    const std::uintptr_t slo = reinterpret_cast<std::uintptr_t>(sb + smn);
+                    const std::uintptr_t shi = reinterpret_cast<std::uintptr_t>(sb + smx);
+                    if (dhi < slo || shi < dlo || (reinterpret_cast<std::uintptr_t>(db) == reinterpret_cast<std::uintptr_t>(sb) && ds0 == ss0 && ds1 == ss1)) {
+                        if (ds0 == 1 && ss0 == 1) {
+                            for (int j = 0; j < dc1; ++j) {
+                                T* __restrict dcol = db + static_cast<std::ptrdiff_t>(j) * ds1;
+                                const U* __restrict scol = sb + static_cast<std::ptrdiff_t>(j) * ss1;
+                                for (int i = 0; i < dc0; ++i) dcol[i] = static_cast<T>(scol[i]);
+                            }
+                        } else {
+                            for (int j = 0; j < dc1; ++j) {
+                                T* dcol = db + static_cast<std::ptrdiff_t>(j) * ds1;
+                                const U* scol = sb + static_cast<std::ptrdiff_t>(j) * ss1;
+                                for (int i = 0; i < dc0; ++i)
+                                    dcol[static_cast<std::ptrdiff_t>(i) * ds0] = static_cast<T>(scol[static_cast<std::ptrdiff_t>(i) * ss0]);
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    template<typename U, int R2,
+             std::enable_if_t<!(std::is_same_v<U, T> && R2 == R), int> = 0>
+    __attribute__((always_inline))
+    arrs_section& operator=(const arrs_section<U, R2>& v) {
+        if (_assign_section(v)) return *this;
+        return _assign_slow(v);
+    }
+
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
     __attribute__((always_inline))

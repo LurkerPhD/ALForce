@@ -272,6 +272,8 @@ def validate_bound_program(
         program.node(root_id)
 
     arena = GuardArena.from_snapshot(program.guard_domain)
+    false_g = arena.false()
+    true_g = arena.true()
     for node in program.nodes:
         if not isinstance(node.records, tuple):
             continue
@@ -367,13 +369,21 @@ def validate_bound_program(
 
     def validate_expr_facts(node_id: NodeID, value: GuardedValue[Any]) -> None:
         program.node(node_id)
-        inv_g = program.invalid_guard_for_node(node_id, arena)
-        effective_missing = arena.and_(value.missing, arena.not_(inv_g))
-        not_file_inv_g, unknown_file_inv = _file_invalid_guards(node_id.origin.file_id)
-        if (not value.cases
-                or escapes_invalid(effective_missing, not_file_inv_g, unknown_file_inv)
-                or arena.satisfiable(value.conflict) is not Proof.NO
-                or arena.satisfiable(value.unknown) is not Proof.NO):
+        if not value.cases:
+            raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
+        if value.missing == false_g and value.conflict == false_g and value.unknown == false_g:
+            return
+        if value.missing != false_g:
+            inv_g = program.invalid_guard_for_node(node_id, arena)
+            effective_missing = (
+                value.missing if inv_g == false_g else arena.and_(value.missing, arena.not_(inv_g))
+            )
+            not_file_inv_g, unknown_file_inv = _file_invalid_guards(node_id.origin.file_id)
+            if escapes_invalid(effective_missing, not_file_inv_g, unknown_file_inv):
+                raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
+        if (value.conflict != false_g and arena.satisfiable(value.conflict) is not Proof.NO) or (
+            value.unknown != false_g and arena.satisfiable(value.unknown) is not Proof.NO
+        ):
             raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
     for node_id, type_facts in program.expr_guarded_types:
         validate_expr_facts(node_id, type_facts)
@@ -598,14 +608,22 @@ def validate_bound_program(
                 if inv_parts:
                     not_plan_inv_g = arena.and_(*inv_parts)
         for value in values:
+            if not file_unknown_inv_guards and not_plan_inv_g == true_g:
+                if (
+                    value.cases
+                    and value.missing == false_g
+                    and value.conflict == false_g
+                ):
+                    continue
             if value.domain in file_unknown_inv_guards or value.missing in file_unknown_inv_guards:
                 continue
-            effective_domain = arena.and_(value.domain, not_plan_inv_g)
+            effective_domain = value.domain if not_plan_inv_g == true_g else arena.and_(value.domain, not_plan_inv_g)
             if arena.satisfiable(effective_domain) is Proof.NO:
                 continue
-            effective_missing = arena.and_(value.missing, not_plan_inv_g)
-            if (not value.cases or arena.satisfiable(effective_missing) is not Proof.NO
-                    or arena.satisfiable(value.conflict) is not Proof.NO):
+            effective_missing = value.missing if not_plan_inv_g == true_g else arena.and_(value.missing, not_plan_inv_g)
+            if (not value.cases
+                    or (effective_missing != false_g and arena.satisfiable(effective_missing) is not Proof.NO)
+                    or (value.conflict != false_g and arena.satisfiable(value.conflict) is not Proof.NO)):
                 raise BoundValidationError(f"incomplete or conflicting plan {plan.plan_id}")
     for _plan_id, export in program.exports:
         for prototype in export.prototypes:
@@ -614,20 +632,23 @@ def validate_bound_program(
     for entity in program.entities:
         program.names_for(entity.entity_id)
         not_ent_inv_g, unknown_ent_inv = _file_invalid_guards(entity.entity_id.scope.file_id)
+        no_ent_inv = (not_ent_inv_g == true_g and not unknown_ent_inv)
         for decl in entity.declarations:
-            if not escapes_invalid(decl.guard, not_ent_inv_g, unknown_ent_inv):
+            if not no_ent_inv and not escapes_invalid(decl.guard, not_ent_inv_g, unknown_ent_inv):
+                continue
+            if no_ent_inv and decl.guard == false_g:
                 continue
             if not decl.type.cases:
                 raise BoundValidationError(f"entity {entity.entity_id} has empty type cases")
-            if arena.satisfiable(decl.type.conflict) is not Proof.NO:
+            if decl.type.conflict != false_g and arena.satisfiable(decl.type.conflict) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting types")
-            if escapes_invalid(decl.type.missing, not_ent_inv_g, unknown_ent_inv):
+            if decl.type.missing != false_g and escapes_invalid(decl.type.missing, not_ent_inv_g, unknown_ent_inv):
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered type domain")
             if not decl.shape.cases:
                 raise BoundValidationError(f"entity {entity.entity_id} has empty shape cases")
-            if arena.satisfiable(decl.shape.conflict) is not Proof.NO:
+            if decl.shape.conflict != false_g and arena.satisfiable(decl.shape.conflict) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting shapes")
-            if escapes_invalid(decl.shape.missing, not_ent_inv_g, unknown_ent_inv):
+            if decl.shape.missing != false_g and escapes_invalid(decl.shape.missing, not_ent_inv_g, unknown_ent_inv):
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered shape domain")
 
     for _ref_id, bref in program.references:
@@ -636,7 +657,7 @@ def validate_bound_program(
                 raise BoundValidationError(
                     f"reference {bref.reference_id} points to non-AccessPlan {bref.access_plan_id}"
                 )
-        if arena.satisfiable(bref.targets.missing) is not Proof.NO:
+        if bref.targets.missing != false_g and arena.satisfiable(bref.targets.missing) is not Proof.NO:
             from alforce.hir.semantic_values import OperationID as _ValOperationID
 
             ref_nid = (

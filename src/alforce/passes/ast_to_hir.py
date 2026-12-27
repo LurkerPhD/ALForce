@@ -334,6 +334,7 @@ class FortranASTToHIRPass(Pass):
                 mod_cand,
                 mname,
                 can_resolve_module=_can_resolve_external_module,
+                resolve_mod_path=_find_prebuilt_mod_for_module,
             )
             if stub is None:
                 continue

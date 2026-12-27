@@ -18,13 +18,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 from pathlib import Path
+import re
 from typing import Any
 
 from alforce.abi.gfortran_vtab import read_module_text
 from alforce.intrinsics import intrinsic_module_known_entities
 
 _SExpr = list[Any] | str | int
+_MPFR_HEX_REAL_RE = re.compile(r"^([+-]?)0\.([0-9a-fA-F]+)@([+-]?[0-9]+)$")
 
 
 def _tokenize_sexpr(text: str) -> list[str]:
@@ -143,18 +146,19 @@ def _parse_symbol_table(raw_symbols: list[Any]) -> dict[int, _ModSymbol]:
             attr = sym_body[0]
             components = _as_list(sym_body[1])
             typespec = _as_list(sym_body[2])
-            # gfortran sym_body layout (GCC module.cc):
+            # gfortran sym_body layout (GCC module.cc mio_symbol):
             #   [0] attr flags list (first element is flavor)
             #   [1] derived-type components
             #   [2] typespec (for DERIVED, [2] is access string)
             #   [5] formal dummy argument symbol ids (for PROCEDURE)
-            #   [6] array spec (for VARIABLE/dummy) or value expr (for PARAMETER)
+            #   For PARAMETER: [6] is value expr, [7] is array spec
+            #   For non-PARAMETER: [6] is array spec
             formal_raw = _as_list(sym_body[5]) if len(sym_body) > 5 else []
             formal_ids = tuple(x for x in formal_raw if isinstance(x, int))
             slot6 = _as_list(sym_body[6]) if len(sym_body) > 6 else []
             if _as_str(attr[0]) == "PARAMETER":
-                array_spec = []
                 value_expr = slot6
+                array_spec = _as_list(sym_body[7]) if len(sym_body) > 7 else []
             else:
                 array_spec = slot6
                 value_expr = []
@@ -387,28 +391,202 @@ def _eval_simple_int(node: Any) -> int | None:
     return None
 
 
-def _format_constant_init(node: Any, ts: list[Any]) -> str | None:
-    """Format a simple literal constant initializer for PARAMETER scalars."""
-    if not isinstance(node, list) or len(node) < 4:
+def _format_mpfr_hex_real(raw: str, kind: int) -> str | None:
+    """Decode gfortran's MPFR hex float ``[+-]?0.<hex>@<exp16>`` to Fortran literal."""
+    m = _MPFR_HEX_REAL_RE.match(raw.strip())
+    if m is None:
         return None
-    if _as_str(node[0]).upper() != "CONSTANT":
+    sign, hex_frac, exp16_str = m.groups()
+    suffix = f"_{kind}" if kind > 0 else ""
+    if all(ch == "0" for ch in hex_frac):
+        return f"{'-' if sign == '-' else ''}0.0{suffix}"
+    try:
+        exp2 = int(exp16_str) * 4
+        val = float.fromhex(f"{sign}0x0.{hex_frac}p{exp2}")
+    except (ValueError, OverflowError):
         return None
-    bt = _as_str(ts[0]).upper() if ts else ""
-    kind = _as_int(ts[1], 0) if len(ts) > 1 else 0
-    raw = _as_str(node[3])
-    if bt == "INTEGER":
-        try:
-            int(raw)
-        except ValueError:
+    if not math.isfinite(val) or val == 0.0:
+        return None
+    lit = repr(val)
+    if "." not in lit:
+        if "e" in lit:
+            lit = lit.replace("e", ".0e", 1)
+        elif "E" in lit:
+            lit = lit.replace("E", ".0E", 1)
+        else:
+            lit += ".0"
+    return f"{lit}{suffix}"
+
+
+def _format_char_literal(text: str, kind: int = 1) -> str:
+    """Format a Fortran CHARACTER literal, escaping non-printable chars with ``achar()``."""
+    prefix = f"{kind}_" if kind > 1 else ""
+    if not text:
+        return f"{prefix}''"
+    parts: list[str] = []
+    buf: list[str] = []
+
+    def _flush_buf() -> None:
+        if buf:
+            escaped = "".join(buf).replace("'", "''")
+            parts.append(f"{prefix}'{escaped}'")
+            buf.clear()
+
+    for ch in text:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E:
+            buf.append(ch)
+        elif code <= 0xFF:
+            _flush_buf()
+            parts.append(f"achar({code})" if kind <= 1 else f"achar({code}, {kind})")
+        else:
+            _flush_buf()
+            parts.append(f"char({code}, {kind})" if kind > 1 else f"char({code})")
+    _flush_buf()
+    return " // ".join(parts)
+
+
+def _collect_expr_derived_symbols(
+    node: Any,
+    symbols: dict[int, _ModSymbol],
+    out: list[_ModSymbol],
+) -> None:
+    """Collect derived-type symbols referenced inside a PARAMETER value expression."""
+    if not isinstance(node, list) or not node:
+        return
+    head = _as_str(node[0]).upper()
+    if head == "STRUCTURE":
+        dt_sym = _extract_referenced_derived_symbol(_as_list(node[1]) if len(node) > 1 else [], symbols)
+        if dt_sym is not None:
+            out.append(dt_sym)
+        comps = _as_list(node[3]) if len(node) > 3 else []
+        for entry in comps:
+            if isinstance(entry, list) and entry:
+                _collect_expr_derived_symbols(entry[0], symbols, out)
+    elif head == "ARRAY":
+        elems = _as_list(node[3]) if len(node) > 3 else []
+        for entry in elems:
+            if isinstance(entry, list) and entry:
+                _collect_expr_derived_symbols(entry[0], symbols, out)
+
+
+def _format_constant_init(
+    node: Any,
+    ts: list[Any],
+    symbols: dict[int, _ModSymbol] | None = None,
+    type_name_overrides: dict[int, str] | None = None,
+) -> str | None:
+    """Format a constant initializer expression for PARAMETER declarations."""
+    if not isinstance(node, list) or not node:
+        return None
+    head = _as_str(node[0]).upper()
+    if head == "NULL":
+        return "null()"
+    if head == "CONSTANT":
+        if len(node) < 4:
             return None
-        return f"{raw}_{kind}" if kind > 0 else raw
-    if bt == "LOGICAL":
-        if raw in ("0", "1"):
-            return ".true." if raw == "1" else ".false."
+        expr_ts = _as_list(node[1]) if len(node) > 1 and isinstance(node[1], list) and node[1] else ts
+        bt = _as_str(expr_ts[0]).upper() if expr_ts else ""
+        kind = _as_int(expr_ts[1], 0) if len(expr_ts) > 1 else 0
+        if bt == "INTEGER":
+            raw = str(node[3]) if isinstance(node[3], int) else _as_str(node[3])
+            try:
+                int(raw)
+            except ValueError:
+                return None
+            return f"{raw}_{kind}" if kind > 0 else raw
+        if bt == "LOGICAL":
+            val = node[3]
+            if val in (1, "1"):
+                lit = ".true."
+            elif val in (0, "0"):
+                lit = ".false."
+            else:
+                return None
+            return f"{lit}_{kind}" if kind > 0 else lit
+        if bt == "REAL":
+            return _format_mpfr_hex_real(_as_str(node[3]), kind)
+        if bt == "COMPLEX":
+            if len(node) < 5:
+                return None
+            re_lit = _format_mpfr_hex_real(_as_str(node[3]), kind)
+            im_lit = _format_mpfr_hex_real(_as_str(node[4]), kind)
+            if re_lit is None or im_lit is None:
+                return None
+            return f"({re_lit}, {im_lit})"
+        if bt == "CHARACTER":
+            # gfortran stores (CONSTANT ts rank char_len_int 'value' ()).
+            if len(node) >= 5 and isinstance(node[3], int) and isinstance(node[4], str):
+                text = node[4]
+            elif isinstance(node[3], str):
+                text = node[3]
+            else:
+                return None
+            return _format_char_literal(text, kind=kind if kind > 0 else 1)
         return None
-    if bt == "CHARACTER":
-        escaped = raw.replace("'", "''")
-        return f"'{escaped}'"
+    if head == "STRUCTURE":
+        if len(node) < 4 or symbols is None:
+            return None
+        struct_ts = _as_list(node[1]) if isinstance(node[1], list) and node[1] else ts
+        dt_sym = _extract_referenced_derived_symbol(struct_ts, symbols)
+        if dt_sym is None or _is_internal_name(dt_sym.name):
+            return None
+        dt_local = (
+            type_name_overrides.get(dt_sym.sym_id, dt_sym.name.lower())
+            if type_name_overrides
+            else dt_sym.name.lower()
+        )
+        comp_entries = _as_list(node[3])
+        formatted_comps: list[str] = []
+        for entry in comp_entries:
+            if not isinstance(entry, list) or not entry or not entry[0]:
+                return None
+            cval = _format_constant_init(
+                entry[0],
+                [],
+                symbols=symbols,
+                type_name_overrides=type_name_overrides,
+            )
+            if cval is None:
+                return None
+            formatted_comps.append(cval)
+        return f"{dt_local}({', '.join(formatted_comps)})"
+    if head == "ARRAY":
+        if len(node) < 5:
+            return None
+        elem_ts = _as_list(node[1]) if isinstance(node[1], list) and node[1] else ts
+        rank = _as_int(node[2], 1)
+        elem_entries = _as_list(node[3])
+        shape_raw = _as_list(node[4])
+        if not elem_entries:
+            return None
+        formatted_elems: list[str] = []
+        for entry in elem_entries:
+            if not isinstance(entry, list) or not entry or not entry[0]:
+                return None
+            eval_str = _format_constant_init(
+                entry[0],
+                elem_ts,
+                symbols=symbols,
+                type_name_overrides=type_name_overrides,
+            )
+            if eval_str is None:
+                return None
+            formatted_elems.append(eval_str)
+        arr_lit = f"[{', '.join(formatted_elems)}]"
+        if rank <= 1:
+            return arr_lit
+        shape_dims: list[str] = []
+        for s in shape_raw:
+            s_str = str(s) if isinstance(s, int) else _as_str(s)
+            try:
+                int(s_str)
+            except ValueError:
+                return None
+            shape_dims.append(s_str)
+        if len(shape_dims) != rank:
+            return None
+        return f"reshape({arr_lit}, [{', '.join(shape_dims)}])"
     return None
 
 
@@ -654,23 +832,28 @@ def _format_chunked_list_lines(
     return out
 
 
-def gfortran_mod_to_fortran_stub(
-    mod_path: Path,
-    module_name: str | None = None,
-    *,
-    can_resolve_module: Callable[[str], bool] | None = None,
-) -> str | None:
-    """Decode a gfortran ``.mod`` file into a minimal Fortran module stub.
+@dataclass(frozen=True)
+class _ParsedModFile:
+    op_interfaces: tuple[tuple[str, tuple[int, ...]], ...]
+    generics: tuple[tuple[str, str, tuple[int, ...]], ...]
+    symbols: dict[int, _ModSymbol]
+    symtree: tuple[Any, ...]
 
-    Re-exported entities whose defining module (``sym.module``) is an intrinsic
-    module known to ALForce or a resolvable external module are emitted via
-    ``USE ..., ONLY: ...`` statements rather than duplicated as fresh local
-    declarations, preserving Fortran F2018 14.2.2 ultimate-entity identity.
 
-    Returns ``None`` if *mod_path* is not a readable gfortran ``.mod`` file.
-    """
+@dataclass(frozen=True)
+class _ModStubInfo:
+    stub_text: str
+    exported_names: frozenset[str]
+    generic_members: dict[str, frozenset[tuple[str, str]]]
+
+
+@lru_cache(maxsize=256)
+def _read_parsed_mod_cached(
+    abs_path: str, mtime_ns: int, size: int,
+) -> _ParsedModFile | None:
+    del mtime_ns, size
     try:
-        raw = read_module_text(str(mod_path))
+        raw = read_module_text(abs_path)
     except OSError:
         return None
     if not raw.startswith("GFORTRAN module version"):
@@ -681,27 +864,47 @@ def gfortran_mod_to_fortran_stub(
     top = _parse_sexpr_list(raw[nl + 1:])
     if len(top) < 8:
         return None
-
-    op_interfaces = _parse_operator_interfaces(_as_list(top[0]))
-    generics = _parse_generics(_as_list(top[2]))
     symbols = _parse_symbol_table(_as_list(top[6]))
     if not symbols:
+        return None
+    return _ParsedModFile(
+        op_interfaces=tuple(_parse_operator_interfaces(_as_list(top[0]))),
+        generics=tuple(_parse_generics(_as_list(top[2]))),
+        symbols=symbols,
+        symtree=tuple(_as_list(top[7])),
+    )
+
+
+def _load_parsed_mod(mod_path: Path) -> _ParsedModFile | None:
+    try:
+        st = mod_path.stat()
+    except OSError:
+        return None
+    return _read_parsed_mod_cached(str(mod_path.resolve()), st.st_mtime_ns, st.st_size)
+
+
+def _decode_mod_stub(
+    mod_path: Path,
+    module_name: str | None,
+    *,
+    resolver: Callable[[str], bool],
+    mod_path_resolver: Callable[[str], Path | None],
+    stub_cache: dict[str, _ModStubInfo | None],
+    visiting: frozenset[str],
+) -> _ModStubInfo | None:
+    parsed = _load_parsed_mod(mod_path)
+    if parsed is None:
         return None
 
     mod_name = (module_name or mod_path.stem).strip().lower()
     if not mod_name:
         return None
 
+    op_interfaces = parsed.op_interfaces
+    generics = parsed.generics
+    symbols = parsed.symbols
+    symtree = parsed.symtree
     known_intr = _intrinsic_module_known_entities()
-    if can_resolve_module is not None:
-        resolver = can_resolve_module
-    else:
-        mod_dir = mod_path.parent
-
-        def _default_resolver(dep_mod: str) -> bool:
-            return (mod_dir / f"{dep_mod}.mod").is_file()
-
-        resolver = _default_resolver
 
     def _resolve_import_source(sym_module: str) -> tuple[str, bool] | None:
         raw_mod = sym_module.strip().lower()
@@ -714,8 +917,27 @@ def gfortran_mod_to_fortran_stub(
             return (raw_mod, False)
         return None
 
+    def _get_dep_info(dep_mod: str) -> _ModStubInfo | None:
+        if dep_mod in visiting:
+            return None
+        if dep_mod in stub_cache:
+            return stub_cache[dep_mod]
+        dep_path = mod_path_resolver(dep_mod)
+        if dep_path is None:
+            stub_cache[dep_mod] = None
+            return None
+        info = _decode_mod_stub(
+            dep_path,
+            dep_mod,
+            resolver=resolver,
+            mod_path_resolver=mod_path_resolver,
+            stub_cache=stub_cache,
+            visiting=visiting | {mod_name},
+        )
+        stub_cache[dep_mod] = info
+        return info
+
     # Symtree maps public local symbol names to symbol ids (triplets: name, amb, id).
-    symtree = _as_list(top[7])
     public_entries: list[tuple[str, int]] = []
     if len(symtree) >= 3:
         for idx in range(0, len(symtree) - 2, 3):
@@ -780,16 +1002,29 @@ def gfortran_mod_to_fortran_stub(
         if src is not None:
             src_mod, is_intr = src
             orig_name = sym.name.lower()
-            if not is_intr or orig_name in known_intr.get(src_mod, frozenset()):
-                _add_use_import(
-                    src_mod,
-                    is_intr,
-                    orig_name,
-                    orig_name,
-                    is_public=is_public,
-                    sym_id=sym.sym_id,
-                )
-                return
+            if is_intr:
+                if orig_name in known_intr.get(src_mod, frozenset()):
+                    _add_use_import(
+                        src_mod,
+                        True,
+                        orig_name,
+                        orig_name,
+                        is_public=is_public,
+                        sym_id=sym.sym_id,
+                    )
+                    return
+            else:
+                dep_info = _get_dep_info(src_mod)
+                if dep_info is None or orig_name in dep_info.exported_names:
+                    _add_use_import(
+                        src_mod,
+                        False,
+                        orig_name,
+                        orig_name,
+                        is_public=is_public,
+                        sym_id=sym.sym_id,
+                    )
+                    return
         if sym.sym_id in seen_derived:
             if is_public:
                 _add_public_name(sym.name.lower())
@@ -824,14 +1059,16 @@ def gfortran_mod_to_fortran_stub(
         if src is not None:
             src_mod, is_intr = src
             if not is_intr:
-                _add_use_import(
-                    src_mod,
-                    False,
-                    local_name,
-                    orig_name,
-                    is_public=True,
-                    sym_id=sym.sym_id,
-                )
+                dep_info = _get_dep_info(src_mod)
+                if dep_info is None or orig_name in dep_info.exported_names:
+                    _add_use_import(
+                        src_mod,
+                        False,
+                        local_name,
+                        orig_name,
+                        is_public=True,
+                        sym_id=sym.sym_id,
+                    )
                 continue
             if orig_name in known_intr.get(src_mod, frozenset()):
                 _add_use_import(
@@ -859,6 +1096,11 @@ def gfortran_mod_to_fortran_stub(
                 dt_ref = _extract_referenced_derived_symbol(sym.typespec, symbols)
                 if dt_ref is not None:
                     _ensure_derived_available(dt_ref, is_public=False)
+                if sym.flavor == "PARAMETER" and sym.value_expr:
+                    expr_dts: list[_ModSymbol] = []
+                    _collect_expr_derived_symbols(sym.value_expr, symbols, expr_dts)
+                    for edt in expr_dts:
+                        _ensure_derived_available(edt, is_public=False)
         elif sym.flavor == "PROCEDURE":
             if sym.sym_id not in seen_proc:
                 seen_proc.add(sym.sym_id)
@@ -878,6 +1120,7 @@ def gfortran_mod_to_fortran_stub(
             proc_syms.append(psym)
 
     generic_emits: list[tuple[str, list[str]]] = []
+    generic_members_map: dict[str, frozenset[tuple[str, str]]] = {}
 
     # Named generic interfaces from top[2]
     for gname, gmod, member_ids in generics:
@@ -892,35 +1135,74 @@ def gfortran_mod_to_fortran_stub(
         if gname in derived_local_names:
             continue
 
+        proc_members = [ms for ms in member_syms if ms.flavor == "PROCEDURE"]
+        member_keys = frozenset(
+            (ms.name.lower(), ms.module.strip().lower()) for ms in proc_members
+        )
+        if member_keys:
+            generic_members_map[gname] = generic_members_map.get(gname, frozenset()) | member_keys
+
+        # Check whether this generic comes wholly from an intrinsic module
+        # (even when re-exported transitively through an intermediate user module,
+        # where gfortran sets gmod to the intermediate module while preserving
+        # the intrinsic module on every member symbol).
+        gmod_intr = _GFORTRAN_INTRINSIC_MODULE_MAP.get(gmod)
+        member_intr_set = {
+            _GFORTRAN_INTRINSIC_MODULE_MAP.get(ms.module.strip().lower())
+            for ms in proc_members
+        }
+        if gmod_intr is not None or (proc_members and None not in member_intr_set):
+            cand_intr_mods: list[str] = []
+            if gmod_intr is not None:
+                cand_intr_mods.append(gmod_intr)
+            for im in sorted(m for m in member_intr_set if m is not None):
+                if im not in cand_intr_mods:
+                    cand_intr_mods.append(im)
+            for im in cand_intr_mods:
+                if gname in known_intr.get(im, frozenset()):
+                    _add_use_import(im, True, gname, gname, is_public=True)
+                    break
+            continue
+
         gsrc = _resolve_import_source(gmod)
         if gsrc is not None:
-            gsrc_mod, g_is_intr = gsrc
-            if g_is_intr:
-                if gname in known_intr.get(gsrc_mod, frozenset()):
-                    _add_use_import(gsrc_mod, True, gname, gname, is_public=True)
-                continue
-            _add_use_import(gsrc_mod, False, gname, gname, is_public=True)
-            # Only emit local extensions added by this module (or unresolved sources)
-            # to a generic interface originally defined in gsrc_mod.
+            gsrc_mod, _g_is_intr = gsrc
+            gdep = _get_dep_info(gsrc_mod)
+            gdep_has_gname = gdep is None or gname in gdep.exported_names
+            if gdep_has_gname:
+                _add_use_import(gsrc_mod, False, gname, gname, is_public=True)
+            gdep_members = (
+                gdep.generic_members.get(gname, frozenset())
+                if gdep is not None and gdep_has_gname
+                else frozenset()
+            )
+            # Only emit extensions not already carried by gsrc_mod's generic.
             extra_mnames: list[str] = []
-            for msym in member_syms:
-                if msym.flavor != "PROCEDURE":
+            for msym in proc_members:
+                msym_key = (msym.name.lower(), msym.module.strip().lower())
+                if msym_key in gdep_members:
                     continue
                 msrc = _resolve_import_source(msym.module)
-                if msrc is not None and msrc[0] == gsrc_mod:
+                if msrc is not None and msrc[0] == gsrc_mod and gdep_has_gname:
                     continue
                 if msym.sym_id in imported_sym_ids:
                     extra_mnames.append(sym_local_name[msym.sym_id])
                 elif msrc is not None and not msrc[1]:
-                    _add_use_import(
-                        msrc[0],
-                        False,
-                        msym.name.lower(),
-                        msym.name.lower(),
-                        is_public=False,
-                        sym_id=msym.sym_id,
-                    )
-                    extra_mnames.append(msym.name.lower())
+                    mmod = msrc[0]
+                    mdep = _get_dep_info(mmod)
+                    if mdep is not None:
+                        if msym.name.lower() in mdep.exported_names:
+                            _add_use_import(
+                                mmod,
+                                False,
+                                msym.name.lower(),
+                                msym.name.lower(),
+                                is_public=False,
+                                sym_id=msym.sym_id,
+                            )
+                            extra_mnames.append(msym.name.lower())
+                        elif gname in mdep.exported_names:
+                            _add_use_import(mmod, False, gname, gname, is_public=True)
                 elif msrc is None:
                     if "GENERIC" not in msym.attr_tokens:
                         _add_local_proc(msym)
@@ -931,9 +1213,7 @@ def gfortran_mod_to_fortran_stub(
 
         # Generic interface defined locally in this module (or from an unresolved module).
         mnames: list[str] = []
-        for msym in member_syms:
-            if msym.flavor != "PROCEDURE":
-                continue
+        for msym in proc_members:
             if msym.sym_id in imported_sym_ids:
                 mnames.append(sym_local_name[msym.sym_id])
                 continue
@@ -941,15 +1221,19 @@ def gfortran_mod_to_fortran_stub(
             if msrc is not None:
                 msrc_mod, m_is_intr = msrc
                 if not m_is_intr:
-                    _add_use_import(
-                        msrc_mod,
-                        False,
-                        msym.name.lower(),
-                        msym.name.lower(),
-                        is_public=False,
-                        sym_id=msym.sym_id,
-                    )
-                    mnames.append(msym.name.lower())
+                    mdep = _get_dep_info(msrc_mod)
+                    if mdep is None or msym.name.lower() in mdep.exported_names:
+                        _add_use_import(
+                            msrc_mod,
+                            False,
+                            msym.name.lower(),
+                            msym.name.lower(),
+                            is_public=False,
+                            sym_id=msym.sym_id,
+                        )
+                        mnames.append(msym.name.lower())
+                    elif gname in mdep.exported_names:
+                        _add_use_import(msrc_mod, False, gname, gname, is_public=True)
                 continue
             if "GENERIC" not in msym.attr_tokens:
                 _add_local_proc(msym)
@@ -976,7 +1260,9 @@ def gfortran_mod_to_fortran_stub(
                 _add_local_proc(op_sym)
             local_op_mnames.append(op_sym.name.lower())
         for src_mod in imported_op_mods:
-            _add_use_import(src_mod, False, op_name, op_name, is_public=True)
+            op_dep = _get_dep_info(src_mod)
+            if op_dep is None or op_name in op_dep.exported_names:
+                _add_use_import(src_mod, False, op_name, op_name, is_public=True)
         if local_op_mnames:
             generic_emits.append((op_name, local_op_mnames))
             _add_public_name(op_name)
@@ -1021,12 +1307,20 @@ def gfortran_mod_to_fortran_stub(
             var_attrs.append("pointer")
         if "TARGET" in vs.attr_tokens:
             var_attrs.append("target")
-        dim = _format_array_spec(vs.array_spec, is_dummy=False)
+        try:
+            dim = _format_array_spec(vs.array_spec, is_dummy=False)
+        except ValueError:
+            continue
         if dim:
             var_attrs.append(dim)
         init_str = (
-            _format_constant_init(vs.value_expr, vs.typespec)
-            if is_param and not dim
+            _format_constant_init(
+                vs.value_expr,
+                vs.typespec,
+                symbols=symbols,
+                type_name_overrides=sym_local_name,
+            )
+            if is_param
             else None
         )
         if is_param and init_str is None:
@@ -1106,6 +1400,9 @@ def gfortran_mod_to_fortran_stub(
         lines.append("  private")
         valid_publics = [nm for nm in public_names_ordered if nm in all_present_names]
         lines.extend(_format_chunked_list_lines("  public :: ", valid_publics))
+        exported_names = frozenset(valid_publics)
+    else:
+        exported_names = frozenset(all_present_names)
 
     # Derived types (in dependency-friendly order: types referenced earlier first)
     for dt in derived_syms:
@@ -1146,4 +1443,47 @@ def gfortran_mod_to_fortran_stub(
 
     lines.append(f"end module {mod_name}")
     lines.append("")
-    return "\n".join(lines)
+    return _ModStubInfo(
+        stub_text="\n".join(lines),
+        exported_names=exported_names,
+        generic_members=generic_members_map,
+    )
+
+
+def gfortran_mod_to_fortran_stub(
+    mod_path: Path,
+    module_name: str | None = None,
+    *,
+    can_resolve_module: Callable[[str], bool] | None = None,
+    resolve_mod_path: Callable[[str], Path | None] | None = None,
+) -> str | None:
+    """Decode a gfortran ``.mod`` file into a minimal Fortran module stub.
+
+    Re-exported entities whose defining module (``sym.module``) is an intrinsic
+    module known to ALForce or a resolvable external module are emitted via
+    ``USE ..., ONLY: ...`` statements rather than duplicated as fresh local
+    declarations, preserving Fortran F2018 14.2.2 ultimate-entity identity.
+
+    Returns ``None`` if *mod_path* is not a readable gfortran ``.mod`` file.
+    """
+    mod_dir = mod_path.parent
+
+    def _default_mod_path_resolver(dep_mod: str) -> Path | None:
+        cand = mod_dir / f"{dep_mod}.mod"
+        return cand if cand.is_file() else None
+
+    path_resolver = resolve_mod_path or _default_mod_path_resolver
+    resolver = (
+        can_resolve_module
+        if can_resolve_module is not None
+        else (lambda dep_mod: path_resolver(dep_mod) is not None)
+    )
+    info = _decode_mod_stub(
+        mod_path,
+        module_name,
+        resolver=resolver,
+        mod_path_resolver=path_resolver,
+        stub_cache={},
+        visiting=frozenset(),
+    )
+    return info.stub_text if info is not None else None

@@ -2710,6 +2710,75 @@ INTRINSIC_MODULE_KIND_ARRAYS = {
     },
 }
 
+# Intrinsic-module derived types, typed pointer constants, and procedures
+# registered by HIR association closure (``alforce.hir.associations``).
+# Keeping the canonical name sets here allows ABI/stub layers (which must not
+# import ``alforce.hir``) to share the exact same authority table.
+INTRINSIC_MODULE_TYPES: dict[str, frozenset[str]] = {
+    "ISO_C_BINDING": frozenset({"c_ptr", "c_funptr"}),
+}
+
+INTRINSIC_MODULE_TYPED_CONSTANTS: dict[str, frozenset[str]] = {
+    "ISO_C_BINDING": frozenset({"c_null_ptr", "c_null_funptr"}),
+}
+
+INTRINSIC_MODULE_PROCEDURES: dict[str, frozenset[str]] = {
+    "ISO_C_BINDING": frozenset({
+        "c_loc",
+        "c_funloc",
+        "c_associated",
+        "c_sizeof",
+        "c_f_pointer",
+        "c_f_procpointer",
+    }),
+    "IEEE_ARITHMETIC": frozenset({
+        "ieee_value",
+        "ieee_is_nan",
+        "ieee_is_finite",
+        "ieee_support_inf",
+        "ieee_support_nan",
+        "ieee_is_normal",
+        "ieee_support_datatype",
+        "ieee_copy_sign",
+    }),
+    "OMP_LIB": frozenset({
+        "omp_get_num_threads",
+        "omp_get_max_threads",
+        "omp_get_thread_num",
+        "omp_get_num_procs",
+        "omp_in_parallel",
+        "omp_set_num_threads",
+        "omp_get_wtime",
+        "omp_get_wtick",
+    }),
+    "IFPORT": frozenset({"isatty"}),
+}
+
+
+def intrinsic_module_known_entities() -> dict[str, frozenset[str]]:
+    """Return ``{module_name_lower: frozenset(entity_name_lower)}`` across all intrinsic modules."""
+    acc: dict[str, set[str]] = {}
+    for mapping in (
+        INTRINSIC_MODULE_CONSTANTS,
+        INTRINSIC_MODULE_CONSTANT_VALUES,
+        INTRINSIC_MODULE_KINDS,
+        INTRINSIC_MODULE_KIND_ARRAYS,
+    ):
+        for mod_name, entries in mapping.items():
+            bucket = acc.setdefault(mod_name.lower(), set())
+            for ent_name in entries:
+                bucket.add(ent_name.lower())
+    for name_sets in (
+        INTRINSIC_MODULE_TYPES,
+        INTRINSIC_MODULE_TYPED_CONSTANTS,
+        INTRINSIC_MODULE_PROCEDURES,
+    ):
+        for mod_name, names in name_sets.items():
+            bucket = acc.setdefault(mod_name.lower(), set())
+            for ent_name in names:
+                bucket.add(ent_name.lower())
+    return {mod_name: frozenset(names) for mod_name, names in acc.items()}
+
 
 def intrinsic_module_kind_array(fortran_name: str) -> Optional[list]:
     """The kind values of an ISO_FORTRAN_ENV kind ARRAY, or ``None``."""

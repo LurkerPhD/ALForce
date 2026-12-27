@@ -15,11 +15,14 @@ module interface stub suitable for ``parse_file_to_source_program``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from alforce.abi.gfortran_vtab import read_module_text
+from alforce.intrinsics import intrinsic_module_known_entities
 
 _SExpr = list[Any] | str | int
 
@@ -216,18 +219,38 @@ def _parse_operator_interfaces(raw_ops: list[Any]) -> list[tuple[str, tuple[int,
     return out
 
 
-def _parse_generics(raw_generics: list[Any]) -> list[tuple[str, tuple[int, ...]]]:
+# Mapping from gfortran ``.mod`` module names for Fortran standard / compiler
+# intrinsic modules to their canonical Fortran USE module names.
+_GFORTRAN_INTRINSIC_MODULE_MAP: dict[str, str] = {
+    "__iso_c_binding": "iso_c_binding",
+    "iso_c_binding": "iso_c_binding",
+    "iso_fortran_env": "iso_fortran_env",
+    "ieee_arithmetic": "ieee_arithmetic",
+    "ieee_exceptions": "ieee_exceptions",
+    "ieee_features": "ieee_features",
+    "omp_lib": "omp_lib",
+}
+
+
+@lru_cache(maxsize=1)
+def _intrinsic_module_known_entities() -> dict[str, frozenset[str]]:
+    """Return lowercase known entity names per intrinsic module from intrinsics authority."""
+    return intrinsic_module_known_entities()
+
+
+def _parse_generics(raw_generics: list[Any]) -> list[tuple[str, str, tuple[int, ...]]]:
     """Parse generic interface entries ``(('name' 'mod' id1 id2 ...) ...)``."""
-    out: list[tuple[str, tuple[int, ...]]] = []
+    out: list[tuple[str, str, tuple[int, ...]]] = []
     for entry in raw_generics:
         if not isinstance(entry, list) or len(entry) < 3:
             continue
         gname = _as_str(entry[0]).lower()
+        gmod = _as_str(entry[1]).lower()
         if _is_internal_name(gname):
             continue
         member_ids = tuple(x for x in entry[2:] if isinstance(x, int))
         if member_ids:
-            out.append((gname, member_ids))
+            out.append((gname, gmod, member_ids))
     return out
 
 
@@ -237,6 +260,7 @@ def _format_typespec(
     *,
     is_class: bool = False,
     is_deferred_char: bool = False,
+    type_name_overrides: dict[int, str] | None = None,
 ) -> str | None:
     """Format a gfortran typespec s-expression as a Fortran type specifier."""
     if not ts:
@@ -263,7 +287,12 @@ def _format_typespec(
         if dt_sym is None or _is_internal_name(dt_sym.name):
             return None
         kw = "class" if is_class else "type"
-        return f"{kw}({dt_sym.name.lower()})"
+        dt_local = (
+            type_name_overrides.get(dt_sym.sym_id, dt_sym.name.lower())
+            if type_name_overrides
+            else dt_sym.name.lower()
+        )
+        return f"{kw}({dt_local})"
     if bt == "CLASS":
         dt_id = _as_int(ts[1], 0) if len(ts) > 1 else 0
         dt_sym = symbols.get(dt_id)
@@ -274,10 +303,20 @@ def _format_typespec(
         if dt_sym.name.startswith("__class_"):
             for comp in dt_sym.components:
                 if isinstance(comp, list) and len(comp) >= 3 and _as_str(comp[1]) == "_data":
-                    inner = _format_typespec(_as_list(comp[2]), symbols, is_class=True)
+                    inner = _format_typespec(
+                        _as_list(comp[2]),
+                        symbols,
+                        is_class=True,
+                        type_name_overrides=type_name_overrides,
+                    )
                     if inner:
                         return inner
-        return f"class({dt_sym.name.lower()})"
+        dt_local = (
+            type_name_overrides.get(dt_sym.sym_id, dt_sym.name.lower())
+            if type_name_overrides
+            else dt_sym.name.lower()
+        )
+        return f"class({dt_local})"
     return None
 
 
@@ -387,7 +426,12 @@ def _is_class_typespec(ts: list[Any], symbols: dict[int, _ModSymbol]) -> bool:
     return False
 
 
-def _format_component(comp: list[Any], symbols: dict[int, _ModSymbol]) -> str | None:
+def _format_component(
+    comp: list[Any],
+    symbols: dict[int, _ModSymbol],
+    *,
+    type_name_overrides: dict[int, str] | None = None,
+) -> str | None:
     """Format one derived-type component declaration line."""
     if len(comp) < 7:
         return None
@@ -408,7 +452,13 @@ def _format_component(comp: list[Any], symbols: dict[int, _ModSymbol]) -> str | 
         return f"procedure(), pointer, nopass :: {cname} => null()"
     is_cls = _is_class_typespec(ts, symbols)
     is_deferred = "ALLOCATABLE" in comp_attrs or "POINTER" in comp_attrs
-    type_str = _format_typespec(ts, symbols, is_class=is_cls, is_deferred_char=is_deferred)
+    type_str = _format_typespec(
+        ts,
+        symbols,
+        is_class=is_cls,
+        is_deferred_char=is_deferred,
+        type_name_overrides=type_name_overrides,
+    )
     if not type_str:
         return None
     attrs: list[str] = []
@@ -424,7 +474,12 @@ def _format_component(comp: list[Any], symbols: dict[int, _ModSymbol]) -> str | 
     return f"{type_str} :: {cname}"
 
 
-def _format_dummy_decl(sym: _ModSymbol, symbols: dict[int, _ModSymbol]) -> str | None:
+def _format_dummy_decl(
+    sym: _ModSymbol,
+    symbols: dict[int, _ModSymbol],
+    *,
+    type_name_overrides: dict[int, str] | None = None,
+) -> str | None:
     """Format a dummy argument declaration line."""
     dname = sym.name.lower()
     if _is_internal_name(dname):
@@ -435,7 +490,11 @@ def _format_dummy_decl(sym: _ModSymbol, symbols: dict[int, _ModSymbol]) -> str |
     is_cls = _is_class_typespec(sym.typespec, symbols)
     is_deferred = "ALLOCATABLE" in attrs_set or "POINTER" in attrs_set
     type_str = _format_typespec(
-        sym.typespec, symbols, is_class=is_cls, is_deferred_char=is_deferred,
+        sym.typespec,
+        symbols,
+        is_class=is_cls,
+        is_deferred_char=is_deferred,
+        type_name_overrides=type_name_overrides,
     )
     if not type_str:
         return None
@@ -469,6 +528,7 @@ def _format_procedure_stub(
     symbols: dict[int, _ModSymbol],
     *,
     is_interface: bool = False,
+    type_name_overrides: dict[int, str] | None = None,
 ) -> list[str]:
     """Emit a declaration-only subroutine/function stub."""
     pname = sym.name.lower()
@@ -496,10 +556,15 @@ def _format_procedure_stub(
         aname = fsym.name.lower()
         if _is_internal_name(aname):
             continue
+        decl = _format_dummy_decl(
+            fsym, symbols, type_name_overrides=type_name_overrides,
+        )
+        if decl is None:
+            raise ValueError(
+                f"cannot represent dummy argument '{aname}' type in procedure '{pname}'"
+            )
         arg_names.append(aname)
-        decl = _format_dummy_decl(fsym, symbols)
-        if decl:
-            arg_decls.append(f"    {decl}")
+        arg_decls.append(f"    {decl}")
 
     args_str = ", ".join(arg_names)
     lines: list[str] = []
@@ -507,7 +572,11 @@ def _format_procedure_stub(
         is_cls = _is_class_typespec(sym.typespec, symbols)
         is_deferred = "ALLOCATABLE" in attrs_set or "POINTER" in attrs_set
         ret_type = _format_typespec(
-            sym.typespec, symbols, is_class=is_cls, is_deferred_char=is_deferred,
+            sym.typespec,
+            symbols,
+            is_class=is_cls,
+            is_deferred_char=is_deferred,
+            type_name_overrides=type_name_overrides,
         )
         if ret_type is None:
             return []
@@ -539,8 +608,64 @@ def _format_procedure_stub(
     return lines
 
 
-def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None) -> str | None:
+def _extract_referenced_derived_symbol(
+    ts: list[Any], symbols: dict[int, _ModSymbol],
+) -> _ModSymbol | None:
+    """Return the underlying derived-type symbol referenced by *ts*, if any."""
+    if not ts:
+        return None
+    bt = _as_str(ts[0]).upper()
+    if bt not in ("DERIVED", "CLASS"):
+        return None
+    dt_id = _as_int(ts[1], 0) if len(ts) > 1 else 0
+    dt_sym = symbols.get(dt_id)
+    if dt_sym is None:
+        return None
+    if dt_sym.name.startswith("__class_"):
+        for subc in dt_sym.components:
+            if isinstance(subc, list) and len(subc) >= 3 and _as_str(subc[1]) == "_data":
+                inner_ts = _as_list(subc[2])
+                inner_id = _as_int(inner_ts[1], 0) if len(inner_ts) > 1 else 0
+                return symbols.get(inner_id)
+        return None
+    return dt_sym
+
+
+def _format_chunked_list_lines(
+    prefix: str, items: list[str], *, max_line_len: int = 100,
+) -> list[str]:
+    """Emit one or more Fortran statements with comma-separated *items*."""
+    if not items:
+        return []
+    out: list[str] = []
+    cur: list[str] = []
+    cur_len = len(prefix)
+    for item in items:
+        add_len = len(item) + (2 if cur else 0)
+        if cur and cur_len + add_len > max_line_len:
+            out.append(f"{prefix}{', '.join(cur)}")
+            cur = [item]
+            cur_len = len(prefix) + len(item)
+        else:
+            cur.append(item)
+            cur_len += add_len
+    if cur:
+        out.append(f"{prefix}{', '.join(cur)}")
+    return out
+
+
+def gfortran_mod_to_fortran_stub(
+    mod_path: Path,
+    module_name: str | None = None,
+    *,
+    can_resolve_module: Callable[[str], bool] | None = None,
+) -> str | None:
     """Decode a gfortran ``.mod`` file into a minimal Fortran module stub.
+
+    Re-exported entities whose defining module (``sym.module``) is an intrinsic
+    module known to ALForce or a resolvable external module are emitted via
+    ``USE ..., ONLY: ...`` statements rather than duplicated as fresh local
+    declarations, preserving Fortran F2018 14.2.2 ultimate-entity identity.
 
     Returns ``None`` if *mod_path* is not a readable gfortran ``.mod`` file.
     """
@@ -567,110 +692,322 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
     if not mod_name:
         return None
 
-    # Symtree maps public symbol names to symbol ids (triplets: name, amb, id).
+    known_intr = _intrinsic_module_known_entities()
+    if can_resolve_module is not None:
+        resolver = can_resolve_module
+    else:
+        mod_dir = mod_path.parent
+
+        def _default_resolver(dep_mod: str) -> bool:
+            return (mod_dir / f"{dep_mod}.mod").is_file()
+
+        resolver = _default_resolver
+
+    def _resolve_import_source(sym_module: str) -> tuple[str, bool] | None:
+        raw_mod = sym_module.strip().lower()
+        if not raw_mod or raw_mod == mod_name:
+            return None
+        canon_intr = _GFORTRAN_INTRINSIC_MODULE_MAP.get(raw_mod)
+        if canon_intr is not None:
+            return (canon_intr, True)
+        if not _is_internal_name(raw_mod) and resolver(raw_mod):
+            return (raw_mod, False)
+        return None
+
+    # Symtree maps public local symbol names to symbol ids (triplets: name, amb, id).
     symtree = _as_list(top[7])
-    public_ids: set[int] = set()
+    public_entries: list[tuple[str, int]] = []
     if len(symtree) >= 3:
         for idx in range(0, len(symtree) - 2, 3):
             sname = _as_str(symtree[idx])
             sid = symtree[idx + 2]
             if isinstance(sid, int) and not _is_internal_name(sname):
-                public_ids.add(sid)
+                public_entries.append((sname.lower(), sid))
 
-    # Collect referenced derived types (including re-exported ones listed in
-    # symtree) so component types stay declared even if referenced indirectly.
+    use_imports: dict[tuple[str, bool], list[tuple[str, str]]] = {}
+    use_import_seen: dict[tuple[str, bool], set[tuple[str, str]]] = {}
+    imported_sym_ids: set[int] = set()
+    sym_local_name: dict[int, str] = {}
+    imported_local_names: set[str] = set()
+    public_names_ordered: list[str] = []
+    public_name_set: set[str] = set()
+
+    def _add_public_name(name: str) -> None:
+        if name not in public_name_set:
+            public_name_set.add(name)
+            public_names_ordered.append(name)
+
+    def _add_use_import(
+        src_mod: str,
+        is_intr: bool,
+        local_name: str,
+        orig_name: str,
+        *,
+        is_public: bool,
+        sym_id: int | None = None,
+    ) -> None:
+        key = (src_mod, is_intr)
+        pair = (local_name, orig_name)
+        seen = use_import_seen.setdefault(key, set())
+        if pair not in seen:
+            seen.add(pair)
+            use_imports.setdefault(key, []).append(pair)
+        imported_local_names.add(local_name)
+        if sym_id is not None:
+            imported_sym_ids.add(sym_id)
+            if sym_id not in sym_local_name or local_name == orig_name:
+                sym_local_name[sym_id] = local_name
+        if is_public:
+            _add_public_name(local_name)
+
     derived_syms: list[_ModSymbol] = []
     var_syms: list[_ModSymbol] = []
     proc_syms: list[_ModSymbol] = []
     seen_derived: set[int] = set()
+    seen_var: set[int] = set()
+    seen_proc: set[int] = set()
 
-    def _collect_derived(sym: _ModSymbol) -> None:
-        if sym.sym_id in seen_derived:
-            return
+    def _ensure_derived_available(sym: _ModSymbol, *, is_public: bool) -> None:
         if sym.flavor != "DERIVED" or _is_internal_name(sym.name):
             return
         if "VTYPE" in sym.attr_tokens or "ARTIFICIAL" in sym.attr_tokens:
+            return
+        if sym.sym_id in imported_sym_ids:
+            if is_public:
+                _add_public_name(sym_local_name.get(sym.sym_id, sym.name.lower()))
+            return
+        src = _resolve_import_source(sym.module)
+        if src is not None:
+            src_mod, is_intr = src
+            orig_name = sym.name.lower()
+            if not is_intr or orig_name in known_intr.get(src_mod, frozenset()):
+                _add_use_import(
+                    src_mod,
+                    is_intr,
+                    orig_name,
+                    orig_name,
+                    is_public=is_public,
+                    sym_id=sym.sym_id,
+                )
+                return
+        if sym.sym_id in seen_derived:
+            if is_public:
+                _add_public_name(sym.name.lower())
             return
         seen_derived.add(sym.sym_id)
         for comp in sym.components:
             if not isinstance(comp, list) or len(comp) < 3:
                 continue
-            cts = _as_list(comp[2])
-            if cts and _as_str(cts[0]).upper() in ("DERIVED", "CLASS"):
-                cid = _as_int(cts[1], 0)
-                csym = symbols.get(cid)
-                if csym is not None:
-                    if csym.name.startswith("__class_"):
-                        for subc in csym.components:
-                            if isinstance(subc, list) and len(subc) >= 3 and _as_str(subc[1]) == "_data":
-                                inner_ts = _as_list(subc[2])
-                                inner_id = _as_int(inner_ts[1], 0)
-                                inner_sym = symbols.get(inner_id)
-                                if inner_sym is not None:
-                                    _collect_derived(inner_sym)
-                    else:
-                        _collect_derived(csym)
+            csym = _extract_referenced_derived_symbol(_as_list(comp[2]), symbols)
+            if csym is not None:
+                _ensure_derived_available(csym, is_public=False)
         derived_syms.append(sym)
+        if is_public:
+            _add_public_name(sym.name.lower())
 
-    for sid in sorted(public_ids):
+    for local_name, sid in public_entries:
         sym = symbols.get(sid)
         if sym is None or _is_internal_name(sym.name):
             continue
         attrs = sym.attr_tokens
         if "ARTIFICIAL" in attrs or "VTAB" in attrs or "VTYPE" in attrs:
             continue
+        if sym.flavor == "MODULE":
+            continue
+        if sym.flavor == "PROCEDURE" and "GENERIC" in attrs:
+            # Generic interfaces (including derived-type constructors) are
+            # handled via top[2] and DERIVED entries below.
+            continue
+
+        orig_name = sym.name.lower()
+        src = _resolve_import_source(sym.module)
+        if src is not None:
+            src_mod, is_intr = src
+            if not is_intr:
+                _add_use_import(
+                    src_mod,
+                    False,
+                    local_name,
+                    orig_name,
+                    is_public=True,
+                    sym_id=sym.sym_id,
+                )
+                continue
+            if orig_name in known_intr.get(src_mod, frozenset()):
+                _add_use_import(
+                    src_mod,
+                    True,
+                    local_name,
+                    orig_name,
+                    is_public=True,
+                    sym_id=sym.sym_id,
+                )
+                continue
+            # Entity from an intrinsic module not registered in ALForce's
+            # intrinsic specs (e.g. gfortran-only F2023 extensions). Keep
+            # simple PARAMETER constants locally, but do not fabricate local
+            # stubs for unknown intrinsic procedures.
+            if sym.flavor == "PROCEDURE":
+                continue
+
         if sym.flavor == "DERIVED":
-            _collect_derived(sym)
+            _ensure_derived_available(sym, is_public=True)
         elif sym.flavor in ("VARIABLE", "PARAMETER"):
-            var_syms.append(sym)
+            if sym.sym_id not in seen_var:
+                seen_var.add(sym.sym_id)
+                var_syms.append(sym)
+                dt_ref = _extract_referenced_derived_symbol(sym.typespec, symbols)
+                if dt_ref is not None:
+                    _ensure_derived_available(dt_ref, is_public=False)
         elif sym.flavor == "PROCEDURE":
-            if "GENERIC" not in attrs and "MODULE" not in attrs:
+            if sym.sym_id not in seen_proc:
+                seen_proc.add(sym.sym_id)
                 proc_syms.append(sym)
 
-    # Also include generic and operator member procedures referenced by top-level tables.
-    emitted_proc_ids = {s.sym_id for s in proc_syms}
+    # Track which local/imported derived-type names exist so default structure
+    # constructor generics in top[2] are not re-emitted as generic interfaces.
+    derived_local_names: set[str] = {s.name.lower() for s in derived_syms}
+    for sid in imported_sym_ids:
+        isym = symbols.get(sid)
+        if isym is not None and isym.flavor == "DERIVED":
+            derived_local_names.add(sym_local_name.get(sid, isym.name.lower()))
+
+    def _add_local_proc(psym: _ModSymbol) -> None:
+        if psym.sym_id not in seen_proc:
+            seen_proc.add(psym.sym_id)
+            proc_syms.append(psym)
+
     generic_emits: list[tuple[str, list[str]]] = []
-    for gname, member_ids in (*generics, *op_interfaces):
+
+    # Named generic interfaces from top[2]
+    for gname, gmod, member_ids in generics:
+        # Skip default structure constructor generics whose members are all DERIVED.
+        member_syms = [
+            symbols[mid]
+            for mid in member_ids
+            if mid in symbols and not _is_internal_name(symbols[mid].name)
+        ]
+        if member_syms and all(ms.flavor == "DERIVED" for ms in member_syms):
+            continue
+        if gname in derived_local_names:
+            continue
+
+        gsrc = _resolve_import_source(gmod)
+        if gsrc is not None:
+            gsrc_mod, g_is_intr = gsrc
+            if g_is_intr:
+                if gname in known_intr.get(gsrc_mod, frozenset()):
+                    _add_use_import(gsrc_mod, True, gname, gname, is_public=True)
+                continue
+            _add_use_import(gsrc_mod, False, gname, gname, is_public=True)
+            # Only emit local extensions added by this module (or unresolved sources)
+            # to a generic interface originally defined in gsrc_mod.
+            extra_mnames: list[str] = []
+            for msym in member_syms:
+                if msym.flavor != "PROCEDURE":
+                    continue
+                msrc = _resolve_import_source(msym.module)
+                if msrc is not None and msrc[0] == gsrc_mod:
+                    continue
+                if msym.sym_id in imported_sym_ids:
+                    extra_mnames.append(sym_local_name[msym.sym_id])
+                elif msrc is not None and not msrc[1]:
+                    _add_use_import(
+                        msrc[0],
+                        False,
+                        msym.name.lower(),
+                        msym.name.lower(),
+                        is_public=False,
+                        sym_id=msym.sym_id,
+                    )
+                    extra_mnames.append(msym.name.lower())
+                elif msrc is None:
+                    if "GENERIC" not in msym.attr_tokens:
+                        _add_local_proc(msym)
+                    extra_mnames.append(msym.name.lower())
+            if extra_mnames:
+                generic_emits.append((gname, extra_mnames))
+            continue
+
+        # Generic interface defined locally in this module (or from an unresolved module).
         mnames: list[str] = []
-        for mid in member_ids:
-            msym = symbols.get(mid)
-            if msym is None or _is_internal_name(msym.name):
+        for msym in member_syms:
+            if msym.flavor != "PROCEDURE":
                 continue
-            if msym.flavor == "PROCEDURE":
-                if "GENERIC" not in msym.attr_tokens and msym.sym_id not in emitted_proc_ids:
-                    proc_syms.append(msym)
-                    emitted_proc_ids.add(msym.sym_id)
-                mnames.append(msym.name.lower())
-        if mnames and gname not in {s.name.lower() for s in derived_syms}:
+            if msym.sym_id in imported_sym_ids:
+                mnames.append(sym_local_name[msym.sym_id])
+                continue
+            msrc = _resolve_import_source(msym.module)
+            if msrc is not None:
+                msrc_mod, m_is_intr = msrc
+                if not m_is_intr:
+                    _add_use_import(
+                        msrc_mod,
+                        False,
+                        msym.name.lower(),
+                        msym.name.lower(),
+                        is_public=False,
+                        sym_id=msym.sym_id,
+                    )
+                    mnames.append(msym.name.lower())
+                continue
+            if "GENERIC" not in msym.attr_tokens:
+                _add_local_proc(msym)
+            mnames.append(msym.name.lower())
+        if mnames:
             generic_emits.append((gname, mnames))
+            _add_public_name(gname)
 
-    lines: list[str] = [
-        f"module {mod_name}",
-        "  implicit none",
-    ]
-
-    # Derived types (in dependency-friendly order: types referenced earlier first)
-    for dt in derived_syms:
-        dt_name = dt.name.lower()
-        dt_attrs: list[str] = ["public"]
-        if "ABSTRACT" in dt.attr_tokens:
-            dt_attrs.append("abstract")
-        lines.append(f"  type, {', '.join(dt_attrs)} :: {dt_name}")
-        for comp in dt.components:
-            if not isinstance(comp, list):
+    # Intrinsic operator / assignment interfaces from top[0]
+    for op_name, member_ids in op_interfaces:
+        local_op_mnames: list[str] = []
+        imported_op_mods: list[str] = []
+        for mid in member_ids:
+            op_sym = symbols.get(mid)
+            if op_sym is None or _is_internal_name(op_sym.name) or op_sym.flavor != "PROCEDURE":
                 continue
-            decl = _format_component(comp, symbols)
-            if decl:
-                lines.append(f"    {decl}")
-        lines.append(f"  end type {dt_name}")
+            op_src = _resolve_import_source(op_sym.module)
+            if op_src is not None:
+                op_src_mod, op_is_intr = op_src
+                if not op_is_intr and op_src_mod not in imported_op_mods:
+                    imported_op_mods.append(op_src_mod)
+                continue
+            if "GENERIC" not in op_sym.attr_tokens:
+                _add_local_proc(op_sym)
+            local_op_mnames.append(op_sym.name.lower())
+        for src_mod in imported_op_mods:
+            _add_use_import(src_mod, False, op_name, op_name, is_public=True)
+        if local_op_mnames:
+            generic_emits.append((op_name, local_op_mnames))
+            _add_public_name(op_name)
 
-    # Module variables and parameters
+    # Ensure every derived type referenced in local procedure signatures is available
+    # (via USE if external & resolvable, or via local declaration otherwise).
+    for ps in proc_syms:
+        ret_dt = _extract_referenced_derived_symbol(ps.typespec, symbols)
+        if ret_dt is not None:
+            _ensure_derived_available(ret_dt, is_public=False)
+        for fid in ps.formal_ids:
+            fsym = symbols.get(fid)
+            if fsym is not None:
+                arg_dt = _extract_referenced_derived_symbol(fsym.typespec, symbols)
+                if arg_dt is not None:
+                    _ensure_derived_available(arg_dt, is_public=False)
+
+    # Format local variables and parameters up front so we only export ones emitted.
+    public_var_ids = {sid for _, sid in public_entries}
+    var_lines: list[str] = []
+    emitted_var_names: set[str] = set()
     for vs in var_syms:
         vname = vs.name.lower()
         is_cls = _is_class_typespec(vs.typespec, symbols)
         is_deferred = "ALLOCATABLE" in vs.attr_tokens or "POINTER" in vs.attr_tokens
         type_str = _format_typespec(
-            vs.typespec, symbols, is_class=is_cls, is_deferred_char=is_deferred,
+            vs.typespec,
+            symbols,
+            is_class=is_cls,
+            is_deferred_char=is_deferred,
+            type_name_overrides=sym_local_name,
         )
         if not type_str:
             continue
@@ -687,29 +1024,33 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
         dim = _format_array_spec(vs.array_spec, is_dummy=False)
         if dim:
             var_attrs.append(dim)
-        init_str = _format_constant_init(vs.value_expr, vs.typespec) if is_param and not dim else None
+        init_str = (
+            _format_constant_init(vs.value_expr, vs.typespec)
+            if is_param and not dim
+            else None
+        )
         if is_param and init_str is None:
             # Skip non-trivial parameter expressions we did not decode.
             continue
         attr_part = (", " + ", ".join(var_attrs)) if var_attrs else ""
         if init_str is not None:
-            lines.append(f"  {type_str}{attr_part} :: {vname} = {init_str}")
+            var_lines.append(f"  {type_str}{attr_part} :: {vname} = {init_str}")
         else:
-            lines.append(f"  {type_str}{attr_part} :: {vname}")
+            var_lines.append(f"  {type_str}{attr_part} :: {vname}")
+        emitted_var_names.add(vname)
+        if vs.sym_id in public_var_ids:
+            _add_public_name(vname)
 
-    # Generic interfaces
-    for gname, mnames in generic_emits:
-        lines.append(f"  interface {gname}")
-        for mn in mnames:
-            lines.append(f"    module procedure {mn}")
-        lines.append(f"  end interface {gname}")
-
-    # Module procedures
+    # Format local module procedures up front so skipped procedures do not leave
+    # dangling PUBLIC / generic interface references.
     proc_blocks: list[list[str]] = []
+    emitted_proc_names: set[str] = set()
     skipped_notes: list[str] = []
     for ps in proc_syms:
         try:
-            block = _format_procedure_stub(ps, symbols)
+            block = _format_procedure_stub(
+                ps, symbols, type_name_overrides=sym_local_name,
+            )
         except ValueError as exc:
             skipped_notes.append(
                 f"  ! alforce: skipped procedure '{ps.name.lower()}' in module '{mod_name}': {exc}"
@@ -717,6 +1058,83 @@ def gfortran_mod_to_fortran_stub(mod_path: Path, module_name: str | None = None)
             continue
         if block:
             proc_blocks.append(block)
+            pname = ps.name.lower()
+            emitted_proc_names.add(pname)
+            if ps.sym_id in public_var_ids:
+                _add_public_name(pname)
+
+    # Filter generic_emits to procedures actually present (local or imported).
+    available_proc_names = emitted_proc_names | imported_local_names
+    filtered_generics: list[tuple[str, list[str]]] = []
+    emitted_generic_names: set[str] = set()
+    for gname, mnames in generic_emits:
+        kept = list(dict.fromkeys(mn for mn in mnames if mn in available_proc_names))
+        if kept:
+            filtered_generics.append((gname, kept))
+            emitted_generic_names.add(gname)
+
+    emitted_derived_names = {dt.name.lower() for dt in derived_syms}
+    all_present_names = (
+        imported_local_names
+        | emitted_proc_names
+        | emitted_generic_names
+        | emitted_derived_names
+        | emitted_var_names
+    )
+    has_private_decls = any(nm not in public_name_set for nm in all_present_names)
+
+    # Assemble module stub lines.
+    lines: list[str] = [f"module {mod_name}"]
+
+    # USE statements (intrinsic modules first, then user modules, deterministic order)
+    for src_mod, is_intr in sorted(use_imports.keys(), key=lambda k: (not k[1], k[0])):
+        pairs = use_imports[(src_mod, is_intr)]
+        only_items = [
+            f"{loc} => {orig}" if loc != orig else orig
+            for loc, orig in pairs
+        ]
+        use_prefix = (
+            f"  use, intrinsic :: {src_mod}, only: "
+            if is_intr
+            else f"  use {src_mod}, only: "
+        )
+        lines.extend(_format_chunked_list_lines(use_prefix, only_items))
+
+    lines.append("  implicit none")
+
+    if has_private_decls:
+        lines.append("  private")
+        valid_publics = [nm for nm in public_names_ordered if nm in all_present_names]
+        lines.extend(_format_chunked_list_lines("  public :: ", valid_publics))
+
+    # Derived types (in dependency-friendly order: types referenced earlier first)
+    for dt in derived_syms:
+        dt_name = dt.name.lower()
+        dt_attrs: list[str] = []
+        if not has_private_decls and dt_name in public_name_set:
+            dt_attrs.append("public")
+        if "ABSTRACT" in dt.attr_tokens:
+            dt_attrs.append("abstract")
+        attr_suffix = (", " + ", ".join(dt_attrs)) if dt_attrs else ""
+        lines.append(f"  type{attr_suffix} :: {dt_name}")
+        for comp in dt.components:
+            if not isinstance(comp, list):
+                continue
+            decl = _format_component(
+                comp, symbols, type_name_overrides=sym_local_name,
+            )
+            if decl:
+                lines.append(f"    {decl}")
+        lines.append(f"  end type {dt_name}")
+
+    lines.extend(var_lines)
+
+    # Generic interfaces
+    for gname, mnames in filtered_generics:
+        lines.append(f"  interface {gname}")
+        for mn in mnames:
+            lines.append(f"    module procedure {mn}")
+        lines.append(f"  end interface {gname}")
 
     if skipped_notes:
         lines.extend(skipped_notes)

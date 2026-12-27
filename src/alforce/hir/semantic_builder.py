@@ -4268,7 +4268,14 @@ class SemanticBuilder:
                 if target_unit is not None or iface_proc is not None:
                     candidates.append((sp_name, target_unit, iface_proc, target_entry))
 
-        def _types_match(act_t: object, dum_t: TypeExpr | None, dum_is_proc: bool = False) -> bool:
+        act_fopts = self.file_compile_options(scope_id.file_id)
+
+        def _types_match(
+            act_t: object,
+            dum_t: TypeExpr | None,
+            dum_fopts: FileCompileOptions,
+            dum_is_proc: bool = False,
+        ) -> bool:
             if isinstance(act_t, ProcedureActualType):
                 return dum_is_proc
             if dum_is_proc:
@@ -4290,16 +4297,7 @@ class SemanticBuilder:
                 return False
             if act_t.category is not dum_t.category:
                 return False
-            def _eff_kw(tp: IntrinsicTypeExpr) -> int:
-                if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
-                    return tp.kind.expression.value
-                if tp.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL):
-                    return self.int_width
-                if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
-                    return self.real_width
-                return 1
-
-            return _eff_kw(act_t) == _eff_kw(dum_t)
+            return act_fopts.effective_width(act_t) == dum_fopts.effective_width(dum_t)
 
         elem_fallback: tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None] | None = None
         for sp_name, u_rec, i_proc, e_rec in candidates:
@@ -4308,6 +4306,7 @@ class SemanticBuilder:
                     continue
                 if not is_subroutine and u_rec.unit_kind != "Function":
                     continue
+                dum_fopts = self.file_compile_options(u_rec.unit_scope.file_id)
                 dnames = list(e_rec.dummy_names if e_rec is not None else u_rec.dummy_names)
                 d_opt: dict[str, bool] = {}
                 d_type: dict[str, TypeExpr | None] = {}
@@ -4400,6 +4399,7 @@ class SemanticBuilder:
                     continue
                 if not is_subroutine and not i_proc.return_type:
                     continue
+                dum_fopts = self.file_compile_options(i_proc.scope_id.file_id)
                 dnames = list(i_proc.param_names)
                 d_opt = {dn: "OPTIONAL" in i_proc.param_attrs.get(dn, ()) for dn in dnames}
                 d_proc = {
@@ -4445,7 +4445,10 @@ class SemanticBuilder:
                     pos += 1
                 matched[dn] = (act_t, act_r)
                 dt_cands_dn = d_types_all[dn] if u_rec is not None else [d_type[dn]]
-                if not any(_types_match(act_t, cand_dt, d_proc.get(dn, False)) for cand_dt in dt_cands_dn):
+                if not any(
+                    _types_match(act_t, cand_dt, dum_fopts, d_proc.get(dn, False))
+                    for cand_dt in dt_cands_dn
+                ):
                     ok = False
                     break
                 if act_r != d_rank[dn] and not (is_elem and d_rank[dn] == 0 and act_r > 0):

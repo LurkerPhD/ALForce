@@ -1129,3 +1129,13 @@ class FileCompileOptions:
     include_dirs: tuple[str, ...] = ()
     defines: tuple[str, ...] = ()
     source_format: SourceFormatHint = SourceFormatHint.AUTO
+
+    def effective_width(self, texpr: IntrinsicTypeExpr) -> int:
+        """Return the effective Fortran kind/byte width of *texpr* under these file options."""
+        if isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral):
+            return texpr.kind.expression.value
+        if texpr.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL):
+            return self.int_width
+        if texpr.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
+            return self.real_width
+        return 1

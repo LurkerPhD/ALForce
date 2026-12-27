@@ -104,7 +104,7 @@ def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID
         cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
-        return value or []
+        return list(value) if value else []
     if not _active_cases(arena, domain, cases):
         return []
     origin, arms = _split(program, arena, domain, cases, visited)
@@ -391,7 +391,7 @@ def guarded_struct_members(
         cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
-        return value or []
+        return list(value) if value else []
     if not _active_cases(arena, domain, cases):
         return []
     origin, arms = _split(program, arena, domain, cases, visited)
@@ -420,7 +420,7 @@ def guarded_struct_bindings(
         cases = _coalesce_cases(arena, domain, cases)
     uniform, value = _uniform(arena, domain, cases)
     if uniform:
-        return value or []
+        return list(value) if value else []
     if not _active_cases(arena, domain, cases):
         return []
     origin, arms = _split(program, arena, domain, cases, visited)

@@ -1614,7 +1614,10 @@ def _lower_bound_program_impl(
                             else None
                         )
                         if ptgt_eid is not None and ptgt_eid.scope.kind is ScopeKind.MODULE:
-                            ptgt_expr = lower_bound_expr(program, ptgt_nid, int_width, real_width)
+                            ptgt_expr = lower_bound_expr(
+                                program, ptgt_nid, int_width, real_width,
+                                arena=arena, active_guard=case_guard,
+                            )
                             if not (isinstance(comp_t, IntrinsicTypeExpr) and comp_t.category is IntrinsicCategory.CHARACTER):
                                 init_expr = CppUnaryOp(op="&", operand=ptgt_expr)
                     if (
@@ -1715,13 +1718,16 @@ def _lower_bound_program_impl(
                                         in2_src,
                                         int_width,
                                         real_width,
-                                        lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                                        lambda p, nid, iw, rw, lv: lower_bound_expr(
+                                            p, nid, iw, rw, lv, arena=arena, active_guard=case_guard,
+                                        ),
                                         elem_type_override=comp_t,
                                         for_var_decl=isinstance(m_cpp_type, CppArrayType),
                                     )
                                 else:
                                     init_expr = lower_bound_expr(
-                                        program, init_nid, int_width, real_width
+                                        program, init_nid, int_width, real_width,
+                                        arena=arena, active_guard=case_guard,
                                     )
                 return CppStructMember(
                     name=comp_name,
@@ -1773,13 +1779,27 @@ def _lower_bound_program_impl(
                                 cg = arena.and_(trg, sg)
                                 if arena.satisfiable(cg) is not Proof.NO:
                                     m_cases.append((cg, [_build_cpp_member_for_case(comp, tc.value, cg)]))
-                if (
-                    len(m_cases) == 1
-                    and arena.implies(eff_ly_guard, m_cases[0][0]) is Proof.YES
-                ):
+                if not m_cases:
+                    continue
+                if len(m_cases) == 1 and arena.implies(eff_ly_guard, m_cases[0][0]) is Proof.YES:
                     cpp_members.extend(m_cases[0][1])
-                elif m_cases:
-                    cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
+                else:
+                    for gm in guarded_struct_members(program, arena, eff_ly_guard, m_cases):
+                        if (
+                            gm.guarded_arms is not None
+                            and cpp_members
+                            and cpp_members[-1].guarded_arms is not None
+                            and [d for d, _ in cpp_members[-1].guarded_arms]
+                            == [d for d, _ in gm.guarded_arms]
+                        ):
+                            cpp_members[-1].guarded_arms = [
+                                (d, [*prev_arm, *cur_arm])
+                                for (d, prev_arm), (_, cur_arm) in zip(
+                                    cpp_members[-1].guarded_arms, gm.guarded_arms
+                                )
+                            ]
+                        else:
+                            cpp_members.append(gm)
             extends_name = ""
             extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:

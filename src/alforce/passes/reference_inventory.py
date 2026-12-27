@@ -241,6 +241,12 @@ def _collect_refs_recursive(
         def _visit_block_item(item: object) -> None:
             if isinstance(item, SourceChild):
                 cnode = builder.source_node(item.node_id)
+                if cnode.kind is SourceNodeKind.TYPE_SPECIFICATION:
+                    _collect_type_spec_member_refs(
+                        builder, target_scope, cnode, dc, seen, decls_by_key,
+                        local_vars=local_vars, call_keys=call_keys,
+                    )
+                    return
                 if cnode.kind is SourceNodeKind.DECLARATION:
                     _collect_decl_refs(
                         builder, target_scope, cnode, dc, seen, decls_by_key
@@ -272,6 +278,12 @@ def _collect_refs_recursive(
         for b_item_blk in ub_blk if ub_blk else source_field(node, "body"):
             if isinstance(b_item_blk, SourceChild):
                 cnode = builder.source_node(b_item_blk.node_id)
+                if cnode.kind is SourceNodeKind.TYPE_SPECIFICATION:
+                    _collect_type_spec_member_refs(
+                        builder, target_scope, cnode, dc, seen, decls_by_key,
+                        local_vars=local_vars, call_keys=call_keys,
+                    )
+                    continue
                 if cnode.kind is SourceNodeKind.DECLARATION:
                     _collect_decl_refs(
                         builder, target_scope, cnode, dc, seen, decls_by_key, local_vars=local_vars
@@ -918,6 +930,13 @@ def _collect_selector_refs(
     local_vars: frozenset[str] = frozenset(),
     call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
 ) -> None:
+    if isinstance(sel, SourceFieldValueChoice):
+        for alt in sel.alternatives:
+            _collect_selector_refs(
+                builder, scope_id, alt.value, dc, seen, decls_by_key,
+                local_vars=local_vars, call_keys=call_keys,
+            )
+        return
     if not isinstance(sel, SourceTypeSelectorSyntax):
         return
     expr = sel.expression
@@ -931,6 +950,100 @@ def _collect_selector_refs(
                 _collect_refs_recursive(
                     builder, scope_id, sub.node_id, dc, seen, decls_by_key=decls_by_key, call_keys=call_keys, local_vars=local_vars
                 )
+
+
+def _collect_type_spec_member_refs(
+    builder: SemanticBuilder,
+    scope_id: ScopeID,
+    type_node: SourceNode,
+    dc: DiagnosticCollector,
+    seen: set[NodeID] | None,
+    decls_by_key: Mapping[tuple[ScopeID, str], tuple[Any, ...]] | None,
+    *,
+    local_vars: frozenset[str] = frozenset(),
+    call_keys: frozenset[tuple[NodeID, ScopeID]] | None = None,
+) -> None:
+    """Collect identifier references in derived-type component declarations, including guarded members."""
+    eff_seen = seen if seen is not None else set()
+    eff_decls = decls_by_key if decls_by_key is not None else {}
+
+    def _visit_expr_item(item: object) -> None:
+        if isinstance(item, SourceChild):
+            _collect_refs_recursive(
+                builder,
+                scope_id,
+                item.node_id,
+                dc,
+                eff_seen,
+                decls_by_key=eff_decls,
+                local_vars=local_vars,
+                call_keys=call_keys,
+            )
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                _visit_expr_item(sub)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    _visit_expr_item(sub)
+        elif isinstance(item, SourceFieldValueChoice):
+            for val_alt in item.alternatives:
+                _visit_expr_item(val_alt.value)
+
+    def _visit_member_item(item: object) -> None:
+        if isinstance(item, SourceChild):
+            if not builder.has_source_node(item.node_id):
+                return
+            mnode = builder.source_node(item.node_id)
+            _collect_selector_refs(
+                builder,
+                scope_id,
+                source_single_field(mnode, "kind_selector"),
+                dc,
+                eff_seen,
+                eff_decls,
+                local_vars=local_vars,
+                call_keys=call_keys,
+            )
+            _collect_selector_refs(
+                builder,
+                scope_id,
+                source_single_field(mnode, "length_selector"),
+                dc,
+                eff_seen,
+                eff_decls,
+                local_vars=local_vars,
+                call_keys=call_keys,
+            )
+            _visit_expr_item(source_single_field(mnode, "length_expr"))
+            for _dim_g, dim_specs_arm in source_decl_dimension_arms(builder, mnode, mnode):
+                for dspec in dim_specs_arm:
+                    for cid in (dspec.lower_node, dspec.upper_node):
+                        if cid is not None:
+                            _collect_refs_recursive(
+                                builder,
+                                scope_id,
+                                cid,
+                                dc,
+                                eff_seen,
+                                decls_by_key=eff_decls,
+                                local_vars=local_vars,
+                                call_keys=call_keys,
+                            )
+            _visit_expr_item(source_single_field(mnode, "initial_value"))
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                _visit_member_item(sub)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    _visit_member_item(sub)
+        elif isinstance(item, SourceFieldValueChoice):
+            for val_alt in item.alternatives:
+                _visit_member_item(val_alt.value)
+
+    for mem_item in source_field(type_node, "members"):
+        _visit_member_item(mem_item)
 
 
 def _collect_decl_refs(
@@ -1093,31 +1206,15 @@ class ReferenceInventoryPass(Pass):
                     SourceUnitBodyPhase.SPECIFICATION,
                     SourceUnitBodyPhase.GUARDED,
                 ):
-                    for mem_item in source_field(child, "members"):
-                        if isinstance(mem_item, SourceChild) and builder.has_source_node(mem_item.node_id):
-                            mnode = builder.source_node(mem_item.node_id)
-                            _collect_selector_refs(
-                                builder, unit.unit_scope, source_single_field(mnode, "kind_selector"),
-                                dc, seen_nodes, decls_by_key, call_keys=call_keys,
-                            )
-                            _collect_selector_refs(
-                                builder, unit.unit_scope, source_single_field(mnode, "length_selector"),
-                                dc, seen_nodes, decls_by_key, call_keys=call_keys,
-                            )
-                            for _dim_g, dim_specs_arm in source_decl_dimension_arms(builder, mnode, mnode):
-                                for dspec in dim_specs_arm:
-                                    for cid in (dspec.lower_node, dspec.upper_node):
-                                        if cid is not None:
-                                            _collect_refs_recursive(
-                                                builder, unit.unit_scope, cid, dc, seen_nodes,
-                                                decls_by_key=decls_by_key, call_keys=call_keys,
-                                            )
-                            init_m = source_single_field(mnode, "initial_value")
-                            if isinstance(init_m, SourceChild):
-                                _collect_refs_recursive(
-                                    builder, unit.unit_scope, init_m.node_id, dc, seen_nodes,
-                                    decls_by_key=decls_by_key, call_keys=call_keys,
-                                )
+                    _collect_type_spec_member_refs(
+                        builder,
+                        unit.unit_scope,
+                        child,
+                        dc,
+                        seen_nodes,
+                        decls_by_key,
+                        call_keys=call_keys,
+                    )
                     continue
                 if child.kind is SourceNodeKind.DECLARATION and phase in (
                     SourceUnitBodyPhase.SPECIFICATION,

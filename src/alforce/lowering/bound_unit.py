@@ -14,7 +14,7 @@ from alforce.abi.calling import param_void_ptr_name
 from alforce.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from alforce.cpp_ir.emitter import emit_fwd_decl
 from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
-from alforce.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
+from alforce.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppInitializerList, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from alforce.cpp_ir.nodes import (
     CppCommonBlock,
     CppExprStmt,
@@ -47,6 +47,7 @@ from alforce.lowering.bound_context import EmissionContext
 from alforce.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
 from alforce.lowering.bound_guards import (
     expr_const_in_domain,
+    expr_rank_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_function,
@@ -1680,26 +1681,10 @@ def _lower_bound_program_impl(
                                 break
                             init_nid = p_init.source_nodes[0]
                         cval = expr_const_in_domain(program, init_nid)
+                        is_scalar_init = False
                         if isinstance(cval, ScalarConstValue):
                             init_expr = lower_scalar_const_value(cval, comp_t, real_width, int_width=int_width)
-                            if (
-                                isinstance(m_cpp_type, CppArrayType)
-                                and isinstance(comp_shape, ShapeSpec)
-                                and comp_shape.dimensions
-                            ):
-                                dim_cnt = 1
-                                static_ok = True
-                                for c_dim in comp_shape.dimensions:
-                                    c_lo = guarded_case_value_or_none(c_dim.lower_value, case_guard, arena)
-                                    c_hi = guarded_case_value_or_none(c_dim.upper_value, case_guard, arena)
-                                    if isinstance(c_lo, int) and isinstance(c_hi, int):
-                                        dim_cnt *= max(0, c_hi - c_lo + 1)
-                                    else:
-                                        static_ok = False
-                                        break
-                                if static_ok and 0 < dim_cnt <= 4096:
-                                    s_txt = init_expr.render()
-                                    init_expr = CppLiteral(value="{" + ", ".join([s_txt] * dim_cnt) + "}")
+                            is_scalar_init = True
                         else:
                             from alforce.hir.semantic_values import ConstArrayValue
                             if isinstance(cval, ConstArrayValue):
@@ -1729,6 +1714,28 @@ def _lower_bound_program_impl(
                                         program, init_nid, int_width, real_width,
                                         arena=arena, active_guard=case_guard,
                                     )
+                                    is_scalar_init = (
+                                        expr_rank_in_domain(program, init_nid, case_guard, arena) == 0
+                                    )
+                        if (
+                            is_scalar_init
+                            and init_expr is not None
+                            and isinstance(m_cpp_type, CppArrayType)
+                            and isinstance(comp_shape, ShapeSpec)
+                            and comp_shape.dimensions
+                        ):
+                            dim_cnt = 1
+                            static_ok = True
+                            for c_dim in comp_shape.dimensions:
+                                c_lo = guarded_case_value_or_none(c_dim.lower_value, case_guard, arena)
+                                c_hi = guarded_case_value_or_none(c_dim.upper_value, case_guard, arena)
+                                if isinstance(c_lo, int) and isinstance(c_hi, int):
+                                    dim_cnt *= max(0, c_hi - c_lo + 1)
+                                else:
+                                    static_ok = False
+                                    break
+                            if static_ok and 0 < dim_cnt <= 4096:
+                                init_expr = CppInitializerList(elements=[init_expr] * dim_cnt)
                 return CppStructMember(
                     name=comp_name,
                     type=m_cpp_type,

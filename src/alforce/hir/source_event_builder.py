@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 import re
 import hashlib
@@ -701,7 +702,7 @@ class _RecursiveEventScan:
         candidate_sets: tuple[ExternalMacroCandidateSet, ...],
         arena: GuardArena,
         fixed_form: bool | None = None,
-        compiler_predefines: tuple[str, ...] = (),
+        compiler_predefines: tuple[str | tuple[str, str], ...] = (),
         active_operations: tuple[str, ...] = (),
     ) -> None:
         self.include_resolver = include_resolver
@@ -766,8 +767,17 @@ class _RecursiveEventScan:
             # candidate inventory and its uncovered domain remain intact.
             macros = _command_macros(self.active_operations)
             for predef in self.compiler_predefines:
-                if predef not in self.macro_slots:
-                    macros.setdefault(predef, (True, MacroForm.OBJECT, (), ("1",)))
+                if isinstance(predef, tuple):
+                    predef_name, predef_value = predef
+                else:
+                    predef_name, predef_value = predef, "1"
+                if predef_name not in self.macro_slots and predef_name not in macros:
+                    replacement_tokens = tuple(
+                        spelling for spelling, _start, _end in _lexemes(predef_value)
+                    )
+                    macros[predef_name] = (
+                        True, MacroForm.OBJECT, (), replacement_tokens,
+                    )
             for idx, (name, (defined, form, params, spellings)) in enumerate(macros.items()):
                 origin = _origin(file_id, expansion, 0, idx + 1, idx + 1)
                 record.origins.append(origin)
@@ -1312,7 +1322,7 @@ def build_source_event_bundle(
     external_macro_candidate_universe_complete: bool = False,
     external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
     fixed_form: bool | None = None,
-    compiler_predefines: tuple[str, ...] = (),
+    compiler_predefines: tuple[str | tuple[str, str], ...] = (),
     active_operations: tuple[str, ...] = (),
 ) -> SourceEventBundle:
     arena = guard_arena or GuardArena()
@@ -1416,17 +1426,50 @@ _CPP_FORTRAN_EXTS = frozenset({
 _NON_CPP_FORTRAN_EXTS = frozenset({
     '.f', '.f77', '.for', '.ftn', '.f90', '.f95', '.f03', '.f08',
 })
+_CPP_MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
 
 
-def _source_file_uses_cpp(source_file: SourceFile) -> bool:
-    """True when C preprocessing applies to *source_file* by extension."""
-    path = str(source_file.file_id.key[0]) if source_file.file_id.key else ""
+def path_uses_cpp(path: str) -> bool:
+    """True when C preprocessing applies to *path* by extension."""
     ext = os.path.splitext(path)[1]
     if ext in _CPP_FORTRAN_EXTS:
         return True
     if ext in _NON_CPP_FORTRAN_EXTS:
         return False
     return True
+
+
+def standard_cpp_date_time_predefines(
+    now: datetime | None = None,
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Return standard CPP/FPP ``__DATE__`` and ``__TIME__`` predefined macros.
+
+    Formatted per C11 6.10.8.1 (``"Mmm dd yyyy"`` with space-padded single-digit
+    day and English month abbreviation, and ``"hh:mm:ss"``). Honors
+    ``SOURCE_DATE_EPOCH`` when set to an integer timestamp (matching GCC/gfortran).
+    """
+    if now is None:
+        epoch_env = os.environ.get("SOURCE_DATE_EPOCH")
+        if epoch_env is not None:
+            try:
+                now = datetime.fromtimestamp(int(epoch_env), tz=timezone.utc)
+            except (ValueError, OSError, OverflowError):
+                now = datetime.now()
+        else:
+            now = datetime.now()
+    month = _CPP_MONTHS[now.month - 1]
+    date_literal = f'"{month} {now.day:2d} {now.year:04d}"'
+    time_literal = f'"{now.hour:02d}:{now.minute:02d}:{now.second:02d}"'
+    return (("__DATE__", date_literal), ("__TIME__", time_literal))
+
+
+def _source_file_uses_cpp(source_file: SourceFile) -> bool:
+    """True when C preprocessing applies to *source_file* by extension."""
+    path = str(source_file.file_id.key[0]) if source_file.file_id.key else ""
+    return path_uses_cpp(path)
 
 
 def token_dag_from_source_file(

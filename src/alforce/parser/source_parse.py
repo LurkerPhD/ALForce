@@ -11,6 +11,8 @@ from alforce.hir.semantic_values import FileID, SourceID
 from alforce.hir.source_event_builder import (
     build_source_event_bundle,
     external_macro_candidates_from_operation_sets,
+    path_uses_cpp,
+    standard_cpp_date_time_predefines,
     token_dag_from_source_bundle,
 )
 from alforce.hir.source_model import MacroCandidateSourceKind
@@ -143,18 +145,21 @@ def build_source_models(
             return None
 
     is_fixed = fixed_format if fixed_format is not None else _is_fixed_format(filepath)
-    compiler_predefines: Tuple[str, ...] = ()
+    effective_cpp = path_uses_cpp(filepath) if cpp is None else bool(cpp)
+    compiler_predefines: List[str | Tuple[str, str]] = []
     if operation_sets:
         if fc == "gfortran":
-            compiler_predefines = ("__GFORTRAN__",)
+            compiler_predefines.append("__GFORTRAN__")
         elif fc in ("ifort", "ifx"):
-            compiler_predefines = ("__INTEL_COMPILER",)
+            compiler_predefines.append("__INTEL_COMPILER")
+    if effective_cpp:
+        compiler_predefines.extend(standard_cpp_date_time_predefines())
     bundle = build_source_event_bundle(
         raw_text, filepath, resolve_include, load_source,
         external_macro_candidates=candidates, guard_arena=arena,
         external_macro_candidate_universe_complete=complete,
         fixed_form=is_fixed,
-        compiler_predefines=compiler_predefines,
+        compiler_predefines=tuple(compiler_predefines),
         active_operations=active_operations if len(operation_sets) <= 1 else (),
     )
     dag = token_dag_from_source_bundle(

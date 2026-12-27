@@ -1408,6 +1408,8 @@ def _solve_call_expr(
         "FGETC",
         "FPUTC",
         "FTELL",
+        "FSTAT",
+        "GETCWD",
         "ISATTY",
         "UNLINK",
         "FSEEK",

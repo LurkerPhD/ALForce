@@ -1547,6 +1547,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "FGETC":       "f2c::fortran_fgetc",
     "FPUTC":       "f2c::fortran_fputc",
     "FTELL":       "f2c::fortran_ftell",
+    "FSTAT":       "f2c::fortran_fstat",
+    "GETCWD":      "f2c::fortran_getcwd",
     "ISATTY":      "f2c::fortran_isatty",
     "UNLINK":      "f2c::unlink",
     "ABORT":       "f2c::abort",
@@ -2333,7 +2335,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "C_LOC", "C_FUNLOC", "C_ASSOCIATED", "C_SIZEOF",
     "SIZEOF", "STORAGE_SIZE", "TRANSFER", "LOC", "MALLOC", "MVBITS",
     "ALLOCATED", "ASSOCIATED", "NULL",
-    "FGETC", "FPUTC", "FTELL", "ISATTY", "UNLINK", "FSEEK", "SYSTEM",
+    "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "ISATTY", "UNLINK", "FSEEK", "SYSTEM",
 })
 
 INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({
@@ -2343,7 +2345,7 @@ INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({
     "FLUSH", "ABORT", "TRACEBACKQQ",
     "GETENV", "GET_ENVIRONMENT_VARIABLE", "GETARG", "GET_COMMAND", "GET_COMMAND_ARGUMENT",
     "EXECUTE_COMMAND_LINE", "EXIT", "MOVE_ALLOC", "FREE",
-    "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM", "PERROR",
+    "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "UNLINK", "FSEEK", "SLEEP", "SYSTEM", "PERROR",
 })
 
 BUILTIN_ARG_STRATEGIES: frozenset[str] = frozenset({
@@ -2408,6 +2410,8 @@ BUILTIN_ARG_STRATEGY = {
     "fgetc":          "passthrough",
     "fputc":          "passthrough",
     "ftell":          "passthrough",
+    "fstat":          "passthrough",
+    "getcwd":         "passthrough",
     "unlink":         "passthrough",
     # MVBITS(FROM, FROMPOS, LEN, TO, TOPOS): only TO is INTENT(INOUT); FROM
     # and the three positions are INTENT(IN) and are read as VALUES, so the
@@ -2751,7 +2755,7 @@ INTRINSIC_MODULE_PROCEDURES: dict[str, frozenset[str]] = {
         "omp_get_wtime",
         "omp_get_wtick",
     }),
-    "IFPORT": frozenset({"isatty"}),
+    "IFPORT": frozenset({"isatty", "fstat", "getcwd"}),
 }
 
 

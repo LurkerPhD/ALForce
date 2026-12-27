@@ -770,6 +770,7 @@ _IO_RUNTIME_TOKENS = (
     "f2c::backspace", "f2c::endfile", "f2c::flush", "f2c::wait",
     "f2c::get_unit", "f2c::io_", "f2c::set_io", "f2c::find_unit",
     "f2c::is_iostat", "f2c::internal_read", "f2c::fortran_isatty",
+    "f2c::fortran_fstat",
 )
 _WRITE_RUNTIME_TOKENS = (
     "f2c::write", "write_builder", "f2c::sprintf", "sprintf_builder",

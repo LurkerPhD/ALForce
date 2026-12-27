@@ -1005,6 +1005,78 @@ inline f2c_l4 fortran_isatty(T unit) {
     return f2c_l4(::isatty(fileno(fp)) != 0 ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
+// FSTAT(UNIT, SARRAY [, STATUS]) — GNU/IFPORT extension: fill rank-1 integer
+// array SARRAY with POSIX stat(2) fields for the file connected to UNIT.
+// Elements 1..12 match both GNU gfortran (13 elements) and Intel IFPORT
+// (12 elements); element 13 (st_blocks) is written when SARRAY has at least
+// 13 elements.  Returns 0 on success or nonzero errno on failure, leaving
+// SARRAY untouched on failure.  Uses the `fortran_` prefix so unqualified
+// POSIX `fstat(fd, &st)` calls inside `namespace f2c` remain unambiguous.
+template <typename U, typename Arr>
+inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
+    const int u = static_cast<int>(unit);
+    units().flush_unf_buf(u);
+    FILE* fp = units().get_fp(u);
+    if (fp == nullptr) {
+        return static_cast<f2c_i4>(EBADF);
+    }
+    std::fflush(fp);
+    const int fd = fileno(fp);
+    if (fd < 0) {
+        return static_cast<f2c_i4>(EBADF);
+    }
+    struct stat sb;
+    if (::fstat(fd, &sb) != 0) {
+        const int err = errno;
+        return static_cast<f2c_i4>(err != 0 ? err : EBADF);
+    }
+    const int64_t vals[13] = {
+        static_cast<int64_t>(sb.st_dev),
+        static_cast<int64_t>(sb.st_ino),
+        static_cast<int64_t>(sb.st_mode),
+        static_cast<int64_t>(sb.st_nlink),
+        static_cast<int64_t>(sb.st_uid),
+        static_cast<int64_t>(sb.st_gid),
+        static_cast<int64_t>(sb.st_rdev),
+        static_cast<int64_t>(sb.st_size),
+        static_cast<int64_t>(sb.st_atime),
+        static_cast<int64_t>(sb.st_mtime),
+        static_cast<int64_t>(sb.st_ctime),
+#if defined(_WIN32)
+        static_cast<int64_t>(-1),
+        static_cast<int64_t>(-1),
+#else
+        static_cast<int64_t>(sb.st_blksize),
+        static_cast<int64_t>(sb.st_blocks),
+#endif
+    };
+    const int n = static_cast<int>(sarray.size());
+    const int lb = static_cast<int>(sarray.lbound(0));
+    const int count = n < 13 ? n : 13;
+    using Elem = std::decay_t<decltype(sarray(lb))>;
+    for (int i = 0; i < count; ++i) {
+        sarray(lb + i) = static_cast<Elem>(vals[i]);
+    }
+    return f2c_i4(0);
+}
+
+template <typename U, typename Arr, typename S>
+inline f2c_i4 fortran_fstat(U unit, Arr&& sarray, S& status) {
+    const f2c_i4 st = fortran_fstat(unit, sarray);
+    status = static_cast<S>(st);
+    return st;
+}
+
+template <typename U, typename T>
+inline f2c_i4 fortran_fstat(U unit, common_ref<T> sarray) {
+    return fortran_fstat(unit, static_cast<T&>(sarray));
+}
+
+template <typename U, typename T, typename S>
+inline f2c_i4 fortran_fstat(U unit, common_ref<T> sarray, S& status) {
+    return fortran_fstat(unit, static_cast<T&>(sarray), status);
+}
+
 // UNLINK(FILE [, STATUS]) — remove FILE.  STATUS is 0 on success and the
 // nonzero errno the removal failed with otherwise, which is what gfortran's
 // `_gfortran_unlink_i4_sub` reports.  It is templated for the same reason

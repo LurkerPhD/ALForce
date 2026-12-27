@@ -18,10 +18,14 @@
 #include <cstdio>
 #include <cctype>
 #include <ctime>
+#include <cerrno>
 #include <chrono>
 #include <type_traits>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/wait.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <direct.h>
 #endif
 #include "f2c_null.h"
 
@@ -4491,7 +4495,35 @@ inline std::string adjstr(const fortran_char& s) {
 }
 
 // ── INDEX(s, substring, back) — find substring position ──
-// Returns 0 if not found (Fortran convention)
+// Returns 0 if not found (Fortran convention).  Length-delimited byte search
+// so embedded NUL characters (e.g. ACHAR(0)) are matched as ordinary bytes
+// rather than terminating the needle (F2018 16.9.100).
+template<typename R = f2c_i4>
+inline R _index_bytes(const char* h, size_t hlen, const char* n, size_t nlen, bool back) {
+    if (nlen == 0) return back ? static_cast<R>(hlen + 1) : static_cast<R>(1);
+    if (!h || !n || nlen > hlen) return 0;
+    if (nlen == 1) {
+        if (back) {
+            for (size_t i = hlen; i-- > 0; ) {
+                if (h[i] == n[0]) return static_cast<R>(i + 1);
+            }
+        } else {
+            const char* p = static_cast<const char*>(std::memchr(h, n[0], hlen));
+            if (p) return static_cast<R>(p - h + 1);
+        }
+        return 0;
+    }
+    if (back) {
+        for (size_t i = hlen - nlen + 1; i-- > 0; ) {
+            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<R>(i + 1);
+        }
+    } else {
+        for (size_t i = 0; i + nlen <= hlen; ++i) {
+            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<R>(i + 1);
+        }
+    }
+    return 0;
+}
 
 template<typename R = f2c_i4, size_t N>
 R index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
@@ -4632,9 +4664,10 @@ inline R index(const fstring_view& s, char c, bool back = false) {
 template<typename R = f2c_i4, typename S>
 inline R index(const fstring_view& s, const substr_proxy<S>& sub, bool back = false) {
     const size_t n = sub.size();
-    if (n == 0) return 1;                                  // empty needle → 1
+    if (n == 0) return back ? static_cast<R>(s.capacity() + 1) : static_cast<R>(1);
     if (n == 1) return index<R>(s, sub.data()[0], back);    // hot case: no alloc
-    return index<R>(s, sub.str().c_str(), back);
+    const std::string needle = sub.str();
+    return _index_bytes<R>(s.data(), s.capacity(), needle.data(), needle.size(), back);
 }
 
 // Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare
@@ -4657,10 +4690,10 @@ inline R index(const fstring_view& s, const fstring<N>& sub, bool back = false) 
     return index(haystack, sub, back);
 }
 
-// Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi))
+// Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi) or ACHAR(0))
 template<typename R = f2c_i4>
 inline R index(const fstring_view& s, const std::string& sub, bool back = false) {
-    return index(s, sub.c_str(), back);
+    return _index_bytes<R>(s.data(), s.capacity(), sub.data(), sub.size(), back);
 }
 
 // Overload: fstring<N> + substring proxy (e.g. INDEX(LOW, IN_TEXT(i:i)) —
@@ -4670,15 +4703,16 @@ inline R index(const fstring_view& s, const std::string& sub, bool back = false)
 template<typename R = f2c_i4, size_t N, typename S>
 inline R index(const fstring<N>& s, const substr_proxy<S>& sub, bool back = false) {
     const size_t n = sub.size();
-    if (n == 0) return 1;                                   // empty needle → 1
+    if (n == 0) return back ? static_cast<R>(N + 1) : static_cast<R>(1);
     if (n == 1) return index<R>(s, sub.data()[0], back);     // hot case: no alloc
-    return index<R>(s, sub.str().c_str(), back);
+    const std::string needle = sub.str();
+    return _index_bytes<R>(s.data(), N, needle.data(), needle.size(), back);
 }
 
-// Overload: fstring<N> + std::string (substring result, e.g. s(i:j))
+// Overload: fstring<N> + std::string (substring result, e.g. s(i:j) or ACHAR(0))
 template<typename R = f2c_i4, size_t N>
 inline R index(const fstring<N>& s, const std::string& sub, bool back = false) {
-    return index(s, sub.c_str(), back);
+    return _index_bytes<R>(s.data(), N, sub.data(), sub.size(), back);
 }
 
 // ── Overloads: fstring_dyn (automatic-length CHARACTER, e.g.
@@ -4708,10 +4742,10 @@ inline R index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
     return index(haystack, sub, back);
 }
 
-// fstring_dyn + std::string (substring result, e.g. s(i:j))
+// fstring_dyn + std::string (substring result, e.g. s(i:j) or ACHAR(0))
 template<typename R = f2c_i4>
 inline R index(const fstring_dyn& s, const std::string& sub, bool back = false) {
-    return index(s, sub.c_str(), back);
+    return _index_bytes<R>(s.data(), s.capacity(), sub.data(), sub.size(), back);
 }
 
 // ── SCAN(s, set, back) — find first/last char in set ──
@@ -5845,6 +5879,66 @@ inline char_out_slot make_char_out_slot(substr_proxy<S> p) {
 template<typename T>
 inline char_out_slot make_char_out_slot(common_ref<T> s) {
     return make_char_out_slot(static_cast<T&>(s));
+}
+
+// ── GETCWD — GNU/IFPORT extension ────────────────────────────────
+// Stores the current working directory into C, left-justified and blank-padded
+// to C's declared CHARACTER length without a NUL terminator.  Returns 0 on
+// success or nonzero errno (ERANGE if C is too short; C is blanked on error).
+// Supports both function form `st = getcwd(c)` and subroutine form
+// `call getcwd(c [, status])`.  Uses the `fortran_` prefix to avoid hiding
+// POSIX `::getcwd` inside `namespace f2c`.
+template<typename Str>
+inline f2c_i4 fortran_getcwd(Str&& c) {
+    char_out_slot slot = make_char_out_slot(c);
+    std::vector<char> buf(4096);
+    int err = 0;
+    for (;;) {
+#if defined(_WIN32)
+        char* ok = ::_getcwd(buf.data(), static_cast<int>(buf.size()));
+#else
+        char* ok = ::getcwd(buf.data(), buf.size());
+#endif
+        if (ok != nullptr) {
+            err = 0;
+            break;
+        }
+        err = errno;
+        if (err == ERANGE && buf.size() < (size_t(1) << 20)) {
+            buf.resize(buf.size() * 2);
+            continue;
+        }
+        break;
+    }
+    if (err != 0) {
+        if (slot.data != nullptr && slot.len > 0) {
+            std::memset(slot.data, ' ', slot.len);
+        }
+        return static_cast<f2c_i4>(err);
+    }
+    const size_t path_len = std::strlen(buf.data());
+    if (path_len > slot.len) {
+        if (slot.data != nullptr && slot.len > 0) {
+            std::memset(slot.data, ' ', slot.len);
+        }
+        return static_cast<f2c_i4>(ERANGE);
+    }
+    if (slot.data != nullptr && slot.len > 0) {
+        if (path_len > 0) {
+            std::memcpy(slot.data, buf.data(), path_len);
+        }
+        if (path_len < slot.len) {
+            std::memset(slot.data + path_len, ' ', slot.len - path_len);
+        }
+    }
+    return f2c_i4(0);
+}
+
+template<typename Str, typename S>
+inline f2c_i4 fortran_getcwd(Str&& c, S& status) {
+    const f2c_i4 st = fortran_getcwd(c);
+    status = static_cast<S>(st);
+    return st;
 }
 
 inline std::string _char_in_str(const char* s) {

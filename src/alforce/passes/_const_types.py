@@ -1061,7 +1061,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, 8), (origin,))]
         if fn_name == "INT1":
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 1), (origin,))]
-        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
+        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
             if fn_name == "INT2":
                 return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 2), (origin,))]
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]

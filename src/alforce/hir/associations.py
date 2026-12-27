@@ -295,6 +295,9 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     ):
         reg("OMP_LIB", proc_name, "intrinsic_proc", ptype, None, proc_name)
 
+    int4_t = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(4, DefaultKind())), NoCharacterLength())
     reg("IFPORT", "isatty", "intrinsic_proc", logical_default, None, "f2c::fortran_isatty")
+    reg("IFPORT", "fstat", "intrinsic_proc", int4_t, None, "f2c::fortran_fstat")
+    reg("IFPORT", "getcwd", "intrinsic_proc", int4_t, None, "f2c::fortran_getcwd")
 
     return out

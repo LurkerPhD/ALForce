@@ -1155,9 +1155,14 @@ class FortranLexer:
             j += 1
         # Fixed-form Fortran treats blanks as insignificant between the
         # digit count and the H descriptor ("4 HRCOV" == "4HRCOV").
+        # In free-form Fortran (F2018 6.3.2.2), blanks are significant token
+        # separators and cannot appear within a lexical token, so whitespace
+        # between digits and 'H'/'h' keeps them separate tokens (e.g. a
+        # statement label ``61 h = ...`` or a DO label ``DO 10 h = 1, n``).
         k = j
-        while k < len(text) and text[k] in ' \t':
-            k += 1
+        if not self.free_format:
+            while k < len(text) and text[k] in ' \t':
+                k += 1
         if k < len(text) and text[k].upper() == "H":
             count = int(text[i:j])
             h_start = k + 1

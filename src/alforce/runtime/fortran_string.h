@@ -7056,4 +7056,23 @@ inline auto concat_arrays(const A& a, const B& b) {
 }
 
 
+// ── ISO_FORTRAN_ENV COMPILER_VERSION() / COMPILER_OPTIONS() (F2018 16.10.2.7 / 16.10.2.6) ──
+// Both are zero-argument transformational functions returning a default
+// CHARACTER scalar of processor-dependent length.  Like TRIM / REPEAT, a
+// runtime-length CHARACTER result is represented as std::string so it composes
+// uniformly with assignment to fstring<N>/fstring_view/fstring_dyn/fortran_char,
+// LEN/LEN_TRIM/TRIM, concatenation, and formatted/list-directed I/O.
+inline std::string compiler_version() {
+#if defined(__VERSION__)
+    return std::string("ALForce (C++ " __VERSION__ ")");
+#else
+    return std::string("ALForce C++17");
+#endif
+}
+
+inline std::string compiler_options() {
+    return std::string("-std=c++17");
+}
+
+
 } // namespace f2c

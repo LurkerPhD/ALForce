@@ -1559,5 +1559,19 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             return self.infer_expr_type_under_guard(
                 actuals[0][1], scope_id, active_guard, local_types=local_types
             )
+        mod_res_ct = self.builder.resolve_name_in_scope(scope_id, fn_name.lower(), active_guard)
+        out_im: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+        for mc in mod_res_ct.cases:
+            im_spec = self.builder.intrinsic_module_entity(mc.entity_id)
+            if (
+                im_spec is not None
+                and im_spec.kind_category == "intrinsic_proc"
+                and isinstance(im_spec.fortran_type, IntrinsicTypeExpr)
+            ):
+                cg = self.arena.and_(active_guard, mc.guard)
+                if self.arena.satisfiable(cg) is not Proof.NO:
+                    out_im.append((cg, im_spec.fortran_type, (origin,)))
+        if out_im:
+            return out_im
         return []
 

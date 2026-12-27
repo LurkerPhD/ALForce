@@ -849,6 +849,7 @@ def _solve_call_expr(
             im_spec = builder.intrinsic_module_entity(tc_sub.value)
             if im_spec is not None and im_spec.kind_category == "intrinsic_proc":
                 is_intr_mod_proc = True
+                canon_intr_name = im_spec.entity_name.upper()
                 break
             sub_e_arms = arms_by_entity.get(tc_sub.value, ())
             if (
@@ -1322,7 +1323,7 @@ def _solve_call_expr(
         )
         res_t = tcases[0][1] if tcases else None
     if res_t is None:
-        mod_res = builder.resolve_name_in_scope(scope_id, fn_name.lower(), guard)
+        mod_res = builder.resolve_name_in_scope(scope_id, raw_fn.lower(), guard)
         for mc in mod_res.cases:
             spec = builder.intrinsic_module_entity(mc.entity_id)
             if spec is not None and spec.kind_category == "intrinsic_proc" and spec.fortran_type is not None:
@@ -1420,6 +1421,8 @@ def _solve_call_expr(
         "IS_CONTIGUOUS",
         "IS_IOSTAT_END",
         "IS_IOSTAT_EOR",
+        "COMPILER_VERSION",
+        "COMPILER_OPTIONS",
         *TYPE_ONLY_INQUIRY_INTRINSICS,
     ):
         res_rank = 0

@@ -685,13 +685,15 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
 # for that rule rather than the rule.  A name absent here leaves the node
 # untyped, which is what H008 exempts an intrinsic call for.
 CHARACTER_RESULT_INTRINSICS: dict = {
-    "TRIM":    None,  # f2c::trim     — LEN_TRIM(STRING)
-    "ADJUSTL": None,  # f2c::adjustl  — LEN(STRING)
-    "ADJUSTR": None,  # f2c::adjstr   — LEN(STRING)
-    "CHAR":    1,     # static_cast<char> — LEN=1
-    "ACHAR":   1,     # static_cast<char> — LEN=1
-    "NEW_LINE": 1,    # f2c::new_line — LEN=1
-    "REPEAT":  None,  # f2c::repeat   — NCOPIES*LEN(STRING)
+    "TRIM":             None,  # f2c::trim             — LEN_TRIM(STRING)
+    "ADJUSTL":          None,  # f2c::adjustl          — LEN(STRING)
+    "ADJUSTR":          None,  # f2c::adjstr           — LEN(STRING)
+    "CHAR":             1,     # static_cast<char>     — LEN=1
+    "ACHAR":            1,     # static_cast<char>     — LEN=1
+    "NEW_LINE":         1,     # f2c::new_line         — LEN=1
+    "REPEAT":           None,  # f2c::repeat           — NCOPIES*LEN(STRING)
+    "COMPILER_VERSION": None,  # f2c::compiler_version — processor-dependent LEN (F2018 16.10.2.7)
+    "COMPILER_OPTIONS": None,  # f2c::compiler_options — processor-dependent LEN (F2018 16.10.2.6)
 }
 
 ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
@@ -1418,6 +1420,10 @@ FORTRAN_INTRINSIC_TO_C = {
     # single source on the C++ side is the runtime (io.h).
     "IS_IOSTAT_END": "f2c::is_iostat_end",
     "IS_IOSTAT_EOR": "f2c::is_iostat_eor",
+    # ISO_FORTRAN_ENV transformational functions (F2018 16.10.2.7 / 16.10.2.6):
+    # zero-argument default CHARACTER scalars of processor-dependent length.
+    "COMPILER_VERSION": "f2c::compiler_version",
+    "COMPILER_OPTIONS": "f2c::compiler_options",
     # MOVE_ALLOC(FROM, TO) — F2018 16.9.137, the intrinsic SUBROUTINE that
     # transfers FROM's allocation (and its bounds/type) to TO, deallocating
     # TO first if it is allocated and leaving FROM unallocated.  A subroutine
@@ -2337,6 +2343,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "COMMAND_ARGUMENT_COUNT", "IARGC", "LNBLNK", "MCLOCK", "MCLOCK8", "TIME",
     "RAND", "RAN", "IRAND",
     "IS_CONTIGUOUS", "IS_IOSTAT_END", "IS_IOSTAT_EOR",
+    "COMPILER_VERSION", "COMPILER_OPTIONS",
     "IEEE_IS_FINITE", "IEEE_IS_NAN", "IEEE_SUPPORT_INF", "IEEE_SUPPORT_NAN", "IEEE_VALUE",
     "C_LOC", "C_FUNLOC", "C_ASSOCIATED", "C_SIZEOF",
     "SIZEOF", "STORAGE_SIZE", "TRANSFER", "LOC", "MALLOC", "MVBITS",
@@ -2760,6 +2767,10 @@ INTRINSIC_MODULE_PROCEDURES: dict[str, frozenset[str]] = {
         "omp_set_num_threads",
         "omp_get_wtime",
         "omp_get_wtick",
+    }),
+    "ISO_FORTRAN_ENV": frozenset({
+        "compiler_version",
+        "compiler_options",
     }),
     "IFPORT": frozenset({"isatty", "fstat", "getcwd"}),
 }

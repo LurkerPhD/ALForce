@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Literal
 
 from alforce.hir.semantic_values import (
+    AssumedCharacterLength,
     ConstArrayValue,
     DefaultKind,
     DerivedTypeExpr,
@@ -31,6 +32,7 @@ from alforce.hir.semantic_values import (
     TypeID,
 )
 from alforce.intrinsics import (
+    FORTRAN_INTRINSIC_TO_C,
     INTRINSIC_MODULE_CONSTANTS,
     INTRINSIC_MODULE_CONSTANT_VALUES,
     INTRINSIC_MODULE_KIND_ARRAYS,
@@ -299,5 +301,22 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     reg("IFPORT", "isatty", "intrinsic_proc", logical_default, None, "f2c::fortran_isatty")
     reg("IFPORT", "fstat", "intrinsic_proc", int4_t, None, "f2c::fortran_fstat")
     reg("IFPORT", "getcwd", "intrinsic_proc", int4_t, None, "f2c::fortran_getcwd")
+
+    # F2018 16.10.2.6 / 16.10.2.7: COMPILER_OPTIONS() / COMPILER_VERSION()
+    # return default CHARACTER scalars of processor-dependent length.
+    char_assumed = IntrinsicTypeExpr(
+        IntrinsicCategory.CHARACTER,
+        DefaultKind(),
+        AssumedCharacterLength(),
+    )
+    for proc_name in ("compiler_version", "compiler_options"):
+        reg(
+            "ISO_FORTRAN_ENV",
+            proc_name,
+            "intrinsic_proc",
+            char_assumed,
+            None,
+            FORTRAN_INTRINSIC_TO_C[proc_name.upper()],
+        )
 
     return out

@@ -3365,10 +3365,22 @@ struct read_builder {
         end_of_file = false;
         return true;
     }
-    read_builder&& pos(f2c_i4 p) { 
-        // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
-        if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
-        return std::move(*this); 
+    read_builder&& pos(f2c_i4 p) {
+        // Fortran stream POS= is 1-based byte position → C: seek to (p-1).
+        // Adopted streams read via pread at _pread_base without moving the
+        // shared kernel offset, so update _pread_base directly there.
+        if (fp && p > 0) {
+            if (_pread_base >= 0) _pread_base = static_cast<int64_t>(p - 1);
+            else { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
+        }
+        return std::move(*this);
+    }
+    read_builder&& pos(f2c_i8 p) {
+        if (fp && p > 0) {
+            if (_pread_base >= 0) _pread_base = static_cast<int64_t>(p - 1);
+            else { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
+        }
+        return std::move(*this);
     }
     read_builder&& unformatted() { is_unformatted = true; return std::move(*this); }
 
@@ -4944,7 +4956,7 @@ struct read_builder {
                     // (see the destructor tail): the pread path advanced past
                     // the record including its newline, and a native Fortran
                     // READ on this unit must continue at the next record.
-                    f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
+                    units().sync_read_position_to_fortran(unit_num, units().adopted_read_offset(unit_num));
                     return;
                 }
                 // For empty-format READ (just advance record), consume until
@@ -5041,8 +5053,7 @@ struct read_builder {
             // trailer marker); consume the marker here so the fixup below
             // advances past data + trailer.  STREAM access has no record
             // markers — an empty read is a no-op there.
-            if (is_unformatted && rec_num == 0 && !_unf_record_advanced
-                    && (_unformatted_rec_marker_read || !_is_stream())) {
+            if (is_unformatted && rec_num == 0 && !_unf_record_advanced && !_is_stream()) {
                 if (!_unformatted_rec_marker_read)
                     _unformatted_read_marker();
                 _skip_unformatted_record_body();
@@ -5210,10 +5221,14 @@ struct read_builder {
             // list-directed paths advance _pread_base directly via pread
             // without touching the shared kernel fd offset).
             if (!_info && unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num)) {
-                if (!fmt && !is_unformatted && rec_num == 0) {
+                if ((!fmt && !is_unformatted && rec_num == 0)
+                        || (is_unformatted && _is_stream())) {
+                    if (is_unformatted && _is_stream()) {
+                        try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
+                    }
                     units().set_adopted_read_offset(unit_num, _pread_base);
                 }
-                f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
+                units().sync_read_position_to_fortran(unit_num, units().adopted_read_offset(unit_num));
             }
             // Mixed build, C++-opened unit (non-adopted): the unit carries
             // a SECOND connection registered with the Fortran runtime

@@ -486,11 +486,9 @@ def _build_span_call(
         eid = _single_live_entity(state.program, state.arena, state.guard, nid)
         assert eid is not None
         np = state.program.single_name_for(eid)
-        safe_name = np.emitted_name
-        from alforce.lowering.bound_expr import local_mod_param_array_eids
+        from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
 
-        is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(state.program)
-        mod_name = "" if is_local_mpa else np.module_name
+        safe_name, mod_name, is_local_mpa = resolve_module_or_local_mpa_name(state.program, eid, np)
         id_arr_name = source_scalar_str(syn, "name").strip()
         raw_base = safe_name if (mod_name or is_local_mpa) else (id_arr_name or safe_name)
         base_ref: CppExpression = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
@@ -508,11 +506,9 @@ def _build_span_call(
         eid = _single_live_entity(state.program, state.arena, state.guard, nid)
         assert eid is not None
         np = state.program.single_name_for(eid)
-        safe_name = np.emitted_name
-        from alforce.lowering.bound_expr import local_mod_param_array_eids
+        from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
 
-        is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(state.program)
-        mod_name = "" if is_local_mpa else np.module_name
+        safe_name, mod_name, is_local_mpa = resolve_module_or_local_mpa_name(state.program, eid, np)
         raw_base = safe_name if (mod_name or is_local_mpa) else (arr_name or safe_name)
         base_ref = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
     args: list[CppExpression] = [base_ref]

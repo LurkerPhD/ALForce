@@ -90,6 +90,7 @@ from alforce.lowering._expr_helpers import (
     local_mod_param_array_eids,
     lower_hollerith_expr,
     lower_scalar_const_value,
+    resolve_module_or_local_mpa_name,
 )
 from alforce.lowering._expr_member import _lower_member_expr
 
@@ -108,6 +109,7 @@ __all__ = [
     "lower_scalar_const_value",
     "lower_scalar_param_expr",
     "operand_field_arms",
+    "resolve_module_or_local_mpa_name",
 ]
 
 
@@ -568,17 +570,18 @@ def lower_bound_expr(
             )
             if folded_param is not None:
                 return folded_param
-            safe_name = np.emitted_name
+            safe_name, eff_mod, is_local_mpa = resolve_module_or_local_mpa_name(
+                program, target_eid, np
+            )
             expr_raw_name = raw_name or safe_name
-            is_local_mpa = bool(np.module_name) and target_eid in local_mod_param_array_eids(program)
-            if np.module_name and not is_local_mpa:
+            if eff_mod:
                 from alforce.lowering.bound_stmt import module_var_ref_expr
 
                 return module_var_ref_expr(program, target_eid, np)
             return CppVariableRef(
                 name=safe_name if is_local_mpa else expr_raw_name,
                 safe_name=safe_name,
-                module_name="" if is_local_mpa else np.module_name,
+                module_name=eff_mod,
             )
 
         active_exprs: list[tuple[GuardID, CppExpression]] = []

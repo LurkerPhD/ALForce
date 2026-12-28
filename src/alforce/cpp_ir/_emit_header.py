@@ -1191,7 +1191,7 @@ def _emit_header_module_namespaces(
     lines: List[str],
 ) -> None:
     """Emit ``namespace f2c_mod::<mod>`` inline-reference aliases for module globals."""
-    static_gv_names = {g.name for g in tu.global_vars if g.is_static and g.name}
+    static_gv_names = {_global_var_name(g) for g in tu.global_vars if g.is_static and g.name}
     grouped: Dict[str, List[tuple[str, str, str, bool]]] = {}
     common_grouped: Dict[str, Dict[str, List[tuple[str, str, int, CppType]]]] = {}
     seen_per_ns: Dict[str, set[str]] = {}

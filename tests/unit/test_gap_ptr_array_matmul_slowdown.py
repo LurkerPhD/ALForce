@@ -1,36 +1,15 @@
-"""Minimal performance reproduction for pointer-array matmul slowdown.
+"""Correctness and codegen-structure guard for pointer-array matmul in internal subroutines.
 
 Provenance:
 - Corpus: benchmark/035-dftbplus/dftbplus/src/dftbp/dftb/hybridxc.F90
   (``addCamHamiltonianNeighbour_real``, L1821-2058).
-- Failure: build_dftbplus/bisect_logs/155.log — switching ``hybridxc`` from
-  native Fortran (154.log: PASS 434/434, 1270.0s total) to C++ timed out
-  ``app/dftb+/hybrid/periodic/Benzene-gamma-neigh-spin-force`` at 300s
-  (origin_release: 38.72s total, SCC 33.35s, Post-SCC 5.36s; curr: SCC 212.8s
-  [6.4x], Post-SCC >87s [>16x]).
+- Companion runtime performance benchmark: ``tests/perf/perf_ptr_array_matmul.f``
+  (run via ``python3 scripts_v2/test_perf.py perf_ptr_array_matmul``).
 
-Mechanism (measured with ``perf record`` under ``OMP_NUM_THREADS=1``):
-- ``addCamHamiltonianNeighbour_real`` passes rank-2 ``real(dp), pointer``
-  dummies into internal subroutines (``copyOverlapBlock``, ``transposeBlock``,
-  ``copyDensityBlock``, ``updateHamiltonianBlock``) and updates blocks via
-  ``pHmn(:,:) = pHmn - gammaTot * matmul(matmul(pSma, pPab), pSbn)``.
-- alforce emits ``void*``-taking lambdas with ``f2c::ptr_array_dummy_arg`` /
-  ``ptr_array_dummy_scope`` and calls ``to_arr_ranked<2>()`` on every pointer
-  argument to ``matmul``.
-- In ``src/alforce/runtime/fortran_string.h`` (``ptr_array::to_arr_ranked``),
-  every call constructs a zero-filled ``arr<T, 2>`` via
-  ``_small_buffer::resize`` and copies elements one by one through
-  ``flat_elem(i)``, which checks all 7 stride slots and asserts on every
-  iteration instead of taking a contiguous uninitialized copy path.
-- ``perf`` top symbols match between ``Benzene-gamma-neigh-spin-force`` and
-  this minimal repro: ``ptr_array<double, 2>::to_arr_ranked<2>()`` (29.9% /
-  39.1%), ``updatehamiltonianblock`` lambda (20.2% / 17.3%),
-  ``_small_buffer<double, 16>::resize`` (8.6% / 6.0%), and
-  ``store_desc_from_ptr_array`` (3.5% / 3.6%).
-
-The ratio threshold (3.0x) is intentionally conservative — well below the
-~20x slowdown measured on this micro-repro and the 6.4x SCC slowdown on the
-full DFTB+ benchmark — without asserting the full-corpus 1.1x target.
+This unit test verifies numerical parity against gfortran and asserts the
+emitted C++ passes ranked ``f2c::ptr_array<f2c_r8, 2>&`` operands directly
+to ``f2c::matmul`` via ``f2c::matmul_operand<2>`` (avoiding per-call
+``to_arr_ranked`` materialization in the generated call site).
 """
 
 from __future__ import annotations
@@ -39,7 +18,6 @@ import math
 import re
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 from alforce.passes.infrastructure import PassContext
@@ -48,8 +26,6 @@ from tests.unit._helpers import parse_file_entry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_INCLUDE = REPO_ROOT / "src" / "alforce"
-ABAB_PAIRS = 3
-MAX_CPP_TO_FORT_RATIO = 3.0
 RUN_TIMEOUT_S = 60
 
 FORTRAN_SRC = """\
@@ -61,7 +37,7 @@ program gap_ptr_array_matmul_slowdown
   real(dp), pointer :: pA(:,:), pB(:,:), pP(:,:)
   real(dp), allocatable, target :: H(:,:)
   real(dp) :: gammaTot
-  integer :: i, iter, niter
+  integer :: i, iter, niter, iAt, iNg, m0, n0
   integer :: descM(3), descN(3)
   integer :: iPair(0:nAtom, nAtom)
   real(dp) :: overSparse(nAtom*(nAtom+1)*mOrb*mOrb)
@@ -73,15 +49,23 @@ program gap_ptr_array_matmul_slowdown
   do i = 1, nAtom*mOrb
     tmpDRho(:, i) = 0.02d0 * mod(i, 13)
   end do
-  iPair = 0
+  do iAt = 1, nAtom
+    do iNg = 0, nAtom
+      iPair(iNg, iAt) = ((iAt - 1) * (nAtom + 1) + iNg) * mOrb * mOrb
+    end do
+  end do
   allocate(H(nAtom*mOrb, nAtom*mOrb), source=0.0d0)
   gammaTot = 0.5d0
-  descM = [1, 4, 4]
-  descN = [5, 8, 4]
-  niter = 2000000
+  niter = 500
 
   do iter = 1, niter
-    call copyOverlapBlock(1, 0, 4, 4, bufA, pA)
+    iAt = mod(iter, nAtom) + 1
+    iNg = mod(iter / nAtom, nAtom + 1)
+    m0 = mod(iter, nAtom) * mOrb + 1
+    n0 = mod(iter + 1, nAtom) * mOrb + 1
+    descM = [m0, m0 + mOrb - 1, mOrb]
+    descN = [n0, n0 + mOrb - 1, mOrb]
+    call copyOverlapBlock(iAt, iNg, mOrb, mOrb, bufA, pA)
     call transposeBlock(pA, bufB, pB)
     call copyDensityBlock(descM, descN, bufP, pP)
     call updateHamiltonianBlock(descM, descN, pA, pB, pP)
@@ -100,7 +84,7 @@ contains
 
   pure subroutine copyDensityBlock(desc1, desc2, localBlock, pLocalBlock)
     integer, intent(in) :: desc1(3), desc2(3)
-    real(dp), dimension(:), target, intent(inout) :: localBlock
+    real(dp), dimension(:), target, intent(out) :: localBlock
     real(dp), dimension(:,:), pointer, intent(out) :: pLocalBlock
     pLocalBlock(1:desc1(3), 1:desc2(3)) => localBlock(1:desc1(3)*desc2(3))
     pLocalBlock(:,:) = tmpDRho(desc1(1):desc1(2), desc2(1):desc2(2))
@@ -131,8 +115,7 @@ def _extract_value(stdout: str, label: str) -> float:
     return float(match.group(1).replace("D", "E").replace("d", "e"))
 
 
-def _time_exec(exe: Path) -> tuple[float, str]:
-    t0 = time.perf_counter()
+def _run_exe(exe: Path) -> str:
     proc = subprocess.run(
         [str(exe)],
         capture_output=True,
@@ -140,13 +123,12 @@ def _time_exec(exe: Path) -> tuple[float, str]:
         timeout=RUN_TIMEOUT_S,
         check=False,
     )
-    elapsed = time.perf_counter() - t0
     assert proc.returncode == 0, f"{exe.name} exited {proc.returncode}: {proc.stderr}"
-    return elapsed, proc.stdout
+    return proc.stdout
 
 
-def test_ptr_array_matmul_internal_subroutine_not_excessively_slow(tmp_path: Path) -> None:
-    """Internal-subroutine pointer-array matmul must not suffer a >3x C++/Fortran slowdown."""
+def test_ptr_array_matmul_internal_subroutine_correctness_and_fast_lowering(tmp_path: Path) -> None:
+    """Pointer-array matmul in internal subroutines preserves parity and ranked fast path."""
     gfortran = shutil.which("gfortran")
     gxx = shutil.which("g++")
     assert gfortran is not None, "gfortran not found"
@@ -170,17 +152,25 @@ def test_ptr_array_matmul_internal_subroutine_not_excessively_slow(tmp_path: Pat
         "saveall": False,
     })
     res = create_full_pipeline().run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
-    assert res.ok, res.diagnostics.errors()
+    assert res.ok, list(res.diagnostics.errors())
     emitted = ctx._emitted[str(fsrc)]
+    cpp_src = emitted["cpp"]
+
+    # Codegen-structure guard: internal subroutines must take ranked ptr_array<f2c_r8, 2>&
+    # directly (no void* descriptor repacking or explicit to_arr_ranked call in generated C++).
+    assert "f2c::ptr_array<f2c_r8, 2>&" in cpp_src
+    assert "to_arr_ranked" not in cpp_src
+    assert "store_desc_from_ptr_array" not in cpp_src
+
     cpp_path = out_dir / f"{stem}.cpp"
     hdr_path = out_dir / f"{stem}.h"
-    cpp_path.write_text(emitted["cpp"], encoding="utf-8")
+    cpp_path.write_text(cpp_src, encoding="utf-8")
     hdr_path.write_text(emitted["h"], encoding="utf-8")
 
     fort_exe = tmp_path / f"{stem}_fort"
     cpp_exe = tmp_path / f"{stem}_cpp"
     f_build = subprocess.run(
-        [gfortran, "-O2", "-funroll-all-loops", "-falign-functions=64", f"-J{mod_dir}", str(fsrc), "-o", str(fort_exe)],
+        [gfortran, "-O2", f"-J{mod_dir}", str(fsrc), "-o", str(fort_exe)],
         capture_output=True,
         text=True,
         timeout=RUN_TIMEOUT_S,
@@ -192,8 +182,6 @@ def test_ptr_array_matmul_internal_subroutine_not_excessively_slow(tmp_path: Pat
         [
             gxx,
             "-O2",
-            "-funroll-all-loops",
-            "-falign-functions=64",
             "-DF2C_NO_BLAS",
             "-std=c++17",
             "-fno-strict-aliasing",
@@ -215,30 +203,8 @@ def test_ptr_array_matmul_internal_subroutine_not_excessively_slow(tmp_path: Pat
     )
     assert c_build.returncode == 0, f"g++ build failed: {c_build.stderr}"
 
-    fort_times: list[float] = []
-    cpp_times: list[float] = []
-    fort_out = ""
-    cpp_out = ""
-    for _ in range(ABAB_PAIRS):
-        ft, fort_out = _time_exec(fort_exe)
-        ct, cpp_out = _time_exec(cpp_exe)
-        fort_times.append(ft)
-        cpp_times.append(ct)
-        ct2, cpp_out = _time_exec(cpp_exe)
-        ft2, fort_out = _time_exec(fort_exe)
-        cpp_times.append(ct2)
-        fort_times.append(ft2)
-
-    fort_val = _extract_value(fort_out, "sumH")
-    cpp_val = _extract_value(cpp_out, "sumH")
+    fort_val = _extract_value(_run_exe(fort_exe), "sumH")
+    cpp_val = _extract_value(_run_exe(cpp_exe), "sumH")
     assert math.isclose(cpp_val, fort_val, rel_tol=1e-9, abs_tol=1e-9), (
         f"numerical mismatch: cpp={cpp_val} vs fort={fort_val}"
-    )
-
-    fort_min = min(fort_times)
-    cpp_min = min(cpp_times)
-    ratio = cpp_min / max(fort_min, 1e-9)
-    assert ratio <= MAX_CPP_TO_FORT_RATIO, (
-        f"C++/Fortran slowdown ratio {ratio:.2f}x exceeds {MAX_CPP_TO_FORT_RATIO:.1f}x "
-        f"(fort_min={fort_min:.4f}s, cpp_min={cpp_min:.4f}s)"
     )

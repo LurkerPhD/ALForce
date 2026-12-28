@@ -1609,7 +1609,9 @@ def _materialize_non_definable_actual(
 ) -> tuple[CppExpression, bool, bool]:
     """Materialize parenthesized, pointer-function-result, or non-definable actuals.
 
-    Returns ``(expr, repacked_char_array, materialized_non_desc)``.
+    Returns ``(expr, repacked_char_array, materialized_non_desc)`` where
+    ``materialized_non_desc`` is True whenever *expr* was converted away from a
+    descriptor representation into a materialized value/lvalue expression.
     """
     from alforce.abi.names import (
         char_array_pack_type_name,
@@ -1664,7 +1666,11 @@ def _materialize_non_definable_actual(
                 type=CppFundamentalType("auto", 0),
                 init_expr=CppFunctionCall(name=value_of_fn_name(), args=[expr]),
             ))
-        return CppVariableRef(name=name), False, True
+        is_poly_scalar = arg.actual_rank == 0 and (
+            isinstance(arg.actual_type, UnlimitedPolymorphicTypeExpr)
+            or (isinstance(arg.actual_type, DerivedTypeExpr) and arg.actual_type.polymorphic)
+        )
+        return CppVariableRef(name=name), False, not is_poly_scalar
 
     if (
         act_is_ptr_var
@@ -1716,6 +1722,10 @@ def _materialize_non_definable_actual(
             and not arg.actual_is_section
             and not ctx.is_poly_dummy
         )
+        # A scalar or array descriptor actual bound to a non-descriptor
+        # BY_REFERENCE dummy associates with its target object (F2018 15.5.2.4,
+        # and F2018 15.5.2.12 for unallocated/disassociated OPTIONAL actuals);
+        # keep the descriptor intact for f2c::target_object / elem_ptr_of.
         or (
             actual_body_is_descriptor
             and (
@@ -1849,6 +1859,7 @@ def _materialize_non_definable_actual(
         else:
             before.append(CppVarDecl(name=name, type=value_type, init_expr=init_scalar_val))
 
+    orig_expr = expr
     expr = inline_scalar_value if inline_scalar_value is not None else CppVariableRef(name=name)
     repacked_char_array = False
     if arg.actual_is_char_array:
@@ -1868,7 +1879,8 @@ def _materialize_non_definable_actual(
         ))
         expr = CppVariableRef(name=packed_name)
         repacked_char_array = True
-    return expr, repacked_char_array, True
+    materialized_non_desc = repacked_char_array or expr is not orig_expr
+    return expr, repacked_char_array, materialized_non_desc
 
 
 def _lower_formal_pointer_slot(

@@ -201,6 +201,19 @@ def char_array_elems_fn_name() -> str:
     return "f2c::char_array_elems"
 
 
+def char_array_c_ptr_fn_name() -> str:
+    """C++ name of the helper that exposes a CHARACTER object's contiguous
+    storage as C ``char*`` across a ``BIND(C)`` boundary (F2018 18.3.1).
+
+    The C-interoperable sibling of ``char_array_elems_fn_name``: returns
+    ``char*`` instead of the Fortran-ABI ``f2c::fstring<0>*`` marker so
+    ``BIND(C)`` call sites pass local ``array<fstring<1>>``, ``fstrs_view``,
+    character descriptors, and character scalars uniformly to ``char*``
+    parameters.  Owned here rather than hand-concatenated (Invariant 2).
+    """
+    return "f2c::char_array_c_ptr"
+
+
 def write_substr_all_fn_name() -> str:
     """C++ name of the helper that writes one substring range into EVERY
     element of a CHARACTER array (``r(:)(i:i) = c``).

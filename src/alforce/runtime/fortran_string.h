@@ -1952,26 +1952,36 @@ template <typename T>
 struct has_first_elem_member<T,
                             std::void_t<decltype(std::declval<const T&>().first_elem())>>
     : std::true_type {};
+template <typename Src>
+inline void* char_storage_ptr(const Src& src) {
+    if constexpr (has_assoc_base_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.assoc_base()));
+    } else if constexpr (has_first_elem_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.first_elem()));
+    } else if constexpr (has_data_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.data()));
+    } else if constexpr (has_base_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.base()));
+    } else {
+        return const_cast<void*>(static_cast<const volatile void*>(src));
+    }
+}
 }  // namespace detail
 
 template <typename Src>
 inline fstring<0>* char_array_elems(const Src& src) {
-    if constexpr (detail::has_assoc_base_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.assoc_base())));
-    } else if constexpr (detail::has_first_elem_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.first_elem())));
-    } else if constexpr (detail::has_data_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.data())));
-    } else if constexpr (detail::has_base_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.base())));
-    } else {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src)));
-    }
+    return reinterpret_cast<fstring<0>*>(detail::char_storage_ptr(src));
+}
+
+// Raw C ``char*`` pointer to the contiguous character storage of a CHARACTER
+// scalar or array (F2018 18.3.1 / 15.5.2.11).  Same storage-address lookup as
+// ``char_array_elems`` without the Fortran-ABI ``fstring<0>*`` marker, so a
+// BIND(C) ``char*`` parameter accepts ``array<fstring<1>>``, ``fstrs_view``,
+// ``fortran_array<fstring<0>, R>``, ``char_array_pack``, and scalar
+// ``fstring<N>`` / ``fstring_view`` / ``fstring_dyn`` uniformly.
+template <typename Src>
+inline char* char_array_c_ptr(const Src& src) {
+    return static_cast<char*>(detail::char_storage_ptr(src));
 }
 
 // ── A CHARACTER length is NONNEGATIVE (F2018 7.4.4.2) ─────────

@@ -709,7 +709,10 @@ def _call_parts(
         # expression of the call, which is the lifetime ``f2c_arg`` is
         # documented against (runtime/common.h): no per-argument local is
         # needed.  Divergent arms hoist a slot, so they keep materialized values.
-        inline_value = len(live_cases) == 1
+        # BIND(C) by-address arguments emit ``&expr`` directly instead of
+        # ``f2c_arg(T&&)``, so non-definable scalar rvalues must materialize into
+        # named lvalue locals.
+        inline_value = len(live_cases) == 1 and not target_is_bind_c
         cases = [(case.guard, _slot_parts(program, case.value, number, int_width, real_width,
                                           local_vars, optional, target_is_bind_c=target_is_bind_c,
                                           non_ptr_shadows=non_ptr_shadows,

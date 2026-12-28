@@ -559,7 +559,7 @@ def _build_slot_context(
         target_is_bind_c=target_is_bind_c,
         non_ptr_shadows=non_ptr_shadows,
         bind_c_formal_type=bind_c_formal_type,
-        inline_value=inline_value,
+        inline_value=inline_value and not target_is_bind_c,
         is_subroutine_call=is_subroutine_call,
         active_guard=active_guard,
         arena=arena,
@@ -2257,7 +2257,7 @@ def _adapt_bind_c_arg(
     eff_actual_is_descriptor: bool,
 ) -> CppExpression:
     """Adapt an actual argument for a BIND(C) target procedure."""
-    from alforce.abi.names import char_array_elems_fn_name, elem_ptr_of_fn_name
+    from alforce.abi.names import char_array_c_ptr_fn_name, elem_ptr_of_fn_name
     from alforce.cpp_ir.emitter import emit_type
     from alforce.cpp_ir.expressions import CppF2CArg, CppFunctionCall, CppMethodCall
     from alforce.hir.semantic_plans import PassingKind
@@ -2269,14 +2269,13 @@ def _adapt_bind_c_arg(
     if arg.representation is PassingKind.DESCRIPTOR:
         return CppF2CArg(inner=expr, int_width=ctx.int_width, real_width=ctx.real_width)
     if arg.actual_rank > 0:
+        if arg.actual_is_char_array:
+            return CppFunctionCall(name=char_array_c_ptr_fn_name(), args=[expr])
         if eff_actual_is_descriptor:
-            return CppFunctionCall(
-                name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
-                args=[expr],
-            )
+            return CppFunctionCall(name=elem_ptr_of_fn_name(), args=[expr])
         return CppMethodCall(target=expr, method="data")
     if isinstance(arg.actual_type, IntrinsicTypeExpr) and arg.actual_type.category is IntrinsicCategory.CHARACTER:
-        return CppConstCast(target_type="char*", inner=CppMethodCall(target=expr, method="data", args=[]))
+        return CppFunctionCall(name=char_array_c_ptr_fn_name(), args=[expr])
     if (
         eff_actual_is_descriptor
         and arg.actual_rank == 0
@@ -2969,7 +2968,7 @@ def _slot_parts(
         target_is_bind_c=target_is_bind_c,
         non_ptr_shadows=non_ptr_shadows,
         bind_c_formal_type=bind_c_formal_type,
-        inline_value=inline_value,
+        inline_value=inline_value and not target_is_bind_c,
         is_subroutine_call=is_subroutine_call,
         active_guard=active_guard,
         arena=arena,

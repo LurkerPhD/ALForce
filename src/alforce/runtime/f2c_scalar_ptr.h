@@ -472,6 +472,9 @@ struct scalar_ptr {
         return was ? 0 : 1;
     }
 
+    // Unified pointer association query (mirrors fortran_array / ptr_array).
+    bool is_associated() const noexcept { return ptr_ != nullptr; }
+
     // NULLIFY(p) — disassociate without releasing anything, so a pointer
     // that was bound to someone else's storage (``p => t``) never frees
     // it.

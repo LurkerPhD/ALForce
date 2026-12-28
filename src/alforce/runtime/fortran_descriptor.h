@@ -1609,7 +1609,8 @@ public:
     // on the operations actually used, so it cannot capture a scalar.
     template <typename Arr,
               typename = decltype(std::declval<Arr&>().data()),
-              typename = decltype(std::declval<const Arr&>().extent(0))>
+              typename = decltype(std::declval<const Arr&>().extent(0)),
+              std::enable_if_t<!std::is_same_v<std::decay_t<Arr>, fstrs_view>, int> = 0>
     void bind_to(Arr& target) {
         ptrdiff_t extents[Rank];
         ptrdiff_t lbs[Rank];
@@ -1648,8 +1649,102 @@ public:
     void bind_to(ptr_array<T, R2>& target) {
         bind_to(static_cast<const ptr_array<T, R2>&>(target));
     }
-    void bind_to(null_ptr_t) {
-        _rebind_from(fortran_array{});
+    // Raw [first, last) non-owning rank-1 binding (mirrors ptr_array::bind_to).
+    template <int R = Rank, std::enable_if_t<R == 1, int> = 0>
+    void bind_to(T* first, T* last) {
+        if (first == nullptr) {
+            nullify();
+            return;
+        }
+        const ptrdiff_t n = (last > first) ? (last - first) : 0;
+        ptrdiff_t extents[1] = {n};
+        ptrdiff_t lbs[1] = {1};
+        _rebind_from(from_contiguous(first, extents, lbs));
+    }
+    // Assumed-length CHARACTER array view and substring section bindings
+    // (mirrors ptr_array::bind_to; defined in fortran_string.h once complete).
+    template <typename U = T,
+              std::enable_if_t<std::is_same_v<U, fstring<0>>, int> = 0>
+    void bind_to(const fstrs_view& target);
+    template <typename S>
+    void bind_to(const elem_substr_view<S>& target);
+
+    // Fortran NULLIFY(p) / p => NULL(): disassociate without releasing the
+    // target's storage (F2018 9.7.2).  Preserves the runtime rank field on
+    // rank-erased descriptors (Rank == 0) just as deallocate() does.
+    void nullify() {
+        if constexpr (Rank > 0) {
+            _rebind_from(fortran_array{});
+        } else {
+#ifdef F2C_ABI_IFORT
+            base_addr = nullptr;
+            elem_len = 0;
+            _reserved0 = 0;
+            _flags = 0;
+            _type = 0;
+#else
+            data = nullptr;
+            offset = 0;
+            dtype.elem_len = 0;
+            dtype.version = 0;
+            dtype.type = 0;
+            dtype.attribute = 0;
+            span = 0;
+#endif
+        }
+    }
+    void bind_to(null_ptr_t) { nullify(); }
+
+    // Associate this native-ABI pointer descriptor with a contiguous C storage
+    // block from ISO_C_BINDING C_F_POINTER(CPTR, FPTR[, SHAPE]) (F2018 18.2.3.3).
+    // Preserves a null CPTR as a disassociated descriptor while setting 1-based
+    // lower bounds and contiguous column-major strides for the given extents.
+    void bind_c_ptr(void* cptr, const ptrdiff_t* extents, int n_extents) {
+        if constexpr (Rank > 0) {
+            if (cptr == nullptr) {
+                nullify();
+                return;
+            }
+            ptrdiff_t ext[Rank] = {};
+            ptrdiff_t lbs[Rank];
+            for (int k = 0; k < Rank; ++k) {
+                lbs[k] = 1;
+                if (k < n_extents && extents != nullptr) {
+                    ext[k] = extents[k] < 0 ? 0 : extents[k];
+                }
+            }
+            fortran_array d{};
+#ifdef F2C_ABI_IFORT
+            d.base_addr = cptr;
+            d.elem_len = sizeof(T);
+            d._reserved0 = 0;
+            d._flags = 0x40000085;
+            d._rank = Rank;
+            d._type = 0;
+#else
+            d.data = cptr;
+            d.dtype.elem_len = sizeof(T);
+            d.dtype.version = 0;
+            d.dtype.rank = static_cast<signed char>(Rank);
+            d.dtype.type = static_cast<signed char>(_dtype_type_code());
+            d.dtype.attribute = 0;
+            d.span = static_cast<ptrdiff_t>(sizeof(T));
+#endif
+            d._write_dims(Rank, ext, lbs, nullptr, sizeof(T),
+                          /*clamp_negative=*/true);
+            _rebind_from(d);
+        } else {
+            (void)extents;
+            (void)n_extents;
+            if (cptr == nullptr) {
+                nullify();
+                return;
+            }
+            set_base_runtime(static_cast<T*>(cptr));
+#ifdef F2C_ABI_IFORT
+            _flags = 0x40000085;
+#endif
+        }
     }
     // Native Fortran descriptor target of the same rank: rebind directly to
     // the target's storage, preserving lower bounds, strides, and element
@@ -5103,159 +5198,28 @@ inline bool desc_present(const void* p) {
 }
 
 // ── ASSOCIATED intrinsic for a native-Fortran pointer array descriptor ──
-// Mirror of associated(const ptr_array<T>&) in intrinsics.h for derived-type
-// POINTER array components stored in native descriptor layout.
+// Shares the unified target-probe protocol in intrinsics.h (included before
+// this header by common.h) with ptr_array<T, Rank>.
 template<typename T, int Rank>
 inline f2c_l4 associated(const fortran_array<T, Rank>& p) {
     return f2c_l4(p.is_associated() ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
-// Extract the element base pointer from an array-shaped target without
-// requiring intrinsics.h to be included before this header.
-template<typename A, typename = void>
-struct _desc_assoc_elems {
-    template<typename B, typename = void>
-    struct pick { static const void* get(const B& b) { return b.data(); } };
-    template<typename B>
-    struct pick<B, std::void_t<decltype(std::declval<const B&>().first_elem())>> {
-        static const void* get(const B& b) { return b.first_elem(); }
-    };
-    static const void* get(const A& a) { return pick<A>::get(a); }
-};
-template<typename A>
-struct _desc_assoc_elems<A, std::void_t<decltype(std::declval<const A&>().base())>> {
-    static const void* get(const A& a) { return a.base(); }
-};
-
-// Structural shape & stride probes for fortran_array ASSOCIATED(P, TARGET).
-template<typename A, typename = void> struct _desc_assoc_has_section_rank : std::false_type {};
-template<typename A> struct _desc_assoc_has_section_rank<A, std::void_t<decltype(std::declval<const A&>().section_rank())>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_assoc_rank : std::false_type {};
-template<typename A> struct _desc_assoc_has_assoc_rank<A, std::void_t<decltype(std::declval<const A&>().assoc_rank())>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_rank_fn : std::false_type {};
-template<typename A> struct _desc_assoc_has_rank_fn<A, std::void_t<decltype(std::declval<const A&>().rank())>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_static_rank : std::false_type {};
-template<typename A> struct _desc_assoc_has_static_rank<A, std::void_t<decltype(A::_f2c_rank)>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_size_fn : std::false_type {};
-template<typename A> struct _desc_assoc_has_size_fn<A, std::void_t<decltype(std::declval<const A&>().size())>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_section_extent : std::false_type {};
-template<typename A> struct _desc_assoc_has_section_extent<A, std::void_t<decltype(std::declval<const A&>().section_extent(1))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_assoc_extent : std::false_type {};
-template<typename A> struct _desc_assoc_has_assoc_extent<A, std::void_t<decltype(std::declval<const A&>().assoc_extent(0))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_extent_fn : std::false_type {};
-template<typename A> struct _desc_assoc_has_extent_fn<A, std::void_t<decltype(std::declval<const A&>().extent(0))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_elem_stride_dim : std::false_type {};
-template<typename A> struct _desc_assoc_has_elem_stride_dim<A, std::void_t<decltype(std::declval<const A&>().elem_stride(0))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_section_step : std::false_type {};
-template<typename A> struct _desc_assoc_has_section_step<A, std::void_t<decltype(std::declval<const A&>().section_step(1))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_assoc_step : std::false_type {};
-template<typename A> struct _desc_assoc_has_assoc_step<A, std::void_t<decltype(std::declval<const A&>().assoc_step(0))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_stride_elems : std::false_type {};
-template<typename A> struct _desc_assoc_has_stride_elems<A, std::void_t<decltype(std::declval<const A&>()._stride_elems(0))>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_elem_step : std::false_type {};
-template<typename A> struct _desc_assoc_has_elem_step<A, std::void_t<decltype(std::declval<const A&>().elem_step())>> : std::true_type {};
-template<typename A, typename = void> struct _desc_assoc_has_stride_field : std::false_type {};
-template<typename A> struct _desc_assoc_has_stride_field<A, std::void_t<decltype(std::declval<const A&>()._stride)>> : std::true_type {};
-
-template<typename A>
-inline int _desc_assoc_target_rank(const A& t) {
-    using D = std::decay_t<A>;
-    if constexpr (_desc_assoc_has_section_rank<D>::value) {
-        const int r = static_cast<int>(t.section_rank());
-        return r > 0 ? r : 0;
-    } else if constexpr (_desc_assoc_has_assoc_rank<D>::value) {
-        return static_cast<int>(t.assoc_rank());
-    } else if constexpr (_desc_assoc_has_rank_fn<D>::value) {
-        return static_cast<int>(t.rank());
-    } else if constexpr (_desc_assoc_has_static_rank<D>::value) {
-        if constexpr (D::_f2c_rank > 0) return static_cast<int>(D::_f2c_rank);
-        else return 0;
-    } else if constexpr (_desc_assoc_has_size_fn<D>::value) {
-        return 1;
-    } else {
-        (void)t;
-        return 0;
-    }
-}
-
-template<typename A>
-inline ptrdiff_t _desc_assoc_target_extent(const A& t, int k) {
-    using D = std::decay_t<A>;
-    if constexpr (_desc_assoc_has_section_extent<D>::value) {
-        return static_cast<ptrdiff_t>(t.section_extent(k + 1));
-    } else if constexpr (_desc_assoc_has_assoc_extent<D>::value) {
-        return static_cast<ptrdiff_t>(t.assoc_extent(k));
-    } else if constexpr (_desc_assoc_has_extent_fn<D>::value) {
-        return static_cast<ptrdiff_t>(t.extent(k));
-    } else if constexpr (_desc_assoc_has_size_fn<D>::value) {
-        return k == 0 ? static_cast<ptrdiff_t>(t.size()) : 0;
-    } else {
-        (void)t; (void)k;
-        return -1;
-    }
-}
-
-template<typename A>
-inline ptrdiff_t _desc_assoc_target_stride(const A& t, int k) {
-    using D = std::decay_t<A>;
-    if constexpr (_desc_assoc_has_elem_stride_dim<D>::value) {
-        return static_cast<ptrdiff_t>(t.elem_stride(k));
-    } else if constexpr (_desc_assoc_has_section_step<D>::value) {
-        return static_cast<ptrdiff_t>(t.section_step(k + 1));
-    } else if constexpr (_desc_assoc_has_assoc_step<D>::value) {
-        return static_cast<ptrdiff_t>(t.assoc_step(k));
-    } else if constexpr (_desc_assoc_has_stride_elems<D>::value) {
-        return static_cast<ptrdiff_t>(t._stride_elems(k));
-    } else if constexpr (_desc_assoc_has_stride_field<D>::value) {
-        return k == 0 ? static_cast<ptrdiff_t>(t._stride) : 0;
-    } else {
-        ptrdiff_t run = 1;
-        for (int d = 0; d < k; ++d) {
-            const ptrdiff_t e = _desc_assoc_target_extent(t, d);
-            if (e <= 0) return 0;
-            run *= e;
-        }
-        if constexpr (_desc_assoc_has_elem_step<D>::value) {
-            return run * static_cast<ptrdiff_t>(t.elem_step());
-        } else {
-            return run;
-        }
-    }
-}
-
 template<typename T, int Rank, typename A,
-         typename = decltype(_desc_assoc_elems<A>::get(std::declval<const A&>()))>
+         typename = decltype(_array_elems<A>::get(std::declval<const A&>()))>
 inline f2c_l4 associated(const fortran_array<T, Rank>& p, const A& target) {
     // F2018 16.9.160 case (ii): with TARGET present, a zero-sized or
-    // disassociated pointer answers FALSE.
+    // disassociated pointer (or disassociated pointer target) answers FALSE.
     if (!p.is_associated() || p.is_empty()) return f2c_l4(0);
+    if (!_assoc_target_associated(target)) return f2c_l4(0);
     const void* pt = p._data_ptr();
     if constexpr (fortran_array<T, Rank>::_is_char_marker) {
         if (p.elem_len_bytes() == 0) return f2c_l4(0);
     }
-    const void* tt = _desc_assoc_elems<A>::get(target);
+    const void* tt = _array_elems<A>::get(target);
     if (pt != tt) return f2c_l4(0);
-    const int pr = p.rank();
-    const int tr = _desc_assoc_target_rank(target);
-    if (tr > 0) {
-        if (pr != tr) return f2c_l4(0);
-        if constexpr (_desc_assoc_has_size_fn<std::decay_t<A>>::value) {
-            if (static_cast<std::size_t>(p.size()) != static_cast<std::size_t>(target.size()))
-                return f2c_l4(0);
-        }
-        for (int k = 0; k < pr; ++k) {
-            const ptrdiff_t pe = static_cast<ptrdiff_t>(p._extent(k));
-            const ptrdiff_t te = _desc_assoc_target_extent(target, k);
-            if (te < 0 || pe != te) return f2c_l4(0);
-#if !defined(F2C_ABI_IFORT)
-            if (pe > 1) {
-                if (p._stride_elems(k) != _desc_assoc_target_stride(target, k))
-                    return f2c_l4(0);
-            }
-#endif
-        }
-    }
-    return f2c_l4(F2C_LOGICAL_TRUE_4);
+    return f2c_l4(_ptr_assoc_matches_shape_and_stride(p, target)
+                      ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── SIZE intrinsic for a native-Fortran array descriptor ──

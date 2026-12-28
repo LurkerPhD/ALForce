@@ -2116,6 +2116,11 @@ struct poly {
         return (tag && tag->category == poly_character) ? len : 1;
     }
 
+    bool is_associated() const noexcept { return data != nullptr; }
+
+    // Fortran NULLIFY(p) / p => NULL(): disassociate without freeing storage.
+    void nullify() { data = nullptr; clear_tag(); }
+
     void deallocate() {
         const poly_type* tag = resolved_tag();
         if (data != nullptr && tag != nullptr) {
@@ -3170,6 +3175,19 @@ struct poly_array {
         const size_t n = count_of_shape();
         for (size_t i = 0; i < n; ++i)
             tag->reset(_flat_byte_ptr(i));
+    }
+
+    bool is_associated() const noexcept { return _data != nullptr; }
+
+    // Fortran NULLIFY(p) / p => NULL(): disassociate without freeing storage.
+    void nullify() {
+        _data = nullptr;
+        type = nullptr;
+        len = 0;
+        owns = false;
+        _reset_dense_strides();
+        for (int d = 0; d < _nd(); ++d) { _ext[d] = 0; _lb[d] = 1; }
+        has_lower = false;
     }
 
     void deallocate() {

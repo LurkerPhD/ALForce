@@ -1507,6 +1507,33 @@ struct ptr_array {
     // Alternative: bind to raw [first, last) — non-owning view (already exists as assign)
     void bind_to(T* first, T* last) { assign(first, last); }
 
+    // Unified pointer association query (mirrors fortran_array::is_associated).
+    bool is_associated() const noexcept { return assoc_; }
+
+    // Associate this pointer array with a contiguous C storage block from
+    // ISO_C_BINDING C_F_POINTER(CPTR, FPTR[, SHAPE]) (F2018 18.2.3.3).
+    // Non-owning: preserves null CPTR as disassociated while recording 1-based
+    // lower bounds and contiguous column-major shape.
+    void bind_c_ptr(void* cptr, const ptrdiff_t* extents, int n_extents) {
+        int ext[7] = {0, 0, 0, 0, 0, 0, 0};
+        const int r = n_extents > 7 ? 7 : (n_extents > 0 ? n_extents : 0);
+        std::size_t n = (r > 0) ? 1 : 0;
+        for (int k = 0; k < r; ++k) {
+            const int e = extents[k] < 0 ? 0 : static_cast<int>(extents[k]);
+            ext[k] = e;
+            n *= static_cast<std::size_t>(e);
+        }
+        T* first = static_cast<T*>(cptr);
+        data_ = first;
+        size_ = first != nullptr ? n : 0;
+        assoc_ = first != nullptr;
+        owns_ = false;
+        stride_ = 1;
+        lb_ = 1;
+        for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+        set_shape(r > 0 ? r : 1, ext);
+    }
+
     // Fortran NULLIFY: p => NULL()  →  p.nullify()
     void nullify() {
         data_ = nullptr;

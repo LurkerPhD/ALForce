@@ -2074,6 +2074,20 @@ template<typename T>
 struct f2c_has_base_ptr<T, std::void_t<decltype(std::declval<T&>().base())>>
     : std::is_pointer<decltype(std::declval<T&>().base())> {};
 
+namespace f2c {
+// Native-ABI array descriptor (``fortran_array``): mirrors ``c_loc`` so a
+// descriptor actual bound to a non-descriptor dummy hands over its element
+// storage (or nullptr when unallocated/disassociated).
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<!f2c_has_data_ptr<D>::value
+                          && f2c_has_base_ptr<D>::value
+                          && !std::is_same_v<D, fstring_view>, int> = 0>
+inline void* target_object(const T& v) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(v.base())));
+}
+} // namespace f2c
+
 // A C string (CHARACTER literal, or a `const char*` from a lowered
 // CHARACTER expression) → the address of its CHARACTERS.
 //
@@ -2204,63 +2218,49 @@ inline arr<T, Rank> value_of(const fortran_array<T, Rank>& v) {
 // PTR to a block of storage is).  Without SHAPE the pointer is a scalar, so
 // the association is one element.
 namespace f2c {
-template<typename T, int Rank>
-inline void c_f_pointer(void* cptr, ptr_array<T, Rank>& fptr, std::initializer_list<int> shape) {
-    int ext[7] = {0, 0, 0, 0, 0, 0, 0};
+// Unified pointer-array trait covering both ``ptr_array<T, Rank>`` and native
+// ``fortran_array<T, Rank>`` pointer descriptors.  Any container opting into
+// ``is_pointer_array`` provides ``bind_c_ptr(void*, const ptrdiff_t*, int)``
+// and automatically inherits all C_F_POINTER overloads below.
+template<typename P> struct is_pointer_array : std::false_type {};
+template<typename T, int Rank> struct is_pointer_array<ptr_array<T, Rank>> : std::true_type {};
+template<typename T, int Rank> struct is_pointer_array<fortran_array<T, Rank>> : std::true_type {};
+template<typename P>
+inline constexpr bool is_pointer_array_v = is_pointer_array<std::decay_t<P>>::value;
+
+template<typename PtrArr,
+         std::enable_if_t<is_pointer_array_v<PtrArr>, int> = 0>
+inline void c_f_pointer(void* cptr, PtrArr& fptr, std::initializer_list<int> shape) {
+    ptrdiff_t ext[7] = {0, 0, 0, 0, 0, 0, 0};
     int r = 0;
-    std::size_t n = 1;
     for (int d : shape) {
-        const int e = d < 0 ? 0 : d;
-        if (r < 7) ext[r++] = e;
-        n *= static_cast<std::size_t>(e);
+        if (r < 7) ext[r++] = d < 0 ? 0 : static_cast<ptrdiff_t>(d);
     }
-    T* first = static_cast<T*>(cptr);
-    fptr.data_ = first;
-    fptr.size_ = n;
-    fptr.assoc_ = first != nullptr;
-    fptr.owns_ = false;
-    fptr.stride_ = 1;
-    fptr.lb_ = 1;
-    for (int k = 0; k < 7; ++k) fptr.lbs_[k] = 1;
-    fptr.set_shape(r > 0 ? r : 1, ext);
+    fptr.bind_c_ptr(cptr, ext, r);
 }
 
-template<typename T, int Rank, typename ShapeArr,
-         std::enable_if_t<std::is_integral_v<typename std::decay_t<ShapeArr>::value_type>, int> = 0>
-inline void c_f_pointer(void* cptr, ptr_array<T, Rank>& fptr, const ShapeArr& shape) {
-    int ext[7] = {0, 0, 0, 0, 0, 0, 0};
-    const int nd = static_cast<int>(shape.size());
-    int r = 0;
-    std::size_t n = 1;
-    for (int d = 0; d < nd; ++d) {
-        const int v = static_cast<int>(shape(d + 1));
-        const int e = v < 0 ? 0 : v;
-        if (r < 7) ext[r++] = e;
-        n *= static_cast<std::size_t>(e);
+template<typename PtrArr, typename ShapeArr,
+         std::enable_if_t<is_pointer_array_v<PtrArr>
+                          && is_f2c_array_v<ShapeArr>
+                          && std::is_integral_v<f2c_elem_t<ShapeArr>>, int> = 0>
+inline void c_f_pointer(void* cptr, PtrArr& fptr, const ShapeArr& shape) {
+    using ST = array_traits<std::decay_t<ShapeArr>>;
+    ptrdiff_t ext[7] = {0, 0, 0, 0, 0, 0, 0};
+    const std::size_t nd = ST::size(shape);
+    const int r = nd > 7 ? 7 : static_cast<int>(nd);
+    for (int d = 0; d < r; ++d) {
+        const ptrdiff_t v = static_cast<ptrdiff_t>(ST::flat_elem(shape, static_cast<std::size_t>(d)));
+        ext[d] = v < 0 ? 0 : v;
     }
-    T* first = static_cast<T*>(cptr);
-    fptr.data_ = first;
-    fptr.size_ = n;
-    fptr.assoc_ = first != nullptr;
-    fptr.owns_ = false;
-    fptr.stride_ = 1;
-    fptr.lb_ = 1;
-    for (int k = 0; k < 7; ++k) fptr.lbs_[k] = 1;
-    fptr.set_shape(r > 0 ? r : 1, ext);
+    fptr.bind_c_ptr(cptr, ext, r);
 }
 
-template<typename T, int Rank>
-inline void c_f_pointer(void* cptr, ptr_array<T, Rank>& fptr) {
-    T* first = static_cast<T*>(cptr);
-    fptr.data_ = first;
-    fptr.size_ = first != nullptr ? 1 : 0;
-    fptr.assoc_ = first != nullptr;
-    fptr.owns_ = false;
-    fptr.stride_ = 1;
-    fptr.lb_ = 1;
-    for (int k = 0; k < 7; ++k) fptr.lbs_[k] = 1;
-    int ext[7] = {static_cast<int>(fptr.size_), 0, 0, 0, 0, 0, 0};
-    fptr.set_shape(1, ext);
+template<typename PtrArr,
+         std::enable_if_t<is_pointer_array_v<PtrArr>, int> = 0>
+inline void c_f_pointer(void* cptr, PtrArr& fptr) {
+    const ptrdiff_t e = cptr != nullptr ? 1 : 0;
+    ptrdiff_t ext[7] = {e, e, e, e, e, e, e};
+    fptr.bind_c_ptr(cptr, ext, 1);
 }
 
 // The SCALAR case: ``type(t), pointer :: img`` is a ``scalar_ptr<T>``

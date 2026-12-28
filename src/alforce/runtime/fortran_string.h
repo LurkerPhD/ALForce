@@ -2892,6 +2892,68 @@ inline void ptr_array<T, Rank>::bind_to(const elem_substr_view<S>& target) {
     }
 }
 
+// Native descriptor counterparts to ptr_array::bind_to(fstrs_view / elem_substr_view).
+template<typename T, int Rank>
+template<typename U, std::enable_if_t<std::is_same_v<U, fstring<0>>, int>>
+inline void fortran_array<T, Rank>::bind_to(const fstrs_view& target) {
+    if (target.data() == nullptr) {
+        nullify();
+        return;
+    }
+    if constexpr (Rank > 0) {
+        ptrdiff_t extents[Rank] = {};
+        ptrdiff_t lbs[Rank];
+        const int r = target.rank();
+        for (int k = 0; k < Rank; ++k) {
+            extents[k] = k < r ? static_cast<ptrdiff_t>(target.extent(k)) : 1;
+            lbs[k] = k < r ? static_cast<ptrdiff_t>(target.lbound(k)) : 1;
+        }
+        _rebind_from(from_contiguous(
+            reinterpret_cast<T*>(const_cast<char*>(target.data())),
+            extents, lbs, static_cast<size_t>(target.size())));
+    } else {
+        ptrdiff_t ext[7] = {0, 0, 0, 0, 0, 0, 0};
+        const int r = target.rank();
+        for (int k = 0; k < r && k < 7; ++k) ext[k] = static_cast<ptrdiff_t>(target.extent(k));
+        set_base_runtime(reinterpret_cast<T*>(const_cast<char*>(target.data())));
+        set_elem_len(static_cast<size_t>(target.size()));
+        set_shape_runtime(r, ext);
+    }
+}
+
+template<typename T, int Rank>
+template<typename S>
+inline void fortran_array<T, Rank>::bind_to(const elem_substr_view<S>& target) {
+    static_assert(_ptr_is_packed_char_v<T>,
+                  "a substring association is a strided CHARACTER window; "
+                  "only a CHARACTER element type can designate one");
+    static_assert(Rank == 1,
+                  "elem_substr_view bind_to is defined for rank-1 CHARACTER descriptors");
+    const int n = target.size();
+    if (n <= 0) {
+        nullify();
+        return;
+    }
+    const auto w0 = target.flat_elem(0);
+    const size_t w = static_cast<size_t>(w0.capacity());
+    ptrdiff_t extents[1] = {static_cast<ptrdiff_t>(n)};
+    ptrdiff_t lbs[1] = {1};
+    ptrdiff_t steps[1] = {1};
+    ptrdiff_t byte_step = static_cast<ptrdiff_t>(w);
+    if (n > 1) {
+        const auto w1 = target.flat_elem(1);
+        byte_step = static_cast<const char*>(w1.data()) - static_cast<const char*>(w0.data());
+        steps[0] = (w > 0) ? (byte_step / static_cast<ptrdiff_t>(w)) : 1;
+    }
+    fortran_array d = from_strides(
+        reinterpret_cast<T*>(const_cast<char*>(w0.data())),
+        extents, lbs, steps, w);
+#ifdef F2C_ABI_IFORT
+    d._dims()[0].stride_bytes = byte_step;
+#endif
+    _rebind_from(d);
+}
+
 // The same element copied into a MATERIALIZED dynamic string, whose fresh
 // value is zero wide — defined here because ``fstring_dyn`` is completed
 // only after ``_marker_elem``'s own definition above.

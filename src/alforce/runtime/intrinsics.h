@@ -1130,6 +1130,19 @@ inline ptrdiff_t _assoc_target_stride(const A& t, int k) {
     }
 }
 
+template<typename A, typename = void> struct _assoc_has_is_associated : std::false_type {};
+template<typename A> struct _assoc_has_is_associated<A, std::void_t<decltype(std::declval<const A&>().is_associated())>> : std::true_type {};
+
+template<typename A>
+inline bool _assoc_target_associated(const A& t) {
+    if constexpr (_assoc_has_is_associated<std::decay_t<A>>::value) {
+        return t.is_associated();
+    } else {
+        (void)t;
+        return true;
+    }
+}
+
 template<typename Ptr, typename A>
 inline bool _ptr_assoc_matches_shape_and_stride(const Ptr& p, const A& target) {
     const int pr = p.rank();
@@ -1137,7 +1150,7 @@ inline bool _ptr_assoc_matches_shape_and_stride(const Ptr& p, const A& target) {
     if (tr <= 0) return true;
     if (pr != tr) return false;
     if constexpr (_assoc_has_size_fn<std::decay_t<A>>::value) {
-        if (p.size() != static_cast<std::size_t>(target.size())) return false;
+        if (static_cast<std::size_t>(p.size()) != static_cast<std::size_t>(target.size())) return false;
     }
     for (int k = 0; k < pr; ++k) {
         const ptrdiff_t pe = static_cast<ptrdiff_t>(p.extent(k));
@@ -1219,6 +1232,7 @@ inline f2c_l4 associated(const f2c::ptr_array<T, Rank>& p, const A& target) {
     // pointer-array pair above applies (measured:
     // gap_dg_associated_5's ``ptr => ILA1`` with ILA1(2, 4:3)).
     if (_ptr_zero_sized(p)) return f2c_l4(0);
+    if (!_assoc_target_associated(target)) return f2c_l4(0);
     const void* pt = p.data();
     const void* tt = _array_elems<A>::get(target);
     if (!(p.assoc_ && pt == tt)) return f2c_l4(0);

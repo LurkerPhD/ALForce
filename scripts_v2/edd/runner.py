@@ -639,11 +639,15 @@ def _resolve_jobs(jobs: int | None = None) -> int:
 # ── aggregate API (used by test.py CLI, tdd, edd) ──────────────
 def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
     """Run one pytest unit test (no compiler configs — run once)."""
+    import importlib.util
     test_file = pytest_test_file(name)
     assert test_file is not None, f'no unit test file for {name}'
     t0 = time.monotonic()
-    vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
-                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
+    cmd = [sys.executable, '-m', 'pytest', str(test_file),
+           '-q', '-p', 'no:cacheprovider']
+    if importlib.util.find_spec('pytest_cov') is not None:
+        cmd.append('--no-cov')
+    vr = subprocess.run(cmd,
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
                         timeout=timeout)
     elapsed = time.monotonic() - t0

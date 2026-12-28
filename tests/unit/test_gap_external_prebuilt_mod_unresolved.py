@@ -32,17 +32,17 @@ from alforce.passes.pipeline_def import create_full_pipeline
 from tests.unit._helpers import parse_source_file
 
 EXT_MOD_SRC = """\
-module ext_mod
+module prebuilt_ext_mod
   implicit none
   type :: helper_t
     integer :: x = 0
   end type helper_t
-end module ext_mod
+end module prebuilt_ext_mod
 """
 
 CONSUMER_SRC = """\
 module consumer_mod
-  use ext_mod
+  use prebuilt_ext_mod
   implicit none
 contains
   subroutine use_it(h)
@@ -61,14 +61,14 @@ def test_prebuilt_external_mod_resolves_use(tmp_path: Path) -> None:
 
     inc_dir = tmp_path / "inc"
     inc_dir.mkdir(parents=True, exist_ok=True)
-    ext_src = tmp_path / "ext_mod.f90"
+    ext_src = tmp_path / "prebuilt_ext_mod.f90"
     ext_src.write_text(EXT_MOD_SRC, encoding="utf-8")
     subprocess.run(
         [gfortran, "-fsyntax-only", f"-J{inc_dir}", str(ext_src)],
         check=True,
     )
     ext_src.unlink()
-    assert (inc_dir / "ext_mod.mod").is_file()
+    assert (inc_dir / "prebuilt_ext_mod.mod").is_file()
 
     consumer = tmp_path / "consumer.f90"
     consumer.write_text(CONSUMER_SRC, encoding="utf-8")
@@ -89,11 +89,11 @@ def test_prebuilt_external_mod_resolves_use(tmp_path: Path) -> None:
     )
     unresolved = [
         d for d in res.diagnostics.errors()
-        if "unresolved module 'ext_mod'" in (d.message or "")
+        if "unresolved module 'prebuilt_ext_mod'" in (d.message or "")
     ]
     assert not unresolved, [str(d) for d in unresolved]
     emitted_names = sorted(Path(p).name for p in ctx._emitted)
     assert emitted_names == ["consumer.f90"], (
         f"expected consumer.f90 to emit, got {emitted_names}; "
-        f"errors={[str(d) for d in res.diagnostics.errors()[:5]]}"
+        f"errors={[str(d) for d in list(res.diagnostics.errors())[:5]]}"
     )

@@ -49,6 +49,7 @@ dev = [
 orchestration = [
     "temporalio>=1.38,<2",
     "textual>=8.0",
+    "mcp>=2.0,<3",
     "opentelemetry-sdk>=1.25",
     "opentelemetry-exporter-otlp>=1.25",
 ]

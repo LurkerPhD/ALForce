@@ -216,11 +216,20 @@ def verify_test_fails(
     return failed
 
 
+def _pytest_unit_cmd(test_file: Path) -> list[str]:
+    """Build a standalone pytest command that disables pytest-cov when installed."""
+    import importlib.util
+    cmd = [sys.executable, '-m', 'pytest', str(test_file),
+           '-q', '-p', 'no:cacheprovider']
+    if importlib.util.find_spec('pytest_cov') is not None:
+        cmd.append('--no-cov')
+    return cmd
+
+
 def verify_unit_test_fails(test_file: Path) -> bool:
     """True if ``pytest <test_file>`` executed tests with assertion failures and zero errors."""
     log.action(f"pytest {test_file.name} ...", action=Action.INFO)
-    vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
-                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
+    vr = subprocess.run(_pytest_unit_cmd(test_file),
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
                         timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
@@ -250,8 +259,7 @@ def verify_unit_test_fails(test_file: Path) -> bool:
 def verify_unit_test_passes(test_file: Path) -> bool:
     """True if ``pytest <test_file>`` PASSES (post-fix regression gate)."""
     log.action(f"pytest {test_file.name} ...", action=Action.INFO)
-    vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
-                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
+    vr = subprocess.run(_pytest_unit_cmd(test_file),
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
                         timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')

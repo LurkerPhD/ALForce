@@ -1573,8 +1573,11 @@ def _materialize_non_definable_actual(
     act_is_ptr_var: bool,
     formal_is_scalar_ptr: bool,
     formal_is_ptr_arr: bool,
-) -> tuple[CppExpression, bool]:
-    """Materialize parenthesized, pointer-function-result, or non-definable actuals."""
+) -> tuple[CppExpression, bool, bool]:
+    """Materialize parenthesized, pointer-function-result, or non-definable actuals.
+
+    Returns ``(expr, repacked_char_array, materialized_non_desc)``.
+    """
     from alforce.abi.names import (
         char_array_pack_type_name,
         char_value_fn_name,
@@ -1628,7 +1631,7 @@ def _materialize_non_definable_actual(
                 type=CppFundamentalType("auto", 0),
                 init_expr=CppFunctionCall(name=value_of_fn_name(), args=[expr]),
             ))
-        return CppVariableRef(name=name), False
+        return CppVariableRef(name=name), False, True
 
     if (
         act_is_ptr_var
@@ -1641,7 +1644,7 @@ def _materialize_non_definable_actual(
     ):
         pf_name = ctx.slot + "_ptr"
         before.append(CppVarDecl(name=pf_name, type=CppFundamentalType("auto", 0), init_expr=expr))
-        return CppUnaryOp(op="*", operand=CppMethodCall(target=CppVariableRef(name=pf_name), method="data")), False
+        return CppUnaryOp(op="*", operand=CppMethodCall(target=CppVariableRef(name=pf_name), method="data")), False, True
 
     skip_materialize = (
         section_adapted
@@ -1686,9 +1689,16 @@ def _materialize_non_definable_actual(
                 arg.representation is PassingKind.DESCRIPTOR
                 or (
                     arg.representation is PassingKind.BY_REFERENCE
-                    and arg.actual_rank > 0
                     and not ctx.is_poly_dummy
-                    and not arg.actual_is_noncontiguous
+                    and (
+                        (arg.actual_rank > 0 and not arg.actual_is_noncontiguous)
+                        or (
+                            arg.actual_rank == 0
+                            and not ctx.formal_is_alloc_or_ptr
+                            and not binding.parenthesized
+                            and not actual_is_non_ptr_shadow
+                        )
+                    )
                 )
             )
             and not arg.actual_is_section
@@ -1704,7 +1714,7 @@ def _materialize_non_definable_actual(
         )
     )
     if skip_materialize:
-        return expr, False
+        return expr, False, False
 
     name = ctx.slot + "_value"
     is_char_scalar = (
@@ -1825,7 +1835,7 @@ def _materialize_non_definable_actual(
         ))
         expr = CppVariableRef(name=packed_name)
         repacked_char_array = True
-    return expr, repacked_char_array
+    return expr, repacked_char_array, True
 
 
 def _lower_formal_pointer_slot(
@@ -2222,6 +2232,35 @@ def _adapt_bind_c_arg(
         return CppMethodCall(target=expr, method="data")
     if isinstance(arg.actual_type, IntrinsicTypeExpr) and arg.actual_type.category is IntrinsicCategory.CHARACTER:
         return CppConstCast(target_type="char*", inner=CppMethodCall(target=expr, method="data", args=[]))
+    if (
+        eff_actual_is_descriptor
+        and arg.actual_rank == 0
+        and not ctx.formal_is_alloc_or_ptr
+        and not arg.actual_binding.parenthesized
+    ):
+        from alforce.abi.names import target_object_fn_name
+        from alforce.cpp_ir.cpp_types import CppFundamentalType
+
+        raw_target = CppFunctionCall(
+            name=target_object_fn_name(),
+            args=[expr],
+            is_intrinsic=True,
+        )
+        eff_ptr_t = (
+            _cpp_type(ctx.bind_c_formal_type, ctx.int_width, ctx.real_width, program=ctx.program)
+            if ctx.bind_c_formal_type is not None
+            else (
+                ctx.dummy_type
+                if ctx.dummy_type != CppFundamentalType("void", 0)
+                else _cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program)
+            )
+        )
+        if eff_ptr_t == CppFundamentalType("void", 0):
+            return raw_target
+        return CppStaticCast(
+            target_type=f"{emit_type(eff_ptr_t)}*",
+            inner=raw_target,
+        )
     bc_dt_t = ctx.bind_c_formal_type if ctx.bind_c_formal_type is not None else ctx.eff_dummy_t
     if isinstance(bc_dt_t, DerivedTypeExpr) and isinstance(arg.actual_type, DerivedTypeExpr) and bc_dt_t.type_id != arg.actual_type.type_id:
         eff_bindc_cpp = (
@@ -2522,7 +2561,6 @@ def _adapt_fortran_abi_arg(
         and not ctx.formal_is_alloc_or_ptr
         and not binding.parenthesized
         and arg.representation is PassingKind.BY_REFERENCE
-        and not (isinstance(expr, CppVariableRef) and expr.name.endswith("_value"))
     ):
         from alforce.abi.names import target_object_fn_name
 
@@ -2963,7 +3001,7 @@ def _slot_parts(
         ctx, actual_is_non_ptr_shadow=actual_is_non_ptr_shadow
     )
     formal_is_ptr_arr, formal_is_scalar_ptr = _detect_formal_pointer_kind(ctx)
-    expr, repacked_from_mat = _materialize_non_definable_actual(
+    expr, repacked_from_mat, materialized_non_desc = _materialize_non_definable_actual(
         ctx, expr, before,
         section_adapted=section_adapted,
         is_hollerith_nonchar=is_hollerith_nonchar,
@@ -2973,6 +3011,9 @@ def _slot_parts(
         formal_is_scalar_ptr=formal_is_scalar_ptr,
         formal_is_ptr_arr=formal_is_ptr_arr,
     )
+    if materialized_non_desc:
+        eff_actual_is_descriptor = False
+        actual_body_is_descriptor = False
     repacked_char_array = repacked_from_section or repacked_from_mat
 
     if arg.hidden_char_len_needed:

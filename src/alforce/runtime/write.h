@@ -5681,19 +5681,18 @@ F2C_RT_INLINE write_builder::~write_builder() {
         // file size.  Weak-symbol gated; no-op for pure-C++/ifort.
         if (rec_num != 0) {
             U.sync_fortran_runtime_connection(unit_num);
-        }
+        } else {
 #if defined(F2C_MIXED_BUILD)
-        else {
-            // Mixed build: unbuffered unformatted writes (STREAM and
-            // unbuffered SEQUENTIAL) bypass the buffered-sequential
-            // publish path above.  Publish the post-write position to
-            // the Fortran runtime so the next statement's pull does
-            // not rewind to the runtime's stale offset and overwrite
-            // what was just written (gap_mixed_stream_write_overwrite).
-            long _pos = ftell(fp);
-            if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
-        }
+            const bool _unf_needs_sync = true;
+#else
+            UnitInfo* _u_unf = _unit_info();
+            const bool _unf_needs_sync = (_u_unf == nullptr || _u_unf->has_fortran_connection());
 #endif
+            if (_unf_needs_sync) {
+                long _pos = ftell(fp);
+                if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
+            }
+        }
         return;
     }
     if (rec_num != 0) {
@@ -5930,84 +5929,29 @@ F2C_RT_INLINE write_builder::~write_builder() {
     // Flush the batched statement output to the real fp (one fwrite), then
     // the rest of the finalization operates on the real stream.
     _flush_batched();
-#if defined(F2C_MIXED_BUILD)
-    // Mixed build: the native-Fortran runtime owns a SECOND connection
-    // to the file and must observe every record's bytes + published
-    // position immediately, so the historical per-statement
-    // fflush + ftell + sync path below is REQUIRED (never the deferred
-    // pure-append fast path, which would strand bytes invisible to it).
-    if (fp != stdout && fp != stderr && unit_num > 0) {
-        if (fflush(fp) != 0) {
-            write_error = true;
-            iostat_ptr.assign(5007);
-        } else {
-            iostat_ptr.assign(0);
-        }
-        if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
-        long _pos = ftell(fp);
-        long _cached_end = -1;
-        try { _cached_end = U.get_info(unit_num).seq_trunc_end; }
-        catch (...) {}
-        if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
-            int _tmp = ftruncate(fileno(fp), _pos);
-            (void)_tmp;
-        } else if (_pos > 0 && _cached_end < 0) {
-            int _tmp = ftruncate(fileno(fp), _pos);
-            (void)_tmp;
-        }
-        try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
-        if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
-    } else {
-        if (fflush(fp) != 0) {
-            write_error = true;
-            iostat_ptr.assign(5007);
-        } else {
-            iostat_ptr.assign(0);
-        }
-        if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
-    }
-#else
-    if (fp != stdout && fp != stderr && unit_num > 0) {
-        // ── Pure-append formatted-sequential fast path ──
-        // Once a formatted SEQUENTIAL unit is established as a pure
-        // monotonic append (UnitInfo::fmt_append_pos >= 0), every
-        // statement extends the file by exactly _last_flush_len bytes.
-        // Track that offset in USERSpace and skip BOTH the per-statement
-        // fflush(fp) (a write(2) syscall) and the ftell(fp) used for
-        // truncation (an lseek(2) syscall).  The data lands in the
-        // FILE*'s stdio buffer and is flushed at buffer-full / CLOSE —
-        // exactly gfortran's buffering (200k formatted writes → 391
-        // write syscalls vs the C++ path's 200k write + 200k lseek).
-        // Only compiled in pure-C++ builds (!F2C_MIXED_BUILD): nothing
-        // external observes the file mid-run.  Also excluded when an
-        // in-process reposition happened (REWIND/BACKSPACE/READ reset
-        // fmt_append_pos to -1, falling back to the exact slow path
-        // below).
-        long _append_pos = -1;
-        bool _fast = false;
+    if (fp != stdout && fp != stderr && unit_num != 0 && !is_active_internal_unit(unit_num)) {
         UnitInfo* _u_ptr = _unit_info();
-        if (_u_ptr) {
-            _append_pos = _u_ptr->fmt_append_pos;
+#if defined(F2C_MIXED_BUILD)
+        const bool _allow_fast_append = false;
+#else
+        // Pure-append fast path is valid ONLY for C++-owned sequential units
+        // with no live Fortran runtime connection (adopted units return
+        // _u_ptr == nullptr).
+        const bool _allow_fast_append = (
+            _u_ptr != nullptr && _u_ptr->is_sequential && !_u_ptr->has_fortran_connection()
+        );
+#endif
+        bool _fast = false;
+        if (_allow_fast_append && _nonadv_cursor < 0) {
+            long _append_pos = _u_ptr->fmt_append_pos;
             if (_append_pos >= 0) {
-                // Pure append: new end = tracked pos + this statement's bytes.
                 long _new_pos = _append_pos + (long)_last_flush_len;
                 _u_ptr->seq_trunc_end = _new_pos;
                 _u_ptr->fmt_append_pos = _new_pos;
                 _fast = true;
             }
         }
-        if (_nonadv_cursor >= 0 && fp) {
-            // ── Non-advancing Tn statement: the transfer cursor is INSIDE
-            // the record ──
-            // The flush above left the file at the record's END and the
-            // record's trailing bytes are already written, so nothing is
-            // truncated here.  What moves is the NEXT transfer's start:
-            // gfortran continues a non-advancing record at its cursor
-            // (`write(10,'(a,t1,a)',advance='no') 'xxxxxxxxx','abc'`
-            // followed by `write(10,'(a)') 'def'` yields "abcdefxxx";
-            // gap_dg_fmt_t_4).  _nonadv_cursor / _nonadv_len are this
-            // statement's memstream coordinates — cursor column and
-            // record length — so the seek-back is their difference.
+        if (_allow_fast_append && _nonadv_cursor >= 0 && fp) {
             long _end = ftell(fp);
             long _cursor = _end - ((long)_nonadv_len - _nonadv_cursor);
             if (_cursor < 0) _cursor = 0;
@@ -6020,71 +5964,51 @@ F2C_RT_INLINE write_builder::~write_builder() {
             }
             try {
                 auto& _u = U.get_info(unit_num);
-                _u.seq_trunc_end = _end;     // the file IS this long
-                _u.fmt_append_pos = _cursor; // next transfer resumes here
-                // The record stays open; its terminator belongs at its
-                // CURRENT end (the bytes past the cursor are its own).
+                _u.seq_trunc_end = _end;
+                _u.fmt_append_pos = _cursor;
                 _u.record_pad = (long)_nonadv_len - _nonadv_cursor;
             } catch (...) {}
         } else if (!_fast) {
-            // ── General path: fflush + ftell + truncate (first write on
-            // the unit, or after a reposition).  Exactly the historical
-            // behavior — Fortran sequential semantics: a write that lands
-            // BEFORE the cached file end truncates the old tail.
             if (fflush(fp) != 0) {
                 write_error = true;
                 iostat_ptr.assign(5007);
             } else {
                 iostat_ptr.assign(0);
             }
-            // Check if write errors occurred
             if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
             long _pos = ftell(fp);
             long _cached_end = -1;
-            try { _cached_end = U.get_info(unit_num).seq_trunc_end; }
-            catch (...) {}
-            if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
-                // Overwrite of prior bytes (write landed before the cached
-                // file end): Fortran sequential semantics drop the old tail.
-                // pos >= cached end needs NO syscall — the file is exactly
-                // cached_end long (pure append) or the write extended it
-                // past a position no old byte ever occupied.  Before the
-                // first write on the unit (cached_end == -1) the file may
-                // hold old content, so the first statement still truncates.
-                int _tmp = ftruncate(fileno(fp), _pos);
-                (void)_tmp;
-            } else if (_pos > 0 && _cached_end < 0) {
-                int _tmp = ftruncate(fileno(fp), _pos);
-                (void)_tmp;
+            bool _is_seq = true;
+            try {
+                const auto& _ui = U.get_info(unit_num);
+                _cached_end = _ui.seq_trunc_end;
+                _is_seq = _ui.is_sequential;
+            } catch (...) {}
+            if (_is_seq) {
+                if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
+                    int _tmp = ftruncate(fileno(fp), _pos);
+                    (void)_tmp;
+                } else if (_pos > 0 && _cached_end < 0) {
+                    int _tmp = ftruncate(fileno(fp), _pos);
+                    (void)_tmp;
+                }
+                try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
             }
-            try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
-            // Establish/refresh the pure-append tracker.  _pos is the
-            // real file offset after this statement (the fflush above
-            // made it observable); a later statement may take the fast
-            // path only while writes stay monotonic appends.
-            try { U.get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
-            // Mixed build: a unit opened by C++ carries a SECOND connection
-            // registered with the Fortran runtime (open_unit →
-            // register_with_fortran_runtime).  Publish the C++ write
-            // position so a later Fortran WRITE/READ on the unit continues
-            // after this record instead of overwriting it from offset 0
-            // (gap_open_fortran_write_overwrite; also applies to adopted
-            // units, whose logical position the runtime owns).
-            if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
+            if (_allow_fast_append) {
+                try { U.get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
+            }
+            const bool _record_closed = (!advance_val || strcasecmp(advance_val, "NO") != 0);
+            if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos, _record_closed);
         }
     } else {
-        // stdout / stderr / no unit: keep the historical behavior
-        // (fflush so console output is line-visible).
         if (fflush(fp) != 0) {
             write_error = true;
             iostat_ptr.assign(5007);
         } else {
             iostat_ptr.assign(0);
         }
-        // Check if write errors occurred
         if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
     }
-#endif  // !F2C_MIXED_BUILD: deferred pure-append fast path
 }
 
 #endif  // !F2C_RT_EXTERN_DECL
@@ -6141,21 +6065,9 @@ F2C_RT_INLINE write_builder write(int unit, const char* fmt) {
 template<typename U, std::enable_if_t<std::is_integral_v<U>
                                       && (sizeof(U) > sizeof(int)), int> = 0>
 inline write_builder write(U unit) {
-    if (unit == internal_unit_number)
-        return write(static_cast<int>(internal_unit_number));
-    // A NEGATIVE unit is not "too large" — it is a unit number the transfer
-    // path answers differently than the range test assumes.  Under ifort such
-    // a transfer reaches the preconnected output (see ``get_transfer_fp``),
-    // so it must be forwarded to the int path instead of refused with 5005;
-    // the reference test's own UNIT is an INTEGER(8) under -i8, which is how
-    // this overload came to be the one that ran (measured:
-    // gap_dg_negative_unit i8, where the i4 config already passed).
-    if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
+    if ((long long)unit >= (long long)std::numeric_limits<int>::min()
+            && (long long)unit <= (long long)std::numeric_limits<int>::max())
         return write(static_cast<int>(unit));
-#ifdef F2C_COMPILER_IFORT
-    if (unit < 0)
-        return write(static_cast<int>(unit));
-#endif
     write_builder b(nullptr, -1);
     b._rejected = true;
     b._reject_code = 5005;
@@ -6165,19 +6077,8 @@ inline write_builder write(U unit) {
 template<typename U, std::enable_if_t<std::is_integral_v<U>
                                       && (sizeof(U) > sizeof(int)), int> = 0>
 inline write_builder write(U unit, const char* fmt) {
-    // The DEFINED-I/O internal unit is NEGATIVE (``internal_unit_number``)
-    // and is not a connection at all: it is the running procedure's frame.
-    // The range test below reads ``unit >= 0`` as "a real unit number", which
-    // is right for every user unit and wrong for this one — the transfer was
-    // rejected with 5005 ("Unit number in I/O statement too large") and the
-    // frame never received the text.  Measured on gap_dg_pr107872, whose
-    // ``write (unit, '(i2)')`` inside the defined-I/O procedure took THIS
-    // overload because the procedure's ``unit`` dummy is ``f2c_i8`` under
-    // ``-i8``; the identical program on an i4 build reaches
-    // ``write(int, const char*)`` and was already green.
-    if (unit == internal_unit_number)
-        return write(static_cast<int>(internal_unit_number), fmt);
-    if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
+    if ((long long)unit >= (long long)std::numeric_limits<int>::min()
+            && (long long)unit <= (long long)std::numeric_limits<int>::max())
         return write(static_cast<int>(unit), fmt);
     write_builder b(nullptr, fmt, -1);
     b._rejected = true;
@@ -6190,9 +6091,8 @@ template<typename U, typename Fmt,
                           && (sizeof(U) > sizeof(int))
                           && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline write_builder write(U unit, const Fmt& fmt) {
-    if (unit == internal_unit_number)
-        return write(static_cast<int>(internal_unit_number), fmt);
-    if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
+    if ((long long)unit >= (long long)std::numeric_limits<int>::min()
+            && (long long)unit <= (long long)std::numeric_limits<int>::max())
         return write(static_cast<int>(unit), fmt);
     write_builder b(nullptr, _materialize_char_fmt(fmt), -1);
     b._rejected = true;
@@ -6247,7 +6147,7 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
         write(unit, fmt);
         return;
     }
-    if (__builtin_expect(_ip != nullptr, 1)) {
+    if (__builtin_expect(_ip != nullptr && !_ip->has_fortran_connection(), 1)) {
         long append_pos = _ip->fmt_append_pos;
         if (append_pos >= 0) {
             size_t n = lit->size();
@@ -6258,24 +6158,9 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
             _ip->fmt_append_pos = new_pos;
             return;
         }
-    } else {
-        long append_pos = -1;
-        try {
-            auto& u = U.get_info(unit);
-            append_pos = u.fmt_append_pos;
-            if (append_pos >= 0) {
-                size_t n = lit->size();
-                if (n) fwrite(lit->data(), 1, n, fp);
-                fputc('\n', fp);
-                long new_pos = append_pos + (long)(n + 1);
-                u.seq_trunc_end = new_pos;
-                u.fmt_append_pos = new_pos;
-                return;
-            }
-        } catch (...) {}
     }
-    // Not in the pure-append state (first write / repositioned / missing):
-    // the full builder's general path establishes position tracking.
+    // Not in the pure-append state (first write / repositioned / adopted /
+    // registered with Fortran runtime): the full builder handles sync.
     write(unit, fmt);
 #endif
 }

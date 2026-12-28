@@ -37,4 +37,13 @@ program main
   rewind(u)
   write(u, '(A)') 'xxx'
   call close_and_dump_file(u, 'gap_mixed_io_sync_protocol_2.out', 'B')
+
+  ! Case 3: Native Fortran NEWUNIT= (negative unit number) + ADVANCE='NO' + C++ write.
+  call open_newunit_file(u, 'gap_mixed_io_sync_protocol_3.out')
+  call wr_file_nr(u, 'NU_A')
+  call wr_file_nr(u, ' NU_B')
+  write(u, '()')
+  call wr_file_nr(u, 'Tail:')
+  write(u, '(A)') 'DONE'
+  call close_and_dump_file(u, 'gap_mixed_io_sync_protocol_3.out', 'C')
 end program main

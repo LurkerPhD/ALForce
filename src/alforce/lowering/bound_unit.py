@@ -1505,12 +1505,22 @@ def _lower_bound_program_impl(
             for m_gv in ly.members:
                 for mc in m_gv.cases:
                     mdecls = program.entity(mc.value.entity).declarations
-                    mrole = guarded_case_value_or_none(mdecls[0].role, ly.guard, program.guard_arena()) if mdecls else None
-                    mshape = guarded_case_value_or_none(mc.value.shape, ly.guard, program.guard_arena())
+                    ly_arena = program.guard_arena()
+                    m_dom = ly_arena.and_(ly.guard, mc.guard)
+                    role_cases = [
+                        rc
+                        for rc in (mdecls[0].role.cases if mdecls else ())
+                        if ly_arena.satisfiable(ly_arena.and_(m_dom, rc.guard)) is not Proof.NO
+                    ]
+                    shape_cases = [
+                        sc
+                        for sc in mc.value.shape.cases
+                        if ly_arena.satisfiable(ly_arena.and_(m_dom, sc.guard)) is not Proof.NO
+                    ]
                     is_weak_ptr = bool(
-                        mrole is not None
-                        and (mrole.pointer or mrole.allocatable)
-                        and not isinstance(mshape, ShapeSpec)
+                        role_cases
+                        and all(rc.value.pointer or rc.value.allocatable for rc in role_cases)
+                        and all(not isinstance(sc.value, ShapeSpec) for sc in shape_cases)
                     )
                     if is_weak_ptr:
                         continue
@@ -1727,18 +1737,46 @@ def _lower_bound_program_impl(
                 ]
                 if not active_mc:
                     continue
-                if len(active_mc) == 1 and len(active_mc[0][1].type.cases) == 1:
-                    comp_g, comp = active_mc[0]
-                    cpp_members.append(_build_cpp_member_for_case(comp, next(iter(comp.type.cases)).value, eff_ly_guard))
-                else:
-                    m_cases: list[tuple[GuardID, list[CppStructMember]]] = []
-                    for comp_g, comp in active_mc:
-                        for tc in comp.type.cases:
-                            cg = arena.and_(comp_g, tc.guard)
-                            if arena.satisfiable(cg) is not Proof.NO:
-                                m_cases.append((cg, [_build_cpp_member_for_case(comp, tc.value, cg)]))
-                    if m_cases:
-                        cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
+                m_cases: list[tuple[GuardID, list[CppStructMember]]] = []
+                for comp_g, comp in active_mc:
+                    comp_decls_m = program.entity(comp.entity).declarations
+                    role_guards_m = (
+                        [
+                            rc.guard
+                            for rc in comp_decls_m[0].role.cases
+                            if arena.satisfiable(arena.and_(comp_g, rc.guard)) is not Proof.NO
+                        ]
+                        if comp_decls_m and comp_decls_m[0].role.cases
+                        else [comp_g]
+                    )
+                    shape_guards_m = (
+                        [
+                            sc.guard
+                            for sc in comp.shape.cases
+                            if arena.satisfiable(arena.and_(comp_g, sc.guard)) is not Proof.NO
+                        ]
+                        if comp.shape.cases
+                        else [comp_g]
+                    )
+                    for tc in comp.type.cases:
+                        tg = arena.and_(comp_g, tc.guard)
+                        if arena.satisfiable(tg) is Proof.NO:
+                            continue
+                        for rg in role_guards_m:
+                            trg = arena.and_(tg, rg)
+                            if arena.satisfiable(trg) is Proof.NO:
+                                continue
+                            for sg in shape_guards_m:
+                                cg = arena.and_(trg, sg)
+                                if arena.satisfiable(cg) is not Proof.NO:
+                                    m_cases.append((cg, [_build_cpp_member_for_case(comp, tc.value, cg)]))
+                if (
+                    len(m_cases) == 1
+                    and arena.implies(eff_ly_guard, m_cases[0][0]) is Proof.YES
+                ):
+                    cpp_members.extend(m_cases[0][1])
+                elif m_cases:
+                    cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
             extends_name = ""
             extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:

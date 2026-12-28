@@ -114,9 +114,7 @@ def test_sparse_valid_domain_multiconfig_runtime_parity(tmp_path: Path) -> None:
 def test_whole_domain_invalid_under_implicit_none_rejected(tmp_path: Path) -> None:
     src = """      PROGRAM WHOLE_INVALID
       IMPLICIT NONE
-#ifdef USE_Z
       Z = 1
-#endif
       END PROGRAM
 """
     f90_path = tmp_path / "whole_invalid.F90"

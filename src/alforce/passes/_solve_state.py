@@ -334,20 +334,14 @@ class SemanticSolveState:
         valid sibling to fall back to, so the caller must keep its fatal
         diagnostic and this returns ``False``.
         """
-        arena = self.arena
-        if arena.satisfiable(arena.not_(guard)) is Proof.NO:
-            return False
-        self.builder.add_invalid_subdomain(
-            InvalidSubdomainRecord(
-                guard=guard,
-                node_id=node_id,
-                scope_id=scope_id,
-                status=ConfigDomainStatus.SOURCE_INVALID,
-                reason=reason,
-                candidate_entities=candidate_entities,
-            )
+        return self.builder.try_isolate_invalid_subdomain(
+            scope_id,
+            node_id,
+            guard,
+            reason,
+            status=ConfigDomainStatus.SOURCE_INVALID,
+            candidate_entities=candidate_entities,
         )
-        return True
 
     def emit_conf(
         self,

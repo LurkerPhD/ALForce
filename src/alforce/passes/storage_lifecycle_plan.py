@@ -576,6 +576,24 @@ class StorageLifecyclePlanPass(Pass):
                 cur = builder.parent_scope_of(cur) or cur.parent
             return arena.and_(*parts) if parts else arena.true()
 
+        def _narrowed_derived_type_invalid_guards(
+            bdecl_type: GuardedValue[TypeExpr],
+            domain_guard: GuardID,
+        ) -> list[GuardID]:
+            inv_out: list[GuardID] = []
+            for tc in bdecl_type.cases:
+                if not isinstance(tc.value, DerivedTypeExpr):
+                    continue
+                comp_ly = layouts_by_tid.get(tc.value.type_id)
+                if comp_ly is None:
+                    continue
+                ly_dom = comp_ly.size.domain
+                if arena.implies(arena.and_(domain_guard, tc.guard), ly_dom) is not Proof.YES:
+                    uncov = arena.and_(domain_guard, tc.guard, arena.not_(ly_dom))
+                    if arena.satisfiable(uncov) is Proof.YES:
+                        inv_out.append(uncov)
+            return inv_out
+
         for dt in _topo_sort_derived_types(builder, builder.derived_types(), dc):
             type_id = dt.type_id
             dt_eff_guard = (
@@ -585,6 +603,45 @@ class StorageLifecyclePlanPass(Pass):
             )
             if arena.satisfiable(dt_eff_guard) is Proof.NO:
                 dt_eff_guard = dt.guard
+            dt_inv_guards: list[GuardID] = []
+            if dt.extends_name:
+                ancs_inv = builder.derived_type_ancestors(type_id, dt_eff_guard)
+                if ancs_inv:
+                    anc_cov = arena.or_(*(ag for ag, _adt in ancs_inv))
+                    rem_anc_cov = arena.and_(dt_eff_guard, arena.not_(anc_cov))
+                    if arena.satisfiable(rem_anc_cov) is Proof.YES:
+                        dt_inv_guards.append(rem_anc_cov)
+                    for anc_g_i, anc_dt_i in ancs_inv:
+                        anc_ly_i = layouts_by_tid.get(anc_dt_i.type_id)
+                        if anc_ly_i is not None:
+                            anc_uncov = arena.and_(
+                                dt_eff_guard, anc_g_i, arena.not_(anc_ly_i.size.domain)
+                            )
+                            if arena.satisfiable(anc_uncov) is Proof.YES:
+                                dt_inv_guards.append(anc_uncov)
+            for mem_i in dt.members:
+                for g_i in source_invalid_by_decl_node.get(mem_i.entity_id.declaration_node, ()):
+                    mem_inv = arena.and_(dt_eff_guard, g_i)
+                    if arena.satisfiable(mem_inv) is Proof.YES:
+                        dt_inv_guards.append(mem_inv)
+                for m_decl_i in builder.bound_declarations(mem_i.entity_id):
+                    dt_inv_guards.extend(
+                        _narrowed_derived_type_invalid_guards(m_decl_i.type, dt_eff_guard)
+                    )
+            if dt_inv_guards:
+                inv_union = arena.and_(dt_eff_guard, arena.or_(*dt_inv_guards))
+                narrowed_dt = arena.and_(dt_eff_guard, arena.not_(inv_union))
+                if (
+                    arena.satisfiable(narrowed_dt) is Proof.YES
+                    and builder.try_isolate_invalid_subdomain(
+                        dt.scope_id,
+                        dt.node_id,
+                        inv_union,
+                        f"derived type '{dt.name}' layout narrowed by invalid component/ancestor domain",
+                        status=ConfigDomainStatus.SOURCE_INVALID,
+                    )
+                ):
+                    dt_eff_guard = narrowed_dt
             comp_gvs: list[GuardedValue[TypeComponent]] = []
             cells: list[tuple[GuardID, int, int, tuple[OriginID, ...]]] = [
                 (dt_eff_guard, 0, 1, (dt.origin,))
@@ -910,6 +967,21 @@ class StorageLifecyclePlanPass(Pass):
                 ent_eff_guard = arena.and_(
                     ent_eff_guard, arena.and_(*(arena.not_(g) for g in own_inv_guards))
                 )
+            ent_dt_inv = _narrowed_derived_type_invalid_guards(bdecl.type, ent_eff_guard)
+            if ent_dt_inv:
+                ent_inv_union = arena.and_(ent_eff_guard, arena.or_(*ent_dt_inv))
+                narrowed_ent = arena.and_(ent_eff_guard, arena.not_(ent_inv_union))
+                if (
+                    arena.satisfiable(narrowed_ent) is Proof.YES
+                    and builder.try_isolate_invalid_subdomain(
+                        eid.scope,
+                        eid.declaration_node,
+                        ent_inv_union,
+                        f"entity {eid} layout narrowed by invalid derived-type domain",
+                        status=ConfigDomainStatus.SOURCE_INVALID,
+                    )
+                ):
+                    ent_eff_guard = narrowed_ent
             if arena.satisfiable(ent_eff_guard) is Proof.NO:
                 continue
             resolved_ent = _resolve_decl_size_align_cases(

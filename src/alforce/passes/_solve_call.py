@@ -38,7 +38,6 @@ from alforce.hir.semantic_values import (
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
-    InvalidSubdomainRecord,
     SpecificationCharacterLength,
     NodeID,
     OriginID,
@@ -629,45 +628,42 @@ def _solve_call_expr(
             )
         )
         if not result_arms and not _generic_intr_fallthrough:
+            can_provide_guarded, has_missing_use = builder.missing_use_provider_info(
+                scope_id, raw_fn, guard
+            )
+            non_use_im_guard = builder.non_use_input_missing_guard(scope_id)
             if (
-                state.guard_in_input_missing_subdomain(scope_id, guard)
-                and arena.satisfiable(arena.not_(guard)) is Proof.YES
-            ):
-                builder.add_invalid_subdomain(
-                    InvalidSubdomainRecord(
-                        guard=guard,
-                        node_id=node_id,
-                        scope_id=scope_id,
-                        status=ConfigDomainStatus.INPUT_MISSING,
-                        reason=f"unresolved call/reference '{raw_fn.lower()}' under guarded INPUT_MISSING subdomain",
-                        candidate_entities=(),
+                guard != arena.true()
+                and (
+                    can_provide_guarded
+                    or (
+                        non_use_im_guard != arena.false()
+                        and arena.implies(guard, non_use_im_guard) is Proof.YES
                     )
                 )
+                and builder.try_isolate_invalid_subdomain(
+                    scope_id,
+                    node_id,
+                    guard,
+                    f"unresolved call/reference '{raw_fn.lower()}' under guarded INPUT_MISSING subdomain",
+                    status=ConfigDomainStatus.INPUT_MISSING,
+                )
+            ):
                 return None
             imp_none_g = builder.implicit_none_guard(scope_id, raw_fn)
             implicit_none_on_guard = (
                 arena.satisfiable(arena.and_(guard, arena.not_(imp_none_g))) is Proof.NO
             )
-            missing_use_nodes = {
-                uc.node_id for uc in builder.unsupported_constructs() if uc.node_id is not None
-            }
-            has_missing_use = any(
-                ur.node_id in missing_use_nodes for ur in builder.use_records(scope_id)
-            )
-            unit_rec = units_by_scope.get(scope_id)
-            unit_g = builder.node_guard(unit_rec.unit_node_id) if unit_rec is not None else arena.true()
-            has_valid_sibling = arena.satisfiable(arena.and_(unit_g, arena.not_(guard))) is Proof.YES
-            if implicit_none_on_guard and not has_missing_use and has_valid_sibling:
-                builder.add_invalid_subdomain(
-                    InvalidSubdomainRecord(
-                        guard=guard,
-                        node_id=node_id,
-                        scope_id=scope_id,
-                        status=ConfigDomainStatus.SOURCE_INVALID,
-                        reason=f"undeclared function '{raw_fn.lower()}' under IMPLICIT NONE",
-                        candidate_entities=(),
-                    )
+            if (
+                implicit_none_on_guard
+                and not has_missing_use
+                and state.accept_invalid_guard(
+                    scope_id,
+                    node_id,
+                    guard,
+                    f"undeclared function '{raw_fn.lower()}' under IMPLICIT NONE",
                 )
+            ):
                 return None
             _emit_conf(CellKey(node_id, "R4", "call_result"), "E_UNBOUND",
                        f"function '{raw_fn}' has no known result type", node_id=node_id)
@@ -780,9 +776,30 @@ def _solve_call_expr(
                 reason=f"call to '{raw_fn}' invalidated by SOURCE_INVALID subdomain",
             )
             if not is_covered:
-                _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
-                           f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
-                return None
+                missing_call_g = arena.or_(guarded_type.missing, guarded_rank.missing)
+                if (
+                    guarded_type.cases
+                    and guarded_rank.cases
+                    and arena.satisfiable(guarded_type.conflict) is Proof.NO
+                    and arena.satisfiable(guarded_rank.conflict) is Proof.NO
+                    and state.accept_invalid_guard(
+                        scope_id,
+                        node_id,
+                        missing_call_g,
+                        f"function '{raw_fn}' is unavailable in uncovered configuration branch",
+                    )
+                ):
+                    eff_call_g = arena.and_(guard, arena.not_(missing_call_g))
+                    guarded_type = make_guarded_value(
+                        arena, eff_call_g, guarded_type.cases, input_ids=(node_id,),
+                    )
+                    guarded_rank = make_guarded_value(
+                        arena, eff_call_g, guarded_rank.cases, input_ids=(node_id,),
+                    )
+                else:
+                    _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
+                               f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
+                    return None
             result_rank = res_rank_cases[0].value if res_rank_cases else 0
             builder.set_solved_expr(SolvedExprFact(node_id, guard, result_type, None, rank=result_rank,
                                                    guarded_type=guarded_type, guarded_rank=guarded_rank))

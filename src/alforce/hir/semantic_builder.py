@@ -3055,6 +3055,127 @@ class SemanticBuilder:
         self._require_open_read()
         self._invalid_subdomains.append(record)
 
+    def try_isolate_invalid_subdomain(
+        self,
+        scope_id: ScopeID,
+        node_id: NodeID,
+        guard: GuardID,
+        reason: str,
+        *,
+        status: ConfigDomainStatus = ConfigDomainStatus.SOURCE_INVALID,
+        candidate_entities: tuple[EntityID, ...] = (),
+    ) -> bool:
+        """Canonical sparse-domain isolation primitive (Spec §10).
+
+        Isolates *guard* as an ``InvalidSubdomainRecord`` if and only if:
+          1. *guard* is provably empty (``Proof.NO`` — already vacuous, returns ``True``), or
+          2. *guard* is provably satisfiable (``Proof.YES``) AND its global
+             complement ``~guard`` is provably satisfiable (``Proof.YES``).
+
+        Returns ``False`` conservatively whenever *guard* is ``Proof.UNKNOWN``,
+        or ``~guard`` is ``Proof.NO`` (whole-domain invalid) or ``Proof.UNKNOWN``.
+        """
+        self._require_open_read()
+        arena = self._arena
+        sat = arena.satisfiable(guard)
+        if sat is Proof.NO:
+            return True
+        if sat is Proof.UNKNOWN:
+            return False
+        if arena.satisfiable(arena.not_(guard)) is not Proof.YES:
+            return False
+        self._invalid_subdomains.append(
+            InvalidSubdomainRecord(
+                guard=guard,
+                node_id=node_id,
+                scope_id=scope_id,
+                status=status,
+                reason=reason,
+                candidate_entities=candidate_entities,
+            )
+        )
+        return True
+
+    def missing_use_provider_info(
+        self,
+        scope_id: ScopeID,
+        name: str,
+        ref_guard: GuardID,
+    ) -> tuple[bool, bool]:
+        """Return ``(can_provide_guarded, has_uncond_missing_use)`` for *name*.
+
+        Walks *scope_id* and enclosing host scopes to inspect unresolved ``USE``
+        statements recorded in either ``unsupported_constructs()`` (unconditional)
+        or ``invalid_subdomains(INPUT_MISSING)`` (guarded):
+          - A broad ``USE missing_mod`` (without ``ONLY:``) can supply any name.
+          - A ``USE missing_mod, ONLY: local => remote`` can supply *name* only
+            when *name* matches a local name in ``rename_pairs`` (and, for a
+            guarded ``USE, ONLY:``, *ref_guard* implies the missing ``USE``'s
+            guard).  Unrelated names under either a different guard or the same
+            guard are never contaminated as ``INPUT_MISSING``.
+        """
+        self._require_open_read()
+        arena = self._arena
+        low_name = name.strip().lower()
+        uncond_nodes = {
+            uc.node_id for uc in self._unsupported_constructs if uc.node_id is not None
+        }
+        guarded_use_guards: dict[NodeID, GuardID] = {}
+        for rec in self._invalid_subdomains:
+            if rec.status is ConfigDomainStatus.INPUT_MISSING:
+                prev = guarded_use_guards.get(rec.node_id)
+                guarded_use_guards[rec.node_id] = (
+                    rec.guard if prev is None else arena.or_(prev, rec.guard)
+                )
+
+        can_provide_guarded = False
+        has_uncond = False
+        cur: ScopeID | None = scope_id
+        while cur is not None:
+            for ur in self.use_records(cur):
+                if ur.only_flag:
+                    if not any(
+                        local.strip().lower() == low_name
+                        for local, _remote in ur.rename_pairs
+                    ):
+                        continue
+                if ur.node_id in uncond_nodes:
+                    has_uncond = True
+                ur_im_guard = guarded_use_guards.get(ur.node_id)
+                if ur_im_guard is not None:
+                    if not ur.only_flag:
+                        can_provide_guarded = True
+                    elif arena.implies(ref_guard, ur_im_guard) is Proof.YES:
+                        can_provide_guarded = True
+            cur = self.parent_scope_of(cur) or cur.parent
+        return can_provide_guarded, has_uncond
+
+    def non_use_input_missing_guard(self, scope_id: ScopeID) -> GuardID:
+        """Union of non-USE ``INPUT_MISSING`` guards visible from *scope_id*.
+
+        Excludes ``USE`` statement nodes so guarded ``USE, ONLY:`` imports are
+        governed strictly by ``missing_use_provider_info`` and never pollute
+        unrelated names under the same guard.
+        """
+        self._require_open_read()
+        arena = self._arena
+        use_nodes: set[NodeID] = set()
+        scopes_chain: set[ScopeID] = set()
+        cur: ScopeID | None = scope_id
+        while cur is not None:
+            scopes_chain.add(cur)
+            for ur in self.use_records(cur):
+                use_nodes.add(ur.node_id)
+            cur = self.parent_scope_of(cur) or cur.parent
+        guards = [
+            rec.guard
+            for rec in self._invalid_subdomains
+            if rec.status is ConfigDomainStatus.INPUT_MISSING
+            and rec.scope_id in scopes_chain
+            and rec.node_id not in use_nodes
+        ]
+        return arena.or_(*guards) if guards else arena.false()
+
     def invalid_subdomains(self) -> tuple[InvalidSubdomainRecord, ...]:
         self._require_open_read()
         return tuple(self._invalid_subdomains)

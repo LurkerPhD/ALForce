@@ -1646,7 +1646,8 @@ def test_corpus_progress_counts_fresh_compiled_cpp_objects(tmp_path):
             'convert': 5, 'build': 3, 'runtime': 0,
         }
         dep = snap['corpora']['sample']['dependency_layers']
-        assert (dep['unprocessed'], dep['converted'], dep['built'], dep['tested']) == (0, 2, 3, 0)
+        assert 'unprocessed' not in dep
+        assert (dep['converted'], dep['built'], dep['tested']) == (5, 3, 0)
         states = {
             item['stem']: item['state']
             for layer in dep['layers']
@@ -1662,7 +1663,8 @@ def test_corpus_progress_counts_fresh_compiled_cpp_objects(tmp_path):
         rendered = watch._build_corpus_text(snap, 'zh').plain
         assert 'cpp编译问题排查进度' in rendered
         assert '3/5' in rendered
-        assert '通过F2C转换 2' in rendered
+        assert '未处理' not in rendered
+        assert '通过F2C转换 5' in rendered
         assert '通过cpp构建 3' in rendered
 
         # Bounds invariant: clamped to converted - BUILD_FAIL
@@ -2921,9 +2923,9 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
             await pilot.pause()
             assert app._active_tab_id() == 'tab-page'
             corp_txt = _static_text(app, '#overview-corpus')
-            assert '未处理 2' in corp_txt
-            assert '通过F2C转换 1' in corp_txt
-            assert '通过cpp构建 1' in corp_txt
+            assert '未处理' not in corp_txt
+            assert '通过F2C转换 3' in corp_txt
+            assert '通过cpp构建 2' in corp_txt
             assert '通过运行测试 1' in corp_txt
             assert '共 5' in corp_txt
             assert '依赖层 (消费者 -> 生产者)' in corp_txt
@@ -2961,7 +2963,8 @@ def test_watch_overview_dependency_layers_matches_progress_graph_and_hover(tmp_p
             await pilot.pause()
             corp_en = _static_text(app, '#overview-corpus')
             assert 'Dependency layers (consumer -> producer)' in corp_en
-            assert 'unprocessed 2  f2c 1  cpp built 1  tested 1  total 5' in corp_en
+            assert 'unprocessed' not in corp_en
+            assert 'f2c 3  cpp built 2  tested 1  total 5' in corp_en
             import re
             hover_en = _static_text(app, '#hover-content')
             assert not re.search(r'[\u4e00-\u9fff]', corp_en)
@@ -3033,10 +3036,10 @@ def test_resumed_convert_gate_preserves_existing_build_gate_and_dep_states(tmp_p
     corp = snap['corpora']['resumed']
     assert corp['progress'] == {'convert': 3, 'build': 3, 'runtime': 1}
     dep = corp['dependency_layers']
+    assert 'unprocessed' not in dep
     assert dep['tested'] == 1
-    assert dep['built'] == 2
-    assert dep['converted'] == 0
-    assert dep['unprocessed'] == 0
+    assert dep['built'] == 3
+    assert dep['converted'] == 3
 
 
 def test_overview_layer_squares_wrap_into_multiple_rows(tmp_path: Path):

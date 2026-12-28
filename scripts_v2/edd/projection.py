@@ -536,14 +536,12 @@ def _corpus_dependency_layers(
     )
 
     layers_out: list[dict[str, Any]] = []
-    tot_unprocessed = 0
     tot_converted = 0
     tot_built = 0
     tot_tested = 0
     tot_stems = 0
 
     for idx, grp in enumerate(raw_layers):
-        l_unprocessed = 0
         l_converted = 0
         l_built = 0
         l_tested = 0
@@ -553,6 +551,8 @@ def _corpus_dependency_layers(
             if raw_st == 'PASS' or s in clean_set:
                 st_cat = 'tested'
                 l_tested += 1
+                l_built += 1
+                l_converted += 1
             else:
                 is_compiled = False
                 if scanned and eff_compiled and raw_st in ('TODO', 'WIP'):
@@ -567,19 +567,18 @@ def _corpus_dependency_layers(
                 ):
                     st_cat = 'built'
                     l_built += 1
+                    l_converted += 1
                 elif raw_st == 'BUILD_FAIL' or (raw_st in ('TODO', 'WIP') and scanned and not all_built):
                     st_cat = 'converted'
                     l_converted += 1
                 else:
                     st_cat = 'unprocessed'
-                    l_unprocessed += 1
             items.append({
                 'stem': s,
                 'state': st_cat,
                 'raw_status': raw_st,
                 'in_cpp': s in cur_converted_set,
             })
-        tot_unprocessed += l_unprocessed
         tot_converted += l_converted
         tot_built += l_built
         tot_tested += l_tested
@@ -587,7 +586,6 @@ def _corpus_dependency_layers(
         layers_out.append({
             'index': idx,
             'total': len(items),
-            'unprocessed': l_unprocessed,
             'converted': l_converted,
             'built': l_built,
             'tested': l_tested,
@@ -597,7 +595,6 @@ def _corpus_dependency_layers(
     return {
         'mode': mode,
         'total': tot_stems,
-        'unprocessed': tot_unprocessed,
         'converted': tot_converted,
         'built': tot_built,
         'tested': tot_tested,

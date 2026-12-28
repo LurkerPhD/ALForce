@@ -858,18 +858,15 @@ def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 
             out.append(f'{name}\n', style='bold bright_white')
         dep_total = int(dep.get('total', total) or 0)
         if dep_total > 0:
-            unproc_n = int(dep.get('unprocessed', 0) or 0)
             conv_n = int(dep.get('converted', 0) or 0)
             built_n = int(dep.get('built', 0) or 0)
             tested_n = int(dep.get('tested', 0) or 0)
             if zh:
-                out.append(f'  未处理 {unproc_n}', style='dim')
                 out.append(f'  通过F2C转换 {conv_n}', style='bold bright_cyan')
                 out.append(f'  通过cpp构建 {built_n}', style='bold bright_blue')
                 out.append(f'  通过运行测试 {tested_n}', style='bold bright_green')
                 out.append(f'  共 {dep_total}\n', style='bold white')
             else:
-                out.append(f'  unprocessed {unproc_n}', style='dim')
                 out.append(f'  f2c {conv_n}', style='bold bright_cyan')
                 out.append(f'  cpp built {built_n}', style='bold bright_blue')
                 out.append(f'  tested {tested_n}', style='bold bright_green')
@@ -890,7 +887,7 @@ def _build_corpus_text(snapshot: dict[str, Any], lang: str, *, bar_width: int = 
         style='bold',
     )
     out.append('■ ', style='dim')
-    out.append('未处理  ' if zh else 'unprocessed  ')
+    out.append('未通过F2C  ' if zh else 'pending f2c  ')
     out.append('■ ', style='bright_cyan')
     out.append('通过F2C转换  ' if zh else 'f2c converted  ')
     out.append('■ ', style='bright_blue')
@@ -907,13 +904,13 @@ _STEM_STATE_STYLE = {
     'tested': 'bright_green',
 }
 _STEM_STATE_LABEL_ZH = {
-    'unprocessed': '未处理',
+    'unprocessed': '未通过F2C',
     'converted': '通过F2C转换',
     'built': '通过cpp构建',
     'tested': '通过运行测试',
 }
 _STEM_STATE_LABEL_EN = {
-    'unprocessed': 'unprocessed',
+    'unprocessed': 'pending f2c',
     'converted': 'f2c converted',
     'built': 'cpp built',
     'tested': 'runtime passed',
@@ -1256,10 +1253,10 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             '状态统计',
             'Counts',
             (
-                f"未处理={dep.get('unprocessed', 0)} / 通过F2C={dep.get('converted', 0)} / "
+                f"通过F2C={dep.get('converted', 0)} / "
                 f"通过C++构建={dep.get('built', 0)} / 通过运行={dep.get('tested', 0)} / 共={dep.get('total', 0)}"
                 if zh
-                else f"unprocessed={dep.get('unprocessed', 0)} / f2c={dep.get('converted', 0)} / "
+                else f"f2c={dep.get('converted', 0)} / "
                 f"built={dep.get('built', 0)} / tested={dep.get('tested', 0)} / total={dep.get('total', 0)}"
             ),
             style='bright_white',
@@ -1290,11 +1287,11 @@ def _build_hover_text(item: dict[str, Any] | None, *, lang: str) -> Text:
             '阶段分布',
             'Breakdown',
             (
-                f"未处理={data.get('unprocessed', 0)} / 通过F2C={data.get('converted', 0)} / "
-                f"通过C++构建={data.get('built', 0)} / 通过运行={data.get('tested', 0)}"
+                f"通过F2C={data.get('converted', 0)} / "
+                f"通过C++构建={data.get('built', 0)} / 通过运行={data.get('tested', 0)} / 共={tot}"
                 if zh
-                else f"unprocessed={data.get('unprocessed', 0)} / f2c={data.get('converted', 0)} / "
-                f"built={data.get('built', 0)} / tested={data.get('tested', 0)}"
+                else f"f2c={data.get('converted', 0)} / "
+                f"built={data.get('built', 0)} / tested={data.get('tested', 0)} / total={tot}"
             ),
             style='white',
         )
@@ -1419,7 +1416,6 @@ def _populate_overview_layers_tree(
             continue
         rendered_any = True
         tot = int(dep.get('total', 0) or 0)
-        unp = int(dep.get('unprocessed', 0) or 0)
         cnv = int(dep.get('converted', 0) or 0)
         blt = int(dep.get('built', 0) or 0)
         tst = int(dep.get('tested', 0) or 0)
@@ -1427,13 +1423,11 @@ def _populate_overview_layers_tree(
         c_lbl = Text()
         c_lbl.append(cname, style='bold bright_magenta')
         if zh:
-            c_lbl.append(f'  未处理 {unp}', style='dim')
             c_lbl.append(f'  F2C {cnv}', style='bright_cyan')
             c_lbl.append(f'  C++构建 {blt}', style='bright_blue')
             c_lbl.append(f'  运行通过 {tst}', style='bright_green')
             c_lbl.append(f'  共 {tot}', style='white')
         else:
-            c_lbl.append(f'  unprocessed {unp}', style='dim')
             c_lbl.append(f'  f2c {cnv}', style='bright_cyan')
             c_lbl.append(f'  built {blt}', style='bright_blue')
             c_lbl.append(f'  tested {tst}', style='bright_green')
@@ -1480,7 +1474,6 @@ def _populate_overview_layers_tree(
                 'corpus': cname,
                 'index': lidx,
                 'total': ltot,
-                'unprocessed': int(layer.get('unprocessed', 0)),
                 'converted': int(layer.get('converted', 0)),
                 'built': int(layer.get('built', 0)),
                 'tested': ltst,
@@ -1982,7 +1975,6 @@ class AlforceWatchApp(App[None]):
                 (
                     int(layer.get('index', 0)),
                     int(layer.get('total', 0)),
-                    int(layer.get('unprocessed', 0)),
                     int(layer.get('converted', 0)),
                     int(layer.get('built', 0)),
                     int(layer.get('tested', 0)),
@@ -2001,7 +1993,6 @@ class AlforceWatchApp(App[None]):
             items.append((
                 cname,
                 int(dep.get('total', 0) or 0),
-                int(dep.get('unprocessed', 0) or 0),
                 int(dep.get('converted', 0) or 0),
                 int(dep.get('built', 0) or 0),
                 int(dep.get('tested', 0) or 0),
@@ -2022,7 +2013,6 @@ class AlforceWatchApp(App[None]):
                 int(prog.get('build', 0) or 0),
                 int(prog.get('runtime', 0) or 0),
                 int(dep.get('total', 0) or 0),
-                int(dep.get('unprocessed', 0) or 0),
                 int(dep.get('converted', 0) or 0),
                 int(dep.get('built', 0) or 0),
                 int(dep.get('tested', 0) or 0),

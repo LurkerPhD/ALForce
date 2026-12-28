@@ -4118,44 +4118,52 @@ public:
     // per dimension), never ``f2c::arr``'s, so a non-1 lower bound set by
     // ALLOCATE resolves correctly.
     //
-    // The returned proxies are ``f2c::arr``'s (``row_proxy``/``col_proxy``
-    // for the whole row/column, ``range_proxy`` for a partial section): they
-    // are views over a contiguous run of elements, which is exactly what a
-    // row or column of a column-major array is, and they keep the readable
-    // and writable interface the statement needs.
+    // The returned proxies are the same ``section_view_1d`` specializations
+    // ``f2c::arr`` aliases (``row_proxy``/``col_proxy`` for the whole
+    // row/column, ``range_proxy`` for a partial section).  Alias them
+    // directly here rather than via ``typename arr<T, Rank>::...``: naming a
+    // nested type of ``arr<T, Rank>`` in a member declaration eagerly
+    // instantiates ``arr<T, Rank>`` (which evaluates ``sizeof(T)`` and
+    // ``std::is_trivially_copyable_v<T>`` for SBO), breaking recursive
+    // derived types that hold a self-referential array pointer/allocatable
+    // component (F2018 C744) while ``T`` is still incomplete.
+    using row_proxy   = section_view_1d<T, Rank, false>;
+    using col_proxy   = section_view_1d<T, Rank, true>;
+    using range_proxy = section_view_1d<T, Rank, false>;
+
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
-    typename arr<T, Rank>::row_proxy row(int i) {
-        return typename arr<T, Rank>::row_proxy(
+    row_proxy row(int i) {
+        return row_proxy(
             _elem_ptr_bytes((i - _lbound(0)) * _stride_bytes(0)),
             static_cast<int>(_extent(1)), static_cast<int>(_stride_elems(1)));
     }
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
-    typename arr<T, Rank>::col_proxy col(int j) {
-        return typename arr<T, Rank>::col_proxy(
+    col_proxy col(int j) {
+        return col_proxy(
             _elem_ptr_bytes((j - _lbound(1)) * _stride_bytes(1)),
             static_cast<int>(_extent(0)));
     }
     // Partial row/column section: ``a(i, lo:hi)`` / ``a(lo:hi, j)``.  Shared
     // by the range and open-bound-tag entry points so the two cannot disagree
     // about where the section starts or how many elements it spans.
-    typename arr<T, Rank>::range_proxy _row_section(int i, int lo, int hi, int st) {
+    range_proxy _row_section(int i, int lo, int hi, int st) {
         const ptrdiff_t cnt = st > 0 ? (hi >= lo ? (hi - lo) / st + 1 : 0)
                             : (st < 0 && lo >= hi ? (lo - hi) / (-st) + 1 : 0);
         T* start = cnt > 0
             ? _elem_ptr_bytes((i - _lbound(0)) * _stride_bytes(0)
                               + (lo - _lbound(1)) * _stride_bytes(1))
             : base();
-        return typename arr<T, Rank>::range_proxy(
+        return range_proxy(
             start, static_cast<int>(cnt), static_cast<int>(_stride_elems(1)) * st);
     }
-    typename arr<T, Rank>::range_proxy _col_section(int j, int lo, int hi, int st) {
+    range_proxy _col_section(int j, int lo, int hi, int st) {
         const ptrdiff_t cnt = st > 0 ? (hi >= lo ? (hi - lo) / st + 1 : 0)
                             : (st < 0 && lo >= hi ? (lo - hi) / (-st) + 1 : 0);
         T* start = cnt > 0
             ? _elem_ptr_bytes((j - _lbound(1)) * _stride_bytes(1)
                               + (lo - _lbound(0)) * _stride_bytes(0))
             : base();
-        return typename arr<T, Rank>::range_proxy(
+        return range_proxy(
             start, static_cast<int>(cnt), static_cast<int>(_stride_elems(0)) * st);
     }
     void _bound_of(const range& r, int, int& lo, int& hi) const {
@@ -4171,26 +4179,26 @@ public:
         lo = t.lo; hi = (int)(_lbound(dim) + _extent(dim) - 1);
     }
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
-    typename arr<T, Rank>::range_proxy row(int i, range r) {
+    range_proxy row(int i, range r) {
         int lo, hi; _bound_of(r, 1, lo, hi);
         return _row_section(i, lo, hi, r.step);
     }
     template<int M = Rank, typename Tag,
              std::enable_if_t<M == 2
                               && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
-    typename arr<T, Rank>::range_proxy row(int i, Tag t) {
+    range_proxy row(int i, Tag t) {
         int lo, hi; _bound_of(t, 1, lo, hi);
         return _row_section(i, lo, hi, 1);
     }
     template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
-    typename arr<T, Rank>::range_proxy col(int j, range r) {
+    range_proxy col(int j, range r) {
         int lo, hi; _bound_of(r, 0, lo, hi);
         return _col_section(j, lo, hi, r.step);
     }
     template<int M = Rank, typename Tag,
              std::enable_if_t<M == 2
                               && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
-    typename arr<T, Rank>::range_proxy col(int j, Tag t) {
+    range_proxy col(int j, Tag t) {
         int lo, hi; _bound_of(t, 0, lo, hi);
         return _col_section(j, lo, hi, 1);
     }

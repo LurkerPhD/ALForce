@@ -16,12 +16,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install compilers and build tools
+        run: sudo apt-get update && sudo apt-get install -y gfortran g++ cmake ninja-build
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install ".[test]"
       - name: Run unit test suite
-        run: python -m pytest tests/unit/ -q --tb=short
+        run: python -m pytest tests/unit/ -q --tb=short --junitxml=/tmp/junit-unit.xml
+      - name: Report test failures
+        if: failure()
+        run: |
+          python - <<'EOF'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path("/tmp/junit-unit.xml")
+          if p.is_file():
+              for tc in ET.parse(p).findall(".//testcase"):
+                  for tag in ("failure", "error"):
+                      el = tc.find(tag)
+                      if el is not None:
+                          msg = (el.attrib.get("message") or "").replace("\n", " ")[:300]
+                          print(f"::error title={tc.attrib.get('classname','')}.{tc.attrib.get('name','')}::{msg}")
+          EOF
 
   harness-tests:
     name: Harness tests (scripts_v2)
@@ -33,12 +50,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install compilers, build tools, and Temporal CLI
+        run: |
+          sudo apt-get update && sudo apt-get install -y gfortran g++ cmake ninja-build
+          curl -sSf https://temporal.download/cli.sh | sh
+          echo "$HOME/.temporalio/bin" >> "$GITHUB_PATH"
       - name: Install orchestration and test dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install ".[orchestration,test]"
       - name: Run scripts_v2 test suite
-        run: python -m pytest scripts_v2/tests/ -q --tb=short
+        run: python -m pytest scripts_v2/tests/ -q --tb=short --junitxml=/tmp/junit-harness.xml
+      - name: Report test failures
+        if: failure()
+        run: |
+          python - <<'EOF'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path("/tmp/junit-harness.xml")
+          if p.is_file():
+              for tc in ET.parse(p).findall(".//testcase"):
+                  for tag in ("failure", "error"):
+                      el = tc.find(tag)
+                      if el is not None:
+                          msg = (el.attrib.get("message") or "").replace("\n", " ")[:300]
+                          print(f"::error title={tc.attrib.get('classname','')}.{tc.attrib.get('name','')}::{msg}")
+          EOF
 
   metadata-check:
     name: Pass metadata consistency

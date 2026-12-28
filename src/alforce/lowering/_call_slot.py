@@ -1649,6 +1649,7 @@ def _materialize_non_definable_actual(
         name = ctx.slot + "_value"
         if (
             arg.actual_rank == 0
+            and not is_hollerith_nonchar
             and isinstance(arg.actual_type, IntrinsicTypeExpr)
             and arg.actual_type.category is IntrinsicCategory.CHARACTER
         ):
@@ -1659,6 +1660,34 @@ def _materialize_non_definable_actual(
                     name=fstring_dyn_type_name(),
                     args=[CppFunctionCall(name=char_value_fn_name(), args=[expr])],
                 ),
+            ))
+        elif (
+            arg.actual_rank == 0
+            and not is_hollerith_nonchar
+            and isinstance(arg.actual_type, IntrinsicTypeExpr)
+        ):
+            # Materialize scalar intrinsic parenthesized actuals at their exact
+            # Fortran ABI storage width (e.g. f2c_l4/f2c_l8 rather than 1-byte
+            # C++ bool deduced by ``auto`` from relational/logical expressions,
+            # or full-width f2c_i8 under -i8).
+            val_cpp = _cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program)
+            if val_cpp == CppFundamentalType("void", 0):
+                val_cpp = ctx.dummy_type
+            value_type = (
+                CppFundamentalType("auto", 0)
+                if val_cpp == CppFundamentalType("void", 0)
+                else val_cpp
+            )
+            if arg.actual_type.category is IntrinsicCategory.LOGICAL:
+                from alforce.cpp_ir.expressions import CppAsLogical
+
+                init_val: CppExpression = CppAsLogical(inner=expr)
+            else:
+                init_val = CppFunctionCall(name=value_of_fn_name(), args=[expr])
+            before.append(CppVarDecl(
+                name=name,
+                type=value_type,
+                init_expr=init_val,
             ))
         else:
             before.append(CppVarDecl(

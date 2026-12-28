@@ -3705,6 +3705,29 @@ public:
     // loop with no resize: the shape is a compile-time fact.
     void fill(const T& v) { for (int i = 0; i < _total; ++i) _buf[i] = v; }
 
+    // Build an inline statically-shaped array with every element initialized
+    // to ``v``.  ``farrs`` intentionally declares no constructor so it stays
+    // an aggregate (preserving braced element-list initialization ``= {a, b}``
+    // and exact inline ABI layout ``sizeof == _total * sizeof(T)``).  A static
+    // factory preserves both invariants while letting scalar-broadcast default
+    // initializers of arbitrary size avoid expanding into an O(N) braced list.
+    //
+    // Taking ``const U&`` (defaulted to ``T``) preserves exact string-literal
+    // array-reference binding (``fstring<N>(const char(&)[M])`` with embedded
+    // NULs), accepts braced-init-lists for ``T``, and converts once before
+    // filling.
+    template<typename U = T>
+    static constexpr farrs filled(const U& v) {
+        farrs r{};
+        if constexpr (_total > 0) {
+            const T val = static_cast<T>(v);
+            for (int i = 0; i < _total; ++i) r._buf[i] = val;
+        } else {
+            (void)v;
+        }
+        return r;
+    }
+
     // ``set_lbound`` — a module array may declare a non-1 lower bound
     // (``DIMENSION X(0:9)``); the bounds are template arguments here, so
     // there is nothing to set at runtime.  The member exists so a generated
@@ -3760,14 +3783,11 @@ public:
         _as_arr() = il;
         return *this;
     }
-    // Copy assignment must write the ELEMENTS (the implicit one would be
-    // deleted anyway since the operand is an lvalue array member), so a
-    // module array copy in generated code lands in storage, not in a
-    // rebinding.
-    farrs& operator=(const farrs& v) {
-        for (int i = 0; i < _total; ++i) _buf[i] = v._buf[i];
-        return *this;
-    }
+    // Copy construction and copy assignment stay implicitly declared (Rule of
+    // Zero): C++ copies the ``T _buf[_total]`` member element-by-element, keeps
+    // ``farrs`` trivially copyable for trivially copyable ``T``, preserves
+    // aggregate status, and avoids ``-Wdeprecated-copy`` when returning by
+    // value from ``filled()``.
     template<typename V, typename = decltype(std::declval<V>().to_arr())>
     farrs& operator+=(const V& v) { _as_arr() += v; return *this; }
     template<typename V, typename = decltype(std::declval<V>().to_arr())>

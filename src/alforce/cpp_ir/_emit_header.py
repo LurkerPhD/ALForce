@@ -167,27 +167,30 @@ def _member_shape_is_compile_time(cpp_arr: "CppArrayType") -> bool:
 def _member_init_fits_inline_storage(m: Any) -> bool:
     """Can this member's default initializer fill inline (``farrs``) storage?
 
-    ``farrs`` is an AGGREGATE whose only member is the element buffer, so the
-    one initializer it accepts is an element list (``= {2, 4, 6}``) — a
-    braced list initializes the buffer's elements, which is exactly the DATA
-    initialization Fortran wrote.  Anything else the initializer could be is
-    an ARRAY VALUE, and an aggregate has no constructor to take one:
+    ``farrs`` is an AGGREGATE whose only member is the element buffer, so it
+    accepts an element list (``= {2, 4, 6}``) directly and a scalar broadcast
+    through ``farrs::filled(v)`` (when ``init_is_scalar_fill`` is set).
+    Anything else the initializer could be is an ARRAY VALUE, and an aggregate
+    has no constructor to take one:
     ``character :: c(3) = transfer('abc','z',3)`` produced "could not convert
     'f2c::arr<f2c::fstring<1>, 1>' to 'f2c::farrs<f2c::fstring<1>, 3, 1>'"
     (measured: gap_dg_pr83864).
 
     ``farrs`` deliberately has no constructor — a user-declared one would
     make it a non-aggregate and the element-list form would stop working,
-    which is why this is answered at the DECLARATION instead: such a member
-    keeps the runtime-extent container, whose ``to_arr`` constructor takes
-    the value (``arr``'s, stated for exactly this assignment).
+    which is why array-valued initializers stay on the runtime-extent
+    container, whose ``to_arr`` constructor takes the value (``arr``'s, stated
+    for exactly this assignment).
 
     The test is on the structured initializer node (or its pre-rendered text
-    when ``m.init`` is used): a braced list arrives as a
+    when ``m.init`` is used): a scalar fill is marked by
+    ``m.init_is_scalar_fill``; a braced list arrives as a
     :class:`CppInitializerList`, a :class:`CppLiteral` holding ``{...}``, or a
     pre-rendered string ``= {2, 4, 6}``.  Anything else — a call, a name — is
     an array value.
     """
+    if getattr(m, "init_is_scalar_fill", False):
+        return True
     if m.init_expr is not None:
         if isinstance(m.init_expr, CppInitializerList):
             return True
@@ -197,21 +200,21 @@ def _member_init_fits_inline_storage(m: Any) -> bool:
     return (not text) or text.lstrip().startswith("{")
 
 
-def _member_init_text(m: Any, emit_type: Any) -> str:
-    """The ``= <init>`` suffix of one struct member, or ``""``.
+def _member_raw_init_text(m: Any, emit_type: Any) -> str:
+    """The rendered default-initializer expression of one struct member, or ``""``.
 
     A member's default initializer arrives in one of two forms (the same
-    split ``CppVarDecl`` uses): a pre-rendered string (a literal — ``= 2``,
-    ``= true``) or a typed expression whose spelling the emitter owns.  The
+    split ``CppVarDecl`` uses): a pre-rendered string (a literal — ``2``,
+    ``true``) or a typed expression whose spelling the emitter owns.  The
     expression form is what a procedure-pointer component's default needs —
     the code address of the procedure it names, spelled by the ABI symbol
     authority (``reinterpret_cast<void*>(&F2C_ABI_MODULE(mod, proc))``) —
     and it is the reason this is not just ``m.init``.
     """
     if m.init_expr is not None:
-        return f" = {m.init_expr.render(emit_type)}"
+        return str(m.init_expr.render(emit_type))
     if m.init:
-        return f" = {m.init}"
+        return str(m.init)
     return ""
 
 
@@ -453,17 +456,32 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                     + (_lbs if len(_lbs) == len(cpp_arr.extents)
                        else ["1"] * len(cpp_arr.extents)))
                 from alforce.abi.names import farrs_type_name
-                init = _member_init_text(m, emit_type)
                 _ftype = _qualify_self_named_type(
                     farrs_type_name(emit_type(cpp_arr.element_type), _spec),
                     mname, tuple(_declared_members))
+                raw_init = _member_raw_init_text(m, emit_type)
+                if m.init_is_scalar_fill and raw_init:
+                    init = f" = {_ftype}::filled({raw_init})"
+                else:
+                    init = f" = {raw_init}" if raw_init else ""
                 lines.append(f"    {_ftype} {mname}{init};")
                 _declared_members.append(mname)
                 return
             mtype = emit_type(m.type)
             mtype = _qualify_self_named_type(mtype, mname,
                                              tuple(_declared_members))
-            init = _member_init_text(m, emit_type)
+            raw_init = _member_raw_init_text(m, emit_type)
+            if (m.init_is_scalar_fill and raw_init
+                    and cpp_arr is not None and cpp_arr.extents
+                    and not m.array_extents):
+                dim_args = ", ".join(cpp_arr.extents)
+                if len(cpp_arr.extents) == 1:
+                    init = f" = {mtype}({dim_args}, {raw_init})"
+                else:
+                    init = (f" = {mtype}(std::array<int, {len(cpp_arr.extents)}>"
+                            f"{{{dim_args}}}, {raw_init})")
+            else:
+                init = f" = {raw_init}" if raw_init else ""
             _z = "F2C_NO_UNIQUE_ADDRESS " if m.is_zero_sized else ""
             if m.array_extents:
                 lines.append(

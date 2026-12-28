@@ -14,7 +14,7 @@ from alforce.abi.calling import param_void_ptr_name
 from alforce.abi.names import default_int_type_name, raw_byte_buffer_type_name
 from alforce.cpp_ir.emitter import emit_fwd_decl
 from alforce.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType, CppReferenceType, CppStringType, CppTemplateType
-from alforce.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppInitializerList, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
+from alforce.cpp_ir.expressions import CppBinaryOp, CppExpression, CppFunctionCall, CppIifeExpr, CppLiteral, CppMethodCall, CppUnaryOp, CppVariableRef
 from alforce.cpp_ir.nodes import (
     CppCommonBlock,
     CppExprStmt,
@@ -1569,6 +1569,7 @@ def _lower_bound_program_impl(
                 )
                 init_str: str | None = None
                 init_expr = None
+                init_is_scalar_fill = False
                 is_comp_alloc = bool(comp_role and comp_role.allocatable)
                 is_comp_ptr = bool(comp_role and comp_role.pointer)
                 is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
@@ -1724,23 +1725,13 @@ def _lower_bound_program_impl(
                             and isinstance(comp_shape, ShapeSpec)
                             and comp_shape.dimensions
                         ):
-                            dim_cnt = 1
-                            static_ok = True
-                            for c_dim in comp_shape.dimensions:
-                                c_lo = guarded_case_value_or_none(c_dim.lower_value, case_guard, arena)
-                                c_hi = guarded_case_value_or_none(c_dim.upper_value, case_guard, arena)
-                                if isinstance(c_lo, int) and isinstance(c_hi, int):
-                                    dim_cnt *= max(0, c_hi - c_lo + 1)
-                                else:
-                                    static_ok = False
-                                    break
-                            if static_ok and 0 < dim_cnt <= 4096:
-                                init_expr = CppInitializerList(elements=[init_expr] * dim_cnt)
+                            init_is_scalar_fill = True
                 return CppStructMember(
                     name=comp_name,
                     type=m_cpp_type,
                     init=init_str,
                     init_expr=init_expr,
+                    init_is_scalar_fill=init_is_scalar_fill,
                     is_allocatable=is_comp_alloc,
                     is_zero_sized=is_comp_zero_sized,
                 )

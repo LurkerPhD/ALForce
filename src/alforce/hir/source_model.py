@@ -2257,3 +2257,50 @@ def iter_source_nested_stmt_ids(
     elif isinstance(item, SourceUnitBodySyntax):
         for body_item in item.source_order:
             yield from iter_source_nested_stmt_ids(body_item.child, get_node)
+
+
+def iter_source_value_child_node_ids(value: object) -> Iterator[NodeID]:
+    """Yield every direct child ``NodeID`` reachable inside a ``SourceSyntaxValue``.
+
+    Descends exhaustively through every structured ``SourceSyntaxValue`` container
+    defined in this module (``SourceChild``, ``SourceActual`` and its payload
+    variants, ``SourceSequenceValue``, ``SourceChoice``, ``SourceFieldValueChoice``,
+    ``SourceUnitBodySyntax``, ``SourceMappingValue``, ``SourceDummyArgument``,
+    ``SourceTypeSelectorSyntax``, ``SourceTypeSelectorSiteSyntax``, and
+    ``SourceTypeParameterSyntax``), stopping at child ``NodeID`` references
+    without dereferencing child ``SourceNode`` records.
+    """
+    stack: list[object] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, SourceChild):
+            yield cur.node_id
+        elif isinstance(cur, SourceActual):
+            stack.append(cur.value)
+        elif isinstance(cur, (ExpressionActual, PercentValueActual)):
+            yield cur.expression_node
+        elif isinstance(cur, GuardedExpressionActual):
+            stack.append(cur.choice)
+        elif isinstance(cur, SourceSequenceValue):
+            stack.extend(reversed(cur.items))
+        elif isinstance(cur, SourceChoice):
+            for alt in reversed(cur.alternatives):
+                stack.extend(reversed(alt.items))
+        elif isinstance(cur, SourceFieldValueChoice):
+            for val_alt in reversed(cur.alternatives):
+                stack.append(val_alt.value)
+        elif isinstance(cur, SourceUnitBodySyntax):
+            for body_item in reversed(cur.source_order):
+                stack.append(body_item.child)
+        elif isinstance(cur, SourceMappingValue):
+            for entry in reversed(cur.entries):
+                stack.append(entry.value)
+        elif isinstance(cur, SourceDummyArgument):
+            stack.append(cur.value)
+        elif isinstance(cur, SourceTypeSelectorSyntax):
+            stack.append(cur.syntax)
+            stack.append(cur.expression)
+        elif isinstance(cur, SourceTypeSelectorSiteSyntax):
+            stack.append(cur.selector)
+        elif isinstance(cur, SourceTypeParameterSyntax):
+            stack.append(cur.value)

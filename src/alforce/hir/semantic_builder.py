@@ -3055,6 +3055,18 @@ class SemanticBuilder:
         self._require_open_read()
         self._invalid_subdomains.append(record)
 
+    def enclosing_unit_guard(self, scope_id: ScopeID) -> GuardID:
+        """Guard of the nearest enclosing program unit for *scope_id*, or TRUE."""
+        self._require_open_read()
+        units_by_scope = {u.unit_scope: u for u in self._units}
+        cur: ScopeID | None = scope_id
+        while cur is not None:
+            unit = units_by_scope.get(cur)
+            if unit is not None:
+                return self.node_guard(unit.unit_node_id)
+            cur = self.parent_scope_of(cur) or cur.parent
+        return self._arena.true()
+
     def try_isolate_invalid_subdomain(
         self,
         scope_id: ScopeID,
@@ -3064,25 +3076,41 @@ class SemanticBuilder:
         *,
         status: ConfigDomainStatus = ConfigDomainStatus.SOURCE_INVALID,
         candidate_entities: tuple[EntityID, ...] = (),
+        domain_guard: GuardID | None = None,
+        require_known: bool = False,
     ) -> bool:
         """Canonical sparse-domain isolation primitive (Spec §10).
 
-        Isolates *guard* as an ``InvalidSubdomainRecord`` if and only if:
-          1. *guard* is provably empty (``Proof.NO`` — already vacuous, returns ``True``), or
-          2. *guard* is provably satisfiable (``Proof.YES``) AND its global
-             complement ``~guard`` is provably satisfiable (``Proof.YES``).
-
-        Returns ``False`` conservatively whenever *guard* is ``Proof.UNKNOWN``,
-        or ``~guard`` is ``Proof.NO`` (whole-domain invalid) or ``Proof.UNKNOWN``.
+        Isolates *guard* as an ``InvalidSubdomainRecord`` if a valid sibling
+        configuration exists in *domain_guard* (default: global ``TRUE``):
+          - If *guard* is ``Proof.NO`` (vacuous), returns ``True`` without
+            recording.
+          - When *require_known* is ``True`` (e.g. unbound identifier
+            resolution in ``CollectionValidationPass``), ``Proof.UNKNOWN`` on
+            *guard* or on the complement ``domain_guard & ~guard`` is
+            conservatively rejected (returns ``False``).
+          - When *require_known* is ``False`` (e.g. ``#elif MACRO == val``
+            arithmetic kind arms whose macro value is proof-unknown), isolation
+            succeeds whenever ``domain_guard & ~guard`` is not provably
+            unsatisfiable (``is not Proof.NO``).
         """
         self._require_open_read()
         arena = self._arena
         sat = arena.satisfiable(guard)
         if sat is Proof.NO:
             return True
-        if sat is Proof.UNKNOWN:
+        if require_known and sat is Proof.UNKNOWN:
             return False
-        if arena.satisfiable(arena.not_(guard)) is not Proof.YES:
+        comp = (
+            arena.not_(guard)
+            if domain_guard is None
+            else arena.and_(domain_guard, arena.not_(guard))
+        )
+        comp_sat = arena.satisfiable(comp)
+        if require_known:
+            if comp_sat is not Proof.YES:
+                return False
+        elif comp_sat is Proof.NO:
             return False
         self._invalid_subdomains.append(
             InvalidSubdomainRecord(

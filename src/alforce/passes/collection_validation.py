@@ -130,6 +130,8 @@ class CollectionValidationPass(Pass):
                         f"undeclared identifier '{ref.name}' under IMPLICIT NONE",
                         status=ConfigDomainStatus.SOURCE_INVALID,
                         candidate_entities=tuple(c.entity_id for c in res.cases),
+                        domain_guard=builder.enclosing_unit_guard(ref.scope_id),
+                        require_known=True,
                     )
                 ):
                     pass

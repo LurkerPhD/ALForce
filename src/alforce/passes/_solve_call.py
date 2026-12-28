@@ -777,8 +777,10 @@ def _solve_call_expr(
             )
             if not is_covered:
                 missing_call_g = arena.or_(guarded_type.missing, guarded_rank.missing)
+                is_scoped_callee = target is not None and target.unit_scope.parent is not None
                 if (
-                    guarded_type.cases
+                    is_scoped_callee
+                    and guarded_type.cases
                     and guarded_rank.cases
                     and arena.satisfiable(guarded_type.conflict) is Proof.NO
                     and arena.satisfiable(guarded_rank.conflict) is Proof.NO

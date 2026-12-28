@@ -46,26 +46,25 @@ def _run_full(tmp_path: Path, filename: str, source: str) -> tuple[dict, PassCon
     return parsed, ctx, res
 
 
-def test_whole_unit_ifdef_undeclared_var_isolated_in_module_and_toplevel(
+def test_unit_domain_vs_branch_domain_undeclared_var_contract(
     tmp_path: Path,
 ) -> None:
-    mod_src = """\
-module m_guarded
+    # Guarded dead branch INSIDE a valid subroutine -> isolated as SOURCE_INVALID.
+    branch_src = """\
+module m_branch
   implicit none
 contains
-#ifdef ONLY_WHEN
-  subroutine s()
-    implicit none
-    bogus = 1
-  end subroutine s
-#endif
   subroutine ok_sub(x)
     integer, intent(out) :: x
+#ifdef DEAD_BRANCH
+    bogus = 1
+#else
     x = 42
+#endif
   end subroutine ok_sub
-end module m_guarded
+end module m_branch
 """
-    parsed, ctx, res = _run_full(tmp_path, "mod_sub.F90", mod_src)
+    parsed, ctx, res = _run_full(tmp_path, "branch_sub.F90", branch_src)
     assert parsed["status"] == "ok", parsed.get("errors")
     assert res.ok, list(res.diagnostics.errors())
     assert ctx.bound_program is not None
@@ -74,6 +73,9 @@ end module m_guarded
         for rec in ctx.bound_program.invalid_subdomains
     ), ctx.bound_program.invalid_subdomains
 
+    # Wholly #ifdef-guarded subroutine with unconditional undeclared variable has
+    # no valid sibling within the unit -> rejected as E_UNBOUND (matching
+    # test_gap_guarded_external_typespec_macro.py contract).
     top_src = """\
 #ifdef ONLY_WHEN
 subroutine s()
@@ -87,14 +89,38 @@ subroutine ok_sub(x)
   x = 7
 end subroutine ok_sub
 """
-    parsed2, ctx2, res2 = _run_full(tmp_path, "top_sub.F90", top_src)
+    parsed2, _ctx2, res2 = _run_full(tmp_path, "top_sub.F90", top_src)
     assert parsed2["status"] == "ok", parsed2.get("errors")
-    assert res2.ok, list(res2.diagnostics.errors())
-    assert ctx2.bound_program is not None
+    assert not res2.ok
+    assert any(d.code == "E_UNBOUND" for d in res2.diagnostics.errors())
+
+    # By contrast, a wholly #ifdef-guarded subroutine calling an undeclared
+    # function isolates via global complement (BEMT WriteDEBUGValuesToFile).
+    fn_src = """\
+module m_guarded_fn
+  implicit none
+contains
+#ifdef DEBUG_ONLY
+  subroutine dbg(x)
+    real, intent(in) :: x
+    real :: y
+    y = no_such_fn(x)
+  end subroutine dbg
+#endif
+  subroutine ok_sub(x)
+    integer, intent(out) :: x
+    x = 7
+  end subroutine ok_sub
+end module m_guarded_fn
+"""
+    parsed3, ctx3, res3 = _run_full(tmp_path, "guarded_fn_sub.F90", fn_src)
+    assert parsed3["status"] == "ok", parsed3.get("errors")
+    assert res3.ok, list(res3.diagnostics.errors())
+    assert ctx3.bound_program is not None
     assert any(
-        rec.status is ConfigDomainStatus.SOURCE_INVALID and "'bogus'" in rec.reason
-        for rec in ctx2.bound_program.invalid_subdomains
-    ), ctx2.bound_program.invalid_subdomains
+        rec.status is ConfigDomainStatus.SOURCE_INVALID and "'no_such_fn'" in rec.reason
+        for rec in ctx3.bound_program.invalid_subdomains
+    ), ctx3.bound_program.invalid_subdomains
 
 
 def test_p0_2_save_nonconstant_array_rejected_at_semantic_solve(tmp_path: Path) -> None:
@@ -245,8 +271,13 @@ def test_try_isolate_invalid_subdomain_rejects_proof_unknown() -> None:
     builder_arena = builder.guard_arena()
     fid = FileID(key=("u.F90",))
     nid = NodeID(fid, ("File",))
-    sid = ScopeID(fid, ScopeKind.MODULE, nid)
+    sid = ScopeID(fid, ScopeKind.MODULE, None, nid)
     opaque_g = builder_arena.unknown(("u.F90", 1), ("u.F90", 0), ("X", ">", "Y"))
     assert builder_arena.satisfiable(opaque_g) is Proof.UNKNOWN
-    assert builder.try_isolate_invalid_subdomain(sid, nid, opaque_g, "opaque") is False
+    assert (
+        builder.try_isolate_invalid_subdomain(
+            sid, nid, opaque_g, "opaque", require_known=True
+        )
+        is False
+    )
     assert not builder.invalid_subdomains()

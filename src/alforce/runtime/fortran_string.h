@@ -4800,7 +4800,15 @@ template<typename S> inline size_t _slen(const substr_proxy<S>& s) {
     return s.size();
 }
 template<typename S> inline const char* _sptr(const substr_proxy<S>& s) {
-    return s.data();
+    return s.size() ? s.data() : "";
+}
+template<typename SA, typename SB>
+inline size_t _slen(const _fstr_concat<SA, SB>& s) {
+    return detail::char_scalar_len(s);
+}
+template<typename SA, typename SB>
+inline const char* _sptr(const _fstr_concat<SA, SB>& s) {
+    return detail::char_scalar_data(s);
 }
 template<typename S> inline size_t _slen(const scalar_ptr<S>& s) {
     return s.ptr_ ? _slen(*s.ptr_) : 0;
@@ -4924,76 +4932,49 @@ R scan(const S& s, char c, bool back = false) {
 
 // ── INDEX(s, sub, back) — the operand-shape fallback ─────────────
 //
-// INDEX is a SUBSTRING search (F2018 16.9.118), not a character-set scan:
+// INDEX is a SUBSTRING search (F2018 16.9.100), not a character-set scan:
 // every character of the needle must match in sequence.  The overload set
-// above names one entry per spelling the lowering emits (literal / char /
-// fstring<N> / fstring_view / fstring_dyn / std::string); a shape it does not
-// name had NO entry at all — the deferred-length receiver (``fortran_char``)
-// reported by the corpus, and likewise ``INDEX(view, view)``.  This fallback
-// is written in terms of the ``_sptr`` / ``_slen`` pair, so it accepts
-// exactly the operand shapes this header defines as CHARACTER: a shape is
-// taught to the whole family by teaching it that pair (see ``scan``), never
-// by adding one more overload per intrinsic.
+// above names fast/legacy entries for common spellings; every other pair of
+// CHARACTER scalar operands — including literals, deferred-length
+// ``fortran_char``, ``fstring_dyn``, ``_fstr_concat``, and ``substr_proxy``
+// sections as either haystack or needle — is served by this fallback through
+// the single ``_sptr`` / ``_slen`` protocol pair (the same pair ``scan`` and
+// ``verify`` use).
 //
-// It is LESS specialized than every named overload above, so a spelling with
-// its own entry still gets it.  ``substr_proxy`` is EXCLUDED on purpose: a
-// section already binds the named ``index(..., const substr_proxy<S>&)``
-// overloads (which materialize a ``std::string`` first), and letting this
-// fallback take a proxy reads the section's OWNER through a view whose
-// lifetime is the full expression — a stack-use-after-scope, measured to
-// answer 0 at -O2 where the named overload answers the position.
-template<typename S, typename T>
-f2c_i4 _index_n(const S& s, const T& sub, bool back, int) {
-    const char* n = _sptr(sub);
-    const size_t nlen = n ? _slen(sub) : 0;
-    if (nlen == 0) return 1;                      // INDEX(s, '') = 1
-    const char* h = _sptr(s);
-    const size_t hlen = h ? _slen(s) : 0;
-    if (nlen > hlen) return 0;
-    if (back) {
-        for (size_t i = hlen - nlen + 1; i-- > 0; ) {
-            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<f2c_i4>(i + 1);
-        }
-    } else {
-        for (size_t i = 0; i + nlen <= hlen; ++i) {
-            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<f2c_i4>(i + 1);
-        }
-    }
-    return 0;
-}
-
-// The generic INDEX binds only when BOTH operands are CHARACTER AND neither is
-// a section (a section keeps its named overloads, above).
-template<typename X> struct _is_index_proxy : std::false_type {};
-template<typename S> struct _is_index_proxy<substr_proxy<S>> : std::true_type {};
-
+// Historically ``substr_proxy`` was excluded here because ``_sptr`` lacked a
+// direct ``substr_proxy`` overload and converted proxies to a temporary
+// ``std::string`` whose pointer dangled across statements in ``_index_n``.
+// Now ``_sptr(const substr_proxy<S>&)`` reads the live window directly AND
+// forwarding in a single call expression to ``_index_bytes<R>`` keeps any
+// temporary operand alive for the entire search, while also preserving
+// F2018's ``BACK=.TRUE.`` empty-needle result (``LEN(STRING) + 1``) and
+// arbitrary result kind ``R``.
 template<typename X, typename = void> struct _is_index_operand : std::false_type {};
 template<typename X>
 struct _is_index_operand<X, std::void_t<
         decltype(_slen(std::declval<const std::decay_t<X>&>())),
         decltype(_sptr(std::declval<const std::decay_t<X>&>()))>>
-    : std::integral_constant<bool, !_is_index_proxy<std::decay_t<X>>::value> {};
+    : std::true_type {};
 template<typename X>
 inline constexpr bool _is_index_operand_v = _is_index_operand<X>::value;
 
 template<typename R = f2c_i4, typename S, typename T,
          std::enable_if_t<_is_index_operand_v<S> && _is_index_operand_v<T>, int> = 0>
 inline R index(const S& s, const T& sub, bool back = false) {
-    return static_cast<R>(_index_n(s, sub, back, 0));
+    return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
 }
 
-// A SECTION as the HAYSTACK — ``INDEX(chrs(14:), expr)`` (F2018 9.4.2 makes
-// the section a CHARACTER value like any other).  The generic overload above
-// excludes proxies on purpose (a section already binds the named
-// ``index(..., const substr_proxy<S>&)`` overloads as its NEEDLE, and reading
-// the owner through a view there was a stack-use-after-scope).  Here the
-// proxy is the haystack, so it is MATERIALIZED first — one owned
-// ``std::string`` of the window — and the search then runs over that copy.
-// Without this the reference had no candidate at all (measured:
-// gap_dg_substr_5's ``INDEX(chrs(:12), expr)``).
+// A SECTION as the HAYSTACK — ``INDEX(chrs(14:), expr)`` (F2018 9.4.2).
+// Kept for non-``_is_index_operand`` needles such as bare ``char``
+// (``ACHAR(9)``); when ``sub`` itself satisfies ``_is_index_operand``,
+// dispatch straight to ``_index_bytes`` without allocating a copy of ``s``.
 template<typename R = f2c_i4, typename S, typename T>
 inline R index(const substr_proxy<S>& s, const T& sub, bool back = false) {
-    return index<R>(s.str(), sub, back);
+    if constexpr (_is_index_operand_v<T>) {
+        return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
+    } else {
+        return index<R>(s.str(), sub, back);
+    }
 }
 
 // ── Padded comparison over any CHARACTER value ─────────────────

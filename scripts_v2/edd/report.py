@@ -102,13 +102,15 @@ def validate_report(report: dict, entry_id: str,
     # need_help declares the committed test case itself broken — outside
     # the reach of any src/ fix — so there is no src/ change to declare;
     # its files_changed is descriptive (may be empty or name the broken
-    # test infra).  Enforcing the src/ scope here would reject the report
-    # and blind-retry a case that can never be fixed by src/ (observed:
-    # the test_lexer need_help report was rejected on its tests/ path and
-    # the entry looped forever instead of being parked for review).
-    is_need_help = report.get('conclusion') == 'need_help'
+    # test infra).  not_fixed may also legitimately leave src/ untouched
+    # (files_changed=[]) when the agent proves an irreconcilable blocker
+    # without fabricating an ad-hoc hack.  Enforcing non-empty files_changed
+    # there would reject a valid not_fixed report as a schema violation and
+    # erase its root_cause before the workflow sees it.
+    is_need_help = conclusion == 'need_help'
+    allows_empty_files = conclusion in ('need_help', 'not_fixed')
     if not isinstance(files, list) or not files:
-        if not is_need_help:
+        if not isinstance(files, list) or not allows_empty_files:
             errors.append("files_changed must be a non-empty list")
     else:
         has_src = any(isinstance(f, str) and f.startswith('src/')

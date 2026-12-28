@@ -676,3 +676,57 @@ def test_monitor_dedupes_tree_monotonic_by_prev_unit_key(
     assert len(mono5) == 1
     assert mono5[0]['is_new'] is True
     assert mono5[0]['status'] == 'open'
+
+
+def test_monitor_heartbeat_and_tool_calls_scoped_to_current_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reusing a unit_key in a fresh run must never inherit stale heartbeats
+    or tool_call counts from a prior run_id."""
+    db_path = tmp_path / '.alforce' / 'state.db'
+    now_ts = datetime(2026, 12, 28, 9, 52, 20).timestamp()
+    ukey = 'tdd:fix:test_gap_demo:2'
+
+    with store.Store(db_path) as s:
+        # Prior run hours earlier left a heartbeat + 100 tool calls under same unit_key.
+        s.events.emit(
+            'unit.heartbeat',
+            run_id='old-run-id',
+            workflow_id='wf-old',
+            unit_key=ukey,
+            data={'state': 'running_tool', 'elapsed_s': 360.0, 'tool_calls': 100},
+            ts='2026-12-28 06:01:43',
+        )
+        for idx in range(90):
+            s.events.emit(
+                'agent.tool_call',
+                run_id='old-run-id',
+                workflow_id='wf-old',
+                unit_key=ukey,
+                data={'tool_name': 'run_command', 'idx': idx},
+                ts='2026-12-28 06:01:40',
+            )
+        # Fresh run just started 1 second ago and has not emitted its first heartbeat yet.
+        s.units.start(
+            ukey,
+            workflow_id='wf-new',
+            run_id='new-run-id',
+            corpus='',
+            kind='tdd_agent_fix',
+            started='2026-12-28 09:52:19',
+        )
+
+    monkeypatch.setattr(monitor, '_list_running_workflows', lambda _r, _a: ([], None))
+    monkeypatch.setattr(monitor, '_describe_workflow', lambda _r, _a, _w, _rid=None: None)
+    monkeypatch.setattr(monitor, '_has_uncommitted_changes', lambda _r, _d: False)
+    monkeypatch.setattr(
+        monitor.daemon,
+        'inspect_daemons',
+        lambda **_kw: {'temporal': [{}], 'worker': [{}], 'monitor': [{}], 'mcp': [{}], 'run_wait': [], 'warnings': []},
+    )
+
+    sweep = monitor.inspect_once(tmp_path, db_path=db_path, check_productivity=False, now_ts=now_ts)
+    kinds = {a['kind'] for a in sweep['upserted']}
+    assert 'heartbeat_stale' not in kinds
+    assert 'agent_long_no_artifact' not in kinds

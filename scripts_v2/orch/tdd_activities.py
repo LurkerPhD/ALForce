@@ -527,6 +527,9 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
 
         if conclusion != 'fixed':
             _reopen_entry(s, entry.id)
+            rc_summary = str((rep or {}).get('root_cause') or '').strip().splitlines()
+            rc_first = rc_summary[0][:240] if rc_summary else ''
+            reason = f'conclusion={conclusion}: {rc_first}' if rc_first else f'conclusion={conclusion}'
             out = asdict(TddFixResult(
                 outcome='retry',
                 conclusion=conclusion,
@@ -534,7 +537,7 @@ def u_tdd_agent_fix(inp: TddFixInput) -> TddFixResult:
                 report=rep,
                 src_worktree_hash=src_wh,
                 tests_worktree_hash=tests_wh,
-                reason=f'conclusion={conclusion}',
+                reason=reason,
             ))
             events.emit_unit_finish(sink, unit_key, status='completed', result=out)
             return out

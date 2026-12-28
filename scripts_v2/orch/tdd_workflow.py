@@ -225,6 +225,7 @@ class TddWorkflow:
         run_key = f'{info.workflow_id}:{info.run_id}'
         attempts_by_entry: dict[str, int] = {}
         retry_reasons_by_entry: dict[str, str] = {}
+        consecutive_not_fixed_by_entry: dict[str, int] = {}
         review_rejects_by_entry: dict[str, int] = {}
         baseline_open_by_entry: dict[str, dict[str, list[Any]]] = {}
         sticky_entry_id = ''
@@ -365,11 +366,30 @@ class TddWorkflow:
                     )
                 if fix_res.outcome == 'retry':
                     sticky_entry_id = entry_id
+                    if fix_res.reason:
+                        retry_reasons_by_entry[entry_id] = str(fix_res.reason).strip()
+                    rep_files = (fix_res.report or {}).get('files_changed') if isinstance(fix_res.report, dict) else None
+                    if fix_res.conclusion == 'not_fixed' and isinstance(rep_files, list) and not rep_files:
+                        consecutive_not_fixed_by_entry[entry_id] = (
+                            consecutive_not_fixed_by_entry.get(entry_id, 0) + 1
+                        )
+                        if consecutive_not_fixed_by_entry[entry_id] >= 2:
+                            return self._finish(
+                                WorkflowStatus.PAUSED,
+                                exit_code=PAUSE_EXIT_CODE,
+                                reason=(
+                                    f'consecutive not_fixed for {entry_id}: '
+                                    f'{fix_res.reason or "blocked outside src/"}'
+                                ),
+                            )
+                    else:
+                        consecutive_not_fixed_by_entry[entry_id] = 0
                     # Clean-stop boundary #3: after failed/reopened attempt
                     ctrl = self._check_control()
                     if ctrl is not None:
                         return ctrl
                     continue
+                consecutive_not_fixed_by_entry[entry_id] = 0
 
                 src_wh = fix_res.src_worktree_hash
                 tests_wh = fix_res.tests_worktree_hash

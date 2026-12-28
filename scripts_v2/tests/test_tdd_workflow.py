@@ -2373,6 +2373,47 @@ def test_verify_cache_invalidates_when_flow_or_config_changes(
     assert fr3.passed and not fr3.skipped and full_calls == 2
 
 
+def test_tdd_workflow_pauses_after_two_consecutive_empty_not_fixed(tmp_path, temporal_server):
+    """Two consecutive valid not_fixed reports with files_changed=[] must pause
+    cleanly instead of blind-retrying up to max_iterations, while passing the
+    first reason into attempt 2's supervisor_hint."""
+    seen_hints: list[str] = []
+
+    @activity.defn(name=ACT_TDD_SELECT_ENTRY)
+    def sel_nf(inp: TddSelectInput) -> TddSelectResult:
+        return TddSelectResult(
+            has_entry=True, outcome='next', entry_id='gap_conflict',
+            entry_kind='unit', test_name='gap_conflict', head_before='abc',
+        )
+
+    @activity.defn(name=ACT_TDD_AGENT_FIX)
+    def fix_nf(inp: TddFixInput) -> TddFixResult:
+        seen_hints.append(inp.supervisor_hint)
+        return TddFixResult(
+            outcome='retry',
+            conclusion='not_fixed',
+            report={'conclusion': 'not_fixed', 'files_changed': [], 'root_cause': 'legacy test conflict'},
+            reason='conclusion=not_fixed: legacy test conflict',
+        )
+
+    res = asyncio.run(
+        _run_wf(
+            temporal_server,
+            TddWorkflowInput(
+                repo_root='', db_path='', max_iterations=5, deterministic_max_attempts=1,
+            ),
+            [sel_nf, fix_nf],
+            wf_id=f'test-nf-pause-{int(time.time() * 1000)}',
+            task_queue=f'tq-nf-{os.getpid()}',
+        )
+    )
+    assert res.status == WorkflowStatus.PAUSED.value
+    assert res.exit_code == PAUSE_EXIT_CODE
+    assert 'consecutive not_fixed for gap_conflict' in res.reason
+    assert len(seen_hints) == 2
+    assert 'legacy test conflict' in seen_hints[1]
+
+
 
 
 

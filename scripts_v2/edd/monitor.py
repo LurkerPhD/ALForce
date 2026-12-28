@@ -195,12 +195,27 @@ def inspect_once(
                 continue
             wid = str(u.get('workflow_id') or '')
             rid = str(u.get('run_id') or '')
+            started = str(u.get('started') or '')
             corpus = str(u.get('corpus') or '')
             kind = str(u.get('kind') or '')
+
+            ev_clauses = ['unit_key = ?']
+            ev_params: list[Any] = [ukey]
+            if rid:
+                ev_clauses.append('run_id = ?')
+                ev_params.append(rid)
+            elif wid:
+                ev_clauses.append('workflow_id = ?')
+                ev_params.append(wid)
+            if started:
+                ev_clauses.append('ts >= ?')
+                ev_params.append(started)
+            ev_where = ' AND '.join(ev_clauses)
+
             hb_row = s.conn.execute(
                 "SELECT ts, data_json FROM events WHERE kind = 'unit.heartbeat' "
-                'AND unit_key = ? ORDER BY id DESC LIMIT 1',
-                (ukey,),
+                f'AND {ev_where} ORDER BY id DESC LIMIT 1',
+                ev_params,
             ).fetchone()
             hdata: dict[str, Any] = {}
             if hb_row is not None:
@@ -237,7 +252,7 @@ def inspect_once(
                         },
                     })
             elif kind in ('et_agent', 'tdd_agent_fix'):
-                started_ts = _parse_ts(u.get('started'))
+                started_ts = _parse_ts(started)
                 elapsed = (now - started_ts) if started_ts is not None else float(u.get('elapsed_s') or 0.0)
                 if elapsed > HEARTBEAT_STALE_MODEL_S:
                     candidates.append({
@@ -260,7 +275,7 @@ def inspect_once(
                     })
 
             if kind in ('et_agent', 'tdd_agent_fix'):
-                started_ts = _parse_ts(u.get('started'))
+                started_ts = _parse_ts(started)
                 wall_elapsed = (now - started_ts) if started_ts is not None else 0.0
                 hb_elapsed = hdata.get('elapsed_s')
                 elapsed_s = float(
@@ -271,8 +286,8 @@ def inspect_once(
                     tool_calls = int(hb_calls)
                 else:
                     tc_row = s.conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM events WHERE kind = 'agent.tool_call' AND unit_key = ?",
-                        (ukey,),
+                        f"SELECT COUNT(*) AS cnt FROM events WHERE kind = 'agent.tool_call' AND {ev_where}",
+                        ev_params,
                     ).fetchone()
                     tool_calls = int(tc_row['cnt']) if tc_row is not None else 0
 

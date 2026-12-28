@@ -238,3 +238,16 @@ def test_fixed_requires_src_entry():
     rep = {**_good(), 'files_changed': ['tests/e2e_single/gap_aaa_variant.f']}
     errs = report.validate_report(rep, 'gap_aaa')
     assert any('at least one src/' in e for e in errs)
+
+
+def test_not_fixed_allows_empty_files_changed_but_keeps_src_scope():
+    """not_fixed may leave src/ untouched (files_changed=[]), while any
+    declared files_changed entries must still stay under src/."""
+    nf = {**_good(), 'conclusion': 'not_fixed', 'files_changed': []}
+    assert report.validate_report(nf, 'gap_aaa') == []
+    # non-list files_changed stays invalid
+    errs_bad_type = report.validate_report({**nf, 'files_changed': None}, 'gap_aaa')
+    assert any('non-empty' in e for e in errs_bad_type)
+    # tests/ path in not_fixed stays out of scope
+    errs_scope = report.validate_report({**nf, 'files_changed': ['tests/x.f']}, 'gap_aaa')
+    assert any('out of scope' in e for e in errs_scope)

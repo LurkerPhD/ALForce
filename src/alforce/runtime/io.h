@@ -4971,6 +4971,19 @@ struct read_builder {
                         do { c = fgetc(fp); } while (c != '\n' && c != EOF);
                         clearerr(fp);
                     }
+                } else if (!_adv_no && unit_num != 0 && !is_active_internal_unit(unit_num)
+                           && _unit_info() && _unit_info()->dtio_child_depth > 0) {
+                    // Child formatted READ inside defined derived-type input
+                    // (F2018 12.6.4.8.3): do not discard the rest of the
+                    // current record so the next child transfer (formatted or
+                    // list-directed) continues from the exact position left by
+                    // this statement.
+                    long _unread = (long)(_record_len - _record_offset)
+                                   + (_record_ended_with_nl ? 1L : 0L);
+                    if (_unread > 0 && _record_offset >= 0 && _record_offset <= _record_len) {
+                        clearerr(fp);
+                        fseeko(fp, -_unread, SEEK_CUR);
+                    }
                 } else {
                     // The record-boundary probe below exists ONLY for
                     // records whose read stopped mid-record (longer than

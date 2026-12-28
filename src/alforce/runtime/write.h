@@ -1553,14 +1553,16 @@ inline bool format_has_dollar_control(const char* fmt) {
 // whole format.
 std::string fortran_format_to_printf(const char* fmt,
                                      bool* unlimited_group_out = nullptr,
-                                     bool* invalid_out = nullptr);
+                                     bool* invalid_out = nullptr,
+                                     bool add_trailing_newline = true);
 #if !defined(F2C_RT_EXTERN_DECL)
 F2C_RT_INLINE std::string fortran_format_to_printf(const char* fmt,
                                                    bool* unlimited_group_out,
-                                                   bool* invalid_out) {
+                                                   bool* invalid_out,
+                                                   bool add_trailing_newline) {
     if (unlimited_group_out) *unlimited_group_out = false;
     if (invalid_out) *invalid_out = false;
-    if (!fmt || !*fmt) return "%g\n";
+    if (!fmt || !*fmt) return add_trailing_newline ? "%g\n" : "%g";
 
     // Did this format contain anything gfortran rejects as MALFORMED?
     //
@@ -2301,8 +2303,9 @@ F2C_RT_INLINE std::string fortran_format_to_printf(const char* fmt,
 
     parse_group(1);
 
-    // Add newline
-    if (result.find('\n') == std::string::npos) {
+    // Add synthetic record-ending newline when requested and the format
+    // contains no '/' record breaks of its own.
+    if (add_trailing_newline && result.find('\n') == std::string::npos) {
         result += "\n";
     }
     if (invalid_out) *invalid_out = invalid;
@@ -3215,12 +3218,13 @@ namespace detail {
 // Parse + clean a no-data format into its final literal bytes (ONCE).
 // Mirrors the destructor's historical inline logic exactly so the cached
 // output is byte-identical to a fresh per-statement parse:
-//   fortran_format_to_printf → drop trailing \n/\r → strip \x02..\x07
-//   group markers and any printf %-specifiers (unfilled data descriptors).
+//   fortran_format_to_printf(..., add_trailing_newline=false) → strip
+//   \x02..\x07 group markers and any printf %-specifiers (unfilled data
+//   descriptors).  Real '/' record breaks stay in the bytes; the writer
+//   appends the statement-ending record break itself.
 inline std::string no_data_literal_bytes(const char* fmt) {
-    std::string pf_full = fortran_format_to_printf(fmt);
-    while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
-        pf_full.pop_back();
+    std::string pf_full = fortran_format_to_printf(
+        fmt, nullptr, nullptr, /*add_trailing_newline=*/false);
     std::string clean;
     for (size_t _i = 0; _i < pf_full.size(); ) {
         char c = pf_full[_i];
@@ -3718,7 +3722,10 @@ struct write_builder {
         if (UnitInfo* inf = _unit_info()) inf->sep_pending = true;
     }
     bool _advancing() const {
-        return !advance_val || std::strcmp(advance_val, "NO") != 0;
+        if (UnitInfo* inf = _unit_info()) {
+            if (__builtin_expect(inf->dtio_child_depth > 0, 0)) return false;
+        }
+        return !advance_val || strcasecmp(advance_val, "NO") != 0;
     }
     write_builder& unformatted()          { _discard_batching(); is_unformatted = true; return *this; }
     template<typename T>
@@ -4153,9 +4160,8 @@ struct write_builder {
                 spec_prefix_colons = _cached_fmt->spec_prefix_colons;
                 trailing_colon = _cached_fmt->trailing_colon;
             } else {
-            pf_full = fortran_format_to_printf(fmt, &has_unlimited_group);
-            while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
-                pf_full.pop_back();
+            pf_full = fortran_format_to_printf(
+                fmt, &has_unlimited_group, nullptr, /*add_trailing_newline=*/false);
             // Extract format specifiers (both printf %-specs and custom markers)
             has_repeat_group = false;
             std::string current_prefix;
@@ -5740,47 +5746,7 @@ F2C_RT_INLINE write_builder::~write_builder() {
                 trailing = *_lit;   // copy — trailing may be mutated by wrap
             } else {
                 // Cache full (4096): fall back to a fresh parse.
-                pf_full = fortran_format_to_printf(fmt);
-                while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
-                    pf_full.pop_back();
-                // Strip group boundary markers AND printf format specifiers
-                // (e.g. %3d, %8.4f) since no data-driven specs will consume
-                // them and they'd leak into output as literal text.
-                {
-                    std::string clean;
-                    for (size_t _i = 0; _i < pf_full.size(); ) {
-                        char c = pf_full[_i];
-                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
-                            _i++;
-                        } else if (c == '%') {
-                            if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
-                                // Escaped literal '%' (printf %%): keep one
-                                // literal '%' in the cleaned text.
-                                clean += '%';
-                                _i += 2;
-                            } else {
-                                // Skip the entire printf format specifier: %[flags][width][.precision]spec
-                                _i++;  // skip %
-                                while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
-                                       pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
-                                    _i++;
-                                while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
-                                    _i++;
-                                if (_i < pf_full.size() && pf_full[_i] == '.') {
-                                    _i++;
-                                    while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
-                                        _i++;
-                                }
-                                if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
-                                    _i++;  // skip conversion specifier
-                            }
-                        } else {
-                            clean += c;
-                            _i++;
-                        }
-                    }
-                    trailing = clean;
-                }
+                trailing = no_data_literal_bytes(fmt);
             }
             // A pure-literal no-data record (no \x08 positioning or \x01
             // data markers in the cleaned text) can be bulk-written in one
@@ -5895,7 +5861,7 @@ F2C_RT_INLINE write_builder::~write_builder() {
                 _emit_fmt_text(fp, iter_trailing.c_str());
             }
         }
-        if (!advance_val || strcasecmp(advance_val, "NO") != 0) {
+        if (_advancing()) {
             // Formatted with ADVANCE='YES': emit newline — at the end of
             // the record, which a preceding non-advancing Tn write may
             // have left PAST this statement's output (see
@@ -5997,7 +5963,7 @@ F2C_RT_INLINE write_builder::~write_builder() {
             if (_allow_fast_append) {
                 try { U.get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
             }
-            const bool _record_closed = (!advance_val || strcasecmp(advance_val, "NO") != 0);
+            const bool _record_closed = _advancing();
             if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos, _record_closed);
         }
     } else {
@@ -6147,7 +6113,7 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
         write(unit, fmt);
         return;
     }
-    if (__builtin_expect(_ip != nullptr && !_ip->has_fortran_connection(), 1)) {
+    if (__builtin_expect(_ip != nullptr && !_ip->has_fortran_connection() && _ip->dtio_child_depth == 0, 1)) {
         long append_pos = _ip->fmt_append_pos;
         if (append_pos >= 0) {
             size_t n = lit->size();
@@ -6805,29 +6771,14 @@ struct sprintf_builder {
             return;
         }
         bool _fmt_invalid = false;
-        std::string pf = fortran_format_to_printf(fmt, &has_unlimited_group, &_fmt_invalid);
-        // A format with no '/' edit descriptor produces exactly ONE record
-        // (F2018 12.6.2.2) — but fortran_format_to_printf always ends its
-        // translation with a record break, appending a SYNTHETIC one when
-        // the format has none of its own (it appends only when the
-        // translation contains no '\n' at all).  Retaining that one would
-        // make the array distributor read a second, empty record and blank
-        // the element after the record just written (measured:
-        // write(ioline,'(i2,i1)') 12, 4 left ioline(2) blank instead of
-        // untouched).  Only a REAL '/' keeps its trailing break.
-        bool _fmt_has_break = false;
-        for (const char* q = fmt; *q && !_fmt_has_break; ) {
-            if (*q == '\'' || *q == '"') {
-                char _q = *q++;
-                while (*q && *q != _q) q++;
-                if (*q) q++;
-            } else if (*q == '/') {
-                _fmt_has_break = true;
-            } else {
-                q++;
-            }
-        }
-        if (!_keep_trailing || !_fmt_has_break) {
+        // Request no synthetic trailing newline so every '\n' in pf comes
+        // from a real '/' edit descriptor (F2018 12.6.2.2 / 13.8.4).  An
+        // array internal file keeps those record breaks; a scalar internal
+        // file cannot grow across records and strips trailing newlines.
+        std::string pf = fortran_format_to_printf(
+            fmt, &has_unlimited_group, &_fmt_invalid,
+            /*add_trailing_newline=*/false);
+        if (!_keep_trailing) {
             while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
                 pf.pop_back();
         }
@@ -8538,10 +8489,31 @@ inline void listdirected_continue(int unit) {
 // ends it once afterwards.  Without this the last element either advanced
 // the record itself (putting the earlier elements on their own lines) or
 // left it unterminated.
+// Enter/leave a defined derived-type I/O child transfer on *unit*
+// (F2018 12.6.4.8.3).  While active, child formatted/list-directed WRITE
+// statements targeting *unit* do not advance the record on exit and ignore
+// ADVANCE= (only explicit '/' edit descriptors break records inside the
+// procedure, and the parent statement ends the record when it finishes), and
+// child formatted READ statements leave the unread remainder of the current
+// record in place for the next child transfer.
+inline void dtio_child_begin(int unit) {
+    if (unit == 0) return;
+    const int target = (unit == -1) ? 6 : unit;
+    units().get_info(target).dtio_child_depth++;
+}
+
+inline void dtio_child_end(int unit) {
+    if (unit == 0) return;
+    const int target = (unit == -1) ? 6 : unit;
+    UnitInfo& info = units().get_info(target);
+    if (info.dtio_child_depth > 0) info.dtio_child_depth--;
+}
+
 inline void listdirected_end(int unit) {
-    if (unit <= 0) return;
+    if (unit == 0) return;
+    const int target = (unit == -1) ? 6 : unit;
     UnitManager& U = units();
-    UnitInfo& info = U.get_info(unit);
+    UnitInfo& info = U.get_info(target);
     // The callee's own transfer may ALREADY have terminated the record (a
     // defined-I/O procedure writing with an advancing WRITE does exactly
     // that), and a list-directed record owes exactly ONE terminator.  Emitting
@@ -8549,8 +8521,19 @@ inline void listdirected_end(int unit) {
     // (measured: gap_dg_pr106731 printed ``n= 1 dummy  42.34675`` followed by
     // an empty line).  ``record_open`` is the unit's own statement of "the
     // record is still unterminated", which is this hook's whole question.
-    if (info.record_open && info.fp) fputc('\n', info.fp);
+    if (info.record_open && info.fp) {
+        fputc('\n', info.fp);
+        fflush(info.fp);
+        if (info.fmt_append_pos >= 0) {
+            info.fmt_append_pos += 1;
+            info.seq_trunc_end = info.fmt_append_pos;
+        } else if (info.is_sequential && info.fp != stdout && info.fp != stderr) {
+            long _pos = ftell(info.fp);
+            if (_pos >= 0) info.seq_trunc_end = _pos;
+        }
+    }
     info.record_open = false;
+    info.record_pad = -1;
     info.sep_pending = false;
 }
 

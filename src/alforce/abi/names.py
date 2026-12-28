@@ -1225,3 +1225,13 @@ def ew_map_fn_name(rank: int) -> str:
 def as_rank_fn_name(rank: int) -> str:
     """Return the C++ runtime helper stamping a known compile-time rank onto a lazy/section expr."""
     return f"f2c::as_rank<{rank}>"
+
+
+def dtio_child_begin_fn_name() -> str:
+    """Return the C++ runtime helper entering an external defined-I/O child transfer."""
+    return "f2c::dtio_child_begin"
+
+
+def dtio_child_end_fn_name() -> str:
+    """Return the C++ runtime helper leaving an external defined-I/O child transfer."""
+    return "f2c::dtio_child_end"

@@ -928,6 +928,12 @@ struct UnitInfo {
     // (gap_dg_advance_5's ``write(10,'(a,t1,a)',advance='no')`` followed by
     // an append).
     bool record_open = false;
+    // Active defined derived-type I/O child-transfer nesting depth
+    // (F2018 12.6.4.8.3).  While > 0 on this unit, child WRITE statements
+    // do not advance the record on exit and ignore ADVANCE=, and formatted
+    // child READ statements leave the unread tail of the current record in
+    // place for the next child transfer.
+    int dtio_child_depth = 0;
     // A list-directed record left OPEN (ADVANCE='NO') still owes its value
     // separator: the field writer emits one at the END of each value, which
     // only a terminating transfer may keep.  The next piece of the same
@@ -1383,6 +1389,7 @@ public:
         u.eof_read_pending = false;
         u.bof_after_rewind = false;
         u.record_open = false;
+        u.dtio_child_depth = 0;
         u.record_pad = -1;
         u.unf_buf.clear();
         u.unf_buf_file_pos = -1;

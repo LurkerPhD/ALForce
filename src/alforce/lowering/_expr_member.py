@@ -392,28 +392,37 @@ def _lower_member_expr(
     _comp_cpp_type = None
     if comp is not None and comp.type.cases:
         _comp_te = guarded_comp_type_or_none(comp.type, eff_guard, arena)
-        _comp_decls = program.entity(comp.entity).declarations
-        _comp_sh = (
-            guarded_case_value_or_none(_comp_decls[0].shape, eff_guard, arena)
-            if _comp_decls
-            else None
-        )
-        is_scalar_char_comp = (
-            not isinstance(_comp_sh, ShapeSpec)
-            and isinstance(_comp_te, IntrinsicTypeExpr)
-            and _comp_te.category is IntrinsicCategory.CHARACTER
-        )
-        # Whether this CHARACTER component is a deferred-length ALLOCATABLE
-        # one — split record storage, whose every access must go through the
-        # ``f2c::char_component_ref`` adapter (see
-        # ``type_mapping.is_char_component_storage_type``).  Asked of the
-        # component's resolved C++ type, the same authority the struct member
-        # was typed from, so the access and the declaration cannot disagree.
-        _comp_role_em = (
-            guarded_case_value_or_none(_comp_decls[0].role, eff_guard, arena)
-            if _comp_decls else None
-        )
         if isinstance(_comp_te, IntrinsicTypeExpr) and _comp_te.category is IntrinsicCategory.CHARACTER:
+            _comp_decls = program.entity(comp.entity).declarations
+            _active_sh = (
+                [
+                    sc.value
+                    for sc in _comp_decls[0].shape.cases
+                    if arena.satisfiable(arena.and_(eff_guard, sc.guard)) is not Proof.NO
+                ]
+                if _comp_decls
+                else []
+            )
+            _comp_sh = _active_sh[0] if len(_active_sh) == 1 else None
+            is_scalar_char_comp = bool(_active_sh) and all(
+                not isinstance(sh_v, ShapeSpec) for sh_v in _active_sh
+            )
+            # Whether this CHARACTER component is a deferred-length ALLOCATABLE
+            # one — split record storage, whose every access must go through the
+            # ``f2c::char_component_ref`` adapter (see
+            # ``type_mapping.is_char_component_storage_type``).  Asked of the
+            # component's resolved C++ type, the same authority the struct member
+            # was typed from, so the access and the declaration cannot disagree.
+            _active_roles = (
+                [
+                    rc.value
+                    for rc in _comp_decls[0].role.cases
+                    if arena.satisfiable(arena.and_(eff_guard, rc.guard)) is not Proof.NO
+                ]
+                if _comp_decls
+                else []
+            )
+            _comp_role_em = _active_roles[0] if len(_active_roles) == 1 else None
             from alforce.lowering.bound_array import decl_cpp_type as _dcpt_em
             from alforce.hir.semantic_plans import NoShape as _NoShape_em
             from alforce.type_mapping import is_char_component_storage_type as _icst_em

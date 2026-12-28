@@ -84,7 +84,8 @@ end module m_comms
 def test_guarded_macro_input_missing_with_resolved_use_still_rejects_unrelated_undeclared(
     tmp_path: Path,
 ) -> None:
-    source = """\
+    # Unconditional undeclared reference is whole-domain invalid and rejected.
+    source_uncond = """\
 module m_prov
   implicit none
   integer, parameter :: p = 1
@@ -98,13 +99,11 @@ module m_user
 #endif
 contains
   subroutine bad_sub()
-#ifdef OTHER_FLAG
     bogus = p
-#endif
   end subroutine bad_sub
 end module m_user
 """
-    parsed, _ctx, res = _run_full_pipeline_on_source(tmp_path, "m_user.F90", source)
+    parsed, _ctx, res = _run_full_pipeline_on_source(tmp_path, "m_user_uncond.F90", source_uncond)
     assert parsed["status"] == "ok", parsed.get("errors")
     assert not res.ok
     errors = list(res.diagnostics.errors())
@@ -112,3 +111,43 @@ end module m_user
         d.code == "E_UNBOUND" and "'bogus'" in d.message
         for d in errors
     ), errors
+
+    # P0-3A: Guarded unrelated undeclared reference under #ifdef OTHER_FLAG must
+    # isolate as SOURCE_INVALID and never be contaminated by #ifdef EXT_T's
+    # INPUT_MISSING record.
+    source_guarded = """\
+module m_prov2
+  implicit none
+  integer, parameter :: p = 1
+end module m_prov2
+
+module m_user2
+  use m_prov2
+  implicit none
+#ifdef EXT_T
+  EXT_T :: val
+#endif
+contains
+  subroutine bad_sub()
+#ifdef OTHER_FLAG
+    bogus = p
+#endif
+  end subroutine bad_sub
+end module m_user2
+"""
+    parsed2, ctx2, res2 = _run_full_pipeline_on_source(
+        tmp_path, "m_user_guarded.F90", source_guarded
+    )
+    assert parsed2["status"] == "ok", parsed2.get("errors")
+    assert res2.ok, list(res2.diagnostics.errors())
+    assert ctx2.bound_program is not None
+    bogus_recs = [
+        rec for rec in ctx2.bound_program.invalid_subdomains
+        if "'bogus'" in rec.reason
+    ]
+    assert bogus_recs, ctx2.bound_program.invalid_subdomains
+    assert all(rec.status is ConfigDomainStatus.SOURCE_INVALID for rec in bogus_recs), bogus_recs
+    assert any(
+        rec.status is ConfigDomainStatus.INPUT_MISSING and "EXT_T" in rec.reason
+        for rec in ctx2.bound_program.invalid_subdomains
+    ), ctx2.bound_program.invalid_subdomains

@@ -759,36 +759,33 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 if isinstance(vv, int) and not isinstance(vv, bool)
             ]
             cov = arena.or_(*(vg for vg, _vv, _vp in int_vals)) if int_vals else arena.false()
-            eff_cov = arena.or_(cov, _scope_invalid_guard(arm.scope_id))
-            if arena.implies(active_g, eff_cov) is not Proof.YES:
-                remaining = arena.and_(active_g, arena.not_(eff_cov))
-                macro_vals = [
+            scope_inv = _scope_invalid_guard(arm.scope_id)
+
+            def _eval_macro_vals(rem_g: GuardID) -> list[tuple[GuardID, tuple[OriginID, ...]]]:
+                return [
                     (vg, vp)
                     for vg, vv, vp in evaluator.eval_parameter_initializer(
-                        bnode, arm.scope_id, remaining, allow_macro_operand=True
+                        bnode, arm.scope_id, rem_g, allow_macro_operand=True
                     )
                     if isinstance(vv, BuildConstantExpression)
                 ]
+
+            if requires_static_shape:
+                eff_cov = arena.or_(cov, scope_inv)
+                if arena.implies(active_g, eff_cov) is Proof.YES:
+                    return int_vals
+                remaining = arena.and_(active_g, arena.not_(eff_cov))
+                macro_vals = _eval_macro_vals(remaining)
                 if macro_vals:
                     macro_cov = arena.or_(eff_cov, *(vg for vg, _vp in macro_vals))
-                    if requires_static_shape:
-                        macro_g = arena.or_(*(vg for vg, _vp in macro_vals))
-                        if arena.implies(active_g, macro_cov) is Proof.YES and _accept_invalid_guard(
-                            arm.scope_id,
-                            arm.entity_id.declaration_node,
-                            macro_g,
-                            f"array dimension bound for '{arm.var_name}' has unexpanded macro operand in static-storage declaration",
-                        ):
-                            return int_vals
-                    elif arena.implies(active_g, macro_cov) is Proof.YES:
-                        return [*int_vals, *((vg, None, vp) for vg, vp in macro_vals)]
-                    remaining = arena.and_(active_g, arena.not_(macro_cov))
-                if (is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)) and tcases:
-                    return [
-                        *int_vals,
-                        *((vg, None, vp) for vg, vp in macro_vals),
-                        (remaining, None, (arm.origin,)),
-                    ]
+                    macro_g = arena.or_(*(vg for vg, _vp in macro_vals))
+                    if arena.implies(active_g, macro_cov) is Proof.YES and _accept_invalid_guard(
+                        arm.scope_id,
+                        arm.entity_id.declaration_node,
+                        macro_g,
+                        f"array dimension bound for '{arm.var_name}' has unexpanded macro operand in static-storage declaration",
+                    ):
+                        return int_vals
                 if _guard_in_input_missing_subdomain(arm.scope_id, active_g):
                     return []
                 _emit_unsup(
@@ -798,7 +795,44 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     bnode,
                 )
                 return []
-            return int_vals
+
+            if arena.implies(active_g, cov) is Proof.YES:
+                return int_vals
+            remaining = arena.and_(active_g, arena.not_(cov))
+            macro_vals = _eval_macro_vals(remaining)
+            if macro_vals:
+                macro_cov = arena.or_(cov, *(vg for vg, _vp in macro_vals))
+                if arena.implies(active_g, macro_cov) is Proof.YES:
+                    return [*int_vals, *((vg, None, vp) for vg, vp in macro_vals)]
+                remaining = arena.and_(active_g, arena.not_(macro_cov))
+            if (is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)) and tcases:
+                t_cov = arena.or_(*(tg for tg, _tt, _tp in tcases))
+                dyn_g = arena.and_(remaining, t_cov)
+                uncov_after_dyn = arena.and_(remaining, arena.not_(t_cov))
+                if (
+                    arena.satisfiable(uncov_after_dyn) is Proof.NO
+                    or arena.implies(uncov_after_dyn, scope_inv) is Proof.YES
+                ):
+                    out_cases = [*int_vals, *((vg, None, vp) for vg, vp in macro_vals)]
+                    if arena.satisfiable(dyn_g) is not Proof.NO:
+                        out_cases.append((dyn_g, None, (arm.origin,)))
+                    return out_cases
+                return [
+                    *int_vals,
+                    *((vg, None, vp) for vg, vp in macro_vals),
+                    (remaining, None, (arm.origin,)),
+                ]
+            if arena.implies(remaining, scope_inv) is Proof.YES:
+                return [*int_vals, *((vg, None, vp) for vg, vp in macro_vals)]
+            if _guard_in_input_missing_subdomain(arm.scope_id, active_g):
+                return []
+            _emit_unsup(
+                CellKey(bnode, "R3", "dim_bound"),
+                "R3",
+                f"array dimension bound for '{arm.var_name}' is not a constant INTEGER expression in M5.d",
+                bnode,
+            )
+            return []
         if isinstance(bsc, int) and not isinstance(bsc, bool):
             return [(active_g, bsc, (arm.origin,))]
         if isinstance(bsc, str) and bsc.strip():
@@ -1367,6 +1401,13 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                     covered = arena.or_(covered, dt_g)
         rem = arena.and_(guard, arena.not_(covered)) if covered != arena.false() else guard
         if arena.satisfiable(rem) is not Proof.NO and not _guard_in_input_missing_subdomain(scope_id, rem):
+            if cases and _accept_invalid_guard(
+                scope_id,
+                node_id,
+                rem,
+                f"derived type '{var_type}' is unavailable in uncovered configuration branch",
+            ):
+                return cases
             _emit_conf(
                 CellKey(node_id, "R2", "derived_type"),
                 "E_UNBOUND",

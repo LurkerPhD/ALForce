@@ -27,7 +27,6 @@ from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
     IntrinsicTypeExpr,
     EntityID,
-    InvalidSubdomainRecord,
     ScopeID,
     EntityKind,
     GuardedValue,
@@ -699,7 +698,39 @@ def _plan_calls(state: OperationPlanState) -> None:
             )
         ):
             continue
+        def _try_isolate_call(iso_g: GuardID, reason: str) -> bool:
+            return builder.try_isolate_invalid_subdomain(
+                call.scope_id,
+                call.node_id,
+                iso_g,
+                reason,
+                status=ConfigDomainStatus.SOURCE_INVALID,
+            )
+
+        single_proc_guard: GuardID | None = (
+            proc_candidates[0][0]
+            if len(proc_candidates) == 1 and not iface_candidates
+            else None
+        )
+        eff_call_guard = call.guard
+        if single_proc_guard is not None:
+            uncov_callee_g = arena.and_(call.guard, arena.not_(single_proc_guard))
+            if arena.satisfiable(uncov_callee_g) is not Proof.NO:
+                if _try_isolate_call(
+                    uncov_callee_g,
+                    f"call to '{call.callee_name}' unavailable in uncovered configuration branch",
+                ):
+                    eff_call_guard = arena.and_(call.guard, single_proc_guard)
+                    if arena.satisfiable(eff_call_guard) is Proof.NO:
+                        continue
+
+        call_isolated_invalid = False
         if procedure and len(labels) != procedure.alternate_return_count:
+            if _try_isolate_call(
+                eff_call_guard,
+                f"alternate-return count differs for '{call.callee_name}'",
+            ):
+                continue
             dc.error("E_CONFLICT", f"alternate-return count differs for '{call.callee_name}'")
 
         if procedure:
@@ -730,11 +761,23 @@ def _plan_calls(state: OperationPlanState) -> None:
                 saw_keyword = True
                 keyword = actual.keyword.spelling.lower()
                 if keyword not in formal_names or not (procedure or sf_target or iface_proc):
+                    if _try_isolate_call(
+                        eff_call_guard,
+                        f"unknown keyword '{keyword}' for '{call.callee_name}'",
+                    ):
+                        call_isolated_invalid = True
+                        break
                     dc.error("E_CONFLICT", f"unknown keyword '{keyword}' for '{call.callee_name}'")
                     continue
                 position = formal_names.index(keyword)
             else:
                 if saw_keyword:
+                    if _try_isolate_call(
+                        eff_call_guard,
+                        f"positional actual follows a keyword for '{call.callee_name}'",
+                    ):
+                        call_isolated_invalid = True
+                        break
                     dc.error("E_CONFLICT", "positional actual follows a keyword")
                 position = next_pos
                 next_pos += 1
@@ -742,12 +785,26 @@ def _plan_calls(state: OperationPlanState) -> None:
                 if allow_abi_mismatch and not saw_keyword:
                     ordered.extend([None] * (position + 1 - len(ordered)))
                 else:
+                    if _try_isolate_call(
+                        eff_call_guard,
+                        f"too many actual arguments for '{call.callee_name}'",
+                    ):
+                        call_isolated_invalid = True
+                        break
                     dc.error("E_CONFLICT", f"too many actual arguments for '{call.callee_name}'")
                     continue
             if ordered[position] is not None:
+                if _try_isolate_call(
+                    eff_call_guard,
+                    f"duplicate actual argument for '{call.callee_name}'",
+                ):
+                    call_isolated_invalid = True
+                    break
                 dc.error("E_CONFLICT", f"duplicate actual argument for '{call.callee_name}'")
             else:
                 ordered[position] = actual
+        if call_isolated_invalid:
+            continue
 
         slot_values: list[GuardedValue[ArgumentPlan]] = []
         bindings: list[ActualBinding] = []
@@ -755,10 +812,16 @@ def _plan_calls(state: OperationPlanState) -> None:
             formal_cases = (formal_groups[position].cases if (procedure and position < len(formal_groups)) else ())
             init_iface_opt = any(
                 "OPTIONAL" in ip_o.param_attrs.get(ip_o.param_names[position], ())
-                for _ig_o, ip_o in (iface_candidates or ((call.guard, iface_proc),) if (iface_candidates or iface_proc is not None) else ())
+                for _ig_o, ip_o in (iface_candidates or ((eff_call_guard, iface_proc),) if (iface_candidates or iface_proc is not None) else ())
                 if ip_o is not None and position < len(ip_o.param_names)
             )
             if actual_opt is None and not formal_cases and not init_iface_opt:
+                if _try_isolate_call(
+                    eff_call_guard,
+                    f"missing argument for '{call.callee_name}'",
+                ):
+                    call_isolated_invalid = True
+                    break
                 dc.error("E_CONFLICT", f"missing argument for '{call.callee_name}'")
                 continue
             argument_cases: list[GuardedCase[ArgumentPlan]] = []
@@ -774,11 +837,20 @@ def _plan_calls(state: OperationPlanState) -> None:
                     *((ig, None, ip) for ig, ip in iface_candidates),
                 ]
                 if (len(proc_candidates) > 1 or (proc_candidates and iface_candidates))
-                else [(case.guard, case.value, None) for case in formal_cases]
+                else [
+                    (
+                        arena.and_(single_proc_guard, case.guard)
+                        if single_proc_guard is not None
+                        else case.guard,
+                        case.value,
+                        None,
+                    )
+                    for case in formal_cases
+                ]
                 if (procedure and formal_cases)
                 else [(ig, None, ip) for ig, ip in iface_candidates]
                 if iface_candidates
-                else [(call.guard, None, iface_proc)]
+                else [(eff_call_guard, None, iface_proc)]
             )
             for formal_guard, formal, alt_iface in alternatives:
                 cur_iface = (
@@ -818,11 +890,20 @@ def _plan_calls(state: OperationPlanState) -> None:
                     )
                 )
                 for actual_node in nodes:
-                    active = arena.and_(call.guard, formal_guard,
-                                        builder.node_guard(actual_node) if actual_node else call.guard)
+                    active = arena.and_(eff_call_guard, formal_guard,
+                                        builder.node_guard(actual_node) if actual_node else eff_call_guard)
                     if arena.satisfiable(active) is Proof.NO:
                         continue
                     if actual_node is None and formal is not None and not formal.optional and not (allow_abi_mismatch and not saw_keyword):
+                        if _try_isolate_call(
+                            active,
+                            f"missing required argument '{formal_names[position]}' for '{call.callee_name}'",
+                        ):
+                            eff_call_guard = arena.and_(eff_call_guard, arena.not_(active))
+                            if arena.satisfiable(eff_call_guard) is Proof.NO:
+                                call_isolated_invalid = True
+                                break
+                            continue
                         dc.error("E_CONFLICT", f"missing required argument '{formal_names[position]}'")
                         continue
                     inner_pct_val = unwrap_percent_val_node(builder, actual_node, active) if actual_node else None
@@ -1013,18 +1094,20 @@ def _plan_calls(state: OperationPlanState) -> None:
                                                     and actual_node and not arg_plan.actual_is_definable):
                                                 if (
                                                     _guard_in_input_missing(call.scope_id, case_guard)
-                                                    and arena.satisfiable(arena.not_(case_guard)) is Proof.YES
-                                                ):
-                                                    builder.add_invalid_subdomain(
-                                                        InvalidSubdomainRecord(
-                                                            guard=case_guard,
-                                                            node_id=call.node_id,
-                                                            scope_id=call.scope_id,
-                                                            status=ConfigDomainStatus.INPUT_MISSING,
-                                                            reason=f"non-definable argument for '{formal_names[position]}' under guarded INPUT_MISSING subdomain",
-                                                            candidate_entities=(),
-                                                        )
+                                                    and builder.try_isolate_invalid_subdomain(
+                                                        call.scope_id,
+                                                        call.node_id,
+                                                        case_guard,
+                                                        f"non-definable argument for '{formal_names[position]}' under guarded INPUT_MISSING subdomain",
+                                                        status=ConfigDomainStatus.INPUT_MISSING,
                                                     )
+                                                ):
+                                                    pass
+                                                elif _try_isolate_call(
+                                                    case_guard,
+                                                    f"non-definable argument for '{formal_names[position]}'",
+                                                ):
+                                                    pass
                                                 else:
                                                     dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
                                             argument_cases.append(GuardedCase(case_guard, arg_plan, (source.origin,)))
@@ -1041,7 +1124,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                 else:
                     merged.append(candidate)
             slot_values.append(make_guarded_value(
-                arena, call.guard, tuple(merged), kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                arena, eff_call_guard, tuple(merged), kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(call_id,)))
         def _is_indirect_decl_set(decls: tuple[BoundDeclaration, ...]) -> bool:
             from alforce.hir.semantic_values import StorageID, StorageKind
@@ -1319,7 +1402,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                 continue
             result_alternatives: list[tuple[GuardID, ProcedureResult]] = []
             for case in procedure.result.cases:
-                guard = arena.and_(call.guard, case.guard)
+                guard = arena.and_(eff_call_guard, case.guard)
                 if arena.satisfiable(guard) is Proof.NO:
                     continue
                 selected = case.value
@@ -1357,7 +1440,9 @@ def _plan_calls(state: OperationPlanState) -> None:
             variant_cases = tuple(ext_cases_all)
         else:
             variant_cases = tuple(_build_external_variant_cases(iface_proc, call.guard))
-        call_plan = CallPlan(call_id, call.guard, make_guarded_value(
-            arena, call.guard, variant_cases,
+        if call_isolated_invalid or arena.satisfiable(eff_call_guard) is Proof.NO:
+            continue
+        call_plan = CallPlan(call_id, eff_call_guard, make_guarded_value(
+            arena, eff_call_guard, variant_cases,
             kind=CoverageEvidenceKind.PLAN_CONSTRUCTION, input_ids=(call_id,)), tuple(slot_values))
         pending_call_plans.append((call_id, call_plan, call.node_id))

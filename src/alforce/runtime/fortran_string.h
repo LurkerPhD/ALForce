@@ -4535,229 +4535,6 @@ inline R _index_bytes(const char* h, size_t hlen, const char* n, size_t nlen, bo
     return 0;
 }
 
-template<typename R = f2c_i4, size_t N>
-R index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
-    std::string haystack(s.data(), N);
-    std::string needle(sub.data(), sub.len_trim());
-
-    if (needle.empty()) return 1;  // Fortran: INDEX(s, '') = 1
-
-    size_t pos;
-    if (back) {
-        pos = haystack.rfind(needle);
-    } else {
-        pos = haystack.find(needle);
-    }
-
-    if (pos == std::string::npos) return 0;
-    return static_cast<R>(pos + 1);  // 1-based
-}
-// Overload: fstring + const char*
-template<typename R = f2c_i4, size_t N>
-R index(const fstring<N>& s, const char* sub, bool back = false) {
-    if (!sub || !*sub) return 1;
-    // Single-char needle: scan the fixed buffer directly (memchr) — no
-    // std::string haystack/needle heap builds.  Converted per-character
-    // string routines (TO_UPPER's INDEX(LOW, s(I:I)) where s(I:I) lowers to
-    // a 1-char std::string) call this per character.
-    if (sub[1] == '\0') {
-        if (back) {
-            for (int i = (int)N - 1; i >= 0; --i)
-                if (s.data()[i] == sub[0]) return (f2c_i4)i + 1;
-        } else {
-            const char* p = static_cast<const char*>(
-                std::memchr(s.data(), sub[0], N));
-            if (p) return (f2c_i4)(p - s.data()) + 1;
-        }
-        return 0;
-    }
-    size_t sublen = std::strlen(sub);
-    std::string haystack(s.data(), N);
-    std::string needle(sub, sublen);
-
-    size_t pos;
-    if (back) pos = haystack.rfind(needle);
-    else pos = haystack.find(needle);
-
-    if (pos == std::string::npos) return 0;
-    return static_cast<R>(pos + 1);
-}
-
-// Overload: std::string (substring result) + const char*
-template<typename R = f2c_i4>
-inline R index(const std::string& s, const char* sub, bool back = false) {
-    if (!sub || !*sub) return 1;
-    size_t sublen = std::strlen(sub);
-    std::string needle(sub, sublen);
-
-    size_t pos;
-    if (back) pos = s.rfind(needle);
-    else pos = s.find(needle);
-
-    if (pos == std::string::npos) return 0;
-    return static_cast<R>(pos + 1);
-}
-
-// Overload: std::string + single char
-template<typename R = f2c_i4>
-inline R index(const std::string& s, char c, bool back = false) {
-    size_t pos;
-    if (back) pos = s.rfind(c);
-    else pos = s.find(c);
-
-    if (pos == std::string::npos) return 0;
-    return static_cast<R>(pos + 1);
-}
-
-// Overload: fstring<N> + single char.  Non-allocating: scan the fixed
-// buffer directly (memchr) instead of heap-building a std::string haystack
-// just to call .find(char).  Converted per-char string routines (e.g.
-// TO_UPPER's INDEX(LOW, char)) call this per character — the old
-// std::string build was a heap alloc per call.
-template<typename R = f2c_i4, size_t N>
-inline R index(const fstring<N>& s, char c, bool back = false) {
-    if (back) {
-        for (int i = (int)N - 1; i >= 0; --i)
-            if (s.data()[i] == c) return (f2c_i4)i + 1;
-    } else {
-        const char* p = static_cast<const char*>(
-            std::memchr(s.data(), c, N));
-        if (p) return (f2c_i4)(p - s.data()) + 1;
-    }
-    return 0;
-}
-
-// Overload: fstring_view + const char*
-template<typename R = f2c_i4>
-inline R index(const fstring_view& s, const char* sub, bool back = false) {
-    if (!sub || !*sub) return 1;
-    // Single-char needle (the overwhelmingly common case — per-character
-    // INDEX in converted string loops): scan the view's buffer directly,
-    // no std::string haystack build.
-    if (sub[1] == '\0') {
-        const size_t n = s.capacity();
-        const char* d = s.data();
-        if (back) {
-            for (int i = (int)n - 1; i >= 0; --i)
-                if (d[i] == sub[0]) return (f2c_i4)i + 1;
-        } else {
-            const char* p = static_cast<const char*>(std::memchr(d, sub[0], n));
-            if (p) return (f2c_i4)(p - d) + 1;
-        }
-        return 0;
-    }
-    std::string haystack(s.data(), s.capacity());
-    return index(haystack, sub, back);
-}
-
-// Overload: fstring_view + single char (e.g. INDEX(s, ACHAR(9)) — ACHAR
-// lowers to a bare char, not a string).  Non-allocating memchr scan.
-template<typename R = f2c_i4>
-inline R index(const fstring_view& s, char c, bool back = false) {
-    if (back) {
-        for (int i = (int)s.capacity() - 1; i >= 0; --i)
-            if (s.data()[i] == c) return (f2c_i4)i + 1;
-    } else {
-        const char* p = static_cast<const char*>(
-            std::memchr(s.data(), c, s.capacity()));
-        if (p) return (f2c_i4)(p - s.data()) + 1;
-    }
-    return 0;
-}
-
-// Overload: a SUBSTRING PROXY as the needle (e.g. INDEX(S, A(i:i)) — the
-// converted per-character loop TO_UPPER generates).  Without it the proxy
-// converts to std::string through its operator, AND the haystack is built as
-// one more std::string — two heap allocations per call, inside a loop that
-// runs once per output character.  Route both sides through the
-// length-delimited const char* overload instead.
-template<typename R = f2c_i4, typename S>
-inline R index(const fstring_view& s, const substr_proxy<S>& sub, bool back = false) {
-    const size_t n = sub.size();
-    if (n == 0) return back ? static_cast<R>(s.capacity() + 1) : static_cast<R>(1);
-    if (n == 1) return index<R>(s, sub.data()[0], back);    // hot case: no alloc
-    const std::string needle = sub.str();
-    return _index_bytes<R>(s.data(), s.capacity(), needle.data(), needle.size(), back);
-}
-
-// Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare
-// ``fstring<N>::data()`` is NOT NUL-terminated, so the const char* overload
-// above would strlen() past the buffer and read garbage — INDEX then misses
-// the needle and returns 0 (gap_cshift: INDEX('SPC = 1', '=') → 0).  Use the
-// fixed string's explicit length instead.
-template<typename R = f2c_i4, size_t N>
-inline R index(const std::string& s, const fstring<N>& sub, bool back = false) {
-    std::string needle(sub.data(), sub.len_trim());
-    size_t pos = back ? s.rfind(needle) : s.find(needle);
-    if (pos == std::string::npos) return 0;
-    return static_cast<R>(pos + 1);
-}
-
-// Overload: fstring_view + fixed string
-template<typename R = f2c_i4, size_t N>
-inline R index(const fstring_view& s, const fstring<N>& sub, bool back = false) {
-    std::string haystack(s.data(), s.capacity());
-    return index(haystack, sub, back);
-}
-
-// Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi) or ACHAR(0))
-template<typename R = f2c_i4>
-inline R index(const fstring_view& s, const std::string& sub, bool back = false) {
-    return _index_bytes<R>(s.data(), s.capacity(), sub.data(), sub.size(), back);
-}
-
-// Overload: fstring<N> + substring proxy (e.g. INDEX(LOW, IN_TEXT(i:i)) —
-// the converted per-character loop TO_UPPER generates, with a fixed literal
-// as the haystack).  Same reasoning as the fstring_view overload above; this
-// spelling is the one that actually binds for a fixed-length haystack.
-template<typename R = f2c_i4, size_t N, typename S>
-inline R index(const fstring<N>& s, const substr_proxy<S>& sub, bool back = false) {
-    const size_t n = sub.size();
-    if (n == 0) return back ? static_cast<R>(N + 1) : static_cast<R>(1);
-    if (n == 1) return index<R>(s, sub.data()[0], back);     // hot case: no alloc
-    const std::string needle = sub.str();
-    return _index_bytes<R>(s.data(), N, needle.data(), needle.size(), back);
-}
-
-// Overload: fstring<N> + std::string (substring result, e.g. s(i:j) or ACHAR(0))
-template<typename R = f2c_i4, size_t N>
-inline R index(const fstring<N>& s, const std::string& sub, bool back = false) {
-    return _index_bytes<R>(s.data(), N, sub.data(), sub.size(), back);
-}
-
-// ── Overloads: fstring_dyn (automatic-length CHARACTER, e.g.
-// CHARACTER(LEN=LEN(dummy)) :: v, lowered to f2c::fstring_dyn) ──
-// Mirrors the fstring_view family: build a length-delimited haystack from
-// data()/capacity() (capacity() == the declared runtime length, so trailing
-// spaces are searched like any other CHARACTER), then delegate.
-
-// fstring_dyn + const char* (e.g. INDEX(card2, ',') — gap_fstring_dyn_index)
-template<typename R = f2c_i4>
-inline R index(const fstring_dyn& s, const char* sub, bool back = false) {
-    std::string haystack(s.data(), s.capacity());
-    return index(haystack, sub, back);
-}
-
-// fstring_dyn + single char (e.g. INDEX(s, ACHAR(9)))
-template<typename R = f2c_i4>
-inline R index(const fstring_dyn& s, char c, bool back = false) {
-    std::string haystack(s.data(), s.capacity());
-    return index(haystack, c, back);
-}
-
-// fstring_dyn + fixed string (CHARACTER(N) needle)
-template<typename R = f2c_i4, size_t N>
-inline R index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
-    std::string haystack(s.data(), s.capacity());
-    return index(haystack, sub, back);
-}
-
-// fstring_dyn + std::string (substring result, e.g. s(i:j) or ACHAR(0))
-template<typename R = f2c_i4>
-inline R index(const fstring_dyn& s, const std::string& sub, bool back = false) {
-    return _index_bytes<R>(s.data(), s.capacity(), sub.data(), sub.size(), back);
-}
-
 // ── SCAN(s, set, back) — find first/last char in set ──
 //
 // SCAN's two operands are INDEPENDENT CHARACTER objects: the string is
@@ -4940,30 +4717,19 @@ R scan(const S& s, char c, bool back = false) {
     return static_cast<R>(_scan_n(_sptr(s), _slen(s), &c, 1, back));
 }
 
-// ── INDEX(s, sub, back) — the operand-shape fallback ─────────────
+// ── INDEX(s, sub, back) — unified length-delimited byte search ──
 //
-// INDEX is a SUBSTRING search (F2018 16.9.100), not a character-set scan:
-// every character of the needle must match in sequence.  The overload set
-// above names fast/legacy entries for common spellings; every other pair of
-// CHARACTER scalar operands — including literals, deferred-length
-// ``fortran_char``, ``fstring_dyn``, ``_fstr_concat``, and ``substr_proxy``
-// sections as either haystack or needle — is served by this fallback through
-// the single ``_sptr`` / ``_slen`` protocol pair (the same pair ``scan`` and
-// ``verify`` use).
-//
-// Historically ``substr_proxy`` was excluded here because ``_sptr`` lacked a
-// direct ``substr_proxy`` overload and converted proxies to a temporary
-// ``std::string`` whose pointer dangled across statements in ``_index_n``.
-// Now ``_sptr(const substr_proxy<S>&)`` reads the live window directly AND
-// forwarding in a single call expression to ``_index_bytes<R>`` keeps any
-// temporary operand alive for the entire search, while also preserving
-// F2018's ``BACK=.TRUE.`` empty-needle result (``LEN(STRING) + 1``) and
-// arbitrary result kind ``R``.
+// INDEX is a SUBSTRING search (F2018 16.9.100): every character of the needle
+// (including trailing blanks and embedded NULs) must match in sequence; an
+// empty needle returns 1 forward or LEN(STRING)+1 when BACK=.TRUE.; and the
+// result kind R is preserved without narrowing.  All 17 legacy named overloads
+// (which trimmed fstring<N> needles, ignored BACK on empty needles, and
+// hardcoded f2c_i4 casts) are replaced by direct delegation to _index_bytes<R>.
 template<typename X, typename = void> struct _is_index_operand : std::false_type {};
 template<typename X>
 struct _is_index_operand<X, std::void_t<
-        decltype(_slen(std::declval<const std::decay_t<X>&>())),
-        decltype(_sptr(std::declval<const std::decay_t<X>&>()))>>
+        decltype(_slen(std::declval<const std::remove_cv_t<std::remove_reference_t<X>>&>())),
+        decltype(_sptr(std::declval<const std::remove_cv_t<std::remove_reference_t<X>>&>()))>>
     : std::true_type {};
 template<typename X>
 inline constexpr bool _is_index_operand_v = _is_index_operand<X>::value;
@@ -4974,17 +4740,21 @@ inline R index(const S& s, const T& sub, bool back = false) {
     return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
 }
 
-// A SECTION as the HAYSTACK — ``INDEX(chrs(14:), expr)`` (F2018 9.4.2).
-// Kept for non-``_is_index_operand`` needles such as bare ``char``
-// (``ACHAR(9)``); when ``sub`` itself satisfies ``_is_index_operand``,
-// dispatch straight to ``_index_bytes`` without allocating a copy of ``s``.
-template<typename R = f2c_i4, typename S, typename T>
-inline R index(const substr_proxy<S>& s, const T& sub, bool back = false) {
-    if constexpr (_is_index_operand_v<T>) {
-        return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
-    } else {
-        return index<R>(s.str(), sub, back);
-    }
+template<typename R = f2c_i4, typename S,
+         std::enable_if_t<_is_index_operand_v<S>, int> = 0>
+inline R index(const S& s, char c, bool back = false) {
+    return _index_bytes<R>(_sptr(s), _slen(s), &c, 1, back);
+}
+
+template<typename R = f2c_i4, typename T,
+         std::enable_if_t<_is_index_operand_v<T>, int> = 0>
+inline R index(char c, const T& sub, bool back = false) {
+    return _index_bytes<R>(&c, 1, _sptr(sub), _slen(sub), back);
+}
+
+template<typename R = f2c_i4>
+inline R index(char s, char sub, bool back = false) {
+    return _index_bytes<R>(&s, 1, &sub, 1, back);
 }
 
 // ── Padded comparison over any CHARACTER value ─────────────────

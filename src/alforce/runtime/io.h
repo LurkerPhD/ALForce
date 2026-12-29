@@ -3673,13 +3673,27 @@ struct read_builder {
     // 1 and left words 2..10 blank, so the deck was unparseable and the job
     // died in XRCARD.  ``is_fstring`` is the trait the scalar STRING branch
     // dispatches on, so this predicate and that branch cannot disagree.
+    template<typename X, typename = void>
+    struct _has_capacity_member : std::false_type {};
+    template<typename X>
+    struct _has_capacity_member<X, std::void_t<decltype(
+        std::declval<const X&>().capacity())>> : std::true_type {};
+
+    // ``is_read_array`` requires BOTH a typed element ``data()`` pointer and
+    // an element-count ``capacity()``.  ``fstrs_view`` (whose ``data()`` is a
+    // raw byte buffer and whose ``capacity()`` is the single-element LEN, not
+    // the element count) and ``fstrs_view::section`` (which has no
+    // ``capacity()``) are excluded so they route through the ``_has_to_arr``
+    // element-wise read path below.
     template<typename X>
     struct is_read_array
         : std::integral_constant<bool,
               f2c_has_data_ptr<std::decay_t<X>>::value
+              && _has_capacity_member<std::decay_t<X>>::value
               && !is_fstring<std::decay_t<X>>::value
               && !is_fstring_dyn<std::decay_t<X>>::value
-              && !is_scalar_ptr<std::decay_t<X>>::value> {};
+              && !is_scalar_ptr<std::decay_t<X>>::value
+              && !std::is_same_v<std::decay_t<X>, fstrs_view>> {};
 
     // Does the format text carry a DT edit descriptor?  A cheap pre-test so
     // the parse below runs only for the formats that can answer _dt_item();

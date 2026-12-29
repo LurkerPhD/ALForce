@@ -2349,14 +2349,15 @@ template<> struct is_fstring<fstring_view> : std::true_type {};
 // proxy OBJECT to printf: it reads the proxy's own bytes as a C string and
 // faults.  The proxy is declared in fortran_string.h, above this header.
 template<typename S> struct is_fstring<substr_proxy<S>> : std::true_type {};
-// A CHARACTER array whose element length is a runtime value binds as
-// ``fstrs_view``.  It reaches the I/O paths the same way ``substr_proxy``
-// does — as a composed operand whose TEXT lives behind ``data()`` — and
-// without this it would fall through to the ``%s`` default, which hands the
-// view OBJECT to printf and reads its own bytes as a C string (the same
-// SIGSEGV the proxy entry above records).  ``data()``/``capacity()`` are the
-// surface the is_fstring branch reads, and this type has both.
-template<> struct is_fstring<fstrs_view> : std::true_type {};
+// ``fstrs_view`` is NOT a scalar CHARACTER — it is an ARRAY of
+// runtime-length CHARACTER elements (registered in ``array_traits``,
+// ``is_f2c_char_scalar_v<fstrs_view> == false``) whose ``capacity()`` /
+// ``size()`` returns the single-element length rather than the array's
+// element count (``count()``).  Listing it in ``is_fstring`` caused
+// scalar-first paths (notably unformatted WRITE) to transfer only element 1
+// (1 * LEN bytes) instead of all ``count()`` elements in array element order.
+// It is walked element-by-element via ``has_size_and_bracket`` +
+// ``ws_elem_count`` + ``flat_elem`` (yielding ``fstring_view`` per element).
 
 // fstring_dyn (deferred-length allocatable CHARACTER) has the same
 // read-only surface (data()/capacity()/len()) as fstring<N>, so it shares
@@ -5230,6 +5231,18 @@ struct write_builder {
                 for (int _i = 0; _i < val.capacity(); _i++) {
                     _unf_append_bytes(val.data() + _i, sizeof(val.data()[0]));
                 }
+            } else if constexpr (has_size_and_bracket<T>::value) {
+                // Array-shaped operands (assumed-length CHARACTER array
+                // dummies ``fstrs_view`` and their sections, strided slices,
+                // part_ref views, runtime-length CHARACTER descriptor slices):
+                // transfer every element in Fortran array element order via
+                // the scalar unformatted path so each element's semantic bytes
+                // (e.g. LEN characters for ``fstring_view`` / ``fstring_dyn``,
+                // never ``sizeof(view)``) are written.
+                const std::size_t _n = ws_elem_count(val);
+                for (std::size_t _i = 0; _i < _n; ++_i) {
+                    (*this), _io_list_elem(val, static_cast<int>(_i));
+                }
             } else if constexpr (is_fstring<std::decay_t<T>>::value ||
                                  is_fstring_dyn<std::decay_t<T>>::value) {
                 // CHARACTER (any declared length): the unformatted record
@@ -5247,11 +5260,6 @@ struct write_builder {
                 // character concatenation produced a 32-byte record of heap
                 // pointers, and the READ that followed found no data).
                 _unf_append_bytes(val.data(), val.size());
-            } else if constexpr (has_size_and_bracket<T>::value) {
-                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
-                    auto _elem = val.flat_elem(_i);
-                    _unf_append_bytes(&_elem, sizeof(_elem));
-                }
             } else if constexpr (is_common_ref<std::decay_t<T>>::value) {
                 using _VT = typename std::decay_t<T>::value_type;
                 _VT _v = static_cast<_VT>(val);
@@ -5271,7 +5279,7 @@ struct write_builder {
                 }
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(ws_elem_count(val)); ++_i) {
-                    write_one_fmt(val.flat_elem(_i));
+                    write_one_fmt(_io_list_elem(val, _i));
                 }
             } else {
                 write_one_fmt(val);
@@ -5279,7 +5287,7 @@ struct write_builder {
         } else {
             if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(ws_elem_count(val)); ++_i) {
-                    write_one_default(val.flat_elem(_i));
+                    write_one_default(_io_list_elem(val, _i));
                 }
             } else {
                 write_one_default(val);
@@ -7427,7 +7435,7 @@ struct sprintf_builder {
                               && !_is_arr_type<std::decay_t<T>>::value,
                               int> = 0>
     sprintf_builder& operator,(const T& arr) {
-        const int n = static_cast<int>(arr.size());
+        const int n = static_cast<int>(ws_elem_count(arr));
         for (int _i = 0; _i < n; ++_i) {
             // A CHARACTER array whose LEN is a RUNTIME value carries the
             // zero-width marker ``fstring<0>`` as its element type, so the

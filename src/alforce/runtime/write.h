@@ -3580,8 +3580,10 @@ struct write_builder {
             size_t out_len = _f2c_batch_ms.size;
             if ((long)out_len < _ms_high_water) out_len = (size_t)_ms_high_water;
             _last_flush_len = out_len;
-            if (_real_fp && _f2c_batch_ms.buf && out_len > 0)
-                fwrite(_f2c_batch_ms.buf, 1, out_len, _real_fp);
+            if (_real_fp && _f2c_batch_ms.buf && out_len > 0) {
+                if (fwrite(_f2c_batch_ms.buf, 1, out_len, _real_fp) != out_len)
+                    write_error = true;
+            }
             // Reuse: keep the stream open for the next statement; reset
             // length so a discarded statement can never re-emit stale bytes.
             _f2c_batch_ms.release();
@@ -5922,12 +5924,13 @@ F2C_RT_INLINE write_builder::~write_builder() {
         );
 #endif
         bool _fast = false;
-        if (_allow_fast_append && _nonadv_cursor < 0) {
+        if (_allow_fast_append && _nonadv_cursor < 0 && !write_error && !ferror(fp)) {
             long _append_pos = _u_ptr->fmt_append_pos;
             if (_append_pos >= 0) {
                 long _new_pos = _append_pos + (long)_last_flush_len;
                 _u_ptr->seq_trunc_end = _new_pos;
                 _u_ptr->fmt_append_pos = _new_pos;
+                iostat_ptr.assign(0);
                 _fast = true;
             }
         }

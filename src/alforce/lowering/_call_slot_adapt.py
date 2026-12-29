@@ -240,6 +240,7 @@ def _eval_actual_state(ctx: _SlotContext) -> SlotState:
         char_len=_classify_char_len(ctx),
         is_non_ptr_shadow=actual_is_non_ptr_shadow,
         is_alloc_or_ptr_actual=alloc_ptr_info.is_alloc_or_ptr,
+        orig_is_pointer_actual=alloc_ptr_info.is_pointer,
         flag=flag,
         length=length,
         handles=SlotHandles(),
@@ -550,6 +551,7 @@ def _adapt_section_or_copy_in(ctx: _SlotContext, state: SlotState) -> SlotState:
         return replace(
             state,
             expr=CppVariableRef(name=adapt),
+            storage=StorageForm.LVALUE,
             contiguity=ContiguityKind.CONTIGUOUS,
             ownership=OwnershipKind.COPY_IN_OUT if do_copy_back else OwnershipKind.OWNED_TEMP,
             handles=new_handles,
@@ -693,8 +695,9 @@ def _adapt_section_or_copy_in(ctx: _SlotContext, state: SlotState) -> SlotState:
     return replace(
         state,
         expr=temp_ref,
+        storage=StorageForm.LVALUE,
         contiguity=ContiguityKind.CONTIGUOUS,
-        ownership=OwnershipKind.COPY_IN_OUT if do_copy_out else OwnershipKind.BORROWED,
+        ownership=OwnershipKind.COPY_IN_OUT if do_copy_out else OwnershipKind.OWNED_TEMP,
         handles=new_handles,
     )
 
@@ -740,6 +743,12 @@ def _materialize_non_definable_actual(
     expr = state.expr
     before: list[CppStatement] = []
     actual_body_is_descriptor = state.body_is_descriptor(ctx)
+
+    # Single-copy invariant: if an earlier stage already produced an owned
+    # temporary (e.g. copy_array_value, char_array_pack, or section_arg), skip
+    # redundant value_of materialization.
+    if state.is_owned_temp:
+        return state
 
     if binding.parenthesized:
         name = ctx.slot + "_value"
@@ -1101,6 +1110,7 @@ def _build_descriptor_actual(
             (arg.actual_is_definable and not arg.actual_is_noncontiguous and not arg.actual_is_section)
             or (arg.actual_is_assumed_size and not arg.actual_is_section and isinstance(expr, CppVariableRef))
             or state.is_repacked_char_array
+            or (state.is_owned_temp and isinstance(expr, CppVariableRef))
             or interface_only_descriptor
         )
         else CppFundamentalType("auto", 0)

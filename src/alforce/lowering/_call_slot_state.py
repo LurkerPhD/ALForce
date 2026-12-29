@@ -135,6 +135,7 @@ class SlotState:
     char_len: CharLenKind
     is_non_ptr_shadow: bool = False
     is_alloc_or_ptr_actual: bool = False
+    orig_is_pointer_actual: bool = False
     flag: CppExpression | None = None
     length: CppExpression | None = None
     handles: SlotHandles = SlotHandles()

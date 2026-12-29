@@ -512,7 +512,7 @@ def _wrap_optional_alloc_ptr_presence(
     ):
         return state, out_arg
 
-    opt_fn = runtime_name("ASSOCIATED") if state.is_pointer_actual else runtime_name("ALLOCATED")
+    opt_fn = runtime_name("ASSOCIATED") if state.orig_is_pointer_actual else runtime_name("ALLOCATED")
     opt_pres_name = ctx.slot + "_pres"
     opt_pres_decl = CppVarDecl(
         name=opt_pres_name,

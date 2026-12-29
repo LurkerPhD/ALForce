@@ -506,9 +506,8 @@ def _wrap_optional_alloc_ptr_presence(
     if not (
         ctx.presence_rule is PresenceRule.OPTIONAL_PRESENCE
         and not ctx.formal_is_alloc_or_ptr
-        and not ctx.is_poly_dummy
         and not binding.parenthesized
-        and arg.actual_rank > 0
+        and (arg.actual_rank > 0 or ctx.is_poly_dummy)
         and state.is_alloc_or_ptr_actual
     ):
         return state, out_arg
@@ -528,6 +527,7 @@ def _wrap_optional_alloc_ptr_presence(
     after = list(state.handles.cleanup_plan)
     desc_var = state.handles.descriptor_var
     desc_type = state.handles.descriptor_type
+    poly_desc_var = state.handles.poly_desc_var
     copy_var = state.handles.copy_var
     copy_kind = state.handles.copy_kind
     section_var = state.handles.section_var
@@ -628,6 +628,23 @@ def _wrap_optional_alloc_ptr_presence(
             opt_decls.append(CppVarDecl(
                 name=bst.name,
                 type=CppTemplateType(kind="optional", name=f"std::optional<{arr_t}>"),
+            ))
+            hoisted_before.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=CppVariableRef(name=bst.name),
+                method="emplace",
+                args=[bst.init_expr],
+            )))
+            optional_vars.append(bst.name)
+        elif (
+            isinstance(bst, CppVarDecl)
+            and poly_desc_var is not None
+            and bst.name == poly_desc_var
+            and bst.init_expr is not None
+        ):
+            init_rendered = bst.init_expr.render(emit_type)
+            opt_decls.append(CppVarDecl(
+                name=bst.name,
+                type=CppTemplateType(kind="optional", name=f"std::optional<decltype({init_rendered})>"),
             ))
             hoisted_before.append(CppExprStmt(expr_obj=CppMethodCall(
                 target=CppVariableRef(name=bst.name),

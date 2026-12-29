@@ -1262,7 +1262,6 @@ public:
         std::string name;
         std::string form;
         std::string access;
-        std::string position;
     };
 
     static void _trim_fortran_pad(const char* buf, size_t len, std::string& out) {
@@ -1274,26 +1273,23 @@ public:
         return s == "SEQUENTIAL" || s == "DIRECT" || s == "STREAM";
     }
 
-    static NativeConnectionInfo _query_fortran_connection(int unit, bool need_position = false) {
+    static NativeConnectionInfo _query_fortran_connection(int unit) {
         NativeConnectionInfo nc;
 #ifndef _WIN32
         if (_gfortran_st_inquire) {
             char name_buf[512];
             char form_buf[32];
             char access_buf[32];
-            char pos_buf[64];
             memset(name_buf, ' ', sizeof(name_buf));
             memset(form_buf, ' ', sizeof(form_buf));
             memset(access_buf, ' ', sizeof(access_buf));
-            memset(pos_buf, ' ', sizeof(pos_buf));
             int32_t opened = 0;
             F2cGfcStParameterInquire iq;
             memset(&iq, 0, sizeof(iq));
             iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
                             | F2C_IOPARM_INQUIRE_HAS_NAME
                             | F2C_IOPARM_INQUIRE_HAS_ACCESS
-                            | F2C_IOPARM_INQUIRE_HAS_FORM
-                            | (need_position ? F2C_IOPARM_INQUIRE_HAS_POSITION : 0);
+                            | F2C_IOPARM_INQUIRE_HAS_FORM;
             iq.common.unit = unit;
             iq.opened = &opened;
             iq.name = name_buf;
@@ -1302,10 +1298,6 @@ public:
             iq.access_len = sizeof(access_buf);
             iq.form = form_buf;
             iq.form_len = sizeof(form_buf);
-            if (need_position) {
-                iq.position = pos_buf;
-                iq.position_len = sizeof(pos_buf);
-            }
             _gfortran_st_inquire(&iq);
             nc.queried = true;
             nc.opened = (opened != 0);
@@ -1319,12 +1311,9 @@ public:
             _trim_fortran_pad(access_buf, iq.access_len, raw_access);
             if (_is_valid_access_name(raw_access))
                 nc.access = std::move(raw_access);
-            if (need_position)
-                _trim_fortran_pad(pos_buf, iq.position_len, nc.position);
             return nc;
         }
         if (for_inquire) {
-            (void)need_position;
             std::string raw_access;
             if (_ifort_inquire_name_form_access(unit, nc.name, nc.form, raw_access)) {
                 nc.queried = true;
@@ -1338,7 +1327,6 @@ public:
         }
 #else
         (void)unit;
-        (void)need_position;
 #endif
         return nc;
     }
@@ -1836,7 +1824,6 @@ public:
     // error into a no-op on a freshly created empty file.  Only a transfer
     // makes the connection, which is exactly what the standard says.
     FILE* _get_transfer_fp_unlocked(int unit, bool for_read = false) {
-        (void)for_read;
         // The DEFINED-I/O internal unit has no connection in this registry:
         // when a thread-local frame is active, its stream belongs to that
         // frame (see the internal_io_frame block above) — never implicitly
@@ -1845,7 +1832,14 @@ public:
         // first), so fall through to get_fp(unit) to adopt it.
         if (is_active_internal_unit(unit)) return internal_io_top->fp;
         FILE* fp = _get_fp_unlocked(unit);
-        if (fp) return fp;
+        if (fp) {
+            if (!for_read) {
+                UnitInfo* _inf = _find_info_ptr_unlocked(unit);
+                if (_inf && _inf->is_open && _inf->is_adopted)
+                    _sync_adopted_write_position_unlocked(unit, *_inf);
+            }
+            return fp;
+        }
 #ifdef F2C_COMPILER_IFORT
         // A NEGATIVE unit that is not the defined-I/O frame is not a
         // connection, and ifort's transfer to one goes to the preconnected
@@ -2017,24 +2011,35 @@ public:
     // calling the Fortran CLOSE bridge.  Must be called while holding mu_.
     void _drop_adopted_unit(int unit);
 
-    // Realign a shared (dup'd) stream's kernel file offset with the Fortran
-    // runtime's LOGICAL position state.  INQUIRE(POSITION=) answers the
-    // current position STATE for formatted connections ('REWIND' after a
-    // REWIND statement, 'APPEND' after the file was fully written/read,
-    // 'ASIS' otherwise), which is exactly what a converted C++ WRITE must
-    // honor after the write_builder flushed the Fortran runtime's buffered
-    // data.  For unformatted connections gfortran reports UNSPECIFIED
-    // (no-op here) — the read direction uses FTELL (see _sync_fortran_unit)
-    // instead, because the runtime's prefetch desyncs the kernel offset
-    // from the record position.
-    static void _restore_fortran_position(FILE* fp, const std::string& position) {
-        if (!fp) return;
-        if (position == "REWIND") {
-            rewind(fp);
-        } else if (position == "APPEND") {
-            fseek(fp, 0, SEEK_END);
+    // Write-side mirror of resync_adopted_read_offset(): libgfortran updates
+    // unix_stream.logical_offset lazily without lseek(2) on REWIND/BACKSPACE/
+    // FSEEK and POSITION='APPEND', and prefetches ahead on native READ.
+    // Moving the shared dup()'d fd on adoption or REWIND would desync
+    // libgfortran's read-ahead buffer (gap_cpp_rewind_fortran_buf_desync), so
+    // only a converted C++ WRITE aligns the shared kernel fd to libgfortran's
+    // authoritative logical position (FTELL) after flushing any pending
+    // Fortran write buffer.
+    static void _sync_adopted_write_position_unlocked(int unit, UnitInfo& info) {
+#ifndef _WIN32
+        if (!_gfortran_ftell_i8_sub || !info.fp) return;
+        if (!info.unf_buf.empty()) return;
+        f2c_flush_fortran_unit(unit);
+        int64_t logical = -1;
+        _gfortran_ftell_i8_sub(&unit, &logical);
+        if (logical < 0) return;
+        int fd = fileno(info.fp);
+        if (fd < 0) return;
+        off_t kpos = lseek(fd, 0, SEEK_CUR);
+        if (kpos >= 0 && (int64_t)kpos != logical) {
+            fseeko(info.fp, (off_t)logical, SEEK_SET);
+            clearerr(info.fp);
+            info.seq_trunc_end = -1;
+            info.fmt_append_pos = -1;
         }
-        // ASIS: keep the kernel offset (already aligned after flush).
+#else
+        (void)unit;
+        (void)info;
+#endif
     }
 
     // Locate the one external regular file owned by the Fortran runtime
@@ -2562,7 +2567,7 @@ public:
                 return true;
             }
         }
-        NativeConnectionInfo nc = _query_fortran_connection(unit, false);
+        NativeConnectionInfo nc = _query_fortran_connection(unit);
         return nc.queried && nc.opened;
     }
 
@@ -2831,6 +2836,10 @@ private:
     //     desynced so a following native READ stops advancing the logical
     //     position (observed in the variant test).
     static bool delegate_rewind(int unit, UnitInfo& info, FILE* fp) {
+        info.seq_trunc_end = -1;
+        info.fmt_append_pos = -1;
+        info.bof_after_rewind = true;
+        info.eof_read_pending = false;
         if (_gfortran_st_rewind) {
             F2cGfcStParameterCommon fpp;
             memset(&fpp, 0, sizeof(fpp));
@@ -2842,14 +2851,22 @@ private:
             fpp.filename = kF2cName;
             fpp.line = 0;
             _gfortran_st_rewind(&fpp);
-            // Keep the shared kernel offset at BOF as well (the runtime's
-            // st_rewind may already have lseeked — rewind() is idempotent).
-            rewind(fp);
+            // Do NOT call rewind(fp) on the shared dup()'d fd here: when
+            // offset 0 lies inside libgfortran's active read buffer,
+            // _gfortran_st_rewind resets logical_offset to 0 in memory without
+            // lseek(2), keeping physical_offset at the prefetched kernel
+            // position.  Calling rewind(fp) would lseek the shared fd to 0
+            // behind libgfortran's back so the next refill reads the file a
+            // second time (gap_cpp_rewind_fortran_buf_desync).  Adopted C++
+            // READs use pread(2) at info.read_offset (re-seeded via FTELL),
+            // and adopted C++ WRITEs align fp to FTELL on write entry
+            // (_sync_adopted_write_position_unlocked), keeping libgfortran's
+            // logical_offset as the single position authority.
             clearerr(fp);
             int64_t logical = -1;
             if (_gfortran_ftell_i8_sub)
                 _gfortran_ftell_i8_sub(&unit, &logical);
-            if (logical >= 0) info.read_offset = logical;
+            info.read_offset = (logical >= 0) ? logical : 0;
             return true;
         }
         info.read_offset = 0;
@@ -3453,7 +3470,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_stdin() {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
     std::string nm;
     if (_gfortran_st_inquire) {  // gfortran-only: resolve the filename
-        NativeConnectionInfo nc = _query_fortran_connection(5, false);
+        NativeConnectionInfo nc = _query_fortran_connection(5);
         if (!nc.opened) return;
         nm = std::move(nc.name);
         if (nm.empty()) return;
@@ -3526,7 +3543,6 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
     std::lock_guard<std::recursive_mutex> _lk(mu_);
     if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
     std::string nm;
-    std::string position;  // current position state (REWIND/APPEND/ASIS)
     // Connection FORM= (FORMATTED/UNFORMATTED).  Default "FORMATTED":
     // the ifort path has no form query before the fd-table scan, and
     // the gfortran INQUIRE below overwrites this with the REAL answer
@@ -3535,10 +3551,9 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
     std::string form = "FORMATTED";
     std::string access = "SEQUENTIAL";
     if (_gfortran_st_inquire) {
-        NativeConnectionInfo nc = _query_fortran_connection(unit, true);
+        NativeConnectionInfo nc = _query_fortran_connection(unit);
         if (!nc.opened) return;
         nm = std::move(nc.name);
-        position = std::move(nc.position);
         if (!nc.form.empty()) form = std::move(nc.form);
         if (!nc.access.empty()) access = std::move(nc.access);
         if (is_preconnected(unit)) {
@@ -3573,27 +3588,12 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
             }
         }
         if (fp) {
-            // Write direction: INQUIRE(POSITION=) answers the current
-            // position STATE for formatted files ('REWIND' after a
-            // REWIND statement, 'APPEND' at EOF), which a converted
-            // C++ WRITE must honor — the Fortran runtime's buffered
-            // write data is flushed by the write_builder before get_fp,
-            // leaving the kernel offset at the flushed position, so the
-            // REWIND/APPEND fixup below realigns it (gap_fortran_open_
-            // cpp_write: Fortran REWIND, converted C++ WRITE must
-            // overwrite from the file start).
-            _restore_fortran_position(fp, position);
-            // Read direction: the gfortran runtime prefetches whole
-            // blocks on unformatted reads, so the shared descriptor's
-            // KERNEL offset is a prefetch position, not the record
-            // position, and INQUIRE(POSITION=) is UNSPECIFIED for
-            // unformatted connections.  FTELL answers the runtime's
-            // LOGICAL position (its stell() reports the pending
-            // unix_stream.logical_offset).  Seed the tracked pread
-            // offset there so converted reads continue from where the
-            // Fortran side actually is — gap_unf_read_after_fortran_
-            // rewind: Fortran READs the STIME record (logical position
-            // 12), converted C++ must read the next data record.
+            // Do not move the shared kernel fd on adoption: libgfortran
+            // prefetches ahead on READ and updates logical_offset lazily on
+            // REWIND, so seeking fp here would desync an active read buffer.
+            // Adopted C++ READs use pread(2) at read_offset (seeded from
+            // FTELL below) and adopted C++ WRITEs align fp to FTELL on write
+            // entry (_sync_adopted_write_position_unlocked).
             f2c_flush_fortran_unit(unit);
             int64_t _logical_pos = -1;
             if (_gfortran_ftell_i8_sub)
@@ -3749,7 +3749,7 @@ F2C_RT_INLINE bool UnitManager::_is_adopted_fd_alive(const UnitInfo& inf) {
 F2C_RT_INLINE bool UnitManager::_revalidate_adopted_unit(int unit,
                                                          const UnitInfo& inf) {
 #ifndef _WIN32
-    NativeConnectionInfo nc = _query_fortran_connection(unit, false);
+    NativeConnectionInfo nc = _query_fortran_connection(unit);
     if (_gfortran_st_inquire) {
         if (!nc.opened) {
             _drop_adopted_unit(unit);

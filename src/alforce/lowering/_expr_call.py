@@ -1222,6 +1222,59 @@ def _lower_func_call_expr(
                 else (synth_cname or td_name or runtime_name(fn_name, int_width, real_width))
             )
             res_fn = CppFunctionCall(name=cname, args=lowered_args, is_intrinsic=True)
+            from alforce.intrinsics import DEFAULT_INT_WIDENED_INTRINSICS
+
+            if fn_name in DEFAULT_INT_WIDENED_INTRINSICS and int_width != 4:
+                _w_arena = get_arena()
+                _w_guard = active_guard if active_guard is not None else bound_node.source_guard
+                _gtv = program.expr_guarded_type(node_id)
+                _w_cases: list[tuple[GuardID, int]] = []
+                if _gtv is not None and len(_gtv.cases) > 1:
+                    for _tc in _gtv.cases:
+                        _cg = _w_arena.and_(_w_guard, _tc.guard)
+                        if _w_arena.satisfiable(_cg) is Proof.NO:
+                            continue
+                        _kw = _explicit_kind_width(_tc.value) if isinstance(_tc.value, IntrinsicTypeExpr) else None
+                        _w_cases.append((_cg, _kw if _kw is not None else int_width))
+                else:
+                    _kw = _explicit_kind_width(res_type) if isinstance(res_type, IntrinsicTypeExpr) else None
+                    _w_cases.append((_w_guard, _kw if _kw is not None else int_width))
+                _distinct_ws = {w for _g, w in _w_cases}
+                if _distinct_ws == {int_width}:
+                    res_fn = CppStaticCast(
+                        target_type=default_int_type_name(int_width),
+                        inner=res_fn,
+                    )
+                elif len(_distinct_ws) > 1:
+                    from alforce.cpp_ir.expressions import CppIifeExpr
+                    from alforce.cpp_ir.nodes import CppReturn
+                    from alforce.lowering.bound_guards import guarded_statements
+
+                    res_fn = CppIifeExpr(
+                        stmts=guarded_statements(
+                            program,
+                            _w_arena,
+                            _w_guard,
+                            [
+                                (
+                                    _g,
+                                    [
+                                        CppReturn(
+                                            value_expr=(
+                                                CppStaticCast(
+                                                    target_type=default_int_type_name(_w),
+                                                    inner=res_fn,
+                                                )
+                                                if _w != 4
+                                                else res_fn
+                                            )
+                                        )
+                                    ],
+                                )
+                                for _g, _w in _w_cases
+                            ],
+                        )
+                    )
     if source_scalar_bool(syntax, "parenthesized", False):
         return CppParenExpr(inner=res_fn)
     return res_fn

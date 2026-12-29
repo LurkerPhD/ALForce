@@ -2578,6 +2578,15 @@ BUILTIN_RUNTIME_NAME = {
     "second": "f2c::second",
 }
 
+# Runtime helpers returning ``f2c_i4`` (POSIX ``errno`` / IFPORT ``INTEGER(4)``)
+# whose bare GNU intrinsic form widens to the build's default INTEGER under
+# ``-fdefault-integer-8`` (measured on gfortran 15: bare ``FSTAT`` returns
+# default INTEGER = kind 8 under ``-i8``, whereas bare ``GETCWD`` and Intel
+# ``IFPORT`` ``FSTAT``/``GETCWD`` always return ``INTEGER(4)``).
+DEFAULT_INT_WIDENED_INTRINSICS: frozenset[str] = frozenset({
+    "FSTAT",
+})
+
 
 # ── Intrinsic-module entities (USE, INTRINSIC :: module) ─────────
 # Standard intrinsic modules (IEEE_ARITHMETIC, ISO_FORTRAN_ENV, ...) have no

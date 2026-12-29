@@ -1061,11 +1061,35 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, 8), (origin,))]
         if fn_name == "INT1":
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 1), (origin,))]
-        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
+        if fn_name == "FSTAT":
+            # Measured across reference compilers (#29):
+            #   - Intel IFPORT::fstat always returns INTEGER(4) (-i4 and -i8).
+            #   - GNU bare FSTAT returns default INTEGER (kind 4 under -i4, kind 8 under -i8).
+            mod_res_fs = self.builder.resolve_name_in_scope(scope_id, "fstat", active_guard)
+            out_fs: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+            covered_fs = self.arena.false()
+            for mc in mod_res_fs.cases:
+                im_spec = self.builder.intrinsic_module_entity(mc.entity_id)
+                if (
+                    im_spec is not None
+                    and im_spec.kind_category == "intrinsic_proc"
+                    and isinstance(im_spec.fortran_type, IntrinsicTypeExpr)
+                ):
+                    cg = self.arena.and_(active_guard, mc.guard)
+                    if self.arena.satisfiable(cg) is not Proof.NO:
+                        out_fs.append((cg, im_spec.fortran_type, (origin,)))
+                        covered_fs = self.arena.or_(covered_fs, cg)
+            rem_fs = self.arena.and_(active_guard, self.arena.not_(covered_fs))
+            if self.arena.satisfiable(rem_fs) is not Proof.NO:
+                out_fs.append((rem_fs, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,)))
+            return out_fs
+        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
             if fn_name == "INT2":
                 return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 2), (origin,))]
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
-        if fn_name == "INT4":
+        if fn_name in ("INT4", "GETCWD"):
+            # Both GNU bare GETCWD (including -fdefault-integer-8) and Intel IFPORT::getcwd
+            # return INTEGER(4), matching f2c::fortran_getcwd's f2c_i4 return type.
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 4), (origin,))]
         if fn_name in ("C_SIZEOF", "SIZEOF", "LOC", "INT8", "MCLOCK8"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 8), (origin,))]

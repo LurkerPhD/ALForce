@@ -161,6 +161,12 @@ enum class char_length_kind {
     external_cpp,   // std::string
 };
 
+// Strip reference and top-level cv-qualifiers WITHOUT array-to-pointer decay
+// (C++20 std::remove_cvref_t), so ``const char (&)[N]`` keeps its array bound
+// ``char[N]`` when querying ``char_scalar_traits<T>``.
+template<typename T>
+using remove_cvref_t = std::remove_cv_t<std::remove_reference_t<T>>;
+
 // Closed opt-in capability registry for scalar CHARACTER representations.
 // Array representations (e.g. fstrs_view) remain solely in array_traits<A>.
 // Specializations live in fortran_string.h where all string types are visible.
@@ -177,15 +183,16 @@ struct char_scalar_traits {
 
 template<typename T>
 inline constexpr bool is_char_scalar_v =
-    char_scalar_traits<std::decay_t<T>>::is_char_scalar;
+    char_scalar_traits<remove_cvref_t<T>>::is_char_scalar;
 
 // Closed marker for F2C runtime CHARACTER scalar types (fstring<N>,
 // fstring_view, fstring_dyn, substr_proxy<S>, fortran_char,
-// char_component_ref).  Single source of truth shared by is_fstring_like,
-// byte-size inquiries, and unified operators.
+// char_component_ref, _fstr_concat, and scalar_ptr/common_ref wrapping them).
+// Single source of truth shared by is_fstring_like, byte-size inquiries, and
+// unified operators.
 template<typename T>
 struct is_f2c_char_scalar
-    : std::bool_constant<char_scalar_traits<std::decay_t<T>>::is_f2c_char> {};
+    : std::bool_constant<char_scalar_traits<remove_cvref_t<T>>::is_f2c_char> {};
 
 template<typename T>
 inline constexpr bool is_f2c_char_scalar_v =
@@ -193,15 +200,15 @@ inline constexpr bool is_f2c_char_scalar_v =
 
 template<typename T>
 inline constexpr bool is_char_writable_v =
-    char_scalar_traits<std::decay_t<T>>::is_writable;
+    char_scalar_traits<remove_cvref_t<T>>::is_writable;
 
 template<typename T>
 inline constexpr bool is_char_aliased_v =
-    char_scalar_traits<std::decay_t<T>>::is_aliased;
+    char_scalar_traits<remove_cvref_t<T>>::is_aliased;
 
 template<typename T>
 inline constexpr bool is_char_abi_scalar_v =
-    char_scalar_traits<std::decay_t<T>>::is_abi_scalar;
+    char_scalar_traits<remove_cvref_t<T>>::is_abi_scalar;
 
 template<typename A, typename B>
 inline constexpr bool is_f2c_char_binary_op_v =

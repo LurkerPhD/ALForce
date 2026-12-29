@@ -127,7 +127,22 @@ inline void write_substr_buf(char* owner_data, size_t owner_cap,
 template<typename T> struct is_fstring_fixed : std::false_type {};
 template<size_t N> struct is_fstring_fixed<fstring<N>> : std::true_type {};
 template<typename T>
-inline constexpr bool is_fstring_fixed_v = is_fstring_fixed<std::decay_t<T>>::value;
+inline constexpr bool is_fstring_fixed_v = is_fstring_fixed<remove_cvref_t<T>>::value;
+
+template<typename T> struct is_common_ref_fstring_scalar : std::false_type {};
+template<size_t N> struct is_common_ref_fstring_scalar<common_ref<fstring<N>>> : std::true_type {};
+template<typename T>
+inline constexpr bool is_common_ref_fstring_scalar_v =
+    is_common_ref_fstring_scalar<remove_cvref_t<T>>::value;
+
+// Non-owning pointer wrapper carrying a compile-time character literal length
+// N - 1 so lazy ``_fstr_concat`` preserves embedded NULs without calling strlen.
+template<size_t N>
+struct _char_lit_span {
+    static constexpr std::size_t static_len = N > 0 ? N - 1 : 0;
+    const char* p;
+    constexpr _char_lit_span(const char (&s)[N]) noexcept : p(s) {}
+};
 
 struct _substr_assign_ok {};
 struct _substr_assign_off {
@@ -153,6 +168,34 @@ struct char_scalar_traits<std::string> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::external_cpp;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const std::string& s) { return s.data(); }
+    static size_t len(const std::string& s) { return s.size(); }
+};
+template<size_t N>
+struct char_scalar_traits<char[N]> {
+    static constexpr bool is_char_scalar = true;
+    static constexpr bool is_f2c_char = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_aliased = true;
+    static constexpr bool is_abi_scalar = false;
+    static constexpr char_length_kind length_kind = char_length_kind::compile_time;
+    static constexpr std::size_t static_len = N > 0 ? N - 1 : 0;
+    static const char* data(const char (&s)[N]) { return s; }
+    static constexpr size_t len(const char (&)[N]) { return static_len; }
+};
+template<size_t N>
+struct char_scalar_traits<const char[N]> : char_scalar_traits<char[N]> {};
+template<size_t N>
+struct char_scalar_traits<detail::_char_lit_span<N>> {
+    static constexpr bool is_char_scalar = true;
+    static constexpr bool is_f2c_char = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_aliased = true;
+    static constexpr bool is_abi_scalar = false;
+    static constexpr char_length_kind length_kind = char_length_kind::compile_time;
+    static constexpr std::size_t static_len = detail::_char_lit_span<N>::static_len;
+    static const char* data(const detail::_char_lit_span<N>& s) { return s.p; }
+    static constexpr size_t len(const detail::_char_lit_span<N>&) { return static_len; }
 };
 template<>
 struct char_scalar_traits<const char*> {
@@ -163,6 +206,8 @@ struct char_scalar_traits<const char*> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::external_c;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const char* s) { return s ? s : ""; }
+    static size_t len(const char* s) { return s ? std::strlen(s) : 0; }
 };
 template<>
 struct char_scalar_traits<char*> {
@@ -173,6 +218,8 @@ struct char_scalar_traits<char*> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::external_c;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const char* s) { return s ? s : ""; }
+    static size_t len(const char* s) { return s ? std::strlen(s) : 0; }
 };
 template<>
 struct char_scalar_traits<char> {
@@ -183,6 +230,8 @@ struct char_scalar_traits<char> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::compile_time;
     static constexpr std::size_t static_len = 1;
+    static const char* data(const char& c) { return &c; }
+    static constexpr size_t len(const char&) { return 1; }
 };
 template<size_t N>
 struct char_scalar_traits<fstring<N>> {
@@ -193,6 +242,8 @@ struct char_scalar_traits<fstring<N>> {
     static constexpr bool is_abi_scalar = true;
     static constexpr char_length_kind length_kind = char_length_kind::compile_time;
     static constexpr std::size_t static_len = N;
+    static const char* data(const fstring<N>& s);
+    static constexpr size_t len(const fstring<N>&) { return N; }
 };
 template<>
 struct char_scalar_traits<fstring_view> {
@@ -203,6 +254,8 @@ struct char_scalar_traits<fstring_view> {
     static constexpr bool is_abi_scalar = true;
     static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const fstring_view& s);
+    static size_t len(const fstring_view& s);
 };
 template<>
 struct char_scalar_traits<fstring_dyn> {
@@ -213,6 +266,8 @@ struct char_scalar_traits<fstring_dyn> {
     static constexpr bool is_abi_scalar = true;
     static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const fstring_dyn& s);
+    static size_t len(const fstring_dyn& s);
 };
 template<typename S>
 struct char_scalar_traits<substr_proxy<S>> {
@@ -223,6 +278,8 @@ struct char_scalar_traits<substr_proxy<S>> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const substr_proxy<S>& s);
+    static size_t len(const substr_proxy<S>& s);
 };
 template<>
 struct char_scalar_traits<fortran_char> {
@@ -233,6 +290,8 @@ struct char_scalar_traits<fortran_char> {
     static constexpr bool is_abi_scalar = true;
     static constexpr char_length_kind length_kind = char_length_kind::deferred_alloc;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const fortran_char& s);
+    static size_t len(const fortran_char& s);
 };
 template<>
 struct char_scalar_traits<char_component_ref> {
@@ -243,6 +302,8 @@ struct char_scalar_traits<char_component_ref> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::deferred_alloc;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const char_component_ref& s);
+    static size_t len(const char_component_ref& s);
 };
 template<typename SA, typename SB>
 struct char_scalar_traits<_fstr_concat<SA, SB>> {
@@ -253,6 +314,54 @@ struct char_scalar_traits<_fstr_concat<SA, SB>> {
     static constexpr bool is_abi_scalar = false;
     static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
     static constexpr std::size_t static_len = 0;
+    static const char* data(const _fstr_concat<SA, SB>& s);
+    static size_t len(const _fstr_concat<SA, SB>& s);
+};
+template<typename S>
+struct char_scalar_traits<scalar_ptr<S>> {
+    using inner = char_scalar_traits<remove_cvref_t<S>>;
+    static constexpr bool is_char_scalar = inner::is_char_scalar;
+    static constexpr bool is_f2c_char = inner::is_f2c_char;
+    static constexpr bool is_writable = inner::is_writable;
+    static constexpr bool is_aliased = true;
+    static constexpr bool is_abi_scalar = false;
+    // A scalar_ptr may be null at runtime (length 0), so never mark compile_time.
+    static constexpr char_length_kind length_kind =
+        inner::is_char_scalar
+            ? (inner::length_kind == char_length_kind::deferred_alloc
+                   ? char_length_kind::deferred_alloc
+                   : char_length_kind::runtime_fixed)
+            : char_length_kind::none;
+    static constexpr std::size_t static_len = 0;
+    static const char* data(const scalar_ptr<S>& s) {
+        return s.ptr_ ? inner::data(*s.ptr_) : "";
+    }
+    static size_t len(const scalar_ptr<S>& s) {
+        return s.ptr_ ? inner::len(*s.ptr_) : 0;
+    }
+};
+template<typename T>
+struct char_scalar_traits<common_ref<T>> {
+    using inner = char_scalar_traits<remove_cvref_t<T>>;
+    static constexpr bool is_char_scalar = inner::is_char_scalar;
+    static constexpr bool is_f2c_char = inner::is_f2c_char;
+    static constexpr bool is_writable = inner::is_writable;
+    static constexpr bool is_aliased = true;
+    static constexpr bool is_abi_scalar = inner::is_abi_scalar;
+    // Guard against unbound common_ref (null _ptr) at runtime.
+    static constexpr char_length_kind length_kind =
+        inner::is_char_scalar
+            ? (inner::length_kind == char_length_kind::deferred_alloc
+                   ? char_length_kind::deferred_alloc
+                   : char_length_kind::runtime_fixed)
+            : char_length_kind::none;
+    static constexpr std::size_t static_len = 0;
+    static const char* data(const common_ref<T>& s) {
+        return s._ptr ? inner::data(*s._ptr) : "";
+    }
+    static size_t len(const common_ref<T>& s) {
+        return s._ptr ? inner::len(*s._ptr) : 0;
+    }
 };
 
 // Backwards-compatible alias pointing at the single char_scalar_traits registry.
@@ -3824,40 +3933,50 @@ inline int resize_like(char_component_ref dst, const A& a) {
 // Deferred here because both containers are complete only now.  Each takes
 // the TARGET's own extent: the pointer's LEN parameter becomes the target's
 // (F2018 7.4.4.2), which is the whole point of the association.
+// ── Out-of-line char_scalar_traits<T>::data / len definitions ──
+template<size_t N>
+inline const char* char_scalar_traits<fstring<N>>::data(const fstring<N>& s) { return s.data(); }
+
+inline const char* char_scalar_traits<fstring_view>::data(const fstring_view& s) {
+    return s.data() ? s.data() : "";
+}
+inline size_t char_scalar_traits<fstring_view>::len(const fstring_view& s) { return s.len(); }
+
+inline const char* char_scalar_traits<fstring_dyn>::data(const fstring_dyn& s) { return s.data(); }
+inline size_t char_scalar_traits<fstring_dyn>::len(const fstring_dyn& s) { return s.len(); }
+
+template<typename S>
+inline const char* char_scalar_traits<substr_proxy<S>>::data(const substr_proxy<S>& s) {
+    return (s.size() && s.data()) ? s.data() : "";
+}
+template<typename S>
+inline size_t char_scalar_traits<substr_proxy<S>>::len(const substr_proxy<S>& s) {
+    return s.size();
+}
+
+inline const char* char_scalar_traits<fortran_char>::data(const fortran_char& s) {
+    return s.data() ? s.data() : "";
+}
+inline size_t char_scalar_traits<fortran_char>::len(const fortran_char& s) { return s.len(); }
+
+inline const char* char_scalar_traits<char_component_ref>::data(const char_component_ref& s) {
+    return s.data() ? s.data() : "";
+}
+inline size_t char_scalar_traits<char_component_ref>::len(const char_component_ref& s) {
+    return s.len();
+}
+
 namespace detail {
 
-inline const char* char_scalar_data(const std::string& s) { return s.data(); }
-inline size_t char_scalar_len(const std::string& s) { return s.size(); }
-
-inline const char* char_scalar_data(const char* s) { return s ? s : ""; }
-inline size_t char_scalar_len(const char* s) { return s ? std::strlen(s) : 0; }
-
-inline const char* char_scalar_data(const char& c) { return &c; }
-inline size_t char_scalar_len(const char&) { return 1; }
-
-template<size_t N>
-inline const char* char_scalar_data(const fstring<N>& s) { return s.data(); }
-template<size_t N>
-inline size_t char_scalar_len(const fstring<N>&) { return N; }
-
-inline const char* char_scalar_data(const fstring_view& s) { return s.data() ? s.data() : ""; }
-inline size_t char_scalar_len(const fstring_view& s) { return s.len(); }
-
-inline const char* char_scalar_data(const fstring_dyn& s) { return s.data(); }
-inline size_t char_scalar_len(const fstring_dyn& s) { return s.len(); }
-
-template<typename S>
-inline const char* char_scalar_data(const substr_proxy<S>& s) { return s.data() ? s.data() : ""; }
-template<typename S>
-inline size_t char_scalar_len(const substr_proxy<S>& s) { return s.size(); }
-
-inline const char* char_scalar_data(const fortran_char& s) { return s.data() ? s.data() : ""; }
-inline size_t char_scalar_len(const fortran_char& s) { return s.len(); }
-
-template<typename SA, typename SB>
-inline const char* char_scalar_data(const _fstr_concat<SA, SB>& s);
-template<typename SA, typename SB>
-inline size_t char_scalar_len(const _fstr_concat<SA, SB>& s);
+// Single protocol entry points routing exclusively through char_scalar_traits.
+template<typename S, std::enable_if_t<is_char_scalar_v<S>, int> = 0>
+inline const char* char_scalar_data(const S& s) {
+    return char_scalar_traits<remove_cvref_t<S>>::data(s);
+}
+template<typename S, std::enable_if_t<is_char_scalar_v<S>, int> = 0>
+inline size_t char_scalar_len(const S& s) {
+    return char_scalar_traits<remove_cvref_t<S>>::len(s);
+}
 
 // Helper: types cheap to store by value/move inside lazy ``_fstr_concat``.
 template<typename T>
@@ -3866,20 +3985,34 @@ template<> struct _is_lazy_concat_storage<fstring_view> : std::true_type {};
 template<> struct _is_lazy_concat_storage<const char*> : std::true_type {};
 template<> struct _is_lazy_concat_storage<char*> : std::true_type {};
 template<> struct _is_lazy_concat_storage<char> : std::true_type {};
+template<size_t N> struct _is_lazy_concat_storage<char[N]> : std::true_type {};
+template<size_t N> struct _is_lazy_concat_storage<const char[N]> : std::true_type {};
 
 template<typename T>
 inline constexpr bool _can_lazy_concat_operand_v =
-    _is_lazy_concat_storage<std::decay_t<T>>::value
+    _is_lazy_concat_storage<remove_cvref_t<T>>::value
     || (!std::is_lvalue_reference_v<T>
-        && (std::is_same_v<std::decay_t<T>, fstring_dyn>
-            || std::is_same_v<std::decay_t<T>, std::string>));
+        && (std::is_same_v<remove_cvref_t<T>, fstring_dyn>
+            || std::is_same_v<remove_cvref_t<T>, std::string>));
 
 template<typename T>
-struct _lazy_concat_store {
+struct _lazy_concat_store_impl {
     using type = std::conditional_t<
-        std::is_same_v<std::decay_t<T>, char*>,
+        std::is_same_v<T, char*>,
         const char*,
-        std::decay_t<T>>;
+        T>;
+};
+template<size_t N>
+struct _lazy_concat_store_impl<char[N]> {
+    using type = _char_lit_span<N>;
+};
+template<size_t N>
+struct _lazy_concat_store_impl<const char[N]> {
+    using type = _char_lit_span<N>;
+};
+template<typename T>
+struct _lazy_concat_store {
+    using type = typename _lazy_concat_store_impl<remove_cvref_t<T>>::type;
 };
 
 } // namespace detail
@@ -3945,12 +4078,14 @@ struct _fstr_concat {
     operator std::string() const { return str(); }
 };
 
-namespace detail {
 template<typename SA, typename SB>
-inline const char* char_scalar_data(const _fstr_concat<SA, SB>& s) { return s.data(); }
+inline const char* char_scalar_traits<_fstr_concat<SA, SB>>::data(const _fstr_concat<SA, SB>& s) {
+    return s.data();
+}
 template<typename SA, typename SB>
-inline size_t char_scalar_len(const _fstr_concat<SA, SB>& s) { return s.len(); }
-} // namespace detail
+inline size_t char_scalar_traits<_fstr_concat<SA, SB>>::len(const _fstr_concat<SA, SB>& s) {
+    return s.len();
+}
 
 template<typename SA, typename SB>
 inline fstring_view& fstring_view::operator=(const _fstr_concat<SA, SB>& rhs) {
@@ -4055,28 +4190,26 @@ inline fortran_char& fortran_char::operator=(const _fstr_concat<SA, SB>& rhs) {
 }
 
 // ── Unified Fortran CHARACTER scalar comparison & concatenation ──
-// Driven solely by char_scalar_traits<T>.  Equal compile-time lengths keep
-// the single-instruction memcmp fast path (perf_maxreq_char_loop.f).
+// Driven solely by char_scalar_traits<remove_cvref_t<T>> (never std::decay_t,
+// so ``const char (&)[N]`` keeps its compile-time bound and embedded NULs).
+// Equal compile-time lengths keep the single-instruction memcmp fast path
+// (perf_maxreq_char_loop.f).
 template<typename A, typename B,
-         std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
 inline int char_compare(const A& a, const B& b) {
-    using TA = char_scalar_traits<std::decay_t<A>>;
-    using TB = char_scalar_traits<std::decay_t<B>>;
+    using TA = char_scalar_traits<remove_cvref_t<A>>;
+    using TB = char_scalar_traits<remove_cvref_t<B>>;
     if constexpr (TA::length_kind == char_length_kind::compile_time
                   && TB::length_kind == char_length_kind::compile_time
                   && TA::static_len == TB::static_len) {
         if constexpr (TA::static_len == 0) {
             return 0;
         } else {
-            return std::memcmp(detail::char_scalar_data(a),
-                               detail::char_scalar_data(b),
-                               TA::static_len);
+            return std::memcmp(TA::data(a), TB::data(b), TA::static_len);
         }
     } else {
-        return fortran_str_compare(detail::char_scalar_data(a),
-                                   detail::char_scalar_len(a),
-                                   detail::char_scalar_data(b),
-                                   detail::char_scalar_len(b));
+        return fortran_str_compare(TA::data(a), TA::len(a),
+                                   TB::data(b), TB::len(b));
     }
 }
 
@@ -4100,13 +4233,15 @@ template<typename A, typename B,
 inline bool operator>=(const A& a, const B& b) { return char_compare(a, b) >= 0; }
 
 template<typename A, typename B,
-         std::enable_if_t<is_f2c_char_binary_op_v<std::decay_t<A>, std::decay_t<B>>, int> = 0>
+         std::enable_if_t<is_f2c_char_binary_op_v<A, B>
+                          && !detail::is_common_ref_fstring_scalar_v<A>
+                          && !detail::is_common_ref_fstring_scalar_v<B>, int> = 0>
 inline auto operator+(A&& a, B&& b) {
-    using DA = std::decay_t<A>;
-    using DB = std::decay_t<B>;
-    if constexpr (detail::is_fstring_fixed_v<DA> && detail::is_fstring_fixed_v<DB>) {
-        constexpr size_t NA = char_scalar_traits<DA>::static_len;
-        constexpr size_t NB = char_scalar_traits<DB>::static_len;
+    using RA = remove_cvref_t<A>;
+    using RB = remove_cvref_t<B>;
+    if constexpr (detail::is_fstring_fixed_v<RA> && detail::is_fstring_fixed_v<RB>) {
+        constexpr size_t NA = char_scalar_traits<RA>::static_len;
+        constexpr size_t NB = char_scalar_traits<RB>::static_len;
         fstring<NA + NB> result;
         if constexpr (NA > 0) std::memcpy(result.data(), a.data(), NA);
         if constexpr (NB > 0) std::memcpy(result.data() + NA, b.data(), NB);
@@ -4115,7 +4250,7 @@ inline auto operator+(A&& a, B&& b) {
                          && detail::_can_lazy_concat_operand_v<B&&>) {
         using SA = typename detail::_lazy_concat_store<A>::type;
         using SB = typename detail::_lazy_concat_store<B>::type;
-        return _fstr_concat<SA, SB>(std::forward<A>(a), std::forward<B>(b));
+        return _fstr_concat<SA, SB>(SA(std::forward<A>(a)), SB(std::forward<B>(b)));
     } else {
         const char* pa = detail::char_scalar_data(a);
         const size_t la = detail::char_scalar_len(a);
@@ -4378,130 +4513,58 @@ using char32 = fstring<32>;
 using char80 = fstring<80>;
 using char132 = fstring<132>;
 
-// ── ADJUSTL / ADJUSTR (F90 intrinsics) ──
+// ── ADJUSTL / ADJUSTR (F90 intrinsics) — driven by char_scalar_traits ──
 
 template<size_t N>
-fstring<N> adjustl(const fstring<N>& s) {
-    // Left-justify: strip leading spaces, pad right
+inline fstring<N> adjustl(const fstring<N>& s) {
     fstring<N> result;
     const char* src = s.data();
-    size_t i = 0, j = 0;
-
-    // Skip leading spaces
-    while (i < N && src[i] == ' ') i++;
-
-    // Copy remaining chars to result
-    while (i < N && j < N) {
-        result(j + 1) = src[i];  // 1-based write
-        i++; j++;
-    }
-    // Pad trailing positions with spaces
-    while (j < N) {
-        result(j + 1) = ' ';
-        j++;
-    }
+    size_t lt = 0;
+    while (lt < N && src[lt] == ' ') ++lt;
+    const size_t n = N - lt;
+    if (n > 0) std::memcpy(result.data(), src + lt, n);
+    if (n < N) std::memset(result.data() + n, ' ', N - n);
     return result;
 }
 
 template<size_t N>
-fstring<N> adjstr(const fstring<N>& s) {
-    // Right-justify: strip trailing spaces, pad left
+inline fstring<N> adjstr(const fstring<N>& s) {
     fstring<N> result;
-    size_t lt = s.len_trim();
-    size_t offset = N - lt;
-    // The leading `offset` positions are PADDING, and Fortran fills padding
-    // with blanks.  They used to be left unwritten here — while this file's
-    // own default constructor deliberately ZERO-fills (`fstring()`), so the
-    // prefix came out as NUL bytes: ADJUSTR('ab') in CHARACTER*10 printed
-    // eight NULs then "ab".  ADJUSTL below already padded; this is its
-    // mirror and was missing the same loop.
-    for (size_t i = 0; i < offset; i++) {
-        result(i + 1) = ' ';
-    }
-    for (size_t i = 0; i < lt; i++) {
-        result(offset + i + 1) = s.data()[i];
-    }
+    const char* src = s.data();
+    size_t lt = N;
+    while (lt > 0 && src[lt - 1] == ' ') --lt;
+    const size_t offset = N - lt;
+    if (offset > 0) std::memset(result.data(), ' ', offset);
+    if (lt > 0) std::memcpy(result.data() + offset, src, lt);
     return result;
 }
 
-// Overload: std::string (substring result) — the mirror of adjstr below, and
-// the shape ADJUSTL sees whenever its argument is a substring result.
-inline std::string adjustl(const std::string& s) {
-    size_t lt = s.find_first_not_of(' ');
-    if (lt == std::string::npos) {
-        return std::string(s.size(), ' ');
-    }
-    size_t n = s.size() - lt;
-    std::string result(s.size(), ' ');
-    result.replace(0, n, s, lt, n);
+template<typename S,
+         std::enable_if_t<is_char_scalar_v<S>
+                          && !detail::is_fstring_fixed_v<S>, int> = 0>
+inline std::string adjustl(const S& s) {
+    const char* p = detail::char_scalar_data(s);
+    const size_t n = detail::char_scalar_len(s);
+    if (!p || n == 0) return std::string();
+    size_t lt = 0;
+    while (lt < n && p[lt] == ' ') ++lt;
+    std::string result(n, ' ');
+    if (lt < n) std::memcpy(result.data(), p + lt, n - lt);
     return result;
 }
 
-// ── ADJUSTL / ADJUSTR — the remaining CHARACTER receivers ──
-// The three definitions above cover the OWNING fixed-length receiver
-// (fstring<N>) and the std::string one the substring proxy hands over.
-// The other runtime CHARACTER representations had none, so the same
-// Fortran statement failed for each of them:
-//
-//     character(len=*),intent(inout) :: s   ;  s = adjustl(s)  -> fstring_view
-//     character(len=:),allocatable   :: s   ;  s = adjustl(s)  -> fortran_char
-//     character(len=n)               :: s   ;  s = adjustl(s)  -> fstring_dyn
-//
-// with "no matching function for call to 'adjustl(...)'".  TRIM (line 3086)
-// and REPEAT (line 3112) already enumerate the whole set of runtime string
-// types; ADJUSTL/ADJUSTR enumerated only the owning one, and that — not
-// "ADJUSTL is unsupported" — is the defect.  A fixed-length local is the
-// control that compiles either way.
-//
-// The result is std::string, exactly as REPEAT returns and as the
-// std::string overload above does: left-justifying WRITES the trailing
-// blanks, so unlike TRIM it cannot be a window into the receiver's buffer,
-// and a dynamic-length CHARACTER is therefore the honest representation.
-// Each overload takes the receiver's full declared length (ADJUSTL keeps
-// LEN) and delegates to the std::string implementation, so the padding
-// semantics exist in one body.
-//
-// ``data()`` is null for an unallocated receiver — a DEALLOCATEd
-// ``fortran_char`` keeps its old ``len_`` (see the class note above), and
-// generated code hands that same shape to a ``character(len=*)`` dummy as
-// ``fstring_view(s.data(), s.len())``.  ``std::string(nullptr, n)`` is a
-// length_error/read past the source, so the null case is an empty result
-// (LEN() of an unallocated allocatable is 0) instead of a read of ``len``
-// bytes through a null pointer.
-inline std::string adjustl(const fstring_view& s) {
-    return s.data() ? adjustl(std::string(s.data(), s.len())) : std::string();
-}
-inline std::string adjustl(const fstring_dyn& s) {
-    return adjustl(std::string(s.data(), s.size()));
-}
-inline std::string adjustl(const fortran_char& s) {
-    return s.data() ? adjustl(std::string(s.data(), s.size())) : std::string();
-}
-
-// Overload: std::string (substring result)
-inline std::string adjstr(const std::string& s) {
-    size_t lt = s.find_last_not_of(' ');
-    if (lt == std::string::npos) {
-        return std::string(s.size(), ' ');
-    }
-    ++lt;  // convert to length
-    size_t offset = s.size() - lt;
-    std::string result(s.size(), ' ');
-    result.replace(offset, lt, s, 0, lt);
+template<typename S,
+         std::enable_if_t<is_char_scalar_v<S>
+                          && !detail::is_fstring_fixed_v<S>, int> = 0>
+inline std::string adjstr(const S& s) {
+    const char* p = detail::char_scalar_data(s);
+    const size_t n = detail::char_scalar_len(s);
+    if (!p || n == 0) return std::string();
+    size_t lt = n;
+    while (lt > 0 && p[lt - 1] == ' ') --lt;
+    std::string result(n, ' ');
+    if (lt > 0) std::memcpy(result.data() + (n - lt), p, lt);
     return result;
-}
-
-// ADJUSTR — the same three receivers as adjustl above, with the same
-// unallocated-receiver guard; the std::string body is shared, so the
-// space-padding rule lives in one place.
-inline std::string adjstr(const fstring_view& s) {
-    return s.data() ? adjstr(std::string(s.data(), s.len())) : std::string();
-}
-inline std::string adjstr(const fstring_dyn& s) {
-    return adjstr(std::string(s.data(), s.size()));
-}
-inline std::string adjstr(const fortran_char& s) {
-    return s.data() ? adjstr(std::string(s.data(), s.size())) : std::string();
 }
 
 // ── INDEX(s, substring, back) — find substring position ──
@@ -4555,87 +4618,37 @@ inline R _index_bytes(const char* h, size_t hlen, const char* n, size_t nlen, bo
 // one C++ terminator. All preceding bytes, including NULs, are data.
 // As in fstring's constructors, constrain the pointer overload so that
 // an array cannot decay to a pointer and lose its bound.
-template<size_t N> inline size_t _slen(const char (&)[N]) { return N - 1; }
-template<typename P>
-inline std::enable_if_t<std::is_same_v<P, const char*> || std::is_same_v<P, char*>, size_t>
-_slen(const P& s) { return s ? std::strlen(s) : 0; }
-inline size_t _slen(const std::string& s) { return detail::char_scalar_len(s); }
-template<size_t N> inline size_t _slen(const fstring<N>& s) { return detail::char_scalar_len(s); }
-inline size_t _slen(const fstring_view& s) { return detail::char_scalar_len(s); }
-inline size_t _slen(const fstring_dyn& s) { return detail::char_scalar_len(s); }
-inline size_t _slen(const fortran_char& s) { return detail::char_scalar_len(s); }
-
-inline const char* _sptr(const std::string& s) { return detail::char_scalar_data(s); }
-template<size_t N> inline const char* _sptr(const fstring<N>& s) { return detail::char_scalar_data(s); }
-inline const char* _sptr(const fstring_view& s) { return detail::char_scalar_data(s); }
-inline const char* _sptr(const fstring_dyn& s) { return detail::char_scalar_data(s); }
-inline const char* _sptr(const fortran_char& s) { return detail::char_scalar_data(s); }
-// A C STRING — a literal or a ``const char*`` — is its own pointer.  This
-// overload is what keeps a literal from taking the ``std::string`` one above:
-// that one builds a TEMPORARY to bind its reference, and the pointer it
-// returns dies with the temporary at the end of the full-expression that
-// called it.  Without this overload a literal operand left a dangling
-// needle, measured as AddressSanitizer's "stack-use-after-scope" in
-// ``_index_n``'s ``memcmp`` and, at -O2 without the sanitizer, as
-// ``INDEX('100101','10', mask)`` answering 0 for every element
-// (gap_dg_index_3).
-inline const char* _sptr(const char* s) { return s; }
-// A SUBSTRING is a CHARACTER object of its own width — the proxy iterates the
-// owner's storage, but the extent it denotes is its own, so a length read
-// through this pair answers the window and not the owner.
-template<typename S> inline size_t _slen(const substr_proxy<S>& s) {
-    return s.size();
+// ── Unified _slen / _sptr adapters — forward directly to char_scalar_traits ──
+// Default template argument ``= 0`` is declared on the forward declarations in
+// fortran_descriptor.h (included earlier by common.h).
+template<typename S, std::enable_if_t<is_char_scalar_v<S>, int>>
+inline size_t _slen(const S& s) {
+    return char_scalar_traits<remove_cvref_t<S>>::len(s);
 }
-template<typename S> inline const char* _sptr(const substr_proxy<S>& s) {
-    return s.size() ? s.data() : "";
-}
-template<typename SA, typename SB>
-inline size_t _slen(const _fstr_concat<SA, SB>& s) {
-    return detail::char_scalar_len(s);
-}
-template<typename SA, typename SB>
-inline const char* _sptr(const _fstr_concat<SA, SB>& s) {
-    return detail::char_scalar_data(s);
-}
-template<typename S> inline size_t _slen(const scalar_ptr<S>& s) {
-    return s.ptr_ ? _slen(*s.ptr_) : 0;
-}
-template<typename S> inline const char* _sptr(const scalar_ptr<S>& s) {
-    return s.ptr_ ? _sptr(*s.ptr_) : "";
-}
-template<typename T> inline size_t _slen(const common_ref<T>& s) {
-    return _slen(static_cast<const T&>(s));
-}
-template<typename T> inline const char* _sptr(const common_ref<T>& s) {
-    return _sptr(static_cast<const T&>(s));
+template<typename S, std::enable_if_t<is_char_scalar_v<S>, int>>
+inline const char* _sptr(const S& s) {
+    return char_scalar_traits<remove_cvref_t<S>>::data(s);
 }
 
-// Space-padded CHARACTER relational comparisons for unpadded C++ string expressions
-// (``"a" + f2c::trim(b)``, string literals, ``char_``, ``repeat``).
-template <typename A, typename B>
-inline bool str_rel_eq(const A& a, const B& b) {
-    return _str_eq(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
-template <typename A, typename B>
-inline bool str_rel_ne(const A& a, const B& b) {
-    return _str_ne(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
-template <typename A, typename B>
-inline bool str_rel_lt(const A& a, const B& b) {
-    return _str_lt(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
-template <typename A, typename B>
-inline bool str_rel_le(const A& a, const B& b) {
-    return _str_le(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
-template <typename A, typename B>
-inline bool str_rel_gt(const A& a, const B& b) {
-    return _str_gt(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
-template <typename A, typename B>
-inline bool str_rel_ge(const A& a, const B& b) {
-    return _str_ge(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
+// Space-padded CHARACTER relational comparisons routed through unified char_compare.
+template <typename A, typename B,
+          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_rel_eq(const A& a, const B& b) { return char_compare(a, b) == 0; }
+template <typename A, typename B,
+          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_rel_ne(const A& a, const B& b) { return char_compare(a, b) != 0; }
+template <typename A, typename B,
+          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_rel_lt(const A& a, const B& b) { return char_compare(a, b) < 0; }
+template <typename A, typename B,
+          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_rel_le(const A& a, const B& b) { return char_compare(a, b) <= 0; }
+template <typename A, typename B,
+          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_rel_gt(const A& a, const B& b) { return char_compare(a, b) > 0; }
+template <typename A, typename B,
+          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_rel_ge(const A& a, const B& b) { return char_compare(a, b) >= 0; }
 
 // ── ALLOCATE(s, SOURCE=/MOLD=) on a CHARACTER descriptor ──────────────
 // The member the free ``f2c::resize_like`` forwards to (array_v2.h), for the
@@ -4673,180 +4686,72 @@ inline int fortran_char::resize_like(const A& a) {
 // CHARACTER-object overloads state the object's, which is what the Fortran
 // scalar has) and the set is not trimmed.  ``SCAN(s, '')`` is the
 // ``set_len == 0`` case, answered 0 as Fortran requires.
-inline f2c_i4 _scan_n(const char* src, size_t len, const char* set,
+inline size_t _scan_n(const char* src, size_t len, const char* set,
                       size_t set_len, bool back) {
-    if (set_len == 0) return 0;   // Fortran: SCAN(s, '') = 0
+    if (set_len == 0 || !src || !set) return 0;   // Fortran: SCAN(s, '') = 0
     if (back) {
         for (size_t i = len; i > 0; i--) {
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i-1] == set[j]) return static_cast<f2c_i4>(i);
+                if (src[i-1] == set[j]) return i;
             }
         }
     } else {
         for (size_t i = 0; i < len; i++) {
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i] == set[j]) return static_cast<f2c_i4>(i + 1);
+                if (src[i] == set[j]) return i + 1;
             }
         }
     }
     return 0;
 }
 
-// Both CHARACTER operands keep their full, independent extents.
-//
-// ``R`` is the RESULT kind, and it is the DEFAULT INTEGER — F2018 16.9.163 /
-// 16.9.187 make SCAN and VERIFY return it, the same rule LEN / INDEX / ICHAR
-// state.  The result kind appears nowhere in the arguments, so it cannot be
-// deduced and the CALLER names it (``f2c::scan<f2c_i8>(...)`` under -i8).
-// Pinning it to ``f2c_i4`` was a wrong-VALUE defect: the slot was filled with
-// 4 bytes where the callee's default INTEGER is 8, and the comparison that
-// reads it saw the high half as garbage (measured:
-// gap_dg_intrinsics_kind_argument_1's ``check(scan(...), 7)`` under -i8).
-// The default keeps every hand-written use compiling.
-template<typename R = f2c_i4, typename S, typename T>
-R scan(const S& s, const T& set, bool back = false) {
-    return static_cast<R>(_scan_n(_sptr(s), _slen(s), _sptr(set),
-                                  _slen(set), back));
-}
-
-// A single char as the set is a length-1 set — the shape ``SCAN(s,
-// ACHAR(9))`` lowers to (ACHAR is a bare ``static_cast<char>``).  More
-// specialized than the two-operand template above, so it wins for a char set.
-template<typename R = f2c_i4, typename S>
-R scan(const S& s, char c, bool back = false) {
-    return static_cast<R>(_scan_n(_sptr(s), _slen(s), &c, 1, back));
+template<typename R = f2c_i4, typename S, typename T,
+         std::enable_if_t<is_char_scalar_v<S> && is_char_scalar_v<T>, int> = 0>
+inline R scan(const S& s, const T& set, bool back = false) {
+    return static_cast<R>(_scan_n(detail::char_scalar_data(s), detail::char_scalar_len(s),
+                                  detail::char_scalar_data(set), detail::char_scalar_len(set),
+                                  back));
 }
 
 // ── INDEX(s, sub, back) — unified length-delimited byte search ──
-//
-// INDEX is a SUBSTRING search (F2018 16.9.100): every character of the needle
-// (including trailing blanks and embedded NULs) must match in sequence; an
-// empty needle returns 1 forward or LEN(STRING)+1 when BACK=.TRUE.; and the
-// result kind R is preserved without narrowing.  All 17 legacy named overloads
-// (which trimmed fstring<N> needles, ignored BACK on empty needles, and
-// hardcoded f2c_i4 casts) are replaced by direct delegation to _index_bytes<R>.
-template<typename X, typename = void> struct _is_index_operand : std::false_type {};
-template<typename X>
-struct _is_index_operand<X, std::void_t<
-        decltype(_slen(std::declval<const std::remove_cv_t<std::remove_reference_t<X>>&>())),
-        decltype(_sptr(std::declval<const std::remove_cv_t<std::remove_reference_t<X>>&>()))>>
-    : std::true_type {};
-template<typename X>
-inline constexpr bool _is_index_operand_v = _is_index_operand<X>::value;
-
+// Driven solely by char_scalar_traits<remove_cvref_t<T>> (including bare char,
+// const char (&)[N], substr_proxy, _fstr_concat, scalar_ptr, common_ref).
 template<typename R = f2c_i4, typename S, typename T,
-         std::enable_if_t<_is_index_operand_v<S> && _is_index_operand_v<T>, int> = 0>
+         std::enable_if_t<is_char_scalar_v<S> && is_char_scalar_v<T>, int> = 0>
 inline R index(const S& s, const T& sub, bool back = false) {
-    return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
+    return _index_bytes<R>(detail::char_scalar_data(s), detail::char_scalar_len(s),
+                           detail::char_scalar_data(sub), detail::char_scalar_len(sub),
+                           back);
 }
 
-template<typename R = f2c_i4, typename S,
-         std::enable_if_t<_is_index_operand_v<S>, int> = 0>
-inline R index(const S& s, char c, bool back = false) {
-    return _index_bytes<R>(_sptr(s), _slen(s), &c, 1, back);
+// Preserve literal array bound M - 1 when haystack is common_ref<fstring<N>>:
+// strictly more specialized than common.h's generic common_ref<fstring<N>>
+// index forwarder (which decays Sub via std::decay_t).
+template<typename R = f2c_i4, size_t N, size_t M>
+inline R index(common_ref<fstring<N>> s, const char (&sub)[M], bool back = false) {
+    return _index_bytes<R>(detail::char_scalar_data(s), detail::char_scalar_len(s),
+                           sub, M > 0 ? M - 1 : 0, back);
 }
 
-template<typename R = f2c_i4, typename T,
-         std::enable_if_t<_is_index_operand_v<T>, int> = 0>
-inline R index(char c, const T& sub, bool back = false) {
-    return _index_bytes<R>(&c, 1, _sptr(sub), _slen(sub), back);
-}
-
-template<typename R = f2c_i4>
-inline R index(char s, char sub, bool back = false) {
-    return _index_bytes<R>(&s, 1, &sub, 1, back);
-}
-
-// ── Padded comparison over any CHARACTER value ─────────────────
-// The ``_sptr``/``_slen`` pair is this header's ONE statement of "this is a
-// CHARACTER value", so these four free functions serve every shape the
-// runtime has (a literal, an ``fstring``, a view, ``std::string``, a
-// substring) and a caller never has to know which it holds.  Lowering emits
-// them where std::string's unpadded operators would be wrong.
+// ── Padded comparison over any CHARACTER scalar (via char_compare) ──
 template<typename A, typename B,
-         std::enable_if_t<
-             std::is_convertible_v<decltype(_sptr(std::declval<const A&>())),
-                                   const char*>
-             && std::is_convertible_v<decltype(_sptr(std::declval<const B&>())),
-                                      const char*>, int> = 0>
-inline bool str_eq(const A& a, const B& b) {
-    return _str_eq(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_eq(const A& a, const B& b) { return char_compare(a, b) == 0; }
 template<typename A, typename B,
-         std::enable_if_t<
-             std::is_convertible_v<decltype(_sptr(std::declval<const A&>())),
-                                   const char*>
-             && std::is_convertible_v<decltype(_sptr(std::declval<const B&>())),
-                                      const char*>, int> = 0>
-inline bool str_ne(const A& a, const B& b) {
-    return _str_ne(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_ne(const A& a, const B& b) { return char_compare(a, b) != 0; }
 template<typename A, typename B,
-         std::enable_if_t<
-             std::is_convertible_v<decltype(_sptr(std::declval<const A&>())),
-                                   const char*>
-             && std::is_convertible_v<decltype(_sptr(std::declval<const B&>())),
-                                      const char*>, int> = 0>
-inline bool str_lt(const A& a, const B& b) {
-    return _str_lt(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_lt(const A& a, const B& b) { return char_compare(a, b) < 0; }
 template<typename A, typename B,
-         std::enable_if_t<
-             std::is_convertible_v<decltype(_sptr(std::declval<const A&>())),
-                                   const char*>
-             && std::is_convertible_v<decltype(_sptr(std::declval<const B&>())),
-                                      const char*>, int> = 0>
-inline bool str_le(const A& a, const B& b) {
-    return _str_le(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_le(const A& a, const B& b) { return char_compare(a, b) <= 0; }
 template<typename A, typename B,
-         std::enable_if_t<
-             std::is_convertible_v<decltype(_sptr(std::declval<const A&>())),
-                                   const char*>
-             && std::is_convertible_v<decltype(_sptr(std::declval<const B&>())),
-                                      const char*>, int> = 0>
-inline bool str_gt(const A& a, const B& b) {
-    return _str_gt(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_gt(const A& a, const B& b) { return char_compare(a, b) > 0; }
 template<typename A, typename B,
-         std::enable_if_t<
-             std::is_convertible_v<decltype(_sptr(std::declval<const A&>())),
-                                   const char*>
-             && std::is_convertible_v<decltype(_sptr(std::declval<const B&>())),
-                                      const char*>, int> = 0>
-inline bool str_ge(const A& a, const B& b) {
-    return _str_ge(_sptr(a), _slen(a), _sptr(b), _slen(b));
-}
-
-// ── A one-CHARACTER operand (CHAR / ACHAR) ───────────────────
-// The one-character family lowers to a bare ``char`` (``static_cast<char>``),
-// and Fortran compares it as the CHARACTER of length one it is — so it takes
-// the same padded comparison, never C++'s integer ``==`` (which also loses
-// the length rule entirely).  The type has no storage to hand over, so each
-// spelling is stated here rather than through a second ``_sptr`` overload
-// that would have to return a pointer into a temporary.
-#define F2C_STR_CMP_CHAR(FN, RAW)                                            \
-    template<typename A, typename = decltype(                                \
-                 _slen(std::declval<const std::decay_t<A>&>())),             \
-             typename = decltype(                                            \
-                 _sptr(std::declval<const std::decay_t<A>&>()))>             \
-    inline bool FN(const A& a, char b) {                                     \
-        return RAW(_sptr(a), _slen(a), &b, 1);                               \
-    }                                                                        \
-    template<typename B, typename = decltype(                                \
-                 _slen(std::declval<const std::decay_t<B>&>())),             \
-             typename = decltype(                                            \
-                 _sptr(std::declval<const std::decay_t<B>&>()))>             \
-    inline bool FN(char a, const B& b) {                                     \
-        return RAW(&a, 1, _sptr(b), _slen(b));                               \
-    }
-F2C_STR_CMP_CHAR(str_eq, _str_eq)
-F2C_STR_CMP_CHAR(str_ne, _str_ne)
-F2C_STR_CMP_CHAR(str_lt, _str_lt)
-F2C_STR_CMP_CHAR(str_le, _str_le)
-F2C_STR_CMP_CHAR(str_gt, _str_gt)
-F2C_STR_CMP_CHAR(str_ge, _str_ge)
-#undef F2C_STR_CMP_CHAR
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool str_ge(const A& a, const B& b) { return char_compare(a, b) >= 0; }
 
 // ── VERIFY(s, set, back) — find first char NOT in set ──
 //
@@ -4890,15 +4795,13 @@ F2C_STR_CMP_CHAR(str_ge, _str_ge)
 // measured as ``verify(c4, "A")`` answering 1 for ``c4 = 'ABBA'`` once another
 // call had reused that stack slot, while the identical call in isolation
 // answered 2.
-inline f2c_i4 _verify_n(const char* src, size_t slen,
+inline size_t _verify_n(const char* src, size_t slen,
                         const char* set, size_t set_len, bool back) {
     if (set_len == 0) {
-        // No character is a member: forward reports position 1 (absent for an
-        // empty STRING, which has no position 1), backward LEN(STRING).
-        if (back) return static_cast<f2c_i4>(slen);
-        return slen > 0 ? static_cast<f2c_i4>(1) : static_cast<f2c_i4>(0);
+        if (back) return slen;
+        return slen > 0 ? size_t(1) : size_t(0);
     }
-    if (slen == 0) return 0;
+    if (slen == 0 || !src || !set) return 0;
 
     if (back) {
         for (size_t i = slen; i > 0; i--) {
@@ -4906,7 +4809,7 @@ inline f2c_i4 _verify_n(const char* src, size_t slen,
             for (size_t j = 0; j < set_len; j++) {
                 if (src[i-1] == set[j]) { found = true; break; }
             }
-            if (!found) return static_cast<f2c_i4>(i);
+            if (!found) return i;
         }
     } else {
         for (size_t i = 0; i < slen; i++) {
@@ -4914,48 +4817,29 @@ inline f2c_i4 _verify_n(const char* src, size_t slen,
             for (size_t j = 0; j < set_len; j++) {
                 if (src[i] == set[j]) { found = true; break; }
             }
-            if (!found) return static_cast<f2c_i4>(i + 1);
+            if (!found) return i + 1;
         }
     }
     return 0;
 }
 
-template<typename R = f2c_i4, typename S, typename T>
+template<typename R = f2c_i4, typename S, typename T,
+         std::enable_if_t<is_char_scalar_v<S> && is_char_scalar_v<T>, int> = 0>
 inline R verify(const S& s, const T& set, bool back = false) {
-    return static_cast<R>(_verify_n(_sptr(s), _slen(s),
-                                    _sptr(set), _slen(set), back));
+    return static_cast<R>(_verify_n(detail::char_scalar_data(s), detail::char_scalar_len(s),
+                                    detail::char_scalar_data(set), detail::char_scalar_len(set),
+                                    back));
 }
 
-// ── ICHAR / CHAR ──
+// ── ICHAR / CHAR — driven by char_scalar_traits ──
 
-template<typename R = f2c_i4, size_t N>
-R ichar(const fstring<N>& s) {
-    return static_cast<R>(static_cast<unsigned char>(s.data()[0]));
-}
-
-// Overload for plain char (CHARACTER*1 in generated code)
-template<typename R = f2c_i4>
-inline R ichar(char c) {
-    return static_cast<R>(static_cast<unsigned char>(c));
-}
-
-// Overload: std::string (substring result, e.g. s(i:i), TRIM, ...)
-template<typename R = f2c_i4>
-inline R ichar(const std::string& s) {
-    return static_cast<R>(static_cast<unsigned char>(s[0]));
-}
-
-// Overload: fstring_view (CHARACTER*(*) argument)
-template<typename R = f2c_i4>
-inline R ichar(const fstring_view& s) {
-    return static_cast<R>(static_cast<unsigned char>(s.data()[0]));
-}
-
-// Overload: fstring_dyn (deferred-length / elem_substr result)
-template<typename R = f2c_i4>
-inline R ichar(const fstring_dyn& s) {
-    return s.len() > 0
-        ? static_cast<R>(static_cast<unsigned char>(s.data()[0]))
+template<typename R = f2c_i4, typename S,
+         std::enable_if_t<is_char_scalar_v<S>, int> = 0>
+inline R ichar(const S& s) {
+    const char* p = detail::char_scalar_data(s);
+    const size_t n = detail::char_scalar_len(s);
+    return (p && n > 0)
+        ? static_cast<R>(static_cast<unsigned char>(p[0]))
         : static_cast<R>(0);
 }
 
@@ -4971,49 +4855,25 @@ inline char char_to_char(f2c_i4 i) {
 }
 
 // ── LGE / LGT / LLE / LLT (ASCII lexical comparison, F2018 16.9.115–118) ──
-
-inline std::string_view _to_ascii_sv(const char* s) {
-    return std::string_view(s);
-}
-template<typename S,
-         typename = decltype(std::declval<const S&>().data(),
-                             std::declval<const S&>().size())>
+// Routed through char_scalar_traits<remove_cvref_t<T>> and unified char_compare.
+template<typename S, std::enable_if_t<is_char_scalar_v<S>, int> = 0>
 inline std::string_view _to_ascii_sv(const S& s) {
-    return std::string_view(s.data(), s.size());
+    return std::string_view(detail::char_scalar_data(s),
+                            detail::char_scalar_len(s));
 }
 
-inline int _ascii_cmp(std::string_view a, std::string_view b) {
-    const size_t n1 = a.size();
-    const size_t n2 = b.size();
-    const size_t n = n1 > n2 ? n1 : n2;
-    const char* p1 = a.data();
-    const char* p2 = b.data();
-    for (size_t i = 0; i < n; ++i) {
-        const unsigned char c1 = (i < n1) ? static_cast<unsigned char>(p1[i])
-                                          : static_cast<unsigned char>(' ');
-        const unsigned char c2 = (i < n2) ? static_cast<unsigned char>(p2[i])
-                                          : static_cast<unsigned char>(' ');
-        if (c1 != c2) return (c1 < c2) ? -1 : 1;
-    }
-    return 0;
-}
-
-template<typename A, typename B>
-inline bool lge(const A& a, const B& b) {
-    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) >= 0;
-}
-template<typename A, typename B>
-inline bool lgt(const A& a, const B& b) {
-    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) > 0;
-}
-template<typename A, typename B>
-inline bool lle(const A& a, const B& b) {
-    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) <= 0;
-}
-template<typename A, typename B>
-inline bool llt(const A& a, const B& b) {
-    return _ascii_cmp(_to_ascii_sv(a), _to_ascii_sv(b)) < 0;
-}
+template<typename A, typename B,
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool lge(const A& a, const B& b) { return char_compare(a, b) >= 0; }
+template<typename A, typename B,
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool lgt(const A& a, const B& b) { return char_compare(a, b) > 0; }
+template<typename A, typename B,
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool lle(const A& a, const B& b) { return char_compare(a, b) <= 0; }
+template<typename A, typename B,
+         std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
+inline bool llt(const A& a, const B& b) { return char_compare(a, b) < 0; }
 
 // ── LNBLNK(s) — last non-blank character position (1-based) ──
 // Works with both fstring<N> and raw char*
@@ -5053,70 +4913,21 @@ R index_raw(const char* s, f2c_i4 slen,
     return 0;
 }
 
-// ── LEN_TRIM for std::string (Fortran substring results) ───────
-
+// ── LEN_TRIM — unified over char_scalar_traits ────────────────
 // LEN_TRIM returns the DEFAULT integer kind — 8 bytes under -i8 — so the
-// result type is a template parameter the generator names
-// (`f2c::len_trim<f2c_i8>(s)`), like LEN/NINT/FLOOR/CEILING.
-template<typename R = f2c_i4>
-inline R len_trim(const std::string& s) {
-    size_t i = s.size();
-    while (i > 0 && s[i-1] == ' ') i--;
-    return static_cast<R>(i);
-}
-
-// A bare ``char`` is a one-character CHARACTER value: LEN is 1, and
-// LEN_TRIM is 1 unless that character is a blank.  Both are the ELEMENT the
-// runtime's CHAR/ACHAR helpers produce, so an elemental expansion whose
-// value operand is one asks exactly these (measured:
-// gap_dg_elemental_scalar_args_2's ``len(arg2)`` inside an ELEMENTAL
-// function).
+// result type is a template parameter R (default f2c_i4).
 template<typename R = f2c_i4>
 inline R len(char) {
     return static_cast<R>(1);
 }
-template<typename R = f2c_i4>
-inline R len_trim(char c) {
-    return static_cast<R>(c == ' ' ? 0 : 1);
-}
 
-// ── LEN_TRIM for fstring<N> (free function, matches member) ───
-template<typename R = f2c_i4, size_t N>
-inline R len_trim(const fstring<N>& s) {
-    return static_cast<R>(s.len_trim());
-}
-template<typename R = f2c_i4>
-inline R len_trim(const fstring_dyn& s) {
-    return static_cast<R>(s.len_trim());
-}
-template<typename R = f2c_i4>
-inline R len_trim(const fortran_char& s) {
-    return static_cast<R>(s.len_trim());
-}
-
-// ── LEN_TRIM for the two shapes a CHARACTER declaration lowers to that
-// the set above did not cover ──
-//
-//  * ``CHARACTER*(*)`` (an assumed-length dummy, e.g. LAPACK's XERBLA
-//    SRNAME) lowers to ``fstring_view``;
-//  * a CHARACTER member of a COMMON block lowers to
-//    ``common_ref<fstring<N>>``.
-//
-// Both reach ``LEN_TRIM`` in generated code, and neither converted to any
-// overload above — 518 of LAPACK's translation units failed with
-// "no matching function for call to len_trim<f2c_i4>(...)".  MYSTRAN and
-// NASTRAN-95 never instantiated them, so the gap was invisible until a
-// corpus used those declaration shapes.
-template<typename R = f2c_i4>
-inline R len_trim(const fstring_view& s) {
-    return static_cast<R>(s.len_trim());
-}
-// common_ref<T> unwraps to T& through its conversion operator; deduction
-// cannot see through it, so the forwarder names T and re-dispatches (the
-// same shape as the bit intrinsics' common_ref overloads).
-template<typename R = f2c_i4, typename T>
-inline R len_trim(const common_ref<T>& s) {
-    return len_trim<R>(static_cast<const T&>(s));
+template<typename R = f2c_i4, typename S,
+         std::enable_if_t<is_char_scalar_v<S>, int> = 0>
+inline R len_trim(const S& s) {
+    const char* p = detail::char_scalar_data(s);
+    size_t i = detail::char_scalar_len(s);
+    while (i > 0 && p[i - 1] == ' ') --i;
+    return static_cast<R>(i);
 }
 
 // ── ALLOCATED() — Fortran ALLOCATED intrinsic for a deferred-length
@@ -5702,29 +5513,11 @@ inline f2c_i4 fortran_getcwd(Str&& c, S& status) {
     return st;
 }
 
-inline std::string _char_in_str(const char* s) {
-    return std::string(s ? s : "");
-}
-
-template<size_t N>
-inline std::string _char_in_str(const fstring<N>& s) {
-    return std::string(s.data(), N);
-}
-
-inline std::string _char_in_str(const fstring_view& s) {
-    return std::string(s.data() ? s.data() : "", s.len());
-}
-
-inline std::string _char_in_str(const fortran_char& s) {
-    return std::string(s.data() ? s.data() : "", s.len());
-}
-
-inline std::string _char_in_str(const fstring_dyn& s) {
-    return std::string(s.data() ? s.data() : "", s.len());
-}
-
-inline std::string _char_in_str(const std::string& s) {
-    return s;
+template<typename S, std::enable_if_t<is_char_scalar_v<S>, int> = 0>
+inline std::string _char_in_str(const S& s) {
+    const char* p = detail::char_scalar_data(s);
+    const size_t n = detail::char_scalar_len(s);
+    return (p && n > 0) ? std::string(p, n) : std::string();
 }
 
 template<typename I, typename L = f2c_i4, typename S = f2c_i4>
@@ -6073,86 +5866,35 @@ inline void itime(T* arr) {
 }
 
 // ── TRIM() — free function for Fortran TRIM intrinsic ──
-// The overload set IS the authority for which CHARACTER representations
-// TRIM accepts, and it must enumerate every one the pipeline produces as a
-// TRIM argument.  It did not: ADJUSTL/ADJUSTR, REPEAT, concatenation and
-// every intrinsic whose result LEN is an expression over its arguments
-// return ``std::string``, and a section (``str(1:3)``) is a
-// ``substr_proxy<S>`` — so the first TRIM of either failed to compile
-// ("no matching function for call to 'trim(std::string)'"), taking the
-// whole statement with it.  Both are served by ONE overload, exactly as
-// ADJUSTL/ADJUSTR above are: a proxy hands its value over through its own
-// ``operator std::string`` (``str()`` — the window, never the owner's
-// trailing bytes), so an argument-shaped overload set stays one route per
-// representation instead of a second spelling per intrinsic.  The trimmed
-// length is read from ``len_trim`` — the same authority the ``fstring``
-// overloads read through their ``len_trim()`` member.
-inline std::string trim(const std::string& s) {
-    return s.substr(0, len_trim<size_t>(s));
-}
-// The fixed-length CHARACTER buffer: its own ``len_trim()``, no copy of the
-// rule.  (fstring<N> has no ``operator std::string`` that could reach the
-// overload above — it converts through ``operator const char*`` and would
-// ``strlen`` past the non-NUL-terminated storage.)
+// Driven by char_scalar_traits<remove_cvref_t<S>>; fstring_view keeps its
+// zero-copy fstring_view return type.
 inline fstring_view trim(const fstring_view& s) {
     return s.trim();
 }
-inline std::string trim(const fstring_dyn& s) {
-    return s.trim();
-}
-inline std::string trim(const fortran_char& s) {
-    return s.trim();
-}
-template<size_t N>
-inline std::string trim(const fstring<N>& s) {
-    return std::string(s.data(), s.len_trim());
+template<typename S,
+         std::enable_if_t<is_char_scalar_v<S>
+                          && !std::is_same_v<remove_cvref_t<S>, fstring_view>, int> = 0>
+inline std::string trim(const S& s) {
+    const char* p = detail::char_scalar_data(s);
+    size_t n = detail::char_scalar_len(s);
+    while (n > 0 && p[n - 1] == ' ') --n;
+    return (p && n > 0) ? std::string(p, n) : std::string();
 }
 
 // ── REPEAT (STRING, NCOPIES) (F2018 16.9.163) ──
-// The result is a CHARACTER whose length is NCOPIES*LEN(STRING) — a
-// runtime length, so the result is the dynamic string.  It was a NAME with
-// no implementation at all (``repeat("ab", 2)`` did not compile), which is
-// how the missing representation showed up; the intrinsic exists for
-// every runtime string type, exactly like ``trim`` above.
-//
-// NCOPIES <= 0 gives a zero-length result, which this returns directly:
-// the loop below would otherwise be correct but build the string one
-// character at a time for nothing.
-inline std::string repeat(const std::string& s, f2c_i4 ncopies) {
+// Unified over char_scalar_traits<remove_cvref_t<S>> and any integer kind I.
+template<typename S, typename I,
+         std::enable_if_t<is_char_scalar_v<S> && std::is_integral_v<I>, int> = 0>
+inline std::string repeat(const S& s, I ncopies) {
     std::string result;
     if (ncopies <= 0) return result;
-    result.reserve(s.size() * static_cast<size_t>(ncopies));
-    for (f2c_i4 i = 0; i < ncopies; ++i) result += s;
+    const char* p = detail::char_scalar_data(s);
+    const size_t n = detail::char_scalar_len(s);
+    if (!p || n == 0) return result;
+    const size_t count = static_cast<size_t>(ncopies);
+    result.reserve(n * count);
+    for (size_t i = 0; i < count; ++i) result.append(p, n);
     return result;
-}
-
-inline std::string repeat(const fstring_view& s, f2c_i4 ncopies) {
-    return repeat(std::string(s.data(), s.len()), ncopies);
-}
-
-template<size_t N>
-inline std::string repeat(const fstring<N>& s, f2c_i4 ncopies) {
-    return repeat(std::string(s.data(), s.len()), ncopies);
-}
-
-inline std::string repeat(const fstring_dyn& s, f2c_i4 ncopies) {
-    return repeat(std::string(s.data(), s.size()), ncopies);
-}
-
-// A single CHARACTER — the value ``CHAR``/``ACHAR`` compute as a bare
-// ``char`` (see the runtime table's entry for them).  Without this overload a
-// repeated CHARACTER(1) value had no candidate at all (measured:
-// ``repeat(achar(i), 3)`` in a character PARAMETER,
-// gap_dg_simplify_eoshift_1).  The value is the one-character string, which is
-// exactly what CHARACTER(LEN=1) means.
-inline std::string repeat(char s, f2c_i4 ncopies) {
-    return repeat(std::string(1, s), ncopies);
-}
-
-// Deferred-length CHARACTER ALLOCATABLE (the scalar ABI descriptor — the same
-// receiver ``trim`` above takes).  ``size()`` is the allocated length.
-inline std::string repeat(const fortran_char& s, f2c_i4 ncopies) {
-    return repeat(std::string(s.data(), s.size()), ncopies);
 }
 
 // ── substr_proxy: the definitions that need a complete string type ──
@@ -6190,9 +5932,7 @@ inline constexpr bool _is_substr_proxy_v = _is_substr_proxy<std::decay_t<X>>::va
 // literal / char has no padding to get wrong.
 template<typename X>
 inline std::string _concat_operand(const X& x) {
-    if constexpr (is_scalar_ptr<std::decay_t<X>>::value) {
-        return x.ptr_ ? _concat_operand(*x.ptr_) : std::string();
-    } else if constexpr (is_char_scalar_v<X>) {
+    if constexpr (is_char_scalar_v<X>) {
         const char* p = detail::char_scalar_data(x);
         const size_t n = detail::char_scalar_len(x);
         return (p && n > 0) ? std::string(p, n) : std::string();

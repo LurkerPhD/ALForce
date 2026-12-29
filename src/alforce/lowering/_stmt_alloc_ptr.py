@@ -519,7 +519,9 @@ def _lower_allocate(
             elif isinstance(clen_alloc, AssumedCharacterLength):
                 tgt_n_al = entries.get("target")
                 len_param_base = (
-                    tgt_expr.name if isinstance(tgt_expr, CppVariableRef) else ""
+                    tgt_expr.reference_base()
+                    if isinstance(tgt_expr, CppVariableRef) and not tgt_expr.module_name
+                    else ""
                 )
                 if isinstance(tgt_n_al, SourceChild) and not len_param_base:
                     b_tgt = program.node(tgt_n_al.node_id)

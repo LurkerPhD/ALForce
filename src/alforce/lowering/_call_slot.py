@@ -210,7 +210,7 @@ def _length(
                         role is not None
                         and role.dummy
                         and (role.allocatable or role.pointer)
-                        and expr.name == dname
+                        and expr.reference_base() == dname
                         and isinstance(typ, IntrinsicTypeExpr)
                         and typ.category is IntrinsicCategory.CHARACTER
                     ):

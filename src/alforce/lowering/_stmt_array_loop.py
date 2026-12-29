@@ -52,6 +52,7 @@ from alforce.hir.semantic_values import (
     NodeID,
     ReferenceID,
     Role,
+    ScopeKind,
 )
 from alforce.hir.source_model import (
     ExpressionActual,
@@ -486,11 +487,11 @@ def _build_span_call(
         eid = _single_live_entity(state.program, state.arena, state.guard, nid)
         assert eid is not None
         np = state.program.single_name_for(eid)
-        from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
-
-        safe_name, mod_name, is_local_mpa = resolve_module_or_local_mpa_name(state.program, eid, np)
+        safe_name = np.emitted_name
+        mod_name = np.module_name
+        is_file_static = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
         id_arr_name = source_scalar_str(syn, "name").strip()
-        raw_base = safe_name if (mod_name or is_local_mpa) else (id_arr_name or safe_name)
+        raw_base = safe_name if (mod_name or is_file_static) else (id_arr_name or safe_name)
         base_ref: CppExpression = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
         return CppFunctionCall(
             name=slice_span_1d_fn_name(),
@@ -506,10 +507,10 @@ def _build_span_call(
         eid = _single_live_entity(state.program, state.arena, state.guard, nid)
         assert eid is not None
         np = state.program.single_name_for(eid)
-        from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
-
-        safe_name, mod_name, is_local_mpa = resolve_module_or_local_mpa_name(state.program, eid, np)
-        raw_base = safe_name if (mod_name or is_local_mpa) else (arr_name or safe_name)
+        safe_name = np.emitted_name
+        mod_name = np.module_name
+        is_file_static = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+        raw_base = safe_name if (mod_name or is_file_static) else (arr_name or safe_name)
         base_ref = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
     args: list[CppExpression] = [base_ref]
     for sub in subs:

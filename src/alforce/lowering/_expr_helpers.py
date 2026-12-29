@@ -3,12 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextvars import ContextVar
 from decimal import Decimal
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from alforce.hir.semantic_plans import NamePlan
 
 from alforce.abi.names import (
     complex_ctor_name,
@@ -36,7 +31,6 @@ from alforce.hir.semantic_builder import (
 )
 from alforce.hir.semantic_values import (
     ConstArrayValue,
-    EntityID,
     GuardID,
     IntrinsicCategory,
     IntrinsicTypeExpr,
@@ -434,61 +428,6 @@ def _bind_call_args(
             bound[param_names[pos_idx]] = nid
             pos_idx += 1
     return bound
-
-
-_LOCAL_MPA_ENABLED: ContextVar[bool] = ContextVar("_LOCAL_MPA_ENABLED", default=True)
-
-
-def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
-    """Return module PARAMETER array EntityIDs never referenced from another file."""
-    if not _LOCAL_MPA_ENABLED.get():
-        return frozenset()
-
-    def _compute() -> frozenset[EntityID]:
-        from alforce.hir.semantic_plans import ShapeSpec
-        from alforce.hir.semantic_values import ScopeKind
-
-        candidates: dict[EntityID, object] = {}
-        for ent in program.entities:
-            if ent.entity_id.scope.kind is not ScopeKind.MODULE or not ent.declarations:
-                continue
-            is_param = any(rc.value.parameter for decl in ent.declarations for rc in decl.role.cases)
-            is_arr = any(isinstance(sc.value, ShapeSpec) for decl in ent.declarations for sc in decl.shape.cases)
-            if is_param and is_arr:
-                candidates[ent.entity_id] = ent.entity_id.scope.owner_node.origin.file_id
-        if candidates:
-            for rid, ref in program.references:
-                r_file = rid.node_id.origin.file_id
-                for tc in ref.targets.cases:
-                    owner_file = candidates.get(tc.value)
-                    if owner_file is not None and r_file != owner_file:
-                        candidates.pop(tc.value, None)
-        return frozenset(candidates.keys())
-
-    return program.cached_analysis("local_mod_param_array_eids", _compute)
-
-
-def resolve_module_or_local_mpa_name(
-    program: BoundProgram,
-    eid: EntityID,
-    np: NamePlan,
-) -> tuple[str, str, bool]:
-    """Return ``(safe_name, effective_module_name, is_local_mpa)`` for an entity reference.
-
-    A single-TU module PARAMETER array (in ``local_mod_param_array_eids``) is
-    emitted at file scope as a bare ``static`` global rather than under
-    ``F2C_ABI_MODULE(mod, name)``.  Its ``NamePlan.emitted_name`` is the raw
-    module ABI spelling (un-escaped by ``NameExportPlanPass``), so every
-    reference site must route its file-scope spelling through
-    ``DEFAULT_TARGET.global_var_symbol(name, "")`` — the exact same authority
-    ``_emit_global_var`` uses for the definition.
-    """
-    is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(program)
-    if is_local_mpa:
-        from alforce.abi.target import DEFAULT_TARGET
-
-        return DEFAULT_TARGET.global_var_symbol(np.emitted_name, ""), "", True
-    return np.emitted_name, np.module_name, False
 
 
 def _coalesce_int_width_cases(

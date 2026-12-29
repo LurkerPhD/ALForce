@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- Full pure-C++ transpilation, build, and runtime verification of OpenFAST (`032-openfast`: 292/292 Fortran files, 158/158 CTest cases passing at 1.98x vs native Fortran).
+- Orthogonal `SlotState` + `SlotHandles` call-slot lowering architecture split into 5 focused modules (`_call_slot.py`, `_call_slot_state.py`, `_call_slot_optional.py`, `_call_slot_adapt.py`, `_call_slot_abi.py`) reusing `hir/semantic_plans.py` authorities, plus W2-M1/M2/M3 deterministic orthogonal test matrices.
+- 5-method orthogonal `UnitInfo` I/O state machine (`can_use_formatted_fast_append`, `invalidate_position_cache`, `flush_pending_output`, `finalize_open_record`, `reset_on_reposition` / `reset_connection_state`) and isolated mixed-build ABI bridge header `runtime/detail/fortran_io_bridge.h` with recursive `runtime/**/*.h` wheel packaging and cache invalidation.
+- F2018-compliant `f2c::fortran_common_type_t<A, B>` numeric promotion trait (fixing C++ `std::common_type` `int8+int16` promotion mismatch) and unified `array_traits<T>` binary/scalar/logical/comparison operators across `section_view_1d`, `fortran_array`, `slice_view`, `part_ref_view`, and `ptr_array`.
+- Static runtime ABI & I/O state hygiene gate (`scripts_v2/util/check_runtime_abi_hygiene.py`), staged-snapshot `pre-commit` runtime checks, and CI execution of all 80 `tests/runtime/*.cpp` probes under both `g++` and `clang++` (`-Werror`).
+- Layered L0–L3 Mermaid architecture diagrams across `docs/`.
+
+### Fixed
+- Fast-path formatted `WRITE(..., IOSTAT=ios)` skipping `IOSTAT=0` assignment on consecutive successful writes, plus non-advancing `READ`/`WRITE`, `ENDFILE`, `REWIND`, `BACKSPACE`, `INQUIRE(SIZE=)`, and `CLOSE` state transitions.
+- 6 call-slot lowering bugs: optional pointer/allocatable array temporary lifetime & char scope, optional allocatable scalar forwarded to `VALUE`, optional scalar forwarded to assumed-rank `x(..)`, unallocated allocatable passed to `OPTIONAL CLASS(*)`, redundant double-copy of parenthesized arrays, and short allocatable character pad-temp descriptor mismatch.
+- Removed 528B private `F2cGfcStParameterDt` / `_priv_pad` layout and dead `_ifort_inquire_*` helpers from `unit_manager.h`, 17 legacy `f2c::index` overloads (trailing-blank needle and `BACK=.TRUE.` bugs) from `fortran_string.h`, and `std::decay_t` literal array decay in `char_scalar_traits`.
+- Unified intrinsic module entity registries (`intrinsics.py`) and `gfortran_mod.py` generic extension handling, unified `NameExportPlanPass` static global authority (`local_mod_param_array`, submodules, OpenMP), preserved non-1 lower bounds in derived array scalar-fill fallback (`_emit_header.py`), and aligned bare/IFPORT `FSTAT`/`GETCWD` return kinds across `-i4`/`-i8`.
+- Bisect duplicate clean-layer retesting and CTest process-group fail-fast termination in `ALCorpora` and `scripts_v2/`.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

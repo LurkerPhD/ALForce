@@ -40,609 +40,9 @@
 #endif
 #endif
 
+#include "detail/fortran_io_bridge.h"
+
 namespace f2c {
-
-// ── libgfortran INQUIRE bridge (weak symbol, gfortran-only) ──
-// In mixed Fortran/C++ builds the Fortran main program may open units
-// through the gfortran runtime (NASTRAN: main opens unit 5 on the .inp
-// file); the C++ UnitManager does not know about those connections.
-// libgfortran exports _gfortran_st_inquire, which answers the real
-// connection state — the same weak-symbol pattern write.h uses for
-// _gfortran_flush_i4.  When linked with ifort the symbol resolves to
-// NULL and the sync is skipped.  The struct layout follows the
-// gfortran runtime ABI (GFORTRAN_8); key offsets are static_asserted.
-struct F2cGfcStParameterCommon {
-    int32_t flags;
-    int32_t unit;
-    const char* filename;
-    int32_t line;
-    size_t iomsg_len;
-    char* iomsg;
-    int32_t* iostat;
-};
-
-#define F2C_GFC_CHARACTER1(name) char* name; size_t name##_len
-#define F2C_GFC_CHARACTER2(name) size_t name##_len; char* name
-
-struct F2cGfcStParameterInquire {
-    F2cGfcStParameterCommon common;
-    int32_t *exist, *opened, *number, *named;
-    int64_t *nextrec, *recl_out, *strm_pos_out;
-    F2C_GFC_CHARACTER1(file);
-    F2C_GFC_CHARACTER2(access);
-    F2C_GFC_CHARACTER1(form);
-    F2C_GFC_CHARACTER2(blank);
-    F2C_GFC_CHARACTER1(position);
-    F2C_GFC_CHARACTER2(action);
-    F2C_GFC_CHARACTER1(delim);
-    F2C_GFC_CHARACTER2(pad);
-    F2C_GFC_CHARACTER1(name);
-    F2C_GFC_CHARACTER2(sequential);
-    F2C_GFC_CHARACTER1(direct);
-    F2C_GFC_CHARACTER2(formatted);
-    F2C_GFC_CHARACTER1(unformatted);
-    F2C_GFC_CHARACTER2(read);
-    F2C_GFC_CHARACTER1(write);
-    F2C_GFC_CHARACTER2(readwrite);
-    F2C_GFC_CHARACTER1(convert);
-    int32_t flags2;
-    F2C_GFC_CHARACTER1(asynchronous);
-    F2C_GFC_CHARACTER2(decimal);
-    F2C_GFC_CHARACTER1(encoding);
-    F2C_GFC_CHARACTER2(round);
-    F2C_GFC_CHARACTER1(sign);
-    int32_t* pending;
-    int64_t* size;
-    int32_t* id;
-    F2C_GFC_CHARACTER1(iqstream);
-    F2C_GFC_CHARACTER2(share);
-    F2C_GFC_CHARACTER1(cc);
-};
-
-#undef F2C_GFC_CHARACTER1
-#undef F2C_GFC_CHARACTER2
-
-// IOPARM_INQUIRE_HAS_OPENED / HAS_NAME flag bits (gfortran io/io.h)
-#define F2C_IOPARM_INQUIRE_HAS_OPENED (1 << 8)
-#define F2C_IOPARM_INQUIRE_HAS_NUMBER (1 << 9)
-// HAS_FORM answers the connection's FORM= value string.  An adopted
-// (Fortran-opened) unit must carry its REAL form: `f2c::write(u)` /
-// `f2c::read(u)` auto-detect unformatted mode from UnitInfo.form, and
-// a hardcoded "FORMATTED" on an UNFORMATTED connection fell into the
-// list-directed constructor whose construction-time flush_unf_buf()
-// ran once per record (13M records → per-record syscall,
-// gap_unf_fortran_open TIMEOUT).
-#define F2C_IOPARM_INQUIRE_HAS_ACCESS (1 << 15)
-#define F2C_IOPARM_INQUIRE_HAS_FORM   (1 << 16)
-#define F2C_IOPARM_INQUIRE_HAS_NAME   (1 << 22)
-#define F2C_IOPARM_INQUIRE_HAS_POSITION (1 << 18)
-// HAS_FILE answers INQUIRE(FILE=...): given a pathname, libgfortran
-// reports whether a connected unit owns that file and (with HAS_NUMBER)
-// which unit number — the runtime-side authority that lets the fd-table
-// scan tell "this fd belongs to another named unit" from "this fd is a
-// nameless SCRATCH connection" (gap_unf_scratch_rewind_cpp_read_2).
-#define F2C_IOPARM_INQUIRE_HAS_FILE   (1 << 14)
-
-extern "C" void _gfortran_st_inquire(F2cGfcStParameterInquire*) __attribute__((weak));
-
-// ── libgfortran CLOSE bridge (weak symbol, gfortran-only) ──
-// A converted C++ CLOSE may target a unit that the Fortran runtime
-// opened (mixed build: Fortran OPEN → converted C++ CLOSE).  The
-// UnitManager registry only knows C++-opened units, so such a close
-// would be a silent no-op and the gfortran connection would survive,
-// breaking a later Fortran OPEN of the same unit (NASTRAN dsclos:
-// reopen fails with IOSTAT=5002).  libgfortran exports
-// _gfortran_st_close, which releases the connection — the same
-// weak-symbol pattern as the INQUIRE bridge above.  Layout follows the
-// gfortran runtime ABI: st_parameter_close = st_parameter_common +
-// GFC_CHARACTER1(status) (char* then length, offset 48), verified by
-// the static_asserts below and by gfortran 13 codegen (flags 0x80 =
-// IOPARM_CLOSE_HAS_STATUS).
-struct F2cGfcStParameterClose {
-    F2cGfcStParameterCommon common;
-    char* status;          // GFC_CHARACTER1(status): char* then length
-    size_t status_len;
-};
-
-#define F2C_IOPARM_CLOSE_HAS_STATUS (1 << 7)
-
-extern "C" void _gfortran_st_close(F2cGfcStParameterClose*) __attribute__((weak));
-
-static_assert(sizeof(F2cGfcStParameterClose) == 64,
-              "gfortran st_parameter_close layout mismatch");
-static_assert(offsetof(F2cGfcStParameterClose, status) == 48,
-              "gfortran close.status offset mismatch");
-
-// ── libgfortran OPEN bridge (weak symbol, gfortran-only) ──
-// The mirror of the CLOSE bridge above: a converted C++ OPEN may target
-// a unit that the *Fortran* runtime will use next (mixed build: C++ OPEN
-// → Fortran WRITE/READ).  The UnitManager registry only knows
-// C++-opened units, so a subsequent Fortran I/O statement on that unit
-// fails ("unit not connected", NASTRAN dsocff → dswrit: STATUS=5001).
-// _gfortran_st_open registers the connection with libgfortran so the
-// Fortran side can use it.  Layout follows the gfortran runtime ABI
-// (libgfortran/io/io.h st_parameter_open, GFORTRAN_8): common(48) +
-// recl_in(GFC_IO_INT, 8) + CHARACTER2(file) + CHARACTER1(status) +
-// CHARACTER2(access) + CHARACTER1(form) + CHARACTER2(blank) +
-// CHARACTER1(position) — offsets verified below and by gfortran 15.2
-// codegen.
-struct F2cGfcStParameterOpen {
-    F2cGfcStParameterCommon common;
-    int64_t recl_in;         // GFC_IO_INT @48
-    size_t file_len;         // CHARACTER2(file): len then ptr @56
-    char* file;
-    char* status;            // CHARACTER1(status): ptr then len @72
-    size_t status_len;
-    size_t access_len;       // CHARACTER2(access) @88
-    char* access;
-    char* form;              // CHARACTER1(form): ptr then len @104
-    size_t form_len;
-    size_t blank_len;        // CHARACTER2(blank) @120
-    char* blank;
-    char* position;          // CHARACTER1(position): ptr then len @136
-    size_t position_len;
-};
-
-#define F2C_IOPARM_OPEN_HAS_RECL_IN  (1 << 7)
-#define F2C_IOPARM_OPEN_HAS_FILE     (1 << 8)
-#define F2C_IOPARM_OPEN_HAS_STATUS   (1 << 9)
-#define F2C_IOPARM_OPEN_HAS_ACCESS   (1 << 10)
-#define F2C_IOPARM_OPEN_HAS_FORM     (1 << 11)
-#define F2C_IOPARM_OPEN_HAS_POSITION (1 << 13)
-#define F2C_IOPARM_HAS_IOSTAT        (1 << 5)
-
-extern "C" void _gfortran_st_open(F2cGfcStParameterOpen*) __attribute__((weak));
-
-static_assert(offsetof(F2cGfcStParameterOpen, recl_in) == 48,
-              "gfortran open.recl_in offset mismatch");
-static_assert(offsetof(F2cGfcStParameterOpen, file) == 64,
-              "gfortran open.file offset mismatch");
-static_assert(offsetof(F2cGfcStParameterOpen, status) == 72,
-              "gfortran open.status offset mismatch");
-static_assert(offsetof(F2cGfcStParameterOpen, access) == 96,
-              "gfortran open.access offset mismatch");
-static_assert(offsetof(F2cGfcStParameterOpen, form) == 104,
-              "gfortran open.form offset mismatch");
-static_assert(offsetof(F2cGfcStParameterOpen, position) == 136,
-              "gfortran open.position offset mismatch");
-
-
-// ── libgfortran DT (data-transfer) bridge for STREAM POS= sync ──
-// libgfortran's FSEEK intrinsic (_gfortran_fseek_sub) calls sseek(u->s, ...)
-// without updating gfc_unit::strm_pos (verified in libgfortran/io/intrinsics.c),
-// leaving INQUIRE(UNIT=, POS=) and subsequent native STREAM transfers at the
-// stale offset.  A dataless _gfortran_st_write/_gfortran_st_read with
-// IOPARM_DT_HAS_POS updates BOTH u->s and u->strm_pos through the public
-// GFORTRAN_8 ABI (libgfortran/io/transfer.c data_transfer_init).
-struct F2cGfcStParameterDt {
-    F2cGfcStParameterCommon common;
-    int64_t rec;
-    int64_t *size, *iolength;
-    void* internal_unit_desc;
-    char* format;
-    size_t format_len;
-    size_t advance_len;
-    char* advance;
-    char* internal_unit;
-    size_t internal_unit_len;
-    size_t namelist_name_len;
-    char* namelist_name;
-    int32_t* id;
-    int64_t pos;
-    char* asynchronous;
-    size_t asynchronous_len;
-    size_t blank_len;
-    char* blank;
-    char* decimal;
-    size_t decimal_len;
-    size_t delim_len;
-    char* delim;
-    char* pad;
-    size_t pad_len;
-    size_t round_len;
-    char* round;
-    char* sign;
-    size_t sign_len;
-    char _priv_pad[16 * sizeof(char*) + 32 * sizeof(int)];
-};
-
-#define F2C_IOPARM_DT_HAS_FORMAT  (1 << 12)
-#define F2C_IOPARM_DT_HAS_ADVANCE (1 << 13)
-#define F2C_IOPARM_DT_HAS_POS     (1 << 17)
-
-extern "C" void _gfortran_st_read(F2cGfcStParameterDt*) __attribute__((weak));
-extern "C" void _gfortran_st_read_done(F2cGfcStParameterDt*) __attribute__((weak));
-extern "C" void _gfortran_st_write(F2cGfcStParameterDt*) __attribute__((weak));
-extern "C" void _gfortran_st_write_done(F2cGfcStParameterDt*) __attribute__((weak));
-
-static_assert(sizeof(F2cGfcStParameterDt) == 528,
-              "gfortran st_parameter_dt layout mismatch");
-static_assert(offsetof(F2cGfcStParameterDt, pos) == 152,
-              "gfortran dt.pos offset mismatch");
-static_assert(offsetof(F2cGfcStParameterInquire, access) == 128,
-              "gfortran inquire.access offset mismatch");
-
-// ifort runtime marker — resolves to a non-NULL address iff the program is
-// linked with libifcore (ifort-compiled Fortran main).  `for_open` is the
-// entry every ifort OPEN() statement references, so it is always pulled in
-// by the Fortran main's linker.  Used to gate the fd-table scan in
-// _sync_fortran_stdin(): a pure-C++ program links no Fortran runtime, so
-// the scan must not run there (it could adopt an unrelated file).
-//
-// for_open is also the ifort OPEN bridge (mirror of _gfortran_st_open):
-// it registers a unit with the ifort runtime so a later Fortran I/O
-// statement can use a connection the converted C++ opened.  Signature
-// verified against ifort 2021.4 codegen (-O0, x86-64 SysV): the compiler
-// emits for_open(params, unit, flags, litpack, str_zone) with
-// rdi=params (8 qwords, zeroed), esi=unit, rdx=0x12083a4ff03 (constant),
-// rcx=litpack (one 4-byte descriptor per keyword in statement order,
-// terminated by 1), r8=str_zone (interleaved value/pointer pairs, one
-// per keyword: file=[len,ptr], recl=[value], status=[len,ptr],
-// access=[len,ptr], form=[len,ptr], optional position=[len,ptr]).  This is the ifort internal ABI —
-// it is not documented, but the layout is stable across the 2021.x
-// line and is validated by the gap_cpp_open_fortran_write test.
-extern "C" int for_open(void* params, int unit, uint64_t flags,
-                        uint32_t* litpack, void* str_zone) __attribute__((weak));
-
-// ifort CLOSE bridge — same internal ABI shape as for_open (verified
-// against ifort 2021.4 codegen): params, unit, flags, litpack (status
-// keyword), value zone.  Used to release an ifort runtime connection
-// that a converted C++ CLOSE must tear down so a later Fortran OPEN of
-// the same unit does not hit the already_open path.
-extern "C" int for_close(void* params, int unit, uint64_t flags,
-                         uint32_t* litpack, void* str_zone) __attribute__((weak));
-
-// ifort INQUIRE bridge — same internal ABI shape as for_open/for_close
-// (verified against ifort 2021.4 codegen, -O0): the compiler lowers
-// INQUIRE to for_inquire(params, unit, flags, litpack, str_zone) with
-// the SAME flags constant as for_open (0x12083a4ff03) and one 4-byte
-// descriptor per queried keyword in statement order (terminated by 1),
-// where descriptor = (keyword_id << 16) | type_code.  Type codes
-// verified by disassembly: 0x0310 = 4-byte value output (OPENED,
-// NAMED), 0x0438 = CHARACTER output (len+ptr pair in str_zone).
-// libifcore's INQUIRE answers the unit's NAME even for a SCRATCH
-// connection (named=.FALSE. yet NAME=/tmp/fortXXXXXX), unlike gfortran
-// which leaves the name blank — so the ifort adoption path can match
-// the runtime's own fd by inode exactly like a named file.
-// (gap_unf_scratch_rewind_cpp_read_2: ifort SCRATCH under a second
-// open file was ambiguous for the fd scan.)
-// Strong reference in MIXED builds: like flushqq_, the Fortran main
-// only pulls for_inquire into a static libifcore link when a Fortran
-// INQUIRE statement references it — a mixed program whose Fortran side
-// never INQUIREs would leave the weak symbol NULL and the SCRATCH
-// adoption silent (IOSTAT=29 on every read).
-#if defined(F2C_COMPILER_IFORT) && defined(F2C_MIXED_BUILD)
-extern "C" int for_inquire(void* params, int unit, uint64_t flags,
-                           uint32_t* litpack, void* str_zone);
-#else
-extern "C" int for_inquire(void* params, int unit, uint64_t flags,
-                           uint32_t* litpack, void* str_zone) __attribute__((weak));
-#endif
-
-// Query an ifort-runtime unit's NAME via the for_inquire bridge.
-// Returns false when no ifort runtime is linked or the unit is not
-// connected (NAME blank, iostat != 0).  The keyword descriptor
-// 0x2B0438 is NAME (keyword id 0x2B, character-output type 0x0438);
-// str_zone carries the [len, ptr] pair, mirroring the compiler's own
-// lowering of INQUIRE(UNIT=, NAME=).
-inline bool _ifort_inquire_name(int unit, std::string& out) {
-    if (!for_inquire) return false;
-    alignas(8) int64_t params[8] = {0};
-    uint32_t litpack[2] = {0x2B0438, 1};  // NAME descriptor + terminator
-    char name_buf[512];
-    memset(name_buf, ' ', sizeof(name_buf));
-    alignas(8) int64_t zone[2] = {(int64_t)sizeof(name_buf),
-                                  (int64_t)(intptr_t)name_buf};
-    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
-        return false;
-    size_t len = sizeof(name_buf);
-    while (len > 0 && (name_buf[len - 1] == ' ' || name_buf[len - 1] == '\0')) --len;
-    out.assign(name_buf, len);
-    return true;
-}
-
-// Query an ifort-runtime unit's FORM= value via the for_inquire bridge
-// (FORM keyword descriptor 0x0F0438 — keyword id 0x0F, character-output
-// type 0x0438; verified by disassembling ifort's own lowering of
-// INQUIRE(UNIT=, FORM=), which emits exactly this descriptor in the
-// litpack).  An adopted unit's UnitInfo.form must reflect the real
-// connection: `f2c::write(u)` auto-detects UNFORMATTED mode from it,
-// and the hardcoded "FORMATTED" fallback broke buffered unformatted
-// writes on Fortran-opened units (see _sync_fortran_unit).
-inline bool _ifort_inquire_form(int unit, std::string& out) {
-    if (!for_inquire) return false;
-    alignas(8) int64_t params[8] = {0};
-    uint32_t litpack[2] = {0x0F0438, 1};  // FORM descriptor + terminator
-    char form_buf[64];
-    memset(form_buf, ' ', sizeof(form_buf));
-    alignas(8) int64_t zone[2] = {(int64_t)sizeof(form_buf),
-                                  (int64_t)(intptr_t)form_buf};
-    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
-        return false;
-    size_t len = sizeof(form_buf);
-    while (len > 0 && (form_buf[len - 1] == ' ' || form_buf[len - 1] == '\0')) --len;
-    out.assign(form_buf, len);
-    return true;
-}
-
-// Query both NAME= (0x2B0438) and FORM= (0x0F0438) in a single for_inquire
-// call.  Used to revalidate an adopted unit against the ifort runtime at
-// half the bridge cost of calling the two helpers separately.
-inline bool _ifort_inquire_name_form(int unit, std::string& name_out,
-                                     std::string& form_out) {
-    if (!for_inquire) return false;
-    alignas(8) int64_t params[8] = {0};
-    uint32_t litpack[3] = {0x2B0438, 0x0F0438, 1};
-    char name_buf[512];
-    char form_buf[64];
-    memset(name_buf, ' ', sizeof(name_buf));
-    memset(form_buf, ' ', sizeof(form_buf));
-    alignas(8) int64_t zone[4] = {
-        (int64_t)sizeof(name_buf), (int64_t)(intptr_t)name_buf,
-        (int64_t)sizeof(form_buf), (int64_t)(intptr_t)form_buf
-    };
-    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
-        return false;
-    size_t nlen = sizeof(name_buf);
-    while (nlen > 0 && (name_buf[nlen - 1] == ' ' || name_buf[nlen - 1] == '\0')) --nlen;
-    name_out.assign(name_buf, nlen);
-    size_t flen = sizeof(form_buf);
-    while (flen > 0 && (form_buf[flen - 1] == ' ' || form_buf[flen - 1] == '\0')) --flen;
-    form_out.assign(form_buf, flen);
-    return true;
-}
-
-// Query NAME= (0x2B0438), FORM= (0x0F0438), and ACCESS= (0x020438,
-// verified against ifort 2021.4 codegen) in a single for_inquire call.
-inline bool _ifort_inquire_name_form_access(int unit, std::string& name_out,
-                                            std::string& form_out,
-                                            std::string& access_out) {
-    if (!for_inquire) return false;
-    alignas(8) int64_t params[8] = {0};
-    uint32_t litpack[4] = {0x2B0438, 0x0F0438, 0x020438, 1};
-    char name_buf[512];
-    char form_buf[64];
-    char access_buf[64];
-    memset(name_buf, ' ', sizeof(name_buf));
-    memset(form_buf, ' ', sizeof(form_buf));
-    memset(access_buf, ' ', sizeof(access_buf));
-    alignas(8) int64_t zone[6] = {
-        (int64_t)sizeof(name_buf), (int64_t)(intptr_t)name_buf,
-        (int64_t)sizeof(form_buf), (int64_t)(intptr_t)form_buf,
-        (int64_t)sizeof(access_buf), (int64_t)(intptr_t)access_buf
-    };
-    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
-        return false;
-    size_t nlen = sizeof(name_buf);
-    while (nlen > 0 && (name_buf[nlen - 1] == ' ' || name_buf[nlen - 1] == '\0')) --nlen;
-    name_out.assign(name_buf, nlen);
-    size_t flen = sizeof(form_buf);
-    while (flen > 0 && (form_buf[flen - 1] == ' ' || form_buf[flen - 1] == '\0')) --flen;
-    form_out.assign(form_buf, flen);
-    size_t alen = sizeof(access_buf);
-    while (alen > 0 && (access_buf[alen - 1] == ' ' || access_buf[alen - 1] == '\0')) --alen;
-    access_out.assign(access_buf, alen);
-    return true;
-}
-
-// ── Fortran runtime FLUSH bridge ──
-// Both runtimes prefetch whole blocks on unformatted reads (observed
-// read(2) of 128KB/8KB for a 60-byte file), so the shared descriptor's
-// kernel offset lags the LOGICAL record position, and INQUIRE(POSITION=)
-// cannot answer where the runtime actually is (gfortran returns
-// UNSPECIFIED for unformatted connections).  FLUSH has a DIFFERENT effect
-// per runtime, verified via strace:
-//   - ifort (flushqq_): discards read-ahead AND lseek(2)s the descriptor
-//     to the logical position — the kernel offset becomes usable.
-//   - gfortran (_gfortran_flush_i4): discards read-ahead only; the
-//     logical position is obtained via FTELL (_gfortran_ftell_i8_sub,
-//     below) instead.
-// Both entries share the `int*` unit signature (verified by disassembly).
-// The i4 form is used even in -i8 builds — the unit number always fits in
-// 32 bits, matching f2c_flush_fortran_unit.
-extern "C" void _gfortran_flush_i4(int* unit) __attribute__((weak));
-#if defined(F2C_COMPILER_IFORT) && defined(F2C_MIXED_BUILD)
-// ifort statically links libifcore.a; a weak reference does NOT pull a
-// member out of a static archive (only strong undefined symbols do), so
-// flushqq_ would stay NULL in the mixed executable.  Use a strong
-// reference in MIXED builds (a converted library unit linked against a
-// native Fortran main — the emitter defines F2C_MIXED_BUILD for units
-// of a conversion session that contains no PROGRAM unit, i.e. the
-// PROGRAM stays native Fortran and the link command carries the Fortran
-// runtime): the strong reference forces libifcore's for_portlib.o
-// (flushqq_ + curpos) to be linked.  flushqq_ is the ifort FLUSH entry —
-// verified via strace to lseek(2) the descriptor to the runtime's logical
-// position.  When the conversion session converts the PROGRAM itself the
-// executable is pure C++ (plain g++ link, no Fortran runtime) and no unit
-// defines F2C_MIXED_BUILD, so flushqq_ stays weak and the pure-C++
-// link succeeds without libifcore.
-extern "C" void flushqq_(int* unit);
-#else
-extern "C" void flushqq_(int* unit) __attribute__((weak));
-#endif
-
-// gfortran FTELL bridge — returns the runtime's LOGICAL file position
-// (the FTELL statement entry; gfortran's stell() reports the pending
-// unix_stream.logical_offset).  The Fortran runtime prefetches whole
-// blocks on unformatted reads, so the shared descriptor's KERNEL offset
-// is a prefetch position, not the record position; FTELL is the only
-// public ABI that answers where Fortran actually is.  The i8 form takes
-// an int64_t output — used regardless of the -i4/-i8 build, since the
-// position is a byte offset that can exceed 2GB.
-extern "C" void _gfortran_ftell_i8_sub(int* unit, int64_t* pos) __attribute__((weak));
-
-inline void f2c_flush_fortran_unit(int unit) {
-    // Do not gate on F2C_MIXED_BUILD here: a session that converts PROGRAM
-    // without external Fortran modules omits F2C_MIXED_BUILD yet can still
-    // adopt a unit opened by a native Fortran subroutine (is_adopted).
-    // Callers that run unconditionally on C++-owned units (e.g.
-    // f2c_sync_position_from_fortran) gate on F2C_MIXED_BUILD / unit flags.
-    if (_gfortran_flush_i4) {
-        _gfortran_flush_i4(&unit);
-    } else if (flushqq_) {
-        flushqq_(&unit);
-    }
-}
-
-// ── Fortran runtime FSEEK bridge ──
-// A converted C++ READ on an adopted unit consumes records via pread at
-// the tracked offset, but the Fortran runtime's LOGICAL position is
-// untouched — a later native Fortran READ on the same unit would resume
-// at the already-consumed record and fail (gap_unf_fortran_read_after_
-// cpp: converted RIGID reads the RTYPE record, native RBE2_PROC must
-// read the NEXT data record; gfortran IOSTAT 5016 / ifort 67).  Both
-// runtimes expose the FSEEK statement entry, which repositions the
-// runtime's logical position to an absolute byte offset:
-//   - gfortran: _gfortran_fseek_sub(unit, offset, whence, iostat) —
-//     public GFORTRAN_8 ABI; the 4th argument is optional (NULL-safe,
-//     verified by disassembly of libgfortran.so.5).
-//   - ifort: FSEEK lowers to a compiler-emitted fseek_/fseeki8_ wrapper
-//     (not a library symbol), which forwards BY VALUE to the exported
-//     __msportlib_d_fseek_i8(unit, offset, whence).  Same strong/weak
-//     reference pattern as flushqq_ below: MIXED_BUILD links libifcore.a
-//     where only strong undefined symbols pull members out of the
-//     static archive.
-extern "C" void _gfortran_fseek_sub(int* unit, int64_t* offset, int* whence, int* iostat) __attribute__((weak));
-#if defined(F2C_COMPILER_IFORT) && defined(F2C_MIXED_BUILD)
-extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t whence);
-#else
-extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t whence) __attribute__((weak));
-#endif
-
-// Reposition the Fortran runtime's LOGICAL file position to `offset` (a
-// byte offset in the file) so a subsequent native Fortran READ on the
-// same unit continues after the record the converted C++ side consumed.
-// Only regular files are repositioned: pipes/ttys are not seekable and
-// the runtime's sseek would corrupt its logical position there.  Failure
-// is harmless — the runtime keeps its stale position and the next native
-// read re-reads the consumed record, exactly the pre-fix behavior.
-inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset) {
-    // Do not gate on F2C_MIXED_BUILD here: adopted units (opened by a native
-    // Fortran subroutine linked with a converted PROGRAM) exist even when
-    // F2C_MIXED_BUILD is undefined, and resync_adopted_read_offset() queries
-    // the Fortran runtime unconditionally.  The caller-side gate in
-    // sync_position_to_fortran() keeps non-adopted, non-registered pure-C++
-    // units off this bridge.
-    if (offset < 0 || !fp) return;
-    if (!_gfortran_fseek_sub && !__msportlib_d_fseek_i8) return;  // pure-C++ program
-    // No S_ISREG fstat gate: this ran once per position push (millions of
-    // syscalls per benchmark deck).  _gfortran_fseek_sub fails harmlessly
-    // on non-regular streams (iostat is ignored below), so the check only
-    // bought a skipped bridge call for unit 5/6 console streams.
-    if (_gfortran_fseek_sub) {
-        int whence = 0;  // SEEK_SET
-        int iostat = 0;
-        _gfortran_fseek_sub(&unit, &offset, &whence, &iostat);
-        // FSEEK failure is harmless (documented above): the runtime keeps
-        // its stale logical position and the next native read re-reads the
-        // consumed record — exactly the pre-fix behavior.
-        (void)iostat;
-    } else if (__msportlib_d_fseek_i8) {
-        int64_t whence = 0;  // SEEK_SET — same absolute-position semantics
-        __msportlib_d_fseek_i8((int64_t)unit, offset, whence);
-    }
-}
-
-// Reposition a Fortran-runtime STREAM connection to 0-based byte `offset`
-// (Fortran 1-based POS = offset + 1).  On libgfortran, _gfortran_fseek_sub
-// moves u->s without updating u->strm_pos, so INQUIRE(POS=) and subsequent
-// native STREAM I/O stay stale; a dataless st_write/st_read with POS= updates
-// both u->s and u->strm_pos through the public ABI.
-inline void f2c_sync_fortran_stream_position(int unit, FILE* fp, int64_t offset,
-                                             bool for_write, bool formatted = false) {
-    if (offset < 0 || !fp) return;
-    if (for_write && _gfortran_st_write && _gfortran_st_write_done) {
-        F2cGfcStParameterDt dt;
-        memset(&dt, 0, sizeof(dt));
-        static const char kF2cName[] = "f2c";
-        static char kFmt[] = "(A)";
-        static char kAdvNo[] = "NO";
-        int32_t iostat = 0;
-        dt.common.flags = F2C_IOPARM_DT_HAS_POS | F2C_IOPARM_HAS_IOSTAT;
-        dt.common.unit = unit;
-        dt.common.filename = kF2cName;
-        dt.common.line = 0;
-        dt.common.iostat = &iostat;
-        dt.pos = offset + 1;
-        if (formatted) {
-            dt.common.flags |= F2C_IOPARM_DT_HAS_FORMAT | F2C_IOPARM_DT_HAS_ADVANCE;
-            dt.format = kFmt;
-            dt.format_len = 3;
-            dt.advance = kAdvNo;
-            dt.advance_len = 2;
-        }
-        _gfortran_st_write(&dt);
-        _gfortran_st_write_done(&dt);
-        return;
-    }
-    if (!for_write && _gfortran_st_read && _gfortran_st_read_done) {
-        F2cGfcStParameterDt dt;
-        memset(&dt, 0, sizeof(dt));
-        static const char kF2cName[] = "f2c";
-        static char kFmt[] = "(A)";
-        static char kAdvNo[] = "NO";
-        int32_t iostat = 0;
-        dt.common.flags = F2C_IOPARM_DT_HAS_POS | F2C_IOPARM_HAS_IOSTAT;
-        dt.common.unit = unit;
-        dt.common.filename = kF2cName;
-        dt.common.line = 0;
-        dt.common.iostat = &iostat;
-        dt.pos = offset + 1;
-        if (formatted) {
-            dt.common.flags |= F2C_IOPARM_DT_HAS_FORMAT | F2C_IOPARM_DT_HAS_ADVANCE;
-            dt.format = kFmt;
-            dt.format_len = 3;
-            dt.advance = kAdvNo;
-            dt.advance_len = 2;
-        }
-        _gfortran_st_read(&dt);
-        _gfortran_st_read_done(&dt);
-        return;
-    }
-    f2c_sync_fortran_logical_position(unit, fp, offset);
-}
-
-// ── Fortran runtime BACKSPACE bridge ──
-// Mixed build: a unit adopted from the Fortran runtime owns its LOGICAL
-// record position and its read-ahead buffer (a gfortran formatted READ
-// prefetches whole blocks, so the shared descriptor's KERNEL offset is a
-// prefetch position, not the record position).  Rewinding the kernel
-// offset from the C++ side would not move the runtime's logical position
-// — the BACKSPACE would be a no-op for the next native Fortran READ and
-// the record stream shifts (gap_read_ahead_backspace, the NEXTC0
-// pattern).  delegate_backspace() rewinds through the runtime that owns
-// the position:
-//   - gfortran: _gfortran_st_backspace(st_parameter_filepos*) — public
-//     GFORTRAN_8 ABI; st_parameter_filepos is exactly
-//     st_parameter_common (verified by gfortran 13 codegen: flags=0,
-//     unit set, filename/line set for error messages).
-//   - ifort: for_backspace(params, unit, flags) is NOT callable from C++
-//     — it reads the compiler-emitted stack-argument area below the call
-//     frame (verified by disassembly: lea 0x10(%rbp) walks the caller's
-//     stack, where ifort places the litpack value zone; a C++ caller
-//     has no such zone and the walk corrupts the stack).  ifort exposes
-//     no public BACKSPACE entry, so the ifort path uses the FLUSH bridge
-//     (flushqq_ discards read-ahead AND lseek(2)s the descriptor to the
-//     logical position) to make the kernel offset answer the logical
-//     position, then publishes the rewound target through the FSEEK
-//     bridge (__msportlib_d_fseek_i8) below.
-extern "C" void _gfortran_st_backspace(F2cGfcStParameterCommon*) __attribute__((weak));
-
-// gfortran REWIND entry — public GFORTRAN_8 ABI, same
-// st_parameter_filepos layout as st_backspace (verified export in
-// libgfortran.so; used by delegate_rewind for adopted units).
-extern "C" void _gfortran_st_rewind(F2cGfcStParameterCommon*) __attribute__((weak));
-
-inline bool _ifort_runtime_present() {
-    return for_open != nullptr;
-}
-
-static_assert(sizeof(F2cGfcStParameterCommon) == 48,
-              "gfortran st_parameter_common layout mismatch");
-static_assert(offsetof(F2cGfcStParameterInquire, opened) == 56,
-              "gfortran inquire.opened offset mismatch");
-static_assert(offsetof(F2cGfcStParameterInquire, name) == 232,
-              "gfortran inquire.name offset mismatch");
 
 // ── UNFORMATTED RECL unit conversion ──
 // The RECL= specifier unit for UNFORMATTED connections is
@@ -1197,40 +597,8 @@ public:
             }
             _gfortran_st_open(&op);
         } else if (for_open) {
-            // ifort internal ABI — one 4-byte litpack descriptor per
-            // keyword (statement order, terminator 1) and an interleaved
-            // value zone: file=[len,ptr], recl=[value], status=[len,ptr],
-            // access=[len,ptr], form=[len,ptr], optional position=[len,ptr].
-            // Verified against ifort 2021.4 codegen (position descriptor
-            // 0x3d0438).  The unit is registered even if the flags differ
-            // from what the compiler would emit for a partial keyword set —
-            // the descriptors only carry keyword identity and the zone
-            // carries the values.
-            uint32_t litpack[7] = {
-                0xd0438,   // file
-                0x15010b,  // recl
-                0x1a0438,  // status
-                0x20438,   // access
-                0xf0438,   // form
-                1,         // terminator (overwritten if position is set)
-                0
-            };
-            int64_t zone[11] = {
-                (int64_t)strlen(filename), (int64_t)(intptr_t)filename,  // file
-                (int64_t)recl,                                            // recl
-                (int64_t)strlen(reg_status), (int64_t)(intptr_t)reg_status,  // status
-                (int64_t)strlen(access), (int64_t)(intptr_t)access,      // access
-                (int64_t)strlen(form), (int64_t)(intptr_t)form,          // form
-                0, 0                                                      // position
-            };
-            if (has_position) {
-                litpack[5] = 0x3d0438;  // position
-                litpack[6] = 1;         // terminator
-                zone[9] = (int64_t)strlen(position);
-                zone[10] = (int64_t)(intptr_t)position;
-            }
-            alignas(8) int64_t params[8] = {0};
-            for_open(params, unit, 0x12083a4ff03ULL, litpack, zone);
+            detail::ifort_open_connection(unit, filename, reg_status,
+                                          access, form, recl, position);
         }
     }
 
@@ -1315,7 +683,7 @@ public:
         }
         if (for_inquire) {
             std::string raw_access;
-            if (_ifort_inquire_name_form_access(unit, nc.name, nc.form, raw_access)) {
+            if (detail::ifort_inquire_connection(unit, nc.name, nc.form, raw_access)) {
                 nc.queried = true;
                 if (_is_valid_access_name(raw_access))
                     nc.access = std::move(raw_access);
@@ -1345,19 +713,7 @@ public:
             }
             _gfortran_st_close(&cl);
         } else if (for_close) {
-            // CLOSE without an explicit STATUS keyword passes only the
-            // terminator (ifort defaults to KEEP); passing the status
-            // keyword with an empty value triggers forrtl severe (115).
-            uint32_t litpack[2] = {1, 0};
-            alignas(8) int64_t params[8] = {0};
-            alignas(8) int64_t zone[2] = {0, 0};
-            if (del_status && *del_status) {
-                litpack[0] = 0xc0438;  // status
-                litpack[1] = 1;        // terminator
-                zone[0] = (int64_t)strlen(del_status);
-                zone[1] = (int64_t)(intptr_t)del_status;
-            }
-            for_close(params, unit, 0x1208384ff00ULL, litpack, zone);
+            detail::ifort_close_connection(unit, del_status);
         }
     }
 
@@ -1383,6 +739,20 @@ public:
         u.unf_buf_file_pos = -1;
     }
 
+    static bool _is_eof_regular_file(FILE* fp, int64_t pos) {
+#ifndef _WIN32
+        if (!fp || pos < 0) return false;
+        struct stat st;
+        int fd = fileno(fp);
+        return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+            && static_cast<int64_t>(st.st_size) == pos;
+#else
+        (void)fp;
+        (void)pos;
+        return false;
+#endif
+    }
+
     void sync_fortran_runtime_connection(int unit, int64_t pos = -1) {
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         if (!_gfortran_st_close || !_gfortran_st_open) return;  // pure-C++ / ifort
@@ -1390,25 +760,33 @@ public:
         if (it == units_.end() || !it->second.is_open) return;
         const UnitInfo& info = it->second;
         _close_fortran_runtime_unit(unit);
+        // For STREAM connections positioned at EOF, reopen directly with
+        // POSITION='APPEND' via public _gfortran_st_open so libgfortran
+        // initializes both u->s and u->strm_pos = pos + 1 without any
+        // private DT ABI layout.
+        const char* reopen_pos = nullptr;
+        bool positioned_by_open = false;
+        if (info.is_stream && pos >= 0 && info.fp) {
+            if (pos == 0) {
+                positioned_by_open = true;
+            } else if (_is_eof_regular_file(info.fp, pos)) {
+                reopen_pos = "APPEND";
+                positioned_by_open = true;
+            }
+        }
         // Re-register with the same parameters (register_with_fortran_runtime
         // maps NEW→UNKNOWN so the already-created file is accepted).
         register_with_fortran_runtime(unit, info.filename.c_str(),
                                       info.access.c_str(), info.form.c_str(),
-                                      info.status.c_str(), info.recl);
+                                      info.status.c_str(), info.recl,
+                                      reopen_pos);
         // The runtime opened a FRESH descriptor → any cached pull fd is
         // stale; the next sync_position_from_fortran rescans.
         it->second.fortran_runtime_fd = -1;
-        if (pos >= 0) {
+        if (pos >= 0 && !positioned_by_open) {
             auto it2 = units_.find(unit);
             if (it2 != units_.end() && it2->second.fp) {
-                if (it2->second.is_stream) {
-                    f2c_sync_fortran_stream_position(
-                        unit, it2->second.fp, pos,
-                        /*for_write=*/it2->second.can_write_flag,
-                        !it2->second.is_unformatted);
-                } else {
-                    f2c_sync_fortran_logical_position(unit, it2->second.fp, pos);
-                }
+                f2c_sync_fortran_logical_position(unit, it2->second.fp, pos);
             }
         }
     }
@@ -1478,16 +856,7 @@ public:
                 // trim any single phantom '\n' appended at `pos`, and restore
                 // both streams to `pos`.
                 f2c_sync_fortran_logical_position(unit, fp, pos);
-                F2cGfcStParameterCommon fpp;
-                memset(&fpp, 0, sizeof(fpp));
-                static const char kF2cName[] = "f2c";
-                int32_t rw_iostat = 0;
-                fpp.flags = F2C_IOPARM_HAS_IOSTAT;
-                fpp.unit = unit;
-                fpp.filename = kF2cName;
-                fpp.line = 0;
-                fpp.iostat = &rw_iostat;
-                _gfortran_st_rewind(&fpp);
+                detail::gfortran_rewind_unit(unit, /*with_iostat=*/true);
                 f2c_flush_fortran_unit(unit);
                 struct stat st_post;
                 if (pre_is_reg && pre_size == pos && fstat(fd, &st_post) == 0
@@ -1515,8 +884,21 @@ public:
 #endif
         }
         if (info.is_stream && pos >= 0 && info.has_fortran_connection()) {
-            f2c_sync_fortran_stream_position(unit, fp, pos, /*for_write=*/true,
-                                             !info.is_unformatted);
+            if (pos == 0 && _gfortran_st_rewind) {
+                detail::gfortran_rewind_unit(unit, /*with_iostat=*/true);
+                return;
+            }
+            if (_gfortran_st_close && _gfortran_st_open
+                    && !info.filename.empty()
+                    && _is_eof_regular_file(fp, pos)) {
+                _close_fortran_runtime_unit(unit);
+                register_with_fortran_runtime(unit, info.filename.c_str(),
+                                              info.access.c_str(),
+                                              info.form.c_str(),
+                                              "OLD", /*recl=*/0, "APPEND");
+                return;
+            }
+            f2c_sync_fortran_logical_position(unit, fp, pos);
             return;
         }
         f2c_sync_fortran_logical_position(unit, fp, pos);
@@ -1608,9 +990,10 @@ public:
         // gfortran: FSEEK moves unix_stream.logical_offset; ifort: the
         // FLUSH above already lseek(2)'d the descriptor, and the FSEEK is
         // then a consistent no-op.
-        if (it->second.is_stream && pos >= 0 && it->second.has_fortran_connection()) {
-            f2c_sync_fortran_stream_position(unit, fp, pos, /*for_write=*/false,
-                                             !it->second.is_unformatted);
+        if (it->second.is_stream && pos == 0
+                && it->second.has_fortran_connection()
+                && _gfortran_st_rewind) {
+            detail::gfortran_rewind_unit(unit, /*with_iostat=*/true);
         } else {
             f2c_sync_fortran_logical_position(unit, fp, pos);
         }
@@ -2286,14 +1669,7 @@ public:
         // open_unit()/close_unit() still bridge via weak symbols, so
         // an explicit REWIND must reposition the runtime connection too.
         if (_gfortran_st_rewind) {
-            F2cGfcStParameterCommon fpp;
-            memset(&fpp, 0, sizeof(fpp));
-            fpp.flags = 0;
-            fpp.unit = unit;
-            static const char kF2cName[] = "f2c";
-            fpp.filename = kF2cName;
-            fpp.line = 0;
-            _gfortran_st_rewind(&fpp);
+            detail::gfortran_rewind_unit(unit);
         } else if (_gfortran_fseek_sub) {
             int whence = 0;
             int64_t off = 0;
@@ -2787,16 +2163,7 @@ private:
     // refreshed so a later converted C++ READ resumes correctly too.
     static bool delegate_backspace(int unit, UnitInfo& info, FILE* fp) {
         if (_gfortran_st_backspace) {
-            F2cGfcStParameterCommon fpp;
-            memset(&fpp, 0, sizeof(fpp));
-            fpp.flags = 0;  // no IOSTAT: the C++ backspace_builder owns it
-            fpp.unit = unit;
-            // filename/line feed the runtime's error reporting if the unit
-            // turns out unconnected (gfortran 13 codegen sets both).
-            static const char kF2cName[] = "f2c";
-            fpp.filename = kF2cName;
-            fpp.line = 0;
-            _gfortran_st_backspace(&fpp);
+            detail::gfortran_backspace_unit(unit);
             int64_t logical = -1;
             if (_gfortran_ftell_i8_sub)
                 _gfortran_ftell_i8_sub(&unit, &logical);
@@ -2853,16 +2220,7 @@ private:
         info.bof_after_rewind = true;
         info.eof_read_pending = false;
         if (_gfortran_st_rewind) {
-            F2cGfcStParameterCommon fpp;
-            memset(&fpp, 0, sizeof(fpp));
-            fpp.flags = 0;  // no IOSTAT: the C++ rewind_builder owns it
-            fpp.unit = unit;
-            // filename/line feed the runtime's error reporting if the unit
-            // turns out unconnected (gfortran 13 codegen sets both).
-            static const char kF2cName[] = "f2c";
-            fpp.filename = kF2cName;
-            fpp.line = 0;
-            _gfortran_st_rewind(&fpp);
+            detail::gfortran_rewind_unit(unit);
             // Do NOT call rewind(fp) on the shared dup()'d fd here: when
             // offset 0 lies inside libgfortran's active read buffer,
             // _gfortran_st_rewind resets logical_offset to 0 in memory without
@@ -3650,7 +3008,7 @@ F2C_RT_INLINE void UnitManager::_sync_fortran_unit(int unit) {
     std::string inq_name;
     std::string inq_form;
     std::string inq_access;
-    if (_ifort_inquire_name_form_access(unit, inq_name, inq_form, inq_access)) {
+    if (detail::ifort_inquire_connection(unit, inq_name, inq_form, inq_access)) {
         if (inq_form == "FORMATTED" || inq_form == "UNFORMATTED")
             form = inq_form;
         if (_is_valid_access_name(inq_access))

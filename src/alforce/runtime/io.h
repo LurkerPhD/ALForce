@@ -4944,28 +4944,25 @@ struct read_builder {
             } else if (fmt && !_record_consumed) {
                 // Adopted Fortran-runtime stream: the pread record path
                 // (_read_sequential_record) already advanced past the record
-                // including its newline and synced the shared fd offset, so
-                // no record-boundary fixup is needed here.  The look-ahead
-                // below would corrupt the shared offset anyway: libc fseeko
-                // on the unbuffered adopted stream uses a stale SEEK_CUR
-                // base and mis-rewinds (observed lseek to the record start
-                // instead of -1 — gap_mixed_io_rewind).
+                // including its newline, so no record-boundary fixup is needed
+                // here.  The look-ahead below would corrupt the shared offset
+                // anyway: libc fseeko on the unbuffered adopted stream uses a
+                // stale SEEK_CUR base and mis-rewinds (observed lseek to the
+                // record start instead of -1 — gap_mixed_io_rewind).
+                // Do NOT return early: fall through so IOSTAT=/IOMSG=/EOF/error
+                // handling and the tail sync to the Fortran runtime all run.
                 if (!_info && unit_num != 0 && units().is_adopted_unit(unit_num)) {
                     clearerr(fp);
-                    // Publish the post-record offset to the Fortran runtime
-                    // (see the destructor tail): the pread path advanced past
-                    // the record including its newline, and a native Fortran
-                    // READ on this unit must continue at the next record.
-                    units().sync_read_position_to_fortran(unit_num, units().adopted_read_offset(unit_num));
-                    return;
-                }
-                // For empty-format READ (just advance record), consume until
-                // newline — but ONLY when the record read stopped short of
-                // it.  ``_consume_record`` already read the record through
-                // its newline, and consuming to the NEXT one swallowed a
-                // whole record per such READ (measured: gap_dg_read_x_eof
-                // lost its third record).
-                if (read_fmt_detail::fmt_is_dataless(fmt)) {
+                    // pread never updates stdio's EOF flag; end_of_file is the
+                    // authoritative EOF signal for adopted streams.
+                    was_eof = false;
+                } else if (read_fmt_detail::fmt_is_dataless(fmt)) {
+                    // For empty-format READ (just advance record), consume until
+                    // newline — but ONLY when the record read stopped short of
+                    // it.  ``_consume_record`` already read the record through
+                    // its newline, and consuming to the NEXT one swallowed a
+                    // whole record per such READ (measured: gap_dg_read_x_eof
+                    // lost its third record).
                     if (!_record_ended_with_nl) {
                         int c;
                         do { c = fgetc(fp); } while (c != '\n' && c != EOF);

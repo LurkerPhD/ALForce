@@ -439,6 +439,191 @@ struct UnitInfo {
             : -1;
     }
 
+    // ── Orthogonal I/O state-machine transitions (W3 / R3) ──
+    // All mutations of fmt_append_pos, seq_trunc_end, record_open,
+    // nonadv_pending, and unformatted_rec_end are routed strictly through
+    // these methods so invariants stay centralized and verifiable.
+
+    // True when a slow-path formatted sequential WRITE may establish
+    // fmt_append_pos for subsequent pure-append fast-path writes.
+    bool can_establish_formatted_fast_append() const {
+#if defined(F2C_MIXED_BUILD)
+        return false;
+#else
+        return is_open && is_sequential && !is_unformatted && can_write_flag
+            && !has_fortran_connection() && dtio_child_depth == 0;
+#endif
+    }
+
+    // 1) Sole admission predicate for the formatted pure-append fast path
+    //    (both write_builder::~write_builder and literal_write_tag).
+    bool can_use_formatted_fast_append() const {
+        return can_establish_formatted_fast_append()
+            && !record_open && !nonadv_pending && !eof_read_pending
+            && !sep_pending && record_pad < 0
+            && fmt_append_pos >= 0;
+    }
+
+    // 2) Invalidate cached file-position trackers ONLY.
+    //    MUST preserve nonadv_pending, record_open, record_pad, sep_pending,
+    //    eof_read_pending, and bof_after_rewind (R3: INQUIRE(SIZE=) during
+    //    non-advancing READ must not disrupt the pending record).
+    void invalidate_position_cache() {
+        fmt_append_pos = -1;
+        seq_trunc_end = -1;
+        unformatted_rec_end = -1;
+    }
+
+    // 3) Flush pending user-space output (unf_buf or fast-append stdio
+    //    output) and invalidate cached positions.
+    //    MUST preserve nonadv_pending (and record_open/record_pad/eof_read_pending).
+    void flush_pending_output(FILE* fp_arg = nullptr) {
+        FILE* target = fp_arg ? fp_arg : fp;
+        if (!unf_buf.empty() && !unf_record_active) {
+            if (target) {
+                long pos = unf_buf_file_pos;
+                if (pos < 0) pos = std::ftell(target);
+                fseeko(target, static_cast<off_t>(pos), SEEK_SET);
+                std::fwrite(unf_buf.data(), 1, unf_buf.size(), target);
+                std::fflush(target);
+            }
+            unf_buf.clear();
+            unf_buf_file_pos = -1;
+        } else if (target && fmt_append_pos >= 0) {
+            std::fflush(target);
+        }
+        invalidate_position_cache();
+    }
+
+    // 4) Terminate an open formatted record (pad Tn tail if present, emit
+    //    '\n' when requested, clear record_open/record_pad/sep_pending).
+    void finalize_open_record(FILE* fp_arg = nullptr, bool emit_newline = true) {
+        FILE* target = fp_arg ? fp_arg : fp;
+        if (record_open && target && !is_unformatted) {
+            if (record_pad > 0) {
+                long cur = std::ftell(target);
+                if (cur >= 0)
+                    std::fseek(target, cur + record_pad, SEEK_SET);
+            }
+            if (emit_newline) {
+                std::fputc('\n', target);
+                std::fflush(target);
+            }
+            invalidate_position_cache();
+        }
+        record_open = false;
+        record_pad = -1;
+        sep_pending = false;
+    }
+
+    void finalize_listdirected_open_record(FILE* fp_arg = nullptr) {
+        FILE* target = fp_arg ? fp_arg : fp;
+        if (record_open && target) {
+            std::fputc('\n', target);
+            std::fflush(target);
+            if (fmt_append_pos >= 0) {
+                fmt_append_pos += 1;
+                seq_trunc_end = fmt_append_pos;
+            } else if (is_sequential && target != stdout && target != stderr) {
+                long pos = std::ftell(target);
+                if (pos >= 0) seq_trunc_end = pos;
+            }
+        }
+        record_open = false;
+        record_pad = -1;
+        sep_pending = false;
+    }
+
+    // 5a) Reset transient I/O state on explicit reposition (REWIND,
+    //     BACKSPACE, ENDFILE, OPEN(POSITION='APPEND')).  Preserves open
+    //     connection attributes and encoding settings.
+    void reset_on_reposition(FILE* fp_arg = nullptr, bool at_bof = false) {
+        (void)fp_arg;
+        invalidate_position_cache();
+        nonadv_pending = false;
+        nonadv_len = 0;
+        nonadv_off = 0;
+        eof_read_pending = false;
+        bof_after_rewind = at_bof;
+        record_open = false;
+        record_pad = -1;
+        sep_pending = false;
+    }
+
+    // 5b) Complete lifecycle reset on CLOSE / connection teardown.
+    void reset_connection_state() {
+        is_open = false;
+        fp = nullptr;
+        action.clear();
+        can_write_flag = true;
+        is_adopted = false;
+        is_adopted_named = false;
+        adopted_src_fd = -1;
+        read_offset = 0;
+        registered_with_fortran = false;
+        fortran_runtime_fd = -1;
+        last_published_pos = -1;
+        fortran_touched = false;
+        dtio_child_depth = 0;
+        unf_buf.clear();
+        unf_buf_file_pos = -1;
+        unf_record_active = false;
+        reset_on_reposition(nullptr, false);
+    }
+
+    // ── Focused inline state-transition mutators ──
+    void advance_formatted_append(size_t bytes) {
+        long new_pos = fmt_append_pos + static_cast<long>(bytes);
+        seq_trunc_end = new_pos;
+        fmt_append_pos = new_pos;
+    }
+
+    void record_formatted_write_pos(long pos, bool allow_fast_append) {
+        if (is_sequential) seq_trunc_end = pos;
+        if (allow_fast_append) fmt_append_pos = pos;
+    }
+
+    void record_nonadv_cursor_pos(long end_pos, long cursor_pos, long pad,
+                                  bool allow_fast_append) {
+        if (is_sequential) seq_trunc_end = end_pos;
+        fmt_append_pos = allow_fast_append ? cursor_pos : -1;
+        record_pad = pad;
+        record_open = true;
+    }
+
+    void mark_record_open(bool clear_sep = false) {
+        record_open = true;
+        if (clear_sep) sep_pending = false;
+    }
+
+    void clear_open_record_state() {
+        if (__builtin_expect(record_open, 0)) record_open = false;
+        if (__builtin_expect(record_pad != -1, 0)) record_pad = -1;
+        if (__builtin_expect(sep_pending, 0)) sep_pending = false;
+    }
+
+    void set_nonadv_read_state(const char* buf, int len, int off) {
+        nonadv_pending = true;
+        if (len < 0) len = 0;
+        if (len > static_cast<int>(sizeof(nonadv_buf)))
+            len = static_cast<int>(sizeof(nonadv_buf));
+        nonadv_len = len;
+        if (len > 0 && buf) std::memcpy(nonadv_buf, buf, static_cast<size_t>(len));
+        nonadv_off = off;
+    }
+
+    void clear_nonadv_read_state() {
+        if (__builtin_expect(nonadv_pending, 0)) {
+            nonadv_pending = false;
+            nonadv_len = 0;
+            nonadv_off = 0;
+        }
+    }
+
+    void set_unformatted_rec_end(long pos) {
+        unformatted_rec_end = pos;
+    }
+
     // ── Connection-attribute setters ──
     // The ONLY sanctioned way to write .form/.access.  Each derives the
     // matching connection-class flag so the flags can never diverge from
@@ -718,25 +903,7 @@ public:
     }
 
     static void _reset_unit_lifecycle_state(UnitInfo& u) {
-        u.is_open = false;
-        u.fp = nullptr;
-        u.action.clear();
-        u.can_write_flag = true;
-        u.is_adopted = false;
-        u.is_adopted_named = false;
-        u.adopted_src_fd = -1;
-        u.read_offset = 0;
-        u.registered_with_fortran = false;
-        u.fortran_runtime_fd = -1;
-        u.last_published_pos = -1;
-        u.fortran_touched = false;
-        u.eof_read_pending = false;
-        u.bof_after_rewind = false;
-        u.record_open = false;
-        u.dtio_child_depth = 0;
-        u.record_pad = -1;
-        u.unf_buf.clear();
-        u.unf_buf_file_pos = -1;
+        u.reset_connection_state();
     }
 
     static bool _is_eof_regular_file(FILE* fp, int64_t pos) {
@@ -1098,18 +1265,7 @@ public:
         // A formatted SEQUENTIAL record left open by ADVANCE='NO' is
         // terminated by the CLOSE (F2018 12.6.2.3) — the next connection to
         // this file must see it as a complete record.
-        if (it->second.record_open && it->second.fp
-                && !it->second.is_unformatted) {
-            if (it->second.record_pad > 0) {
-                long _cur = std::ftell(it->second.fp);
-                if (_cur >= 0)
-                    std::fseek(it->second.fp, _cur + it->second.record_pad,
-                               SEEK_SET);
-            }
-            std::fputc('\n', it->second.fp);
-            it->second.record_open = false;
-            it->second.record_pad = -1;
-        }
+        it->second.finalize_open_record(it->second.fp);
         if (it->second.fp && it->second.fp != stdin
             && it->second.fp != stdout && it->second.fp != stderr) {
             fclose(it->second.fp);
@@ -1179,6 +1335,10 @@ public:
         }
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         _flush_unf_buf_unlocked(unit);
+    if (UnitInfo* inf = _find_info_ptr_unlocked(unit)) {
+        if (inf->is_open && inf->fmt_append_pos >= 0)
+            inf->flush_pending_output(inf->fp);
+    }
     }
 
     // ── Flush every open unit's buffered unformatted records ──
@@ -1308,8 +1468,8 @@ public:
 
     UnitInfo* resolve_read_unit(int unit, FILE*& out_fp) {
         if (UnitInfo* inf = _fast_lookup(unit)) {
-            if (__builtin_expect(!inf->unf_buf.empty(), 0))
-                flush_unf_buf(unit);
+            if (__builtin_expect(!inf->unf_buf.empty() || inf->fmt_append_pos >= 0, 0))
+                inf->flush_pending_output(inf->fp);
             if (__builtin_expect(inf->bof_after_rewind, 0))
                 inf->bof_after_rewind = false;
             out_fp = inf->fp;
@@ -1424,8 +1584,7 @@ public:
         if (kpos >= 0 && (int64_t)kpos != logical) {
             fseeko(info.fp, (off_t)logical, SEEK_SET);
             clearerr(info.fp);
-            info.seq_trunc_end = -1;
-            info.fmt_append_pos = -1;
+            info.invalidate_position_cache();
         }
 #else
         (void)unit;
@@ -1648,13 +1807,9 @@ public:
             // the runtime that owns the position (see delegate_rewind).
             return delegate_rewind(unit, info, fp);
         }
+        info.finalize_open_record(fp);
         rewind(fp);
-        // Sequential-write truncate cache no longer valid after the
-        // reposition — a later WRITE from BOF is an overwrite again.
-        info.seq_trunc_end = -1;
-        info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
-        info.bof_after_rewind = true;  // INQUIRE(POS=) answers 1 next
-        info.eof_read_pending = false;  // a reposition clears the EOF state
+        info.reset_on_reposition(fp, /*at_bof=*/true);
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -1725,6 +1880,7 @@ public:
         // The flag is consumed here, so the NEXT BACKSPACE walks normally.
         if (info.eof_read_pending) {
             info.eof_read_pending = false;
+            info.clear_nonadv_read_state();
             return true;
         }
         // Mixed build — a unit adopted from the Fortran runtime: the
@@ -1752,15 +1908,17 @@ public:
         // the runtime's CURRENT logical position into the C++ stream
         // first, mirroring the read-side pull in io.h.
         sync_position_from_fortran(unit);
+        info.finalize_open_record(fp);
+        if (info.fmt_append_pos >= 0) fflush(fp);
         long pos = ftell(fp);
-        if (pos <= 0) return true;  // At BOF is not an error
+        if (pos <= 0) {
+            info.reset_on_reposition(fp, /*at_bof=*/false);
+            return true;  // At BOF is not an error
+        }
         long target = rewind_target(fp, pos, info, false);
         if (target < 0) return false;
         fseek(fp, target, SEEK_SET);
-        // Reposition invalidates the sequential-write truncate cache.
-        info.seq_trunc_end = -1;
-        info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
-        info.bof_after_rewind = false;
+        info.reset_on_reposition(fp, /*at_bof=*/false);
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so
@@ -1783,12 +1941,15 @@ public:
         flush_unf_buf(unit);
         FILE* fp = get_fp(unit);
         if (!fp) return;
+        UnitInfo& info = get_info(unit);
+        info.finalize_open_record(fp);
+        // Flush pending output (including fast-append buffered output) BEFORE
+        // querying ftell() and truncating.
+        fflush(fp);
         long pos = ftell(fp);
         if (pos < 0) return;
         int fd = fileno(fp);
         if (fd < 0) return;
-        // Flush pending output before truncating
-        fflush(fp);
 #ifdef _WIN32
         _chsize_s(fd, pos);
 #else
@@ -1806,7 +1967,7 @@ public:
         // subsequent REWIND + READ will detect EOF correctly.
         clearerr(fp);
         fseek(fp, 0, SEEK_SET);
-        get_info(unit).eof_read_pending = false;
+        info.reset_on_reposition(fp, /*at_bof=*/false);
     }
 
     // ── Get UnitInfo reference ──
@@ -2162,6 +2323,7 @@ private:
     // record.  After either delegate the tracked pread offset is
     // refreshed so a later converted C++ READ resumes correctly too.
     static bool delegate_backspace(int unit, UnitInfo& info, FILE* fp) {
+        info.reset_on_reposition(fp, /*at_bof=*/false);
         if (_gfortran_st_backspace) {
             detail::gfortran_backspace_unit(unit);
             int64_t logical = -1;
@@ -2215,10 +2377,7 @@ private:
     //     desynced so a following native READ stops advancing the logical
     //     position (observed in the variant test).
     static bool delegate_rewind(int unit, UnitInfo& info, FILE* fp) {
-        info.seq_trunc_end = -1;
-        info.fmt_append_pos = -1;
-        info.bof_after_rewind = true;
-        info.eof_read_pending = false;
+        info.reset_on_reposition(fp, /*at_bof=*/true);
         if (_gfortran_st_rewind) {
             detail::gfortran_rewind_unit(unit);
             // Do NOT call rewind(fp) on the shared dup()'d fd here: when
@@ -2445,8 +2604,10 @@ F2C_RT_INLINE void UnitManager::sync_position_from_fortran(int unit) {
         // the C++ FILE* already sits there after the previous
         // finalize — the fseeko is a no-op that costs one lseek per
         // I/O statement (strace: 16M lseek on a MYSTRAN deck).
-        if (pos != it->second.last_published_pos)
+        if (pos != it->second.last_published_pos) {
             fseeko(fp, (off_t)pos, SEEK_SET);
+            it->second.invalidate_position_cache();
+        }
     }
 }
 
@@ -2485,11 +2646,11 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
                 if (strcasecmp(position, "REWIND") == 0) {
                     rewind_unit(unit);
                 } else if (strcasecmp(position, "APPEND") == 0 && existing.fp) {
+                    existing.finalize_open_record(existing.fp);
                     flush_unf_buf(unit);
                     clearerr(existing.fp);
                     fseek(existing.fp, 0, SEEK_END);
-                    existing.eof_read_pending = false;
-                    existing.bof_after_rewind = false;
+                    existing.reset_on_reposition(existing.fp, /*at_bof=*/false);
                 }
             }
             _sync_fast_slot(unit, &existing);
@@ -2786,6 +2947,10 @@ F2C_RT_INLINE UnitInfo* UnitManager::_resolve_read_unit_slow(int unit, FILE*& ou
         return nullptr;
     }
     _flush_unf_buf_unlocked(unit);
+    if (UnitInfo* inf = _find_info_ptr_unlocked(unit)) {
+        if (inf->is_open && inf->fmt_append_pos >= 0)
+            inf->flush_pending_output(inf->fp);
+    }
     out_fp = _get_transfer_fp_unlocked(unit, true);
     if (unit != 0) {
         if (UnitInfo* inf = _find_info_ptr_unlocked(unit)) {

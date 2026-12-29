@@ -797,6 +797,14 @@ def _lower_bound_program_impl(
                         and np_ms.entity.scope.owner_node == root_id
                         and not np_ms.module_name
                         and np_ms.emitted_name
+                        and not (
+                            program.has_entity(np_ms.entity)
+                            and any(
+                                rc.value.component
+                                for decl in program.entity(np_ms.entity).declarations
+                                for rc in decl.role.cases
+                            )
+                        )
                     }
                     if not is_ext_file
                     else set()

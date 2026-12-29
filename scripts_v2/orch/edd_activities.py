@@ -19,6 +19,7 @@ Resolves conflicts C5, C6, C7, C8, and C9 from ``docs/ignore/ctx-migration-table
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import shutil
 import time
@@ -457,12 +458,24 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
         origin_was_ready = (
             not inp.dry_run and bool(bench.origin_ready(ctx.origin_dir, ctx.cfg))
         )
-        t0 = time.monotonic()
+        origin_timings: dict[str, float] = {}
         if inp.dry_run:
             ok = True
         else:
-            ok = bool(bench.ensure_origin(ctx, mode=inp.mode, timeout=int(inp.bench_timeout)))
-        wall_s = time.monotonic() - t0
+            sig_params = inspect.signature(bench.ensure_origin).parameters
+            if 'timings' in sig_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            ):
+                ok = bool(bench.ensure_origin(
+                    ctx, mode=inp.mode, timeout=int(inp.bench_timeout),
+                    timings=origin_timings,
+                ))
+            else:
+                ok = bool(bench.ensure_origin(
+                    ctx, mode=inp.mode, timeout=int(inp.bench_timeout),
+                ))
+        build_wall_s = origin_timings.get('build_wall_seconds')
+        bench_wall_s = origin_timings.get('bench_wall_seconds')
         if not inp.dry_run and not origin_was_ready:
             wf_id, r_id, _ = _activity_meta()
             bench_metrics.record_bench_run(
@@ -472,7 +485,7 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
                 side='fortran',
                 ok=ok,
                 build_dir=ctx.origin_dir,
-                wall_seconds=wall_s,
+                wall_seconds=bench_wall_s,
                 repo_root=root,
                 workflow_id=wf_id,
                 run_id=r_id,
@@ -482,10 +495,17 @@ def u_edd_ensure_origin(inp: EddEnsureOriginInput) -> EddEnsureOriginResult:
             if not inp.dry_run:
                 s.corpus.ensure(corpus, target_dir=str(ctx.target_dir))
                 s.corpus.set_origin(corpus, fp, ok)
-            _make_sink(s, unit_key).emit(
-                'edd.ensure_origin',
-                {'corpus': corpus, 'fingerprint': fp, 'ok': ok, 'dry_run': bool(inp.dry_run)},
-            )
+            payload: dict[str, Any] = {
+                'corpus': corpus,
+                'fingerprint': fp,
+                'ok': ok,
+                'dry_run': bool(inp.dry_run),
+            }
+            if build_wall_s is not None:
+                payload['build_wall_seconds'] = build_wall_s
+            if bench_wall_s is not None:
+                payload['bench_wall_seconds'] = bench_wall_s
+            _make_sink(s, unit_key).emit('edd.ensure_origin', payload)
         return asdict(
             EddEnsureOriginResult(
                 ok=ok,

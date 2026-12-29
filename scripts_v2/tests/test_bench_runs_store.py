@@ -116,3 +116,63 @@ def test_parse_bench_metrics_flags_ctest_count_mismatch(tmp_path: Path) -> None:
     assert metrics['count_mismatch'] is True
     assert metrics['cases'] == {'Test01': 12.0, 'Test02': 53.0}
 
+
+def test_u_edd_ensure_origin_records_only_bench_wall_seconds(tmp_path: Path, monkeypatch) -> None:
+    """u_edd_ensure_origin must exclude build time from bench_runs.wall_seconds
+    and record build_wall_seconds + bench_wall_seconds separately in events."""
+    from types import SimpleNamespace
+    from orch import edd_activities
+    from orch.edd_types import EddEnsureOriginInput
+
+    db = tmp_path / 'state.db'
+    origin_dir = tmp_path / 'origin_release'
+    cd = origin_dir / 'build' / 'Testing' / 'Temporary'
+    cd.mkdir(parents=True)
+    (cd / 'CTestCostData.txt').write_text('CaseA 1 10.0\nCaseB 1 20.0\n', encoding='utf-8')
+
+    fake_ctx = SimpleNamespace(
+        origin_dir=origin_dir,
+        target_dir=tmp_path,
+        cfg={'target_dir': str(tmp_path)},
+    )
+    monkeypatch.setattr(
+        edd_activities,
+        '_build_ctx',
+        lambda **_kw: (fake_ctx, tmp_path, db, 'demo'),
+    )
+    monkeypatch.setattr(edd_activities, '_compute_origin_fingerprint', lambda *_a: 'fp123')
+    monkeypatch.setattr(edd_activities.bench, 'origin_ready', lambda *_a, **_kw: False)
+
+    def _fake_ensure_origin(ctx, mode='debug', timeout=1800, *, timings=None):
+        if timings is not None:
+            timings['build_wall_seconds'] = 191.0
+            timings['bench_wall_seconds'] = 297.0
+        return True
+
+    monkeypatch.setattr(edd_activities.bench, 'ensure_origin', _fake_ensure_origin)
+
+    res = edd_activities.u_edd_ensure_origin(
+        EddEnsureOriginInput(
+            config_path=str(tmp_path / 'cfg.json'),
+            repo_root=str(tmp_path),
+            db_path=str(db),
+            corpus='demo',
+            mode='release',
+        )
+    )
+    assert res.ok is True
+
+    with store_mod.Store(db) as s:
+        row = s.bench_runs.latest('demo', stage='origin', side='fortran')
+        assert row is not None
+        assert row['wall_seconds'] == 297.0
+        assert row['case_sum_seconds'] == 30.0
+        ev = s.conn.execute(
+            "SELECT data_json FROM events WHERE kind = 'edd.ensure_origin' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert ev is not None
+        import json
+        payload = json.loads(ev['data_json'])
+        assert payload['build_wall_seconds'] == 191.0
+        assert payload['bench_wall_seconds'] == 297.0
+

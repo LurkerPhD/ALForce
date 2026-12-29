@@ -1195,6 +1195,7 @@ def _build_descriptor_actual(
 
 def _apply_char_pad_temp(ctx: _SlotContext, state: SlotState) -> SlotState:
     """Pad/truncate a CHARACTER actual into a fixed-length dummy temporary."""
+    from alforce.abi.names import char_value_fn_name
     from alforce.cpp_ir.cpp_types import CppNamedType
     from alforce.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppVariableRef
     from alforce.cpp_ir.nodes import CppExprStmt, CppVarDecl
@@ -1209,10 +1210,15 @@ def _apply_char_pad_temp(ctx: _SlotContext, state: SlotState) -> SlotState:
         raise ValueError("character padding requires a fixed dummy length")
     name = ctx.slot + "_char"
     typ = fstring_type_name(dummy_len.expression.value)
+    pad_src: CppExpression = (
+        CppFunctionCall(name=char_value_fn_name(), args=[state.expr])
+        if state.has_descriptor_storage
+        else state.expr
+    )
     before_stmt = CppVarDecl(
         name=name,
         type=CppNamedType(name=typ),
-        init_expr=CppFunctionCall(name=typ, args=[state.expr]),
+        init_expr=CppFunctionCall(name=typ, args=[pad_src]),
     )
     cleanup_stmts = state.handles.cleanup_plan
     if AdaptationKind.COPY_OUT in arg.suffix_copyback:
@@ -1234,6 +1240,7 @@ def _apply_char_pad_temp(ctx: _SlotContext, state: SlotState) -> SlotState:
     return replace(
         state,
         expr=new_expr,
+        storage=StorageForm.LVALUE,
         length=new_length,
         char_len=CharLenKind.FIXED,
         ownership=OwnershipKind.COPY_IN_OUT if AdaptationKind.COPY_OUT in arg.suffix_copyback else OwnershipKind.OWNED_TEMP,

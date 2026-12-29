@@ -29,12 +29,12 @@ subroutine check_def_val(tag, val)
 end subroutine check_def_val
 
 program gap_fstat_getcwd_return_kind
-#if defined __INTEL_COMPILER
+#if defined __INTEL_COMPILER || defined F2C_COMPILER_IFORT
   use ifport, only: fstat, getcwd
 #endif
   implicit none
   integer :: u_data, u_unf
-#if defined __INTEL_COMPILER
+#if defined __INTEL_COMPILER || defined F2C_COMPILER_IFORT
   integer(4) :: u_stat, stat_arr(12), r_fstat
 #else
   integer :: u_stat, stat_arr(13), r_fstat
@@ -45,7 +45,7 @@ program gap_fstat_getcwd_return_kind
   open(newunit=u_data, status='scratch', access='stream', form='unformatted')
   write(u_data) '12345678'
   flush(u_data)
-#if defined __INTEL_COMPILER
+#if defined __INTEL_COMPILER || defined F2C_COMPILER_IFORT
   u_stat = int(u_data, 4)
 #else
   u_stat = u_data
@@ -54,7 +54,7 @@ program gap_fstat_getcwd_return_kind
   print '(a,i0)', 'kind_fstat=', kind(fstat(u_stat, stat_arr))
   print '(a,i0)', 'kind_getcwd=', kind(getcwd(cwd_buf))
 
-#if defined __INTEL_COMPILER
+#if defined __INTEL_COMPILER || defined F2C_COMPILER_IFORT
   call check_i4_val('call_fstat=', fstat(u_stat, stat_arr))
 #else
   call check_def_val('call_fstat=', fstat(u_stat, stat_arr))

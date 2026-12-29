@@ -32,12 +32,14 @@ from alforce.hir.semantic_values import (
     TypeID,
 )
 from alforce.intrinsics import (
-    FORTRAN_INTRINSIC_TO_C,
     INTRINSIC_MODULE_CONSTANTS,
     INTRINSIC_MODULE_CONSTANT_VALUES,
     INTRINSIC_MODULE_KIND_ARRAYS,
     INTRINSIC_MODULE_KINDS,
     INTRINSIC_MODULE_KIND_WIDTH_ONLY,
+    INTRINSIC_MODULE_PROCEDURE_SPECS,
+    INTRINSIC_MODULE_TYPED_CONSTANT_SPECS,
+    INTRINSIC_MODULE_TYPE_SPECS,
 )
 
 
@@ -241,82 +243,71 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
                 ftype = int_default
             reg(mod_name, ent_name, "const_value", ftype, cval, cpp_lit)
 
+    def _type_expr_from_spec(
+        type_spec: tuple[str, int | str | None],
+    ) -> IntrinsicTypeExpr:
+        cat_name, kind_or_len = type_spec
+        cat = IntrinsicCategory[cat_name]
+        if cat is IntrinsicCategory.CHARACTER:
+            if kind_or_len == "*":
+                clen: AssumedCharacterLength | ExplicitCharacterLength | NoCharacterLength = (
+                    AssumedCharacterLength()
+                )
+            elif isinstance(kind_or_len, int):
+                clen = ExplicitCharacterLength(IntegerLiteral(kind_or_len, DefaultKind()))
+            else:
+                clen = NoCharacterLength()
+            return IntrinsicTypeExpr(cat, DefaultKind(), clen)
+        if isinstance(kind_or_len, int):
+            kexpr: ExplicitKind | DefaultKind = ExplicitKind(
+                IntegerLiteral(kind_or_len, DefaultKind())
+            )
+        else:
+            kexpr = DefaultKind()
+        return IntrinsicTypeExpr(cat, kexpr, NoCharacterLength())
+
     for mod_name, refs in INTRINSIC_MODULE_CONSTANTS.items():
+        typed_overrides = INTRINSIC_MODULE_TYPED_CONSTANT_SPECS.get(mod_name, {})
         for ent_name, cpp_ref in refs.items():
+            if ent_name.lower() in typed_overrides:
+                continue
             ftype = real_default if mod_name == "IEEE_ARITHMETIC" else int_default
             reg(mod_name, ent_name, "const_ref", ftype, None, cpp_ref)
 
-    int64_t = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(8, DefaultKind())), NoCharacterLength())
-    c_ptr_eid = reg("ISO_C_BINDING", "c_ptr", "intrinsic_type", int64_t, None, "void*")
-    c_funptr_eid = reg("ISO_C_BINDING", "c_funptr", "intrinsic_type", int64_t, None, "void*")
-    # F2018 18.2.2: C_NULL_PTR has type C_PTR and C_NULL_FUNPTR has type C_FUNPTR.
-    c_ptr_type = DerivedTypeExpr(
-        type_id=TypeID(defining_entity=c_ptr_eid, declaration_node=c_ptr_eid.declaration_node),
-        polymorphic=False,
-        parameters=(),
-    )
-    c_funptr_type = DerivedTypeExpr(
-        type_id=TypeID(defining_entity=c_funptr_eid, declaration_node=c_funptr_eid.declaration_node),
-        polymorphic=False,
-        parameters=(),
-    )
-    reg("ISO_C_BINDING", "c_null_ptr", "const_ref", c_ptr_type, None, "nullptr")
-    reg("ISO_C_BINDING", "c_null_funptr", "const_ref", c_funptr_type, None, "nullptr")
-    logical_default = IntrinsicTypeExpr(IntrinsicCategory.LOGICAL, DefaultKind(), NoCharacterLength())
-    for proc_name, ptype in (
-        ("c_loc", int64_t),
-        ("c_funloc", int64_t),
-        ("c_associated", logical_default),
-        ("c_sizeof", int64_t),
-        ("c_f_pointer", int_default),
-        ("c_f_procpointer", int_default),
-    ):
-        reg("ISO_C_BINDING", proc_name, "intrinsic_proc", ptype, None, f"f2c::{proc_name}")
-    for proc_name, ptype in (
-        ("ieee_value", real_default),
-        ("ieee_is_nan", logical_default),
-        ("ieee_is_finite", logical_default),
-        ("ieee_support_inf", logical_default),
-        ("ieee_support_nan", logical_default),
-        ("ieee_is_normal", logical_default),
-        ("ieee_support_datatype", logical_default),
-        ("ieee_copy_sign", real_default),
-    ):
-        reg("IEEE_ARITHMETIC", proc_name, "intrinsic_proc", ptype, None, f"f2c::{proc_name}")
+    type_eids: dict[tuple[str, str], EntityID] = {}
+    for mod_name, type_specs in INTRINSIC_MODULE_TYPE_SPECS.items():
+        for ent_name, (type_spec, cpp_ref) in type_specs.items():
+            type_eids[(mod_name, ent_name.lower())] = reg(
+                mod_name,
+                ent_name,
+                "intrinsic_type",
+                _type_expr_from_spec(type_spec),
+                None,
+                cpp_ref,
+            )
 
-    real8_t = IntrinsicTypeExpr(IntrinsicCategory.REAL, ExplicitKind(IntegerLiteral(8, DefaultKind())), NoCharacterLength())
-    for proc_name, ptype in (
-        ("omp_get_num_threads", int_default),
-        ("omp_get_max_threads", int_default),
-        ("omp_get_thread_num", int_default),
-        ("omp_get_num_procs", int_default),
-        ("omp_in_parallel", logical_default),
-        ("omp_set_num_threads", int_default),
-        ("omp_get_wtime", real8_t),
-        ("omp_get_wtick", real8_t),
-    ):
-        reg("OMP_LIB", proc_name, "intrinsic_proc", ptype, None, proc_name)
+    for mod_name, typed_consts in INTRINSIC_MODULE_TYPED_CONSTANT_SPECS.items():
+        for ent_name, (target_type_name, cpp_ref) in typed_consts.items():
+            target_eid = type_eids[(mod_name, target_type_name.lower())]
+            dt_expr = DerivedTypeExpr(
+                type_id=TypeID(
+                    defining_entity=target_eid,
+                    declaration_node=target_eid.declaration_node,
+                ),
+                polymorphic=False,
+                parameters=(),
+            )
+            reg(mod_name, ent_name, "const_ref", dt_expr, None, cpp_ref)
 
-    int4_t = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(4, DefaultKind())), NoCharacterLength())
-    reg("IFPORT", "isatty", "intrinsic_proc", logical_default, None, "f2c::fortran_isatty")
-    reg("IFPORT", "fstat", "intrinsic_proc", int4_t, None, "f2c::fortran_fstat")
-    reg("IFPORT", "getcwd", "intrinsic_proc", int4_t, None, "f2c::fortran_getcwd")
-
-    # F2018 16.10.2.6 / 16.10.2.7: COMPILER_OPTIONS() / COMPILER_VERSION()
-    # return default CHARACTER scalars of processor-dependent length.
-    char_assumed = IntrinsicTypeExpr(
-        IntrinsicCategory.CHARACTER,
-        DefaultKind(),
-        AssumedCharacterLength(),
-    )
-    for proc_name in ("compiler_version", "compiler_options"):
-        reg(
-            "ISO_FORTRAN_ENV",
-            proc_name,
-            "intrinsic_proc",
-            char_assumed,
-            None,
-            FORTRAN_INTRINSIC_TO_C[proc_name.upper()],
-        )
+    for mod_name, proc_specs in INTRINSIC_MODULE_PROCEDURE_SPECS.items():
+        for proc_name, (type_spec, cpp_ref) in proc_specs.items():
+            reg(
+                mod_name,
+                proc_name,
+                "intrinsic_proc",
+                _type_expr_from_spec(type_spec),
+                None,
+                cpp_ref,
+            )
 
     return out

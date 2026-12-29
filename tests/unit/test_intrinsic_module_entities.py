@@ -7,10 +7,12 @@ import pytest
 
 from alforce.hir.associations import build_intrinsic_module_specs
 from alforce.intrinsics import (
+    STANDARD_INTRINSIC_MODULES,
     intrinsic_module_constant_value,
     intrinsic_module_entity,
     intrinsic_module_kind,
     intrinsic_module_kind_array,
+    intrinsic_module_known_entities,
 )
 from alforce.passes.infrastructure import PassContext
 from alforce.passes.pipeline_def import create_full_pipeline
@@ -121,3 +123,25 @@ class TestKindSelectors:
     ])
     def test_the_existing_selectors_still_answer(self, name, expected) -> None:
         assert intrinsic_module_kind(name) == expected
+
+
+class TestUnifiedRegistryParity:
+    """Single authority between ``intrinsics`` and ``hir.associations`` (#26)."""
+
+    def test_known_entities_match_hir_specs_one_to_one(self) -> None:
+        known = intrinsic_module_known_entities()
+        hir_specs = build_intrinsic_module_specs()
+        hir_by_lower = {
+            mod.lower(): frozenset(ents.keys()) for mod, ents in hir_specs.items()
+        }
+        assert known == hir_by_lower
+        assert set(known.keys()) <= STANDARD_INTRINSIC_MODULES
+
+    def test_typed_pointer_constants_keep_derived_types(self) -> None:
+        from alforce.hir.semantic_values import DerivedTypeExpr
+
+        specs = build_intrinsic_module_specs()["ISO_C_BINDING"]
+        assert isinstance(specs["c_null_ptr"].fortran_type, DerivedTypeExpr)
+        assert specs["c_null_ptr"].fortran_type.type_id.defining_entity == specs["c_ptr"].entity_id
+        assert isinstance(specs["c_null_funptr"].fortran_type, DerivedTypeExpr)
+        assert specs["c_null_funptr"].fortran_type.type_id.defining_entity == specs["c_funptr"].entity_id

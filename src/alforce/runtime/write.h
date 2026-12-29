@@ -5730,6 +5730,12 @@ F2C_RT_INLINE write_builder::~write_builder() {
         // pieces came out as ``1dummy``).
         if (_advancing()) {
             write_end_record_fp(fp);
+            if (UnitInfo* _inf = _unit_info()) {
+                if (__builtin_expect(_inf->record_open, 0))
+                    _inf->record_open = false;
+                if (__builtin_expect(_inf->record_pad != -1, 0))
+                    _inf->record_pad = -1;
+            }
         } else {
             _owe_separator();
         }
@@ -6089,14 +6095,20 @@ inline write_builder write(U unit, const Fmt& fmt) {
 // the final newline even when the cooked text ends with one).
 //
 // Safety: only the pure-append formatted-sequential state (fmt_append_pos
-// >= 0, established by an earlier full write_builder finalize) is written
+// >= 0, established by an earlier full write_builder finalize, with no
+// pending Tn record_pad tail and no active nested write) is written
 // directly, because there the position tracking is a pure add and no
-// truncate/sync is needed.  Every other state — first write on the unit,
-// unformatted/direct access, after a REWIND/BACKSPACE/READ reposition, a $
-// advance-suppression, a cache miss, or a format whose cooked bytes carry a
-// positioning/data marker — falls back to the full write_builder, which is
-// byte-identical to today's behavior.  Mixed builds (F2C_MIXED_BUILD) need
-// the per-statement sync the builder performs, so they always fall back.
+// truncate/sync is needed.  Because this advancing WRITE terminates the
+// current record, it clears UnitInfo::record_open just like
+// write_builder::~write_builder() so a subsequent CLOSE does not emit a
+// spurious trailing newline after an earlier ADVANCE='NO' write.  Every
+// other state — first write on the unit, unformatted/direct access, after a
+// REWIND/BACKSPACE/READ reposition, a pending Tn record_pad tail, nested
+// I/O, a $ advance-suppression, a cache miss, or a format whose cooked
+// bytes carry a positioning/data marker — falls back to the full
+// write_builder, which is byte-identical to today's behavior.  Mixed builds
+// (F2C_MIXED_BUILD) need the per-statement sync the builder performs, so
+// they always fall back.
 struct literal_write_tag {};
 inline constexpr literal_write_tag literal{};
 inline void write(int unit, const char* fmt, literal_write_tag) {
@@ -6113,7 +6125,10 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
         write(unit, fmt);
         return;
     }
-    if (__builtin_expect(_ip != nullptr && !_ip->has_fortran_connection() && _ip->dtio_child_depth == 0, 1)) {
+    if (__builtin_expect(_ip != nullptr && !_ip->has_fortran_connection()
+                         && _ip->dtio_child_depth == 0
+                         && _ip->record_pad < 0
+                         && f2c_write_depth == 0, 1)) {
         long append_pos = _ip->fmt_append_pos;
         if (append_pos >= 0) {
             size_t n = lit->size();
@@ -6122,6 +6137,8 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
             long new_pos = append_pos + (long)(n + 1);
             _ip->seq_trunc_end = new_pos;
             _ip->fmt_append_pos = new_pos;
+            if (__builtin_expect(_ip->record_open, 0))
+                _ip->record_open = false;
             return;
         }
     }

@@ -19,24 +19,23 @@ def _write(root: Path, rel: str, content: str) -> Path:
 
 
 def test_real_runtime_passes_default_gate_and_is_fast():
-    """Real src/alforce/runtime/**/*.h passes default hygiene check quickly."""
-    assert hygiene.ENFORCE_IO_STATE_METHODS is False
+    """Real src/alforce/runtime/**/*.h passes strict default hygiene check quickly."""
+    assert hygiene.ENFORCE_IO_STATE_METHODS is True
+    assert hygiene.PENDING_ISSUE_31_WHITELIST == ()
     t0 = time.monotonic()
     errors = hygiene.check_runtime_dir(REAL_RUNTIME_DIR)
     elapsed = time.monotonic() - t0
-    assert errors == [], f"Unexpected hygiene violations on master: {errors}"
+    assert errors == [], f"Unexpected hygiene violations: {errors}"
     assert elapsed < 1.0, f"Hygiene scan too slow: {elapsed:.3f}s"
 
 
-def test_real_runtime_flags_direct_io_state_writes_when_enforced():
-    """Enabling enforce_io_state_methods detects pre-W3 direct writes on master."""
+def test_real_runtime_passes_enforced_io_state_methods():
+    """Post-W3 real runtime has zero external writes to UnitInfo state fields."""
     errors = hygiene.check_runtime_dir(
         REAL_RUNTIME_DIR,
         enforce_io_state_methods=True,
     )
-    assert errors, "Expected pre-W3 direct writes in write.h/io.h/unit_manager.h"
-    assert any("write.h:" in e and "fmt_append_pos" in e for e in errors)
-    assert any("io.h:" in e and "nonadv_pending" in e for e in errors)
+    assert errors == [], f"Unexpected external UnitInfo state writes: {errors}"
 
 
 def test_blocks_unwhitelisted_private_abi_tokens_including_subdirectories(tmp_path):
@@ -78,10 +77,11 @@ def test_blocks_deep_nested_subdirectory_violation(tmp_path):
 
 
 def test_blocks_exceeding_whitelist_occurrence_cap(tmp_path):
-    """Adding a second magic flag call in unit_manager.h exceeds the whitelist cap."""
+    """Adding a second magic flag call in detail/fortran_io_bridge.h exceeds the cap,
+    and any occurrence outside detail/fortran_io_bridge.h (e.g. unit_manager.h) is blocked."""
     _write(
         tmp_path,
-        "unit_manager.h",
+        "detail/fortran_io_bridge.h",
         """
         void ok_bridge(int u) {
             for_open(nullptr, u, 0x12083a4ff03ULL, nullptr, nullptr);
@@ -91,14 +91,25 @@ def test_blocks_exceeding_whitelist_occurrence_cap(tmp_path):
         }
         """,
     )
-    # Using ONLY LEGACY_ABI_BRIDGE_WHITELIST (post-#31 state: cap == 1).
     errors = hygiene.check_runtime_dir(
         tmp_path,
         whitelist=hygiene.LEGACY_ABI_BRIDGE_WHITELIST,
     )
     assert len(errors) == 1
-    assert "unit_manager.h:6:" in errors[0]
+    assert "detail/fortran_io_bridge.h:6:" in errors[0]
     assert "ifort-abi-magic-flags" in errors[0]
+
+    # Outside detail/fortran_io_bridge.h even a single occurrence must be rejected.
+    _write(
+        tmp_path,
+        "unit_manager.h",
+        "void stray(int u) { for_open(nullptr, u, 0x12083a4ff03ULL, nullptr, nullptr); }\n",
+    )
+    errors2 = hygiene.check_runtime_dir(
+        tmp_path,
+        whitelist=hygiene.LEGACY_ABI_BRIDGE_WHITELIST,
+    )
+    assert any("unit_manager.h:1:" in e and "ifort-abi-magic-flags" in e for e in errors2)
 
 
 def test_clean_zero_pending_issue_31_whitelist_blocks_old_dt_and_passes_clean_code(tmp_path):

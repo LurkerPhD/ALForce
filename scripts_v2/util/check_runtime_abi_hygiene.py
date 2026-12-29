@@ -30,8 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-# Coordinator flips this to True right after integrating W3 (@runtime-io).
-ENFORCE_IO_STATE_METHODS: bool = False
+# Enabled after W3 (@runtime-io) routed all state writes through UnitInfo methods.
+ENFORCE_IO_STATE_METHODS: bool = True
 
 IO_STATE_FIELDS: tuple[str, ...] = (
     "fmt_append_pos",
@@ -41,11 +41,8 @@ IO_STATE_FIELDS: tuple[str, ...] = (
     "unformatted_rec_end",
 )
 
-# Coordinator narrows this to ``frozenset({"detail/fortran_io_bridge.h"})``
-# right after integrating @runtime-io so detail/fortran_io_bridge.h is the sole
-# authorized Fortran-runtime ABI bridge header.
+# detail/fortran_io_bridge.h is the sole authorized Fortran-runtime ABI bridge header.
 _DEFAULT_BRIDGE_FILES: frozenset[str] = frozenset({
-    "unit_manager.h",
     "detail/fortran_io_bridge.h",
 })
 
@@ -62,43 +59,9 @@ class WhitelistEntry:
     tracking_issue: str
 
 
-# Temporary pre-integration exceptions for Issue #31 / W3 dead-helper cleanup
-# still present on master (2b183ae8c).  Coordinator deletes every entry here
-# (set to ``()``) immediately after integrating @runtime-io.
-PENDING_ISSUE_31_WHITELIST: tuple[WhitelistEntry, ...] = (
-    WhitelistEntry(
-        rule="private-abi-pad",
-        symbol="_priv_pad",
-        allowed_files=frozenset({"unit_manager.h"}),
-        max_occurrences=1,
-        reason="Pre-existing 528B F2cGfcStParameterDt private padding on master",
-        tracking_issue="#31",
-    ),
-    WhitelistEntry(
-        rule="private-abi-dt",
-        symbol="F2cGfcStParameterDt",
-        allowed_files=frozenset({"unit_manager.h"}),
-        max_occurrences=9,
-        reason="Pre-existing gfortran st_parameter_dt bridge on master",
-        tracking_issue="#31",
-    ),
-    WhitelistEntry(
-        rule="private-abi-struct",
-        symbol="F2cGfcStParameterDt",
-        allowed_files=frozenset({"unit_manager.h"}),
-        max_occurrences=1,
-        reason="Pre-existing F2cGfcStParameterDt struct definition on master",
-        tracking_issue="#31",
-    ),
-    WhitelistEntry(
-        rule="ifort-abi-magic-flags",
-        symbol="0x12083a4ff03",
-        allowed_files=frozenset({"unit_manager.h"}),
-        max_occurrences=4,
-        reason="Pre-existing _ifort_inquire_* call sites pending #31 / W3 cleanup",
-        tracking_issue="#31",
-    ),
-)
+# Issue #31 has been cleaned and isolated; keep this empty so _priv_pad and
+# F2cGfcStParameterDt can never regress.
+PENDING_ISSUE_31_WHITELIST: tuple[WhitelistEntry, ...] = ()
 
 # Legitimate pre-existing mixed-build bridges verified by static_asserts or
 # e2e mixed-build tests.  Every entry is strictly capped by occurrence count

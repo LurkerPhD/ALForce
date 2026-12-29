@@ -103,7 +103,7 @@ def test_the_type_directed_table_covers_every_runtime_helper_it_names():
     # question here is whether the name exists in the RUNTIME at all.
     runtime = (Path(__file__).resolve().parents[2]
                / "src" / "alforce" / "runtime")
-    header = "\n".join(p.read_text() for p in sorted(runtime.glob("*.h")))
+    header = "\n".join(p.read_text() for p in sorted(runtime.rglob("*.h")))
     missing = []
     for _intr, _by_key in TYPE_DIRECTED_INTRINSICS.items():
         for _key, _rt in _by_key.items():

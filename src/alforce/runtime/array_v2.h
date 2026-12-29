@@ -21,37 +21,6 @@
 #include <type_traits>
 #include <cassert>
 
-namespace std {
-template<> struct common_type<f2c_c16, f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c8,  f2c_c8>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_c16, f2c_c8>  { using type = f2c_c16; };
-template<> struct common_type<f2c_c8,  f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c16, f2c_r8>  { using type = f2c_c16; };
-template<> struct common_type<f2c_r8,  f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c16, f2c_r4>  { using type = f2c_c16; };
-template<> struct common_type<f2c_r4,  f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c16, int>     { using type = f2c_c16; };
-template<> struct common_type<int,     f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c16, f2c_i1>  { using type = f2c_c16; };
-template<> struct common_type<f2c_i1,  f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c16, f2c_i2>  { using type = f2c_c16; };
-template<> struct common_type<f2c_i2,  f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c16, f2c_i8>  { using type = f2c_c16; };
-template<> struct common_type<f2c_i8,  f2c_c16> { using type = f2c_c16; };
-template<> struct common_type<f2c_c8,  f2c_r8>  { using type = f2c_c16; };
-template<> struct common_type<f2c_r8,  f2c_c8>  { using type = f2c_c16; };
-template<> struct common_type<f2c_c8,  f2c_r4>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_r4,  f2c_c8>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_c8,  int>     { using type = f2c_c8;  };
-template<> struct common_type<int,     f2c_c8>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_c8,  f2c_i1>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_i1,  f2c_c8>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_c8,  f2c_i2>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_i2,  f2c_c8>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_c8,  f2c_i8>  { using type = f2c_c8;  };
-template<> struct common_type<f2c_i8,  f2c_c8>  { using type = f2c_c8;  };
-} // namespace std
-
 namespace f2c {
 
 // ── Range descriptor for array slicing ──
@@ -3166,190 +3135,9 @@ private:
     }
 };
 
-// ── section_view_1d arithmetic operators (non-arithmetic e.g. COMPLEX) ──
-template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator+(const section_view_1d<T, PR1, C1>& a,
-                           const section_view_1d<T, PR2, C2>& b) {
-    const int n = std::min(a._count, b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) + b._at(i);
-    return r;
-}
-template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator-(const section_view_1d<T, PR1, C1>& a,
-                           const section_view_1d<T, PR2, C2>& b) {
-    const int n = std::min(a._count, b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) - b._at(i);
-    return r;
-}
-template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator*(const section_view_1d<T, PR1, C1>& a,
-                           const section_view_1d<T, PR2, C2>& b) {
-    const int n = std::min(a._count, b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) * b._at(i);
-    return r;
-}
-template<typename T, int PR1, bool C1, int PR2, bool C2,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator/(const section_view_1d<T, PR1, C1>& a,
-                           const section_view_1d<T, PR2, C2>& b) {
-    const int n = std::min(a._count, b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) / b._at(i);
-    return r;
-}
-
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator+(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
-    const int n = std::min(a._count, b.capacity());
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) + b.flat_elem(i);
-    return r;
-}
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator-(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
-    const int n = std::min(a._count, b.capacity());
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) - b.flat_elem(i);
-    return r;
-}
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator*(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
-    const int n = std::min(a._count, b.capacity());
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) * b.flat_elem(i);
-    return r;
-}
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator/(const section_view_1d<T, PR, C>& a, const arr<T, 1>& b) {
-    const int n = std::min(a._count, b.capacity());
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a._at(i) / b.flat_elem(i);
-    return r;
-}
-
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator+(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
-    const int n = std::min(a.capacity(), b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) + b._at(i);
-    return r;
-}
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator-(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
-    const int n = std::min(a.capacity(), b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) - b._at(i);
-    return r;
-}
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator*(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
-    const int n = std::min(a.capacity(), b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) * b._at(i);
-    return r;
-}
-template<typename T, int PR, bool C,
-         std::enable_if_t<!_is_ew_elem_v<T>, int> = 0>
-inline arr<T, 1> operator/(const arr<T, 1>& a, const section_view_1d<T, PR, C>& b) {
-    const int n = std::min(a.capacity(), b._count);
-    arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = a.flat_elem(i) / b._at(i);
-    return r;
-}
-
-template<typename S>
-inline constexpr bool _sv1d_scalar_ok_v =
-    std::is_arithmetic_v<std::decay_t<S>>
-    || std::is_same_v<std::decay_t<S>, f2c_c8>
-    || std::is_same_v<std::decay_t<S>, f2c_c16>;
-
-template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator+(const section_view_1d<T, PR, C>& a, S s)
-    -> arr<std::decay_t<decltype(std::declval<T>() + s)>, 1> {
-    using R = std::decay_t<decltype(std::declval<T>() + s)>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) + s;
-    return r;
-}
-template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator-(const section_view_1d<T, PR, C>& a, S s)
-    -> arr<std::decay_t<decltype(std::declval<T>() - s)>, 1> {
-    using R = std::decay_t<decltype(std::declval<T>() - s)>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) - s;
-    return r;
-}
-template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator*(const section_view_1d<T, PR, C>& a, S s)
-    -> arr<std::decay_t<decltype(std::declval<T>() * s)>, 1> {
-    using R = std::decay_t<decltype(std::declval<T>() * s)>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) * s;
-    return r;
-}
-template<typename T, int PR, bool C, typename S,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator/(const section_view_1d<T, PR, C>& a, S s)
-    -> arr<std::decay_t<decltype(std::declval<T>() / s)>, 1> {
-    using R = std::decay_t<decltype(std::declval<T>() / s)>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = a._at(i) / s;
-    return r;
-}
-template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator+(S s, const section_view_1d<T, PR, C>& a)
-    -> arr<std::decay_t<decltype(s + std::declval<T>())>, 1> {
-    using R = std::decay_t<decltype(s + std::declval<T>())>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = s + a._at(i);
-    return r;
-}
-template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator-(S s, const section_view_1d<T, PR, C>& a)
-    -> arr<std::decay_t<decltype(s - std::declval<T>())>, 1> {
-    using R = std::decay_t<decltype(s - std::declval<T>())>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = s - a._at(i);
-    return r;
-}
-template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator*(S s, const section_view_1d<T, PR, C>& a)
-    -> arr<std::decay_t<decltype(s * std::declval<T>())>, 1> {
-    using R = std::decay_t<decltype(s * std::declval<T>())>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = s * a._at(i);
-    return r;
-}
-template<typename S, typename T, int PR, bool C,
-         std::enable_if_t<_sv1d_scalar_ok_v<S> && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator/(S s, const section_view_1d<T, PR, C>& a)
-    -> arr<std::decay_t<decltype(s / std::declval<T>())>, 1> {
-    using R = std::decay_t<decltype(s / std::declval<T>())>;
-    arr<R, 1> r(a._count);
-    for (int i = 0; i < a._count; ++i) r.data()[i] = s / a._at(i);
-    return r;
-}
-
 // ── Single top-level array_traits specialization for section_view_1d ──
+// Arithmetic, comparison, and logical operators for section_view_1d route
+// through the lazy _ew_* and unified array_traits operator families below.
 template<typename T, int ParentRank, bool Contiguous>
 struct array_traits<section_view_1d<T, ParentRank, Contiguous>> {
     using View = section_view_1d<T, ParentRank, Contiguous>;
@@ -4453,10 +4241,16 @@ struct array_traits<farrs_view<T, Spec...>> {
 // (``to_arr_ranked``), so the comparison materializes each operand at the
 // OTHER's rank when the operand can state it.
 template <typename V, typename = void>
-struct _arr_rank_of : std::integral_constant<int, 1> {};
+struct _arr_member_rank : std::integral_constant<int, 1> {};
 template <typename V>
-struct _arr_rank_of<V, std::void_t<decltype(V::_f2c_rank)>>
-    : std::integral_constant<int, V::_f2c_rank> {};
+struct _arr_member_rank<V, std::void_t<decltype(V::_f2c_rank)>>
+    : std::integral_constant<int, (V::_f2c_rank > 0 ? V::_f2c_rank : 1)> {};
+
+template <typename V>
+struct _arr_rank_of
+    : std::integral_constant<int, (f2c_result_rank_v<V> > 0
+                                   ? f2c_result_rank_v<V>
+                                   : _arr_member_rank<std::decay_t<V>>::value)> {};
 
 template <typename V, typename = void>
 struct _has_to_arr_ranked : std::false_type {};
@@ -4501,24 +4295,32 @@ constexpr int _cmp_common_rank() {
     return (ra == rb) ? ra : 1;
 }
 
-// ── Element-wise operators over ANY array operand ───────────────────
-// Keyed on the to_arr() materialization hook rather than the arr<T,N>
-// class, so ONE definition covers every array type this runtime exposes
-// (arr, farrs_view, fortran_array's slice_view) — the same hook the
-// assignment operator uses.  Spelling these per class is what left
-// farrs_view without them: a dummy bound as a view could be read
-// element-wise but not multiplied.
+// ── Element-wise operators over ANY array_traits operand ────────────
+// Keyed on the closed array_traits<A> registry + to_arr() materialization,
+// covering arr, farrs, farrs_view, section_view_1d, fortran_array,
+// fortran_array::slice_view, part_ref_view, ptr_array, and fstrs_view
+// through one dispatch layer (with lazy _ew_* trees claiming eligible pairs).
+template<typename A>
+inline constexpr bool _is_materializable_array_v =
+    is_f2c_array_v<A> && _has_to_arr<std::decay_t<A>>::value;
+
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && _is_materializable_array_v<B>
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator+(const A& a, const B& b) {
+inline auto operator+(const A& a, const B& b)
+    -> decltype(_arr_ew_add(_cmp_operand<_cmp_common_rank<A, B>()>(a),
+                            _cmp_operand<_cmp_common_rank<A, B>()>(b))) {
     constexpr int R = _cmp_common_rank<A, B>();
     return _arr_ew_add(_cmp_operand<R>(a), _cmp_operand<R>(b));
 }
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && _is_materializable_array_v<B>
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator-(const A& a, const B& b) {
+inline auto operator-(const A& a, const B& b)
+    -> decltype(_arr_ew_sub(_cmp_operand<_cmp_common_rank<A, B>()>(a),
+                            _cmp_operand<_cmp_common_rank<A, B>()>(b))) {
     constexpr int R = _cmp_common_rank<A, B>();
     return _arr_ew_sub(_cmp_operand<R>(a), _cmp_operand<R>(b));
 }
@@ -4566,120 +4368,77 @@ inline arr<T, 2> operator-(const ptr_array<T, 2>& a, arr<T, 2>&& b) {
     return _ptr2_sub_arr2_slow(a, b);
 }
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && _is_materializable_array_v<B>
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator*(const A& a, const B& b) {
+inline auto operator*(const A& a, const B& b)
+    -> decltype(_arr_ew_mul(_cmp_operand<_cmp_common_rank<A, B>()>(a),
+                            _cmp_operand<_cmp_common_rank<A, B>()>(b))) {
     constexpr int R = _cmp_common_rank<A, B>();
     return _arr_ew_mul(_cmp_operand<R>(a), _cmp_operand<R>(b));
 }
 template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && _is_materializable_array_v<B>
                           && !_ew_pair_ok<A, B>::value, int> = 0>
-inline auto operator/(const A& a, const B& b) {
+inline auto operator/(const A& a, const B& b)
+    -> decltype(_arr_ew_div(_cmp_operand<_cmp_common_rank<A, B>()>(a),
+                            _cmp_operand<_cmp_common_rank<A, B>()>(b))) {
     constexpr int R = _cmp_common_rank<A, B>();
     return _arr_ew_div(_cmp_operand<R>(a), _cmp_operand<R>(b));
 }
 
-// Element-wise COMPARISON over any array operand — the same to_arr() rule.
-//
-// Fortran compares array VALUES of the same shape (F2018 10.1.5.2.2), and
-// the two sides of such a comparison need not be the same C++ type: a
-// converted ``f2c::arr`` and a native-Fortran assumed-shape dummy (bound as
-// the compiler's descriptor, ``f2c::fortran_array``) are both arrays of the
-// same elements, and the language does not distinguish them.  The
-// arr-vs-arr overloads below cannot match that pair, so the comparison was
-// simply unavailable — measured on an array-valued CHARACTER function whose
-// result (a converted temporary) is compared with the assumed-shape dummy it
-// was built from.  The result is the LOGICAL array the arr-vs-arr
-// comparison produces, so one definition covers every pair.
-//
-// ``arr`` vs ``arr`` is EXCLUDED and keeps its own overloads: those operands
-// have to_arr() as well, so without the exclusion this template would be
-// selected for them too and recurse into itself (measured: "use of
-// operator== before deduction of auto").
-template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<B>>::value),
-                          int> = 0>
-inline auto operator==(const A& a, const B& b) {
-    constexpr int _R = _cmp_common_rank<A, B>();
-    return _cmp_operand<_R>(a) == _cmp_operand<_R>(b);
-}
-template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<B>>::value),
-                          int> = 0>
-inline auto operator!=(const A& a, const B& b) {
-    constexpr int _R = _cmp_common_rank<A, B>();
-    return _cmp_operand<_R>(a) != _cmp_operand<_R>(b);
-}
-template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<B>>::value),
-                          int> = 0>
-inline auto operator<(const A& a, const B& b) {
-    constexpr int _R = _cmp_common_rank<A, B>();
-    return _cmp_operand<_R>(a) < _cmp_operand<_R>(b);
-}
-template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<B>>::value),
-                          int> = 0>
-inline auto operator<=(const A& a, const B& b) {
-    constexpr int _R = _cmp_common_rank<A, B>();
-    return _cmp_operand<_R>(a) <= _cmp_operand<_R>(b);
-}
-template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<B>>::value),
-                          int> = 0>
-inline auto operator>(const A& a, const B& b) {
-    constexpr int _R = _cmp_common_rank<A, B>();
-    return _cmp_operand<_R>(a) > _cmp_operand<_R>(b);
-}
-template<typename A, typename B,
-         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
-                          && !(_is_arr_type<std::decay_t<A>>::value
-                               && _is_arr_type<std::decay_t<B>>::value),
-                          int> = 0>
-inline auto operator>=(const A& a, const B& b) {
-    constexpr int _R = _cmp_common_rank<A, B>();
-    return _cmp_operand<_R>(a) >= _cmp_operand<_R>(b);
-}
+// Element-wise COMPARISON over any non-arr array_traits operand pair.
+// Trailing decltype keeps invalid element orderings (e.g. COMPLEX <) cleanly
+// SFINAE-rejected rather than hard-erroring in the body.
+#define F2C_TRAITS_ARR_CMP_OP(OP)                                              \
+    template<typename A, typename B,                                           \
+             std::enable_if_t<_is_materializable_array_v<A>                    \
+                              && _is_materializable_array_v<B>                 \
+                              && !(_is_arr_type<std::decay_t<A>>::value        \
+                                   && _is_arr_type<std::decay_t<B>>::value)    \
+                              && !_is_ew_expr<std::decay_t<A>>::value          \
+                              && !_is_ew_expr<std::decay_t<B>>::value,         \
+                              int> = 0>                                        \
+    inline auto operator OP(const A& a, const B& b)                            \
+        -> decltype(_cmp_operand<_cmp_common_rank<A, B>()>(a)                  \
+                    OP _cmp_operand<_cmp_common_rank<A, B>()>(b)) {            \
+        constexpr int _R = _cmp_common_rank<A, B>();                           \
+        return _cmp_operand<_R>(a) OP _cmp_operand<_R>(b);                     \
+    }
+F2C_TRAITS_ARR_CMP_OP(==)
+F2C_TRAITS_ARR_CMP_OP(!=)
+F2C_TRAITS_ARR_CMP_OP(<)
+F2C_TRAITS_ARR_CMP_OP(<=)
+F2C_TRAITS_ARR_CMP_OP(>)
+F2C_TRAITS_ARR_CMP_OP(>=)
+#undef F2C_TRAITS_ARR_CMP_OP
+
 // Only operands participating in lazy ``_ew_*`` expressions are excluded from
-// the eager ``_has_to_arr`` scalar/unary operators below, so non-arithmetic
-// sections (e.g. ``arrs_section<f2c_c16, R>``) cleanly reach the eager path.
+// the eager ``array_traits`` scalar/unary operators below.
 template<typename V>
 inline constexpr bool _is_arrs_section_v = _ew_operand_v<V>;
 
-// Unary minus over any array operand, EXCEPT a section.
-//
-// The exclusion is the same shape of bug as the scalar operators below, one
-// operator over: a section has to_arr(), so this generic form claimed
-// ``-(sec)`` and materialized a heap array to negate three elements.
-// Measured on tests/perf/perf_section_arith.f: for the single unary
-// ``-(V2(:,GP))`` the profile charged 9.68% to to_arr()'s allocation and
-// 10.18% to freeing it, against 5.33% for the negation itself.  A section
-// answers it itself now (arrs_section::operator-, lazy, == sec * -1), which
-// the fused operator= then writes in one pass.
-template<typename A, std::enable_if_t<_has_to_arr<A>::value
-                                      && !_is_arrs_section_v<std::decay_t<A>>, int> = 0>
+template<typename A,
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && !_is_arrs_section_v<std::decay_t<A>>
+                          && !_is_arr_type<std::decay_t<A>>::value
+                          && detail::_is_fortran_numeric_v<f2c_elem_t<A>>,
+                          int> = 0>
 inline auto operator-(const A& a) { return _arr_ew_neg(a.to_arr()); }
 
 template<typename A, typename S, typename Enable = void>
 struct _to_arr_scalar_ok : std::false_type {};
 template<typename A, typename S>
 struct _to_arr_scalar_ok<
-    A, S, std::enable_if_t<_has_to_arr<A>::value && !_is_arrs_section_v<std::decay_t<A>>>>
+    A, S,
+    std::enable_if_t<_is_materializable_array_v<A>
+                     && !_is_arrs_section_v<std::decay_t<A>>
+                     && !_is_arr_type<std::decay_t<A>>::value>>
     : std::bool_constant<
-          std::is_arithmetic_v<S>
-          || std::is_same_v<std::decay_t<S>, f2c_c8>
-          || std::is_same_v<std::decay_t<S>, f2c_c16>> {};
+          has_fortran_common_type_v<f2c_elem_t<A>, S>
+          && (std::is_arithmetic_v<std::decay_t<S>>
+              || detail::_is_fortran_complex_v<S>)> {};
 
 template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator*(const A& a, S s) { return a.to_arr() * s; }
@@ -4690,123 +4449,126 @@ inline auto operator-(const A& a, S s) { return a.to_arr() - s; }
 template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator/(const A& a, S s) { return a.to_arr() / s; }
 template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
-inline auto operator*(S s, const A& a) { return a.to_arr() * s; }
+inline auto operator*(S s, const A& a) { return s * a.to_arr(); }
 template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
-inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
+inline auto operator+(S s, const A& a) { return s + a.to_arr(); }
 
-// ``*`` and ``+`` commute, so the two forms above can share one spelling;
-// ``-`` and ``/`` do not, and the scalar-FIRST spelling had no candidate at
-// all — a Fortran expression like ``five - h_ext`` (a scalar PARAMETER minus
-// an array result) failed to convert (measured:
-// gap_dg_aliasing_array_result_1).  The element loop is written out rather
-// than reusing the array-first operator, because ``a - s`` and ``s - a`` are
-// different element expressions.
 #define F2C_ARR_EW_SCALAR_FIRST(NAME, OP)                                     \
     template<typename T, int N, typename S,                                   \
-             std::enable_if_t<_is_array_elem_v<T>                             \
-                              && (std::is_arithmetic_v<S> || std::is_same_v<std::decay_t<S>, T>), int> = 0> \
-    inline arr<std::common_type_t<T, S>, N> NAME(S s, const arr<T, N>& a) {   \
-        using R = std::common_type_t<T, S>;                                   \
+             std::enable_if_t<has_fortran_common_type_v<T, S>                 \
+                              && (std::is_arithmetic_v<std::decay_t<S>>       \
+                                  || detail::_is_fortran_complex_v<S>), int> = 0> \
+    inline arr<fortran_common_type_t<T, S>, N> NAME(S s, const arr<T, N>& a) {\
+        using R = fortran_common_type_t<T, S>;                                \
         arr<R, N> r(typename arr<R, N>::_uninit_tag{}, a.dims());             \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const R sv = static_cast<R>(s);                                       \
+        const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
-        for (int i = 0; i < n; ++i) rp[i] = R(s OP ap[i]);                    \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(sv OP static_cast<R>(ap[i]));          \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(sv OP static_cast<R>(ap[i * as]));     \
+        }                                                                     \
         return r;                                                             \
     }
 F2C_ARR_EW_SCALAR_FIRST(_arr_ew_rsub, -)
 F2C_ARR_EW_SCALAR_FIRST(_arr_ew_rdiv, /)
 #undef F2C_ARR_EW_SCALAR_FIRST
 
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && (std::is_arithmetic_v<S>
-                              || std::is_same_v<std::decay_t<S>, f2c_c8>
-                              || std::is_same_v<std::decay_t<S>, f2c_c16>), int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator-(S s, const A& a) { return _arr_ew_rsub(s, a.to_arr()); }
-template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value
-                          && !_is_arrs_section_v<std::decay_t<A>>
-                          && (std::is_arithmetic_v<S>
-                              || std::is_same_v<std::decay_t<S>, f2c_c8>
-                              || std::is_same_v<std::decay_t<S>, f2c_c16>), int> = 0>
+template<typename A, typename S, std::enable_if_t<_to_arr_scalar_ok<A, S>::value, int> = 0>
 inline auto operator/(S s, const A& a) { return _arr_ew_rdiv(s, a.to_arr()); }
 
-// ── Scalar COMPARISON over any array operand ────────────────────────
-// The member the arithmetic family above was missing.  ``a > 0.0`` on a
-// native descriptor — a module or local ALLOCATABLE array, or an
-// assumed-shape dummy — had NO overload: the arr-only scalar comparison
-// below binds only ``arr<T,N>``, and the array-vs-array family needs both
-// operands to be arrays.  Fortran says the same thing about every array of
-// the same elements, so the definition is keyed on the same
-// materialization hook the arithmetic family uses, not on the class.
-// (``arr < scalar`` keeps its own more-specialized overload below and wins
-// partial ordering, exactly as it does for the arithmetic operators.)
-#define F2C_ARR_EW_CMP_SCALAR(OP)                                             \
-    template<typename A, typename S,                                          \
-             std::enable_if_t<_has_to_arr<A>::value                           \
-                              && std::is_arithmetic_v<S>, int> = 0>           \
-    inline auto operator OP(const A& a, S s) { return a.to_arr() OP s; }      \
-    template<typename A, typename S,                                          \
-             std::enable_if_t<_has_to_arr<A>::value                           \
-                              && std::is_arithmetic_v<S>, int> = 0>           \
-    inline auto operator OP(S s, const A& a) { return s OP a.to_arr(); }
-F2C_ARR_EW_CMP_SCALAR(>)
-F2C_ARR_EW_CMP_SCALAR(<)
-F2C_ARR_EW_CMP_SCALAR(>=)
-F2C_ARR_EW_CMP_SCALAR(<=)
-F2C_ARR_EW_CMP_SCALAR(==)
-F2C_ARR_EW_CMP_SCALAR(!=)
-#undef F2C_ARR_EW_CMP_SCALAR
+template<typename T> struct common_ref;
+template<typename T> struct _arr_is_common_ref : std::false_type {};
+template<typename T> struct _arr_is_common_ref<common_ref<T>> : std::true_type {};
 
-// Scalar EQUALITY over any array operand, for comparable — not merely
-// arithmetic — scalars.  The same widening the arr-only family further down
-// needs, applied at the family that covers every other array operand: a
-// native assumed-shape dummy (``f2c::fortran_array``) of CHARACTER(1)
-// compared with one CHARACTER — ``any(c == v)`` on a ``character(len=1) ::
-// v(:)`` dummy — had no candidate for the same reason, and the two families
-// must agree on the element set they compare or the SHAPE of the operand
-// would decide whether the expression is legal.
-//
-// The gate is ``_cmp_scalar_ok_v`` — the one rule, applied to the
-// MATERIALIZED element type — RESTRICTED TO ITS NON-ARITHMETIC HALF, and
-// ``arr<T,N> OP s`` then resolves to the arr-only overload below, which
-// reads the same predicate.
-//
-// That restriction is what makes this family DISJOINT from the arithmetic
-// one above, and it is not optional: ``_cmp_scalar_ok_v<S, T>`` is
-// ``is_arithmetic_v<S> || (comparable, non-array)``, so an arithmetic S
-// satisfies BOTH families' guards.  Both then define the SAME parameter list
-// ``(const A&, S)`` with the same return type and neither is more
-// specialized, so the expression is AMBIGUOUS for exactly the operands on
-// which both agree.  It does not show for a plain ``arr<T,N>`` because the
-// more-specialized arr-only overload wins partial ordering; it shows the
-// moment the operand is a native descriptor that the arr-only overload
-// cannot deduce T,N from (016-json-fortran jf_test_46:
-// ``any(ilen /= 1_IK)`` on an allocatable integer array,
-// ``fortran_array<int,1>`` vs int — 8 sites, BUILD_FAIL).
-//
-// The arr-only equality family below already splits on exactly this line
-// (``&& !std::is_arithmetic_v<S>``), for the same reason and with the same
-// complement: an arithmetic scalar keeps the arithmetic block, which also
-// converts through ``static_cast<T>``.  The two levels must split
-// identically, or the SHAPE of the operand decides whether the expression is
-// legal.
-#define F2C_ARR_EW_EQ_CMP_SCALAR(OP)                                          \
+// Non-arr array_traits scalar concatenation (e.g. fstrs_view + "abc")
+template<typename A, typename S,
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && !_is_arr_type<std::decay_t<A>>::value
+                          && !detail::_is_fortran_numeric_v<f2c_elem_t<A>>
+                          && !is_f2c_array_v<S>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && !_arr_is_common_ref<std::decay_t<S>>::value
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const f2c_elem_t<A>&>()
+                                          + std::declval<const S&>()),
+                                 std::string>, int> = 0>
+inline auto operator+(const A& a, const S& s) { return a.to_arr() + s; }
+template<typename S, typename A,
+         std::enable_if_t<_is_materializable_array_v<A>
+                          && !_is_arr_type<std::decay_t<A>>::value
+                          && !detail::_is_fortran_numeric_v<f2c_elem_t<A>>
+                          && !is_f2c_array_v<S>
+                          && !_has_to_arr<std::decay_t<S>>::value
+                          && !_arr_is_common_ref<std::decay_t<S>>::value
+                          && std::is_convertible_v<
+                                 decltype(std::declval<const S&>()
+                                          + std::declval<const f2c_elem_t<A>&>()),
+                                 std::string>, int> = 0>
+inline auto operator+(const S& s, const A& a) { return s + a.to_arr(); }
+
+// ── Scalar COMPARISON over any non-arr array_traits operand ───────────
+// Single unified family for ==, !=, <, <=, >, >= across section_view_1d,
+// fortran_array, fortran_array::slice_view, part_ref_view, ptr_array, farrs,
+// farrs_view, arrs_section, and fstrs_view.  Accepts S by const& so string
+// literals keep their array bound.  Excludes common_ref/scalar_ptr on ==/!=
+// (and char common_ref/scalar_ptr on ordering) so their unwrapping operators
+// stay unambiguous, without eagerly instantiating char_scalar_traits on
+// non-wrapped types before fortran_string.h is included.
+template<typename S, bool IsEq>
+struct _is_wrapped_cmp_scalar : std::false_type {};
+template<typename T>
+struct _is_wrapped_cmp_scalar<common_ref<T>, true> : std::true_type {};
+template<typename T>
+struct _is_wrapped_cmp_scalar<scalar_ptr<T>, true> : std::true_type {};
+template<typename T>
+struct _is_wrapped_cmp_scalar<common_ref<T>, false> : is_f2c_char_scalar<T> {};
+template<typename T>
+struct _is_wrapped_cmp_scalar<scalar_ptr<T>, false> : is_f2c_char_scalar<T> {};
+
+template<typename S, bool IsEq>
+inline constexpr bool _is_wrapped_cmp_scalar_v =
+    _is_wrapped_cmp_scalar<std::decay_t<S>, IsEq>::value;
+
+#define F2C_TRAITS_CMP_SCALAR(OP, IS_EQ)                                      \
     template<typename A, typename S,                                          \
-             std::enable_if_t<_has_to_arr<A>::value                           \
-                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>       \
-                              && !std::is_arithmetic_v<S>, int> = 0>          \
-    inline auto operator OP(const A& a, S s) { return a.to_arr() OP s; }      \
-    template<typename A, typename S,                                          \
-             std::enable_if_t<_has_to_arr<A>::value                           \
-                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>       \
-                              && !std::is_arithmetic_v<S>, int> = 0>          \
-    inline auto operator OP(S s, const A& a) { return s OP a.to_arr(); }
-F2C_ARR_EW_EQ_CMP_SCALAR(==)
-F2C_ARR_EW_EQ_CMP_SCALAR(!=)
-#undef F2C_ARR_EW_EQ_CMP_SCALAR
+             std::enable_if_t<_is_materializable_array_v<A>                   \
+                              && !_is_arr_type<std::decay_t<A>>::value        \
+                              && !_is_ew_expr<std::decay_t<A>>::value         \
+                              && !is_f2c_array_v<S>                           \
+                              && !_has_to_arr<std::decay_t<S>>::value         \
+                              && !_is_wrapped_cmp_scalar_v<S, IS_EQ>,         \
+                              int> = 0>                                       \
+    inline auto operator OP(const A& a, const S& s)                           \
+        -> decltype(a.to_arr() OP s) {                                        \
+        return a.to_arr() OP s;                                               \
+    }                                                                         \
+    template<typename S, typename A,                                          \
+             std::enable_if_t<_is_materializable_array_v<A>                   \
+                              && !_is_arr_type<std::decay_t<A>>::value        \
+                              && !_is_ew_expr<std::decay_t<A>>::value         \
+                              && !is_f2c_array_v<S>                           \
+                              && !_has_to_arr<std::decay_t<S>>::value         \
+                              && !_is_wrapped_cmp_scalar_v<S, IS_EQ>,         \
+                              int> = 0>                                       \
+    inline auto operator OP(const S& s, const A& a)                           \
+        -> decltype(s OP a.to_arr()) {                                        \
+        return s OP a.to_arr();                                               \
+    }
+F2C_TRAITS_CMP_SCALAR(==, true)
+F2C_TRAITS_CMP_SCALAR(!=, true)
+F2C_TRAITS_CMP_SCALAR(<,  false)
+F2C_TRAITS_CMP_SCALAR(<=, false)
+F2C_TRAITS_CMP_SCALAR(>,  false)
+F2C_TRAITS_CMP_SCALAR(>=, false)
+#undef F2C_TRAITS_CMP_SCALAR
 
 // ── Binary operators for arr<T,N> (return new owning arr) ────
 // Plain element loops.  An operand may be an owning arr or a view; both expose
@@ -4846,21 +4608,15 @@ F2C_ARR_EW_BINOP(_arr_ew_div, /)
 #undef F2C_ARR_EW_BINOP
 
 // ── Binary operators between arrays of DIFFERENT element types ──
-// Fortran's intrinsic operators take array operands of any numeric types and
-// apply the usual type rules element by element (F2018 10.1.5): ``integer
-// :: i(2,2)`` plus ``real :: a(2,2)`` is a REAL array.  The same-T loops
-// above cannot express that — one ``T`` binds both operands — so a mixed
-// pair had no candidate at all (measured: gap_dg_PR19754_2's ``i + a``).
-// The element type of the result is C++'s own answer for the pair
-// (``std::common_type_t``), which is the same promotion Fortran asks for.
+// Element type follows exact Fortran F2018 10.1.5.2.1 Table 10.2 promotion
+// (f2c::fortran_common_type_t<T, U>, never std::common_type_t).
 #define F2C_ARR_EW_MIXED_BINOP(NAME, OP)                                      \
     template<typename T, typename U, int N, int M,                            \
-             std::enable_if_t<_is_array_elem_v<T>                             \
-                              && _is_array_elem_v<U>                          \
+             std::enable_if_t<has_fortran_common_type_v<T, U>                 \
                               && !std::is_same_v<T, U>, int> = 0>             \
     inline auto NAME(const arr<T,N>& a,                                       \
                      const arr<U,M>& b) {                                     \
-        using R = std::common_type_t<T, U>;                                   \
+        using R = fortran_common_type_t<T, U>;                                \
         constexpr int OutR = (N == 1 && M > 1) ? M : N;                       \
         arr<R,OutR> r = [&]() {                                               \
             if constexpr (N == 1 && M > 1)                                    \
@@ -4875,11 +4631,13 @@ F2C_ARR_EW_BINOP(_arr_ew_div, /)
         if (as == 1 && bs == 1) {                                             \
             const T* __restrict ap = a.data();                                \
             const U* __restrict bp = b.data();                                \
-            for (int i = 0; i < n; ++i) rp[i] = R(ap[i] OP bp[i]);            \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(static_cast<R>(ap[i]) OP static_cast<R>(bp[i])); \
         } else {                                                              \
             const T* ap = a.data();                                           \
             const U* bp = b.data();                                           \
-            for (int i = 0; i < n; ++i) rp[i] = R(ap[i * as] OP bp[i * bs]);  \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(static_cast<R>(ap[i * as]) OP static_cast<R>(bp[i * bs])); \
         }                                                                     \
         return r;                                                             \
     }
@@ -4947,54 +4705,50 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
     return r;
 }
 
-// Scalar-array operators (arithmetic element types only).  Same shape as the
-// binary ones: one loop over the backing store, written element by element.
-//
-// The RESULT element type is C++'s promotion of the pair, which is the same
-// one Fortran's numeric operator rules ask for (F2018 10.1.5): a REAL scalar
-// times an INTEGER array is a REAL array.  Converting the scalar DOWN to the
-// element type instead — which this loop used to do — answered
-// ``4.5 * [integer :: 2, 2, 3]`` with ``[8, 8, 12]`` (gap_dg_pr69514_2's
-// ``mri``).  A non-arithmetic element (COMPLEX) is not part of that
-// promotion — ``std::common_type`` is ambiguous for it — so those pairs keep
-// the element type and the same-type conversion, exactly as before.
+// Non-lazy arr<T, N> scalar operators (e.g. arr<bool, N>), using
+// f2c::fortran_common_type_t<T, S> (all numeric arr<T, N> route via _ew_*).
 #define F2C_ARR_SCALAR_OP(OP)                                                 \
     template<typename T, int N, typename S,                                   \
              std::enable_if_t<_is_array_elem_v<T>                             \
-                 && !_is_ew_elem_v<T>    \
-                 && (std::is_same_v<S, T>                                     \
-                     || (std::is_arithmetic_v<S>                              \
-                         && !std::is_arithmetic_v<T>)),                       \
-                 int> = 0>                                                    \
-    inline arr<T,N> operator OP(const arr<T,N>& a, S s) {                     \
-        arr<T,N> r(typename arr<T,N>::_uninit_tag{}, a.dims());               \
-        const T sv = static_cast<T>(s);                                       \
-        const int n = a.capacity();                                           \
-        const int as = a.elem_step();                                         \
-        const T* ap = a.data();                                               \
-        T* __restrict rp = r.data();                                          \
-        if (as == 1) {                                                        \
-            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                  \
-        } else {                                                              \
-            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP sv;             \
-        }                                                                     \
-        return r;                                                             \
-    }                                                                         \
-    template<typename T, int N, typename S,                                   \
-             std::enable_if_t<_is_array_elem_v<T>                             \
-                 && std::is_same_v<T, bool> && std::is_arithmetic_v<S>        \
-                 && !std::is_same_v<T, S>, int> = 0>                          \
-    inline arr<std::common_type_t<T, S>, N> operator OP(const arr<T,N>& a, S s) { \
-        using R = std::common_type_t<T, S>;                                   \
+                 && !_is_ew_elem_v<T>                                         \
+                 && has_fortran_common_type_v<T, S>, int> = 0>                \
+    inline arr<fortran_common_type_t<T, S>, N> operator OP(                   \
+            const arr<T,N>& a, S s) {                                         \
+        using R = fortran_common_type_t<T, S>;                                \
         arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
+        const R sv = static_cast<R>(s);                                       \
         const int n = a.capacity();                                           \
         const int as = a.elem_step();                                         \
         const T* ap = a.data();                                               \
         R* __restrict rp = r.data();                                          \
         if (as == 1) {                                                        \
-            for (int i = 0; i < n; ++i) rp[i] = R(ap[i]) OP R(s);             \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(static_cast<R>(ap[i]) OP sv);          \
         } else {                                                              \
-            for (int i = 0; i < n; ++i) rp[i] = R(ap[i * as]) OP R(s);        \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(static_cast<R>(ap[i * as]) OP sv);     \
+        }                                                                     \
+        return r;                                                             \
+    }                                                                         \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_is_array_elem_v<T>                             \
+                 && !_is_ew_elem_v<T>                                         \
+                 && has_fortran_common_type_v<T, S>, int> = 0>                \
+    inline arr<fortran_common_type_t<T, S>, N> operator OP(                   \
+            S s, const arr<T,N>& a) {                                         \
+        using R = fortran_common_type_t<T, S>;                                \
+        arr<R,N> r(typename arr<R,N>::_uninit_tag{}, a.dims());               \
+        const R sv = static_cast<R>(s);                                       \
+        const int n = a.capacity();                                           \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
+        R* __restrict rp = r.data();                                          \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(sv OP static_cast<R>(ap[i]));          \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = static_cast<R>(sv OP static_cast<R>(ap[i * as]));     \
         }                                                                     \
         return r;                                                             \
     }
@@ -5004,230 +4758,129 @@ F2C_ARR_SCALAR_OP(*)
 F2C_ARR_SCALAR_OP(/)
 #undef F2C_ARR_SCALAR_OP
 
-// Scalar on the LEFT.  ``std::is_arithmetic_v<S>`` excluded the COMPLEX
-// scalar, and Fortran's array-expression rules make `s * array` ordinary —
-// LAPACK's `A(KWTOP:KWBOT,KWTOP-1) = A(KWTOP,KWTOP-1)*CONJG(QC(1,1:JW-ND))`
-// (claqz2) multiplies a COMPLEX scalar by a complex array, and the only
-// candidate was the plain `T*T` one:
-//
-//   claqz2.cpp:185: error: no match for 'operator*' (operand types are
-//     'f2c_c8' and 'f2c::arr<f2c_c8, 1>')
-//
-// `is_arithmetic_v<S> || is_same_v<S, T>` admits the same-type scalar
-// (f2c_c8/f2c_c16) while still refusing an unrelated type.
-template<typename T, int N, typename S,
-         std::enable_if_t<!_is_ew_elem_v<T>
-                          && (std::is_same_v<S, T>
-                              || (std::is_arithmetic_v<S>
-                                  && !std::is_arithmetic_v<T>)), int> = 0>
-inline arr<T,N> operator+(S s, const arr<T,N>& a) { return a + static_cast<T>(s); }
-template<typename T, int N, typename S,
-         std::enable_if_t<!_is_ew_elem_v<T>
-                          && (std::is_same_v<S, T>
-                              || (std::is_arithmetic_v<S>
-                                  && !std::is_arithmetic_v<T>)), int> = 0>
-inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
+// ── Element-wise comparison operators on arr<T, N> ──────────────────
+// Unified across same/mixed element types, same/different ranks, strided views,
+// and exact Fortran numeric promotion (fortran_common_type_t<T, U>).
+// COMPLEX ordering (<, <=, >, >=) is explicitly SFINAE-excluded per F2018.
+template<typename T, typename U, typename = void>
+struct _is_cross_comparable : std::false_type {};
+template<typename T, typename U>
+struct _is_cross_comparable<
+    T, U, std::void_t<decltype(std::declval<const T&>()
+                               == std::declval<const U&>())>>
+    : std::true_type {};
+template<typename T, typename U>
+inline constexpr bool _is_cross_comparable_v = _is_cross_comparable<T, U>::value;
 
-// The promoted spelling of the same two: an ARITHMETIC scalar against an
-// ARITHMETIC array of a different type (F2018 10.1.5).  Delegating to the
-// array-first operator above keeps ONE element loop for both orders, and
-// that operator now promotes (see F2C_ARR_SCALAR_OP).
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_array_elem_v<T>
-                          && std::is_same_v<T, bool>
-                          && std::is_arithmetic_v<S>
-                          && !std::is_same_v<T, S>, int> = 0>
-inline arr<std::common_type_t<T, S>, N> operator+(S s, const arr<T,N>& a) {
-    return a + s;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_array_elem_v<T>
-                          && std::is_same_v<T, bool>
-                          && std::is_arithmetic_v<S>
-                          && !std::is_same_v<T, S>, int> = 0>
-inline arr<std::common_type_t<T, S>, N> operator*(S s, const arr<T,N>& a) {
-    return a * s;
-}
+template<typename T, typename U, typename = void>
+struct _is_cross_ordered : std::false_type {};
+template<typename T, typename U>
+struct _is_cross_ordered<
+    T, U, std::void_t<decltype(std::declval<const T&>()
+                               < std::declval<const U&>())>>
+    : std::true_type {};
+template<typename T, typename U>
+inline constexpr bool _is_cross_ordered_v = _is_cross_ordered<T, U>::value;
 
-// A COMPLEX scalar against a REAL array (F2018 10.1.5 numeric promotion):
-// ``z = (1.0, 2.0) * [real :: 7.0]`` is a COMPLEX array, because the
-// scalar's type is the RESULT's and every element promotes.  The overloads
-// above refuse this pair on purpose — ``static_cast<f2c_r4>(complex)``
-// would truncate — so the promoted form is stated here (measured:
-// gap_dg_pr91553, gap_dg_pr91784).
-//
-// The element need not be REAL for that rule to apply: ``(0.0d0, 1.0d0) *
-// p`` with ``complex(16) :: p`` is the same promotion one step up (c8 × c16
-// → c16), and the arithmetic overload above refuses it for the same reason
-// (``static_cast<f2c_c16>(f2c_c8)`` would be a truncation in the other
-// direction).  The result type is therefore whatever the scalar's and the
-// element's own ``operator*`` yields — the promotion is the standard's, not
-// a second table of widths here.  ``is_same_v<S,T>`` is excluded because the
-// same-type case is the earlier overload's, exactly.
-template<typename T, int N, typename S,
-         std::enable_if_t<
-             (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>)
-             && !std::is_same_v<S, T>
-             && !_is_ew_elem_v<T>, int> = 0>
-inline auto operator*(S s, const arr<T,N>& a)
-    -> arr<std::decay_t<decltype(std::declval<S>() * std::declval<T>())>, N> {
-    using R = std::decay_t<decltype(std::declval<S>() * std::declval<T>())>;
-    arr<R,N> r(a.dims());
-    const int n = a.capacity();
-    const int as = a.elem_step();
-    const T* ap = a.data();
-    R* __restrict rp = r.data();
-    if (as == 1) {
-        for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
-    } else {
-        for (int i = 0; i < n; ++i) rp[i] = s * ap[i * as];
-    }
-    return r;
-}
+template<typename T, typename U>
+inline constexpr bool _is_ordered_pair_v =
+    !detail::_is_fortran_complex_v<T>
+    && !detail::_is_fortran_complex_v<U>
+    && (has_fortran_common_type_v<T, U> || _is_cross_ordered_v<T, U>);
 
-#define F2C_ARR_COMPLEX_MIXED_OP(NAME, OP)                                    \
-    template<typename T, int N, typename S,                                   \
-             std::enable_if_t<                                                \
-                 _is_array_elem_v<T> && !_is_ew_elem_v<T>                     \
-                 && (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>) \
-                 && !std::is_same_v<S, T>, int> = 0>                          \
-    inline auto operator OP(const arr<T,N>& a, S s)                           \
-        -> arr<std::decay_t<decltype(std::declval<T>() OP std::declval<S>())>, N> { \
-        using R = std::decay_t<decltype(std::declval<T>() OP std::declval<S>())>; \
-        arr<R,N> r(a.dims());                                                 \
-        const int n = a.capacity();                                           \
+template<typename T, typename U>
+inline constexpr bool _is_eq_pair_v =
+    has_fortran_common_type_v<T, U> || _is_cross_comparable_v<T, U>;
+
+#define F2C_ARR_REL_OP(OP)                                                    \
+    template<typename T, typename U, int N, int M,                            \
+             std::enable_if_t<_is_ordered_pair_v<T, U>, int> = 0>             \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<U,M>& b) { \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int na = a.capacity();                                          \
+        const int nb = b.capacity();                                          \
+        const int n = na < nb ? na : nb;                                      \
         const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
         const T* ap = a.data();                                               \
-        R* __restrict rp = r.data();                                          \
-        if (as == 1) {                                                        \
-            for (int i = 0; i < n; ++i) rp[i] = ap[i] OP s;                   \
+        const U* bp = b.data();                                               \
+        f2c_l4* __restrict rp = r.data();                                     \
+        if constexpr (has_fortran_common_type_v<T, U>) {                      \
+            using R = fortran_common_type_t<T, U>;                            \
+            if (as == 1 && bs == 1) {                                         \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n                                     \
+                        && static_cast<R>(ap[i]) OP static_cast<R>(bp[i]))    \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            } else {                                                          \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n                                     \
+                        && static_cast<R>(ap[i * as]) OP static_cast<R>(bp[i * bs])) \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            }                                                                 \
         } else {                                                              \
-            for (int i = 0; i < n; ++i) rp[i] = ap[i * as] OP s;              \
+            if (as == 1 && bs == 1) {                                         \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n && (ap[i] OP bp[i]))                \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            } else {                                                          \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n && (ap[i * as] OP bp[i * bs]))      \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            }                                                                 \
         }                                                                     \
         return r;                                                             \
     }
-F2C_ARR_COMPLEX_MIXED_OP(_cmplx_add, +)
-F2C_ARR_COMPLEX_MIXED_OP(_cmplx_sub, -)
-F2C_ARR_COMPLEX_MIXED_OP(_cmplx_mul, *)
-F2C_ARR_COMPLEX_MIXED_OP(_cmplx_div, /)
-#undef F2C_ARR_COMPLEX_MIXED_OP
-
-#define F2C_ARR_COMPLEX_MIXED_LHS(OP)                                         \
-    template<typename T, int N, typename S,                                   \
-             std::enable_if_t<                                                \
-                 _is_array_elem_v<T> && !_is_ew_elem_v<T>                     \
-                 && (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>) \
-                 && !std::is_same_v<S, T>, int> = 0>                          \
-    inline auto operator OP(S s, const arr<T,N>& a)                           \
-        -> arr<std::decay_t<decltype(std::declval<S>() OP std::declval<T>())>, N> { \
-        using R = std::decay_t<decltype(std::declval<S>() OP std::declval<T>())>; \
-        arr<R,N> r(a.dims());                                                 \
-        const int n = a.capacity();                                           \
-        const int as = a.elem_step();                                         \
-        const T* ap = a.data();                                               \
-        R* __restrict rp = r.data();                                          \
-        if (as == 1) {                                                        \
-            for (int i = 0; i < n; ++i) rp[i] = s OP ap[i];                   \
-        } else {                                                              \
-            for (int i = 0; i < n; ++i) rp[i] = s OP ap[i * as];              \
-        }                                                                     \
-        return r;                                                             \
-    }
-F2C_ARR_COMPLEX_MIXED_LHS(+)
-F2C_ARR_COMPLEX_MIXED_LHS(-)
-F2C_ARR_COMPLEX_MIXED_LHS(/)
-#undef F2C_ARR_COMPLEX_MIXED_LHS
-
-// Comparison operators return arr<f2c_l4, N>.  The true value must be the
-// TARGET COMPILER's canonical one, taken from F2C_LOGICAL_TRUE_4 — not a
-// spelled `-1`.  These six (and their scalar twins below) used to compute an
-// mapped bool array, cast it to f2c_l4 and multiply by a literal `-1`, which
-// is gfortran's false and ifort's true; the reference compiler here is
-// gfortran, whose .TRUE. is 1 (`transfer(.true.,0_4)`).  Same class of defect
-// the f2c_l4 constructors and `associated`/`allocated` below already fixed.
-//
-// The equality pair is keyed on COMPARABILITY rather than on the arithmetic
-// element set: Fortran's array equality covers every element the intrinsic
-// ``==`` is defined for, CHARACTER included, and gating it on arithmetic
-// left ``character(5) :: a(3) == b(3)`` with no overload at all.  The
-// relational four stay arithmetic — an ordering is a numeric property.
-// The element walks below come in TWO shapes for one reason: an operand may
-// be a STRIDED view — a typed view over a pointer associated with a stepped
-// section or with a whole-array part reference, whose elements sit
-// ``elem_step()`` apart (F2018 9.7.1 R927).  Reading ``data()[i]`` for those
-// takes the elements BETWEEN the association's, so the walk has to apply the
-// step.  The branch sits OUTSIDE the loop and the dense path keeps its
-// ``__restrict`` pointers, so nothing changes for an owning array or a dense
-// view — which is every operand of every corpus kernel.
-#define F2C_ARR_CMP_OP(OP)                                                    \
-    template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>\
-    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
-        arr<f2c_l4, N> r(a.dims());                                            \
-        const int na = a.capacity();                                           \
-        const int nb = b.capacity();                                           \
-        const int n = na < nb ? na : nb;                                       \
-        const int as = a.elem_step();                                          \
-        const int bs = b.elem_step();                                          \
-        f2c_l4* __restrict rp = r.data();                                      \
-        if (as == 1 && bs == 1) {                                              \
-            const T* __restrict ap = a.data();                                 \
-            const T* __restrict bp = b.data();                                 \
-            for (int i = 0; i < na; ++i)                                       \
-                rp[i] = f2c_l4((i < n && ap[i] OP bp[i])                       \
-                               ? F2C_LOGICAL_TRUE_4 : 0);                      \
-        } else {                                                               \
-            const T* ap = a.data();                                            \
-            const T* bp = b.data();                                            \
-            for (int i = 0; i < na; ++i)                                       \
-                rp[i] = f2c_l4((i < n && ap[i * as] OP bp[i * bs])             \
-                               ? F2C_LOGICAL_TRUE_4 : 0);                      \
-        }                                                                      \
-        return r;                                                              \
-    }
-F2C_ARR_CMP_OP(>)
-F2C_ARR_CMP_OP(<)
-F2C_ARR_CMP_OP(>=)
-F2C_ARR_CMP_OP(<=)
-#undef F2C_ARR_CMP_OP
+F2C_ARR_REL_OP(>)
+F2C_ARR_REL_OP(<)
+F2C_ARR_REL_OP(>=)
+F2C_ARR_REL_OP(<=)
+#undef F2C_ARR_REL_OP
 
 #define F2C_ARR_EQ_OP(OP)                                                     \
-    template<typename T, int N,                                               \
-             std::enable_if_t<_is_comparable_elem_v<T>, int> = 0>             \
-    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
-        arr<f2c_l4, N> r(a.dims());                                            \
-        const int na = a.capacity();                                           \
-        const int nb = b.capacity();                                           \
-        const int n = na < nb ? na : nb;                                       \
-        const int as = a.elem_step();                                          \
-        const int bs = b.elem_step();                                          \
-        f2c_l4* __restrict rp = r.data();                                      \
-        if (as == 1 && bs == 1) {                                              \
-            const T* __restrict ap = a.data();                                 \
-            const T* __restrict bp = b.data();                                 \
-            for (int i = 0; i < na; ++i)                                       \
-                rp[i] = f2c_l4((i < n && ap[i] OP bp[i])                       \
-                               ? F2C_LOGICAL_TRUE_4 : 0);                      \
-        } else {                                                               \
-            const T* ap = a.data();                                            \
-            const T* bp = b.data();                                            \
-            for (int i = 0; i < na; ++i)                                       \
-                rp[i] = f2c_l4((i < n && ap[i * as] OP bp[i * bs])             \
-                               ? F2C_LOGICAL_TRUE_4 : 0);                      \
-        }                                                                      \
-        return r;                                                              \
+    template<typename T, typename U, int N, int M,                            \
+             std::enable_if_t<_is_eq_pair_v<T, U>, int> = 0>                  \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<U,M>& b) { \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int na = a.capacity();                                          \
+        const int nb = b.capacity();                                          \
+        const int n = na < nb ? na : nb;                                      \
+        const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
+        const T* ap = a.data();                                               \
+        const U* bp = b.data();                                               \
+        f2c_l4* __restrict rp = r.data();                                     \
+        if constexpr (has_fortran_common_type_v<T, U>) {                      \
+            using R = fortran_common_type_t<T, U>;                            \
+            if (as == 1 && bs == 1) {                                         \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n                                     \
+                        && static_cast<R>(ap[i]) OP static_cast<R>(bp[i]))    \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            } else {                                                          \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n                                     \
+                        && static_cast<R>(ap[i * as]) OP static_cast<R>(bp[i * bs])) \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            }                                                                 \
+        } else {                                                              \
+            if (as == 1 && bs == 1) {                                         \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n && (ap[i] OP bp[i]))                \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            } else {                                                          \
+                for (int i = 0; i < na; ++i)                                  \
+                    rp[i] = f2c_l4((i < n && (ap[i * as] OP bp[i * bs]))      \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+            }                                                                 \
+        }                                                                     \
+        return r;                                                             \
     }
 F2C_ARR_EQ_OP(==)
 F2C_ARR_EQ_OP(!=)
 #undef F2C_ARR_EQ_OP
 
 // ── LOGICAL .AND. / .OR. over arrays (F2018 10.1.5.2.2) ─────────────────
-// A LOGICAL operator is elemental exactly as the comparisons above are: two
-// LOGICAL arrays of one shape give the LOGICAL array of the pairwise
-// combination.  C++'s built-in ``&&``/``||`` take bools only, so the array
-// form has to be stated here — without it ``a >= "a" .AND. a <= "z"`` (the
-// mask of a MERGE) emitted ``arr && arr`` and did not compile (measured:
-// gap_dg_achar_4).  "True" is a non-zero element, the representation every
-// LOGICAL width in this runtime holds.
 template <typename T>
 inline constexpr bool _is_logical_array_elem_v =
     is_f2c_logical<std::remove_cv_t<T>>::value ||
@@ -5235,39 +4888,49 @@ inline constexpr bool _is_logical_array_elem_v =
     std::is_same_v<std::remove_cv_t<T>, f2c_l2>;
 
 #define F2C_ARR_LOGICAL_OP(OP)                                                \
-    template<typename T, int N,                                               \
-             std::enable_if_t<_is_logical_array_elem_v<T>, int> = 0>         \
-    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
-        arr<f2c_l4, N> r(a.dims());                                            \
-        const int na = a.capacity();                                           \
-        const int nb = b.capacity();                                           \
-        const int n = na < nb ? na : nb;                                       \
-        const T* __restrict ap = a.data();                                     \
-        const T* __restrict bp = b.data();                                     \
-        f2c_l4* __restrict rp = r.data();                                      \
-        for (int i = 0; i < na; ++i)                                           \
-            rp[i] = f2c_l4(                                                    \
-                (i < n && (static_cast<bool>(ap[i]) OP                         \
-                    static_cast<bool>(bp[i])))                                 \
-                    ? F2C_LOGICAL_TRUE_4 : 0);                                 \
-        return r;                                                              \
+    template<typename T, typename U, int N, int M,                            \
+             std::enable_if_t<_is_logical_array_elem_v<T>                     \
+                              && _is_logical_array_elem_v<U>, int> = 0>       \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<U,M>& b) { \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int na = a.capacity();                                          \
+        const int nb = b.capacity();                                          \
+        const int n = na < nb ? na : nb;                                      \
+        const int as = a.elem_step();                                         \
+        const int bs = b.elem_step();                                         \
+        const T* ap = a.data();                                               \
+        const U* bp = b.data();                                               \
+        f2c_l4* __restrict rp = r.data();                                     \
+        if (as == 1 && bs == 1) {                                             \
+            for (int i = 0; i < na; ++i)                                      \
+                rp[i] = f2c_l4(                                               \
+                    (i < n && (static_cast<bool>(ap[i]) OP                    \
+                        static_cast<bool>(bp[i])))                            \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+        } else {                                                              \
+            for (int i = 0; i < na; ++i)                                      \
+                rp[i] = f2c_l4(                                               \
+                    (i < n && (static_cast<bool>(ap[i * as]) OP               \
+                        static_cast<bool>(bp[i * bs])))                       \
+                        ? F2C_LOGICAL_TRUE_4 : 0);                            \
+        }                                                                     \
+        return r;                                                             \
     }
 F2C_ARR_LOGICAL_OP(&&)
 F2C_ARR_LOGICAL_OP(||)
 #undef F2C_ARR_LOGICAL_OP
 
-// Generic elemental LOGICAL .AND. / .OR. over any non-``arr`` array pair
-// exposing ``to_arr()`` (e.g. ``fortran_array::slice_view``, ``arrs_section``,
-// ``farrs_view``, ``part_ref_view``, or mixed ``slice_view``/``arr`` pairs).
+// Unified elemental LOGICAL .AND. / .OR. over any non-arr array_traits pair
+// (section_view_1d, fortran_array, fortran_array::slice_view, part_ref_view,
+// ptr_array, farrs, farrs_view, arrs_section, _ew_map).
 #define F2C_ARR_EW_LOGICAL_OP(OP)                                             \
     template<typename A, typename B,                                          \
-             std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value  \
+             std::enable_if_t<_is_materializable_array_v<A>                   \
+                              && _is_materializable_array_v<B>                \
                               && !(_is_arr_type<std::decay_t<A>>::value       \
                                    && _is_arr_type<std::decay_t<B>>::value)   \
-                              && _is_logical_array_elem_v<                    \
-                                     _to_arr_elem_t<std::decay_t<A>>>         \
-                              && _is_logical_array_elem_v<                    \
-                                     _to_arr_elem_t<std::decay_t<B>>>,        \
+                              && _is_logical_array_elem_v<f2c_elem_t<A>>      \
+                              && _is_logical_array_elem_v<f2c_elem_t<B>>,     \
                               int> = 0>                                       \
     inline auto operator OP(const A& a, const B& b) {                         \
         constexpr int _R = _cmp_common_rank<A, B>();                          \
@@ -5278,18 +4941,9 @@ F2C_ARR_EW_LOGICAL_OP(||)
 #undef F2C_ARR_EW_LOGICAL_OP
 
 // ── LOGICAL .AND. / .OR. between an array and a scalar (F2018 10.1.5.1, 10.1.5.4) ──
-// Logical intrinsic operations are elemental and conform an array operand
-// with a scalar operand in either order (``arr .AND. scalar``,
-// ``scalar .AND. arr``, ``arr .OR. scalar``, ``scalar .OR. arr``).  The scalar
-// operand in generated C++ may be ``bool`` (from a scalar relational expr),
-// ``f2c_l4``/``f2c_l8``/``f2c_l1``/``f2c_l2``, or a scalar wrapper exposing
-// ``explicit operator bool()`` (``common_ref``, ``data_var``, ``scalar_ptr``).
-// Excluding ``_has_to_arr`` keeps the scalar overloads disjoint from the
-// array-array overloads above; excluding ``_is_arr_type`` on the generic
-// ``_has_to_arr`` wrapper keeps it disjoint from the ``arr<T,N>`` overloads.
 template <typename S>
 inline constexpr bool _is_logical_scalar_v =
-    !_has_to_arr<std::decay_t<S>>::value &&
+    !is_f2c_array_v<S> && !_has_to_arr<std::decay_t<S>>::value &&
     std::is_constructible_v<bool, const std::decay_t<S>&>;
 
 #define F2C_ARR_LOGICAL_SCALAR_OP(OP)                                         \
@@ -5326,20 +4980,18 @@ F2C_ARR_LOGICAL_SCALAR_OP(||)
 
 #define F2C_ARR_EW_LOGICAL_SCALAR_OP(OP)                                      \
     template<typename A, typename S,                                          \
-             std::enable_if_t<_has_to_arr<A>::value                           \
+             std::enable_if_t<_is_materializable_array_v<A>                   \
                               && !_is_arr_type<std::decay_t<A>>::value        \
-                              && _is_logical_array_elem_v<                    \
-                                     _to_arr_elem_t<std::decay_t<A>>>         \
+                              && _is_logical_array_elem_v<f2c_elem_t<A>>      \
                               && _is_logical_scalar_v<S>,                     \
                               int> = 0>                                       \
     inline auto operator OP(const A& a, const S& s) {                         \
         return a.to_arr() OP s;                                               \
     }                                                                         \
     template<typename A, typename S,                                          \
-             std::enable_if_t<_has_to_arr<A>::value                           \
+             std::enable_if_t<_is_materializable_array_v<A>                   \
                               && !_is_arr_type<std::decay_t<A>>::value        \
-                              && _is_logical_array_elem_v<                    \
-                                     _to_arr_elem_t<std::decay_t<A>>>         \
+                              && _is_logical_array_elem_v<f2c_elem_t<A>>      \
                               && _is_logical_scalar_v<S>,                     \
                               int> = 0>                                       \
     inline auto operator OP(const S& s, const A& a) {                         \
@@ -5349,193 +5001,137 @@ F2C_ARR_EW_LOGICAL_SCALAR_OP(&&)
 F2C_ARR_EW_LOGICAL_SCALAR_OP(||)
 #undef F2C_ARR_EW_LOGICAL_SCALAR_OP
 
-// ── Same-element arrays of DIFFERENT rank ───────────────────────────────
-// Fortran requires the two operands of an array comparison to be
-// CONFORMABLE (F2018 10.1.5.2.2), and conformance is a SHAPE fact the
-// program guarantees — not a C++ type fact.  The operands can still reach
-// this runtime as different ranks, because one of them is a rank-erased
-// container whose materialization is flat: a POINTER array is
-// ``ptr_array<T>`` (the rank is runtime state, see ``CppTemplateType.rank``)
-// and its ``to_arr()`` is a rank-1 flat copy, while the other side may be a
-// rank-2 ``arr``.  The comparison's own semantics — walk both in array
-// element order, which is the same column-major order — is unchanged by
-// that, so this overload performs it and answers at the LEFT operand's rank.
-// Measured (gfortran.dg/matmul_10.f90: ``any(a /= reshape(...))`` on
-// ``integer, pointer :: a(:,:)`` had no candidate).
-#define F2C_ARR_CROSS_RANK_EQ(OP)                                             \
-    template<typename T, int N, int M,                                        \
-             std::enable_if_t<(N != M) && _is_comparable_elem_v<T>, int> = 0> \
-    inline arr<f2c_l4, N> operator OP(const arr<T, N>& a,                     \
-                                      const arr<T, M>& b) {                   \
-        arr<f2c_l4, N> r(a.dims());                                           \
-        const int na = a.capacity();                                          \
-        const int nb = b.capacity();                                          \
-        const int n = na < nb ? na : nb;                                      \
-        const T* __restrict ap = a.data();                                    \
-        const T* __restrict bp = b.data();                                    \
-        f2c_l4* __restrict rp = r.data();                                     \
-        for (int i = 0; i < na; ++i)                                          \
-            rp[i] = f2c_l4((i < n && ap[i] OP bp[i]) ? F2C_LOGICAL_TRUE_4 : 0);\
-        return r;                                                             \
-    }
-F2C_ARR_CROSS_RANK_EQ(==)
-F2C_ARR_CROSS_RANK_EQ(!=)
-#undef F2C_ARR_CROSS_RANK_EQ
-
-// ── Cross-element-type array equality ───────────────────────────────────
-// Fortran compares two CHARACTER arrays of DIFFERENT declared element
-// lengths (``character(len=:) :: a(:)`` against ``character(len=1) :: b``)
-// element by element, and the two elements need not share a C++ type.  The
-// same-T overload above cannot serve that, so this one accepts a different
-// U, constrained on the two element types being comparable to EACH OTHER
-// (``fstring_dyn == fstring<1>`` is one comparison, not a conversion).
-template<typename T, typename U, typename = void>
-struct _is_cross_comparable : std::false_type {};
-template<typename T, typename U>
-struct _is_cross_comparable<
-    T, U, std::void_t<decltype(std::declval<const T&>()
-                               == std::declval<const U&>())>>
-    : std::true_type {};
-template<typename T, typename U>
-constexpr bool _is_cross_comparable_v = _is_cross_comparable<T, U>::value;
-
-#define F2C_ARR_EQ_OP2(OP)                                                    \
-    template<typename T, typename U, int N,                                   \
-             std::enable_if_t<!std::is_same_v<T, U>                           \
-                              && _is_cross_comparable_v<T, U>, int> = 0>      \
-    inline arr<f2c_l4, N> operator OP(const arr<T, N>& a, const arr<U, N>& b) {\
+// ── Scalar comparison on arr<T, N> (both directions, Fortran promotion) ──
+// Numeric pairs promote BOTH operands to fortran_common_type_t<T, S> so e.g.
+// ``arr<int> < 2.5`` compares in double instead of truncating 2.5 to int(2).
+// COMPLEX ordering (<, <=, >, >=) is SFINAE-excluded; COMPLEX ==/!= promotes
+// via fortran_common_type_t (e.g. c8 == r8 promotes to c16).  Non-numeric
+// pairs (CHARACTER, LOGICAL, etc.) accept S by const& so string literals keep
+// their compile-time array length N - 1.
+#define F2C_ARR_SCALAR_EQ_OP(OP)                                              \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<!is_f2c_array_v<S>                              \
+                              && !_has_to_arr<std::decay_t<S>>::value         \
+                              && !_is_wrapped_cmp_scalar_v<S, true>           \
+                              && _is_eq_pair_v<T, S>, int> = 0>               \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const S& s) {        \
         arr<f2c_l4, N> r(a.dims());                                           \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
-        const U* __restrict bp = b.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         f2c_l4* __restrict rp = r.data();                                     \
-        for (int i = 0; i < n; ++i)                                           \
-            rp[i] = f2c_l4((ap[i] OP bp[i]) ? F2C_LOGICAL_TRUE_4 : 0);        \
-        return r;                                                            \
-    }
-F2C_ARR_EQ_OP2(==)
-F2C_ARR_EQ_OP2(!=)
-#undef F2C_ARR_EQ_OP2
-
-// Scalar comparison (arithmetic element types only)
-#define F2C_ARR_CMP_SCALAR_OP(OP)                                             \
-    template<typename T, int N, typename S,                                   \
-             std::enable_if_t<_is_array_elem_v<T>                             \
-                              && std::is_arithmetic_v<S>, int> = 0>            \
-    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, S s) {                \
-        arr<f2c_l4, N> r(a.dims());                                            \
-        const T sv = static_cast<T>(s);                                        \
-        const int n = a.capacity();                                            \
-        const T* __restrict ap = a.data();                                     \
-        f2c_l4* __restrict rp = r.data();                                      \
-        for (int i = 0; i < n; ++i)                                            \
-            rp[i] = f2c_l4((ap[i] OP sv) ? F2C_LOGICAL_TRUE_4 : 0);            \
-        return r;                                                              \
-    }
-F2C_ARR_CMP_SCALAR_OP(>)
-F2C_ARR_CMP_SCALAR_OP(<)
-F2C_ARR_CMP_SCALAR_OP(>=)
-F2C_ARR_CMP_SCALAR_OP(<=)
-F2C_ARR_CMP_SCALAR_OP(==)
-F2C_ARR_CMP_SCALAR_OP(!=)
-#undef F2C_ARR_CMP_SCALAR_OP
-
-// Scalar EQUALITY for comparable — not merely arithmetic — elements.
-//
-// The block above is gated on ``std::is_arithmetic_v<S>``, which is right for
-// the RELATIONAL four (an ordering is a numeric property) and wrong for the
-// equality pair: Fortran defines ``==``/``!=`` for any pair of comparable
-// values (F2018 10.1.5.2.2), CHARACTER included, and the array-vs-array
-// equality above already says so through ``_is_comparable_elem_v``.  The
-// scalar side was left behind on the arithmetic gate, so an array of
-// CHARACTER(1) compared with one CHARACTER — ``str(i:i) == valid_chars``,
-// whose left operand is a substring and whose right is the array — had no
-// candidate at all.
-//
-// The gate is ``_cmp_scalar_ok_v`` — the ONE rule, shared with the
-// to_arr() family above — restricted to its non-arithmetic half, because an
-// arithmetic scalar keeps the block above (which converts through
-// ``static_cast<T>`` and so also serves COMPLEX elements a bare comparison
-// would not).  One candidate remains per expression; the element is
-// compared against the scalar as it stands, the same way two elements
-// compare against each other (there is no conversion to ``T``, and none is
-// needed).
-#define F2C_ARR_EQ_CMP_SCALAR_OP(OP)                                          \
-    template<typename T, int N, typename S,                                   \
-             std::enable_if_t<_cmp_scalar_ok_v<S, T>                          \
-                              && !(std::is_arithmetic_v<S>                   \
-                                   && _is_array_elem_v<T>), int> = 0>        \
-    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, S s) {               \
-        arr<f2c_l4, N> r(a.dims());                                           \
-        const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
-        f2c_l4* __restrict rp = r.data();                                     \
-        for (int i = 0; i < n; ++i)                                           \
-            rp[i] = f2c_l4((ap[i] OP s) ? F2C_LOGICAL_TRUE_4 : 0);            \
+        if constexpr (has_fortran_common_type_v<T, S>) {                      \
+            using R = fortran_common_type_t<T, S>;                            \
+            const R sv = static_cast<R>(s);                                   \
+            if (as == 1) {                                                    \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((static_cast<R>(ap[i]) OP sv)              \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            } else {                                                          \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((static_cast<R>(ap[i * as]) OP sv)         \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            }                                                                 \
+        } else {                                                              \
+            if (as == 1) {                                                    \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((ap[i] OP s) ? F2C_LOGICAL_TRUE_4 : 0);    \
+            } else {                                                          \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((ap[i * as] OP s)                          \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            }                                                                 \
+        }                                                                     \
         return r;                                                             \
     }                                                                         \
-    template<typename T, int N, typename S,                                   \
-             std::enable_if_t<_cmp_scalar_ok_v<S, T>                          \
-                              && !(std::is_arithmetic_v<S>                   \
-                                   && _is_array_elem_v<T>), int> = 0>        \
-    inline arr<f2c_l4, N> operator OP(S s, const arr<T,N>& a) {               \
+    template<typename S, typename T, int N,                                   \
+             std::enable_if_t<!is_f2c_array_v<S>                              \
+                              && !_has_to_arr<std::decay_t<S>>::value         \
+                              && !_is_wrapped_cmp_scalar_v<S, true>           \
+                              && _is_eq_pair_v<S, T>, int> = 0>               \
+    inline arr<f2c_l4, N> operator OP(const S& s, const arr<T,N>& a) {        \
         return a OP s;                                                        \
     }
-F2C_ARR_EQ_CMP_SCALAR_OP(==)
-F2C_ARR_EQ_CMP_SCALAR_OP(!=)
-#undef F2C_ARR_EQ_CMP_SCALAR_OP
+F2C_ARR_SCALAR_EQ_OP(==)
+F2C_ARR_SCALAR_EQ_OP(!=)
+#undef F2C_ARR_SCALAR_EQ_OP
 
-// The RELATIONAL four for the same non-arithmetic elements.  The comment
-// above says "an ordering is a numeric property" — that is true of the
-// ARITHMETIC types and false of CHARACTER, which Fortran orders as well
-// (F2018 10.1.5.2.1: the collating sequence decides).  ``maxloc(c, mask =
-// c < "iii")`` over an array of CHARACTER(3) is legal Fortran and had no
-// candidate at all (measured: gap_dg_maxloc_4 / gap_dg_minloc_4, "no match
-// for 'operator<'").
-//
-// Same gate as the equality pair — the ONE rule, ``_cmp_scalar_ok_v`` — so
-// "which pairs may be compared" is stated once and the six relations cannot
-// disagree about it.
-#define F2C_ARR_REL_CMP_SCALAR_OP(OP)                                         \
+#define F2C_ARR_SCALAR_REL_OP(OP)                                             \
     template<typename T, int N, typename S,                                   \
-             std::enable_if_t<_cmp_scalar_ok_v<S, T>                          \
-                              && !(std::is_arithmetic_v<S>                   \
-                                   && _is_array_elem_v<T>), int> = 0>        \
-    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, S s) {               \
+             std::enable_if_t<!is_f2c_array_v<S>                              \
+                              && !_has_to_arr<std::decay_t<S>>::value         \
+                              && !_is_wrapped_cmp_scalar_v<S, false>          \
+                              && _is_ordered_pair_v<T, S>, int> = 0>          \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const S& s) {        \
         arr<f2c_l4, N> r(a.dims());                                           \
         const int n = a.capacity();                                           \
-        const T* __restrict ap = a.data();                                    \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
         f2c_l4* __restrict rp = r.data();                                     \
-        for (int i = 0; i < n; ++i)                                           \
-            rp[i] = f2c_l4((ap[i] OP s) ? F2C_LOGICAL_TRUE_4 : 0);            \
+        if constexpr (has_fortran_common_type_v<T, S>) {                      \
+            using R = fortran_common_type_t<T, S>;                            \
+            const R sv = static_cast<R>(s);                                   \
+            if (as == 1) {                                                    \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((static_cast<R>(ap[i]) OP sv)              \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            } else {                                                          \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((static_cast<R>(ap[i * as]) OP sv)         \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            }                                                                 \
+        } else {                                                              \
+            if (as == 1) {                                                    \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((ap[i] OP s) ? F2C_LOGICAL_TRUE_4 : 0);    \
+            } else {                                                          \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((ap[i * as] OP s)                          \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            }                                                                 \
+        }                                                                     \
+        return r;                                                             \
+    }                                                                         \
+    template<typename S, typename T, int N,                                   \
+             std::enable_if_t<!is_f2c_array_v<S>                              \
+                              && !_has_to_arr<std::decay_t<S>>::value         \
+                              && !_is_wrapped_cmp_scalar_v<S, false>          \
+                              && _is_ordered_pair_v<S, T>, int> = 0>          \
+    inline arr<f2c_l4, N> operator OP(const S& s, const arr<T,N>& a) {        \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int n = a.capacity();                                           \
+        const int as = a.elem_step();                                         \
+        const T* ap = a.data();                                               \
+        f2c_l4* __restrict rp = r.data();                                     \
+        if constexpr (has_fortran_common_type_v<S, T>) {                      \
+            using R = fortran_common_type_t<S, T>;                            \
+            const R sv = static_cast<R>(s);                                   \
+            if (as == 1) {                                                    \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((sv OP static_cast<R>(ap[i]))              \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            } else {                                                          \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((sv OP static_cast<R>(ap[i * as]))         \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            }                                                                 \
+        } else {                                                              \
+            if (as == 1) {                                                    \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((s OP ap[i]) ? F2C_LOGICAL_TRUE_4 : 0);    \
+            } else {                                                          \
+                for (int i = 0; i < n; ++i)                                   \
+                    rp[i] = f2c_l4((s OP ap[i * as])                          \
+                                       ? F2C_LOGICAL_TRUE_4 : 0);             \
+            }                                                                 \
+        }                                                                     \
         return r;                                                             \
     }
-F2C_ARR_REL_CMP_SCALAR_OP(>)
-F2C_ARR_REL_CMP_SCALAR_OP(<)
-F2C_ARR_REL_CMP_SCALAR_OP(>=)
-F2C_ARR_REL_CMP_SCALAR_OP(<=)
-#undef F2C_ARR_REL_CMP_SCALAR_OP
-
-// Scalar on the left is the same comparison with the operands swapped, which
-// is why `s > a` is `a < s`: swapping the operands swaps the relation.
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator>(S s, const arr<T,N>& a) { return a < static_cast<T>(s); }
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator<=(S s, const arr<T,N>& a) { return a >= static_cast<T>(s); }
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator==(S s, const arr<T,N>& a) { return a == static_cast<T>(s); }
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator!=(S s, const arr<T,N>& a) { return a != static_cast<T>(s); }
+F2C_ARR_SCALAR_REL_OP(>)
+F2C_ARR_SCALAR_REL_OP(<)
+F2C_ARR_SCALAR_REL_OP(>=)
+F2C_ARR_SCALAR_REL_OP(<=)
+#undef F2C_ARR_SCALAR_REL_OP
 
 // ── Unary minus, elementally (F2018 10.1.5: ``-`` on an array is the
 // elementwise negation, and its result is an array EXPRESSION, so 1-based —
@@ -5597,15 +5193,13 @@ inline arr<T, N> operator!(const arr<T,N>& a) {
     return r;
 }
 
-// Generic elemental ``.NOT.`` over any non-``arr`` array representation
-// exposing ``to_arr()`` (e.g. ``farrs_view``, ``farrs``, sections), mirroring
-// the ``_has_to_arr`` rule used by the arithmetic/comparison operators above.
-// ``arr`` itself is excluded to avoid recursion; ``fortran_array`` and
-// ``part_ref_view`` keep their more-specialized overloads via partial ordering.
+// Unified elemental ``.NOT.`` over any non-arr array_traits operand
+// (fortran_array, fortran_array::slice_view, part_ref_view, ptr_array,
+// section_view_1d, farrs, farrs_view, arrs_section, _ew_map).
 template<typename A,
-         std::enable_if_t<_has_to_arr<A>::value
+         std::enable_if_t<_is_materializable_array_v<A>
                           && !_is_arr_type<std::decay_t<A>>::value
-                          && _is_logical_array_elem_v<_to_arr_elem_t<std::decay_t<A>>>,
+                          && _is_logical_array_elem_v<f2c_elem_t<A>>,
                           int> = 0>
 inline auto operator!(const A& a) {
     return !a.to_arr();
@@ -7796,14 +7390,16 @@ struct _ew_scl {
 
 template<int Op, typename A, typename B>
 __attribute__((always_inline)) inline auto _ew_apply(const A& a, const B& b) {
-    if constexpr (std::is_arithmetic_v<A> && std::is_arithmetic_v<B>) {
-        // F2018 10.1.5.2.1: preserve narrow integer kinds (f2c_i1/f2c_i2)
-        // instead of letting C++ integral promotion widen int8_t+int8_t to int.
-        using R = std::common_type_t<A, B>;
-        if constexpr (Op == 0) return static_cast<R>(static_cast<R>(a) + static_cast<R>(b));
-        else if constexpr (Op == 1) return static_cast<R>(static_cast<R>(a) - static_cast<R>(b));
-        else if constexpr (Op == 2) return static_cast<R>(static_cast<R>(a) * static_cast<R>(b));
-        else return static_cast<R>(static_cast<R>(a) / static_cast<R>(b));
+    if constexpr (has_fortran_common_type_v<A, B>) {
+        // Exact F2018 10.1.5.2.1 Table 10.2 numeric promotion (i1+i2 -> i2,
+        // r4+i8 -> r4, c8+r8 -> c16) without C++ integral promotion to int.
+        using R = fortran_common_type_t<A, B>;
+        const R ra = static_cast<R>(a);
+        const R rb = static_cast<R>(b);
+        if constexpr (Op == 0) return static_cast<R>(ra + rb);
+        else if constexpr (Op == 1) return static_cast<R>(ra - rb);
+        else if constexpr (Op == 2) return static_cast<R>(ra * rb);
+        else return static_cast<R>(ra / rb);
     } else {
         if constexpr (Op == 0) return a + b;
         else if constexpr (Op == 1) return a - b;
@@ -8831,28 +8427,41 @@ __attribute__((always_inline)) inline auto ew_map(Fn&& fn, Args&&... args) {
 }
 
 // ── Lazy comparisons on _ew_* expressions (returns _ew_map<0, ..., f2c_l4>) ──
-// Gated strictly on at least one operand being an _ew_* tree node so existing
-// eager arr / fortran_array comparison overloads stay unambiguous.
-#define F2C_EW_CMP_OP(SYM, NAME)                                                        \
+// Promotes numeric operands via fortran_common_type_t and excludes COMPLEX
+// from ordering (<, <=, >, >=) per F2018 10.1.5.2.1.
+template<typename X>
+using _ew_scalar_or_elem_t = std::conditional_t<
+    is_f2c_array_v<X>, f2c_elem_t<X>, std::decay_t<X>>;
+
+#define F2C_EW_CMP_OP(SYM, NAME, IS_REL)                                                \
     struct _ew_cmp_##NAME {                                                             \
         template<typename X, typename Y>                                                \
         __attribute__((always_inline)) f2c_l4 operator()(const X& x, const Y& y) const {\
-            return static_cast<f2c_l4>(x SYM y);                                        \
+            if constexpr (has_fortran_common_type_v<X, Y>) {                            \
+                using R = fortran_common_type_t<X, Y>;                                  \
+                return static_cast<f2c_l4>(static_cast<R>(x) SYM static_cast<R>(y));    \
+            } else {                                                                    \
+                return static_cast<f2c_l4>(x SYM y);                                    \
+            }                                                                           \
         }                                                                               \
     };                                                                                  \
     template<typename A, typename B,                                                    \
              std::enable_if_t<(_is_ew_expr<std::decay_t<A>>::value                      \
                                || _is_ew_expr<std::decay_t<B>>::value)                  \
-                              && _ew_map_arg_ok_v<A> && _ew_map_arg_ok_v<B>, int> = 0>  \
+                              && _ew_map_arg_ok_v<A> && _ew_map_arg_ok_v<B>             \
+                              && (!IS_REL                                               \
+                                  || (!detail::_is_fortran_complex_v<_ew_scalar_or_elem_t<A>> \
+                                      && !detail::_is_fortran_complex_v<_ew_scalar_or_elem_t<B>>)), \
+                              int> = 0>                                                 \
     __attribute__((always_inline)) inline auto operator SYM(A&& a, B&& b) {             \
         return f2c::ew_map<0>(_ew_cmp_##NAME{}, std::forward<A>(a), std::forward<B>(b));\
     }
-F2C_EW_CMP_OP(<, lt)
-F2C_EW_CMP_OP(<=, le)
-F2C_EW_CMP_OP(>, gt)
-F2C_EW_CMP_OP(>=, ge)
-F2C_EW_CMP_OP(==, eq)
-F2C_EW_CMP_OP(!=, ne)
+F2C_EW_CMP_OP(<,  lt, true)
+F2C_EW_CMP_OP(<=, le, true)
+F2C_EW_CMP_OP(>,  gt, true)
+F2C_EW_CMP_OP(>=, ge, true)
+F2C_EW_CMP_OP(==, eq, false)
+F2C_EW_CMP_OP(!=, ne, false)
 #undef F2C_EW_CMP_OP
 
 // ── Rvalue arr<T, N>&& eager/in-place operators ────────────────────────

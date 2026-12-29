@@ -391,6 +391,22 @@ def _deref_descriptor_ref(expr: CppExpression, name: str) -> CppExpression:
     return expr
 
 
+def _deref_stmt_ref(stmt: CppStatement, name: str) -> CppStatement:
+    """Rewrite references to *name* inside *stmt* as ``*name`` for hoisted optionals."""
+    from alforce.cpp_ir.nodes import CppExprStmt, CppIf
+
+    if isinstance(stmt, CppExprStmt) and stmt.expr_obj is not None:
+        return replace(stmt, expr_obj=_deref_descriptor_ref(stmt.expr_obj, name))
+    if isinstance(stmt, CppIf):
+        return replace(
+            stmt,
+            cond_obj=_deref_descriptor_ref(stmt.cond_obj, name) if stmt.cond_obj is not None else None,
+            then_body=[_deref_stmt_ref(s, name) for s in stmt.then_body],
+            else_body=[_deref_stmt_ref(s, name) for s in stmt.else_body],
+        )
+    return stmt
+
+
 def _cpp_type(
     typ: object, int_width: int, real_width: int, *, program: BoundProgram | None = None
 ) -> CppType:

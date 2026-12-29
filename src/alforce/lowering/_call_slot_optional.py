@@ -15,6 +15,7 @@ from alforce.lowering._call_slot_state import (
     _cast_by_value_expr,
     _cpp_type,
     _deref_descriptor_ref,
+    _deref_stmt_ref,
     _detect_formal_pointer_kind,
     _emit_zero_len_var,
     _IntentOutDealloc,
@@ -434,8 +435,11 @@ def _wrap_optional_alloc_ptr_presence(
     """Guard optional non-allocatable/non-pointer dummies receiving unallocated/disassociated actuals.
 
     Uses structured ``SlotState.handles`` (``descriptor_var``, ``descriptor_type``,
-    ``copy_var``) instead of variable-name suffix sniffing.
+    ``copy_var``, ``copy_kind``, ``copy_ctor_args``, ``section_var``) to hoist
+    temporaries into ``std::optional`` outside ``if (_pres)`` so they outlive
+    both the call and any guarded post-call copy-back.
     """
+    from alforce.abi.names import char_array_pack_type_name
     from alforce.cpp_ir.cpp_types import (
         CppFundamentalType,
         CppNamedType,
@@ -449,11 +453,12 @@ def _wrap_optional_alloc_ptr_presence(
         CppFunctionCall,
         CppInitializerList,
         CppLiteral,
+        CppMethodCall,
         CppVariableRef,
     )
     from alforce.cpp_ir.nodes import CppExprStmt, CppIf, CppVarDecl
     from alforce.intrinsics import runtime_name
-    from alforce.type_mapping import arr_type_name
+    from alforce.type_mapping import arr_type_name, f2c_len_type_name
 
     arg = ctx.arg
     binding = arg.actual_binding
@@ -483,90 +488,135 @@ def _wrap_optional_alloc_ptr_presence(
     desc_var = state.handles.descriptor_var
     desc_type = state.handles.descriptor_type
     copy_var = state.handles.copy_var
+    copy_kind = state.handles.copy_kind
+    section_var = state.handles.section_var
+    new_length = state.length
 
-    if not after:
-        opt_ptr_name = ctx.slot + "_opt_ptr"
-        opt_decls: list[CppStatement] = [
-            opt_pres_decl,
-            CppVarDecl(
-                name=opt_ptr_name,
-                type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
-                init_expr=CppLiteral(value="nullptr"),
-            ),
-        ]
-        hoisted_before: list[CppStatement] = []
-        for bst in before:
-            if isinstance(bst, CppVarDecl) and bst.init_expr is None and isinstance(bst.type, CppNamedType):
-                opt_decls.append(bst)
-            elif isinstance(bst, CppVarDecl) and bst.init_expr is not None and isinstance(bst.type, CppNamedType):
-                opt_decls.append(
-                    CppVarDecl(name=bst.name, type=bst.type, init_expr=CppInitializerList(elements=[]))
-                )
-                hoisted_before.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=bst.name), op=" = ", right=bst.init_expr
-                )))
-            elif (
-                isinstance(bst, CppVarDecl)
-                and desc_var is not None
-                and desc_type is not None
-                and bst.name == desc_var
-                and bst.init_expr is not None
-            ):
-                opt_decls.append(CppVarDecl(
-                    name=bst.name,
-                    type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>"),
-                    init_expr=CppInitializerList(elements=[]),
-                ))
-                hoisted_before.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=bst.name), op=" = ", right=bst.init_expr
-                )))
-                out_arg = _deref_descriptor_ref(out_arg, bst.name)
-            else:
-                hoisted_before.append(bst)
-        opt_then: list[CppStatement] = [
-            *hoisted_before,
-            CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=opt_ptr_name), op=" = ", right=out_arg)),
-        ]
-        new_before: list[CppStatement] = [*opt_decls, CppIf(cond_obj=opt_pres_ref, then_body=opt_then)]
-        new_after = after
-        out_arg = CppVariableRef(name=opt_ptr_name)
-    else:
-        guarded_before: list[CppStatement] = [opt_pres_decl]
-        copy_elem_opt = emit_type(
-            _cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program)
-        )
-        copy_rank_opt = arg.actual_rank or arg.dummy_rank
-        wrapped_copy = False
-        for bst in before:
-            if (
-                isinstance(bst, CppVarDecl)
-                and copy_var is not None
-                and state.handles.copy_kind == "array_copy"
-                and bst.name == copy_var
-                and bst.init_expr is not None
-                and not arg.actual_is_char_array
-                and copy_rank_opt > 0
-            ):
-                empty_arr = CppFunctionCall(name=arr_type_name(copy_elem_opt, copy_rank_opt), args=[])
-                guarded_before.append(CppVarDecl(
-                    name=bst.name,
-                    type=bst.type,
-                    init_expr=CppConditional(
-                        condition=opt_pres_ref, when_true=bst.init_expr, when_false=empty_arr
-                    ),
-                ))
-                wrapped_copy = True
-            else:
-                guarded_before.append(bst)
-        if wrapped_copy:
-            new_before = guarded_before
-            new_after = [CppIf(cond_obj=opt_pres_ref, then_body=after)]
-            out_arg = CppConditional(
-                condition=opt_pres_ref, when_true=out_arg, when_false=CppLiteral(value="nullptr")
+    opt_ptr_name = ctx.slot + "_opt_ptr"
+    opt_decls: list[CppStatement] = [
+        opt_pres_decl,
+        CppVarDecl(
+            name=opt_ptr_name,
+            type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
+            init_expr=CppLiteral(value="nullptr"),
+        ),
+    ]
+    hoisted_before: list[CppStatement] = []
+    optional_vars: list[str] = []
+
+    for bst in before:
+        if isinstance(bst, CppVarDecl) and bst.init_expr is None and isinstance(bst.type, CppNamedType):
+            opt_decls.append(bst)
+        elif isinstance(bst, CppVarDecl) and bst.init_expr is not None and isinstance(bst.type, CppNamedType):
+            opt_decls.append(
+                CppVarDecl(name=bst.name, type=bst.type, init_expr=CppInitializerList(elements=[]))
             )
+            hoisted_before.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=bst.name), op=" = ", right=bst.init_expr
+            )))
+        elif (
+            isinstance(bst, CppVarDecl)
+            and section_var is not None
+            and bst.name == section_var
+            and after
+        ):
+            opt_decls.append(bst)
+        elif (
+            isinstance(bst, CppVarDecl)
+            and desc_var is not None
+            and desc_type is not None
+            and bst.name == desc_var
+            and bst.init_expr is not None
+        ):
+            opt_decls.append(CppVarDecl(
+                name=bst.name,
+                type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>"),
+                init_expr=CppInitializerList(elements=[]),
+            ))
+            hoisted_before.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=bst.name), op=" = ", right=bst.init_expr
+            )))
+            optional_vars.append(bst.name)
+        elif (
+            isinstance(bst, CppVarDecl)
+            and copy_var is not None
+            and bst.name == copy_var
+            and bst.init_expr is not None
+            and copy_kind == "section_arg"
+        ):
+            init_rendered = bst.init_expr.render(emit_type)
+            opt_decls.append(CppVarDecl(
+                name=bst.name,
+                type=CppTemplateType(kind="optional", name=f"std::optional<decltype({init_rendered})>"),
+            ))
+            hoisted_before.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=CppVariableRef(name=bst.name),
+                method="emplace",
+                args=list(state.handles.copy_ctor_args),
+            )))
+            optional_vars.append(bst.name)
+        elif (
+            isinstance(bst, CppVarDecl)
+            and copy_var is not None
+            and bst.name == copy_var
+            and bst.init_expr is not None
+            and copy_kind == "char_array_pack"
+        ):
+            opt_decls.append(CppVarDecl(
+                name=bst.name,
+                type=CppTemplateType(kind="optional", name=f"std::optional<{char_array_pack_type_name()}>"),
+            ))
+            hoisted_before.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=CppVariableRef(name=bst.name),
+                method="emplace",
+                args=[bst.init_expr],
+            )))
+            optional_vars.append(bst.name)
+        elif (
+            isinstance(bst, CppVarDecl)
+            and copy_var is not None
+            and bst.name == copy_var
+            and bst.init_expr is not None
+            and copy_kind == "array_copy"
+        ):
+            copy_elem_opt = emit_type(
+                _cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program)
+            )
+            copy_rank_opt = arg.actual_rank or arg.dummy_rank
+            arr_t = arr_type_name(copy_elem_opt, copy_rank_opt)
+            opt_decls.append(CppVarDecl(
+                name=bst.name,
+                type=CppTemplateType(kind="optional", name=f"std::optional<{arr_t}>"),
+            ))
+            hoisted_before.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=CppVariableRef(name=bst.name),
+                method="emplace",
+                args=[bst.init_expr],
+            )))
+            optional_vars.append(bst.name)
         else:
-            new_before = before
-            new_after = after
+            hoisted_before.append(bst)
+
+    for opt_v in optional_vars:
+        out_arg = _deref_descriptor_ref(out_arg, opt_v)
+        if new_length is not None:
+            new_length = _deref_descriptor_ref(new_length, opt_v)
+        after = [_deref_stmt_ref(astmt, opt_v) for astmt in after]
+
+    opt_then: list[CppStatement] = [
+        *hoisted_before,
+        CppExprStmt(expr_obj=CppBinaryOp(left=CppVariableRef(name=opt_ptr_name), op=" = ", right=out_arg)),
+    ]
+    new_before: list[CppStatement] = [*opt_decls, CppIf(cond_obj=opt_pres_ref, then_body=opt_then)]
+    new_after: list[CppStatement] = [CppIf(cond_obj=opt_pres_ref, then_body=after)] if after else []
+    out_arg = CppVariableRef(name=opt_ptr_name)
+
+    if new_length is not None and optional_vars:
+        new_length = CppConditional(
+            condition=opt_pres_ref,
+            when_true=new_length,
+            when_false=CppStaticCast(target_type=f2c_len_type_name(), inner=CppLiteral(value="0")),
+        )
 
     new_flag = opt_pres_ref if arg.hidden_presence_needed else state.flag
     new_handles = replace(
@@ -575,4 +625,4 @@ def _wrap_optional_alloc_ptr_presence(
         before_stmts=tuple(new_before),
         cleanup_plan=tuple(new_after),
     )
-    return replace(state, flag=new_flag, handles=new_handles), out_arg
+    return replace(state, flag=new_flag, length=new_length, handles=new_handles), out_arg

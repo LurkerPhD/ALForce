@@ -1,0 +1,4 @@
+# Only rewinder.f90 is converted to C++; driver.f90 stays native Fortran
+# so OPEN and formatted READ run through the native Fortran I/O runtime
+# while REWIND runs through f2c::rewind (delegate_rewind).
+rewinder.f90

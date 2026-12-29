@@ -2859,38 +2859,93 @@ public:
                                                const slice_view& b) {
             return a.to_arr() / b.to_arr();
         }
-        // Scalar operands only — an array operand must never fall into the
-        // scalar overload (static_cast<T>(arr) is invalid); the
-        // array-operand overloads below are selected instead.
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
-        friend arr<T, R> operator+(const slice_view& a, S s) {
-            return a.to_arr() + static_cast<T>(s);
+        // ── Scalar-operand arithmetic (mixed-type promotion, F2018 10.1.5.2.1) ──
+        // Promote element type T and scalar type S through _slice_binop_res
+        // (std::common_type) rather than narrowing the scalar to T via
+        // static_cast<T>(s) (which truncates e.g. real(8) * int16_t slice to
+        // int16_t).  Covers arithmetic and complex scalars in both operand
+        // orders (+, -, *, /).  Rank-1 numeric slice_views continue to route
+        // through the lazy _ew_* operators so overload resolution stays
+        // unambiguous, and array operands route through _arr_binop below.
+        template <typename S, typename Op,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        arr<_Res, R> _scalar_binop(S s, Op op) const {
+            arr<T, R> av = to_arr();
+            arr<_Res, R> r(av.dims());
+            const int n = av.capacity();
+            const T* ap = av.data();
+            _Res* rp = r.data();
+            const _Res sv = static_cast<_Res>(s);
+            for (int i = 0; i < n; ++i)
+                rp[i] = op(static_cast<_Res>(ap[i]), sv);
+            return r;
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
-        friend arr<T, R> operator-(const slice_view& a, S s) {
-            return a.to_arr() - static_cast<T>(s);
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator+(const slice_view& a, S s) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(x + y); });
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
-        friend arr<T, R> operator*(const slice_view& a, S s) {
-            return a.to_arr() * static_cast<T>(s);
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator-(const slice_view& a, S s) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(x - y); });
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
-        friend arr<T, R> operator/(const slice_view& a, S s) {
-            return a.to_arr() / static_cast<T>(s);
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator*(const slice_view& a, S s) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(x * y); });
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
-        friend arr<T, R> operator+(S s, const slice_view& a) {
-            return static_cast<T>(s) + a.to_arr();
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator/(const slice_view& a, S s) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(x / y); });
         }
-        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>
-                                              && !(R == 1 && _is_ew_elem_v<T> && !_is_char_marker), int> = 0>
-        friend arr<T, R> operator*(S s, const slice_view& a) {
-            return static_cast<T>(s) * a.to_arr();
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator+(S s, const slice_view& a) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(y + x); });
+        }
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator-(S s, const slice_view& a) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(y - x); });
+        }
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator*(S s, const slice_view& a) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(y * x); });
+        }
+        template <typename S,
+                  std::enable_if_t<!_is_char_marker && !std::is_void_v<T>
+                                   && _is_ew_scalar_v<T> && _is_ew_scalar_v<S>
+                                   && !(R == 1 && _is_ew_elem_v<T>), int> = 0,
+                  typename _Res = typename _slice_binop_res<T, S>::type>
+        friend arr<_Res, R> operator/(S s, const slice_view& a) {
+            return a._scalar_binop(s, [](_Res x, _Res y) { return static_cast<_Res>(y / x); });
         }
 
         // ── Array-operand arithmetic (mixed slice expressions) ──

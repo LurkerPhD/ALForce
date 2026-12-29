@@ -164,15 +164,44 @@ def _lower_optional_forward_slot(
     opt_fwd_presence_cond: CppExpression | None = None
 
     if ctx.passing is PassingKind.BY_VALUE:
-        value: CppExpression = (
-            CppPtrDeref(ptr_name=ptr_name, target_type=emit_type(ctx.dummy_type))
-            if ptr_name
-            else _cast_by_value_expr(ctx.dummy_type, expr, arg.actual_type)
-        )
-        empty = _absent_by_value_expr(ctx.dummy_type)
-        actual_value: CppExpression = CppConditional(
-            condition=condition, when_true=value, when_false=empty
-        )
+        if eff_actual_is_descriptor and ptr_name:
+            from alforce.abi.names import target_object_fn_name
+
+            pres_name = ctx.slot + "_fwd_pres"
+            before.append(CppVarDecl(
+                name=pres_name,
+                type=CppFundamentalType("bool", 0),
+                init_expr=CppBinaryOp(
+                    left=CppStaticCast(target_type="bool", inner=condition),
+                    op=" && ",
+                    right=CppBinaryOp(
+                        left=CppFunctionCall(
+                            name=target_object_fn_name(),
+                            args=[expr],
+                            is_intrinsic=True,
+                        ),
+                        op=" != ",
+                        right=CppLiteral(value="nullptr"),
+                    ),
+                ),
+            ))
+            eff_cond = CppVariableRef(name=pres_name)
+            opt_fwd_presence_cond = eff_cond
+            value: CppExpression = _cast_by_value_expr(ctx.dummy_type, expr, arg.actual_type)
+            empty = _absent_by_value_expr(ctx.dummy_type)
+            actual_value: CppExpression = CppConditional(
+                condition=eff_cond, when_true=value, when_false=empty
+            )
+        else:
+            value = (
+                CppPtrDeref(ptr_name=ptr_name, target_type=emit_type(ctx.dummy_type))
+                if ptr_name
+                else _cast_by_value_expr(ctx.dummy_type, expr, arg.actual_type)
+            )
+            empty = _absent_by_value_expr(ctx.dummy_type)
+            actual_value = CppConditional(
+                condition=condition, when_true=value, when_false=empty
+            )
     elif ptr_name and eff_actual_is_descriptor != (ctx.passing is PassingKind.DESCRIPTOR):
         fwd_name = ctx.slot + "_fwd"
         before.append(CppVarDecl(

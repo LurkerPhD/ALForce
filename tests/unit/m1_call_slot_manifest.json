@@ -57,9 +57,9 @@
   },
   "counts": {
     "N/A": 17,
-    "gap": 6,
+    "gap": 0,
     "invalid": 5,
-    "supported": 16
+    "supported": 22
   },
   "entries": [
     {
@@ -288,7 +288,7 @@
     },
     {
       "cell_id": "m1_g01_opt_ptr_arr_in_explicit_uaf",
-      "bucket": "gap",
+      "bucket": "supported",
       "actual_storage": "POINTER_VAR",
       "actual_shape": "ARRAY",
       "actual_contiguity": "NONCONTIGUOUS",
@@ -297,12 +297,12 @@
       "formal_passing": "by_reference",
       "formal_presence": "optional_presence",
       "formal_linkage": "fortran_abi",
-      "rationale": "Plan probe #1/#4 (_call_slot.py:2880-2927): POINTER array (numeric/char) passed to OPTIONAL INTENT(IN) explicit-shape dummy scopes auto temp inside if(_pres), causing ASan UAF / undeclared _copy",
+      "rationale": "Plan probe #1/#4 (_call_slot.py:2880-2927, FIXED): POINTER array (numeric/char) passed to OPTIONAL INTENT(IN) explicit-shape dummy hoists std::optional temps via SlotHandles",
       "test_ref": "tests/e2e_single/gap_call_slot_opt_ptr_arr_in_explicit.f90"
     },
     {
       "cell_id": "m1_g02_opt_fwd_alloc_scalar_to_value",
-      "bucket": "gap",
+      "bucket": "supported",
       "actual_storage": "DESCRIPTOR",
       "actual_shape": "SCALAR",
       "actual_contiguity": "CONTIGUOUS",
@@ -311,12 +311,12 @@
       "formal_passing": "by_value",
       "formal_presence": "optional_forward",
       "formal_linkage": "fortran_abi",
-      "rationale": "Plan probe #2 (_call_slot.py:809-838): OPTIONAL ALLOCATABLE/POINTER scalar forwarded to OPTIONAL VALUE dummy dereferences descriptor address as scalar value",
+      "rationale": "Plan probe #2 (_call_slot.py:809-838, FIXED): OPTIONAL ALLOCATABLE/POINTER scalar forwarded to OPTIONAL VALUE dummy guards via target_object and reads target scalar",
       "test_ref": "tests/e2e_single/gap_call_slot_opt_fwd_alloc_to_value.f90"
     },
     {
       "cell_id": "m1_g03_opt_fwd_scalar_to_assumed_rank",
-      "bucket": "gap",
+      "bucket": "supported",
       "actual_storage": "LVALUE",
       "actual_shape": "SCALAR",
       "actual_contiguity": "CONTIGUOUS",
@@ -325,12 +325,12 @@
       "formal_passing": "descriptor",
       "formal_presence": "optional_forward",
       "formal_linkage": "fortran_abi",
-      "rationale": "Plan probe #3 (_call_slot.py:920): OPTIONAL scalar forwarded to OPTIONAL assumed-rank (..) dummy emits invalid from_strides(..., 0) instead of from_scalar",
+      "rationale": "Plan probe #3 (_call_slot.py:920, FIXED): OPTIONAL scalar forwarded to OPTIONAL assumed-rank (..) dummy constructs rank-0 descriptor via from_scalar",
       "test_ref": "tests/e2e_single/gap_call_slot_opt_fwd_scalar_assumed_rank.f90"
     },
     {
       "cell_id": "m1_g04_opt_alloc_to_poly_class_star",
-      "bucket": "gap",
+      "bucket": "supported",
       "actual_storage": "DESCRIPTOR",
       "actual_shape": "ARRAY",
       "actual_contiguity": "CONTIGUOUS",
@@ -339,12 +339,12 @@
       "formal_passing": "descriptor",
       "formal_presence": "optional_presence",
       "formal_linkage": "fortran_abi",
-      "rationale": "Plan probe #4 (_call_slot.py:2824): unallocated ALLOCATABLE scalar/array passed to OPTIONAL CLASS(*) dummy bypasses presence guard, causing PRESENT=.TRUE. / null deref",
+      "rationale": "Plan probe #4 (_call_slot.py:2824, FIXED): unallocated ALLOCATABLE scalar/array passed to OPTIONAL CLASS(*) dummy is presence-guarded with std::optional poly_desc hoisting",
       "test_ref": "tests/e2e_single/gap_call_slot_opt_alloc_to_poly.f90"
     },
     {
       "cell_id": "m1_g05_paren_array_single_copy_invariant",
-      "bucket": "gap",
+      "bucket": "supported",
       "actual_storage": "VALUE",
       "actual_shape": "ARRAY",
       "actual_contiguity": "CONTIGUOUS",
@@ -353,12 +353,12 @@
       "formal_passing": "by_reference",
       "formal_presence": "required",
       "formal_linkage": "fortran_abi",
-      "rationale": "Plan probe #5 (_call_slot.py:1319+1645): parenthesized array (a) copies twice via copy_array_value/char_array_pack followed by value_of (and value-copies _array for DESCRIPTOR)",
+      "rationale": "Plan probe #5 (_call_slot.py:1319+1645, FIXED): parenthesized array (a) obeys SlotState OWNED_TEMP single-copy invariant (zero redundant value_of / _array copies)",
       "test_ref": "tests/unit/test_gap_call_slot_paren_array_single_copy.py"
     },
     {
       "cell_id": "m1_g06_alloc_short_char_pad_temp",
-      "bucket": "gap",
+      "bucket": "supported",
       "actual_storage": "DESCRIPTOR",
       "actual_shape": "SCALAR",
       "actual_contiguity": "CONTIGUOUS",
@@ -367,7 +367,7 @@
       "formal_passing": "by_reference",
       "formal_presence": "required",
       "formal_linkage": "fortran_abi",
-      "rationale": "Plan probe #6 (_call_slot.py:2217-2247): short ALLOCATABLE CHARACTER scalar hitting needs_char_pad_temp emits invalid fstring<N>(fortran_char) and stale target_object(_char)",
+      "rationale": "Plan probe #6 (_call_slot.py:2217-2247, FIXED): short ALLOCATABLE CHARACTER scalar hitting needs_char_pad_temp unwraps via char_value and transitions SlotState to LVALUE",
       "test_ref": "tests/unit/test_gap_call_slot_alloc_char_pad_temp.py"
     },
     {

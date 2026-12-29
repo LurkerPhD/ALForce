@@ -345,11 +345,11 @@ SUPPORTED_BASELINE_SPECS: tuple[tuple[str, dict[str, str], str, str], ...] = (
 )
 
 # Empirically reproduced call-slot bugs from plan v1.1 (W2-M1 probes 1-6).
-# Each begins in bucket="gap" and graduates to "supported" once its dedicated fix lands.
+# All 6 reproduced bugs have been fixed and graduated from "gap" to "supported".
 PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
     (
         "m1_g01_opt_ptr_arr_in_explicit_uaf",
-        "gap",
+        "supported",
         dict(
             actual_storage="POINTER_VAR",
             actual_shape="ARRAY",
@@ -360,12 +360,12 @@ PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             formal_presence=PresenceRule.OPTIONAL_PRESENCE.value,
             formal_linkage=LinkageKind.FORTRAN_ABI.value,
         ),
-        "Plan probe #1/#4 (_call_slot.py:2880-2927): POINTER array (numeric/char) passed to OPTIONAL INTENT(IN) explicit-shape dummy scopes auto temp inside if(_pres), causing ASan UAF / undeclared _copy",
+        "Plan probe #1/#4 (_call_slot.py:2880-2927, FIXED): POINTER array (numeric/char) passed to OPTIONAL INTENT(IN) explicit-shape dummy hoists std::optional temps via SlotHandles",
         "tests/e2e_single/gap_call_slot_opt_ptr_arr_in_explicit.f90",
     ),
     (
         "m1_g02_opt_fwd_alloc_scalar_to_value",
-        "gap",
+        "supported",
         dict(
             actual_storage="DESCRIPTOR",
             actual_shape="SCALAR",
@@ -376,12 +376,12 @@ PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             formal_presence=PresenceRule.OPTIONAL_FORWARD.value,
             formal_linkage=LinkageKind.FORTRAN_ABI.value,
         ),
-        "Plan probe #2 (_call_slot.py:809-838): OPTIONAL ALLOCATABLE/POINTER scalar forwarded to OPTIONAL VALUE dummy dereferences descriptor address as scalar value",
+        "Plan probe #2 (_call_slot.py:809-838, FIXED): OPTIONAL ALLOCATABLE/POINTER scalar forwarded to OPTIONAL VALUE dummy guards via target_object and reads target scalar",
         "tests/e2e_single/gap_call_slot_opt_fwd_alloc_to_value.f90",
     ),
     (
         "m1_g03_opt_fwd_scalar_to_assumed_rank",
-        "gap",
+        "supported",
         dict(
             actual_storage="LVALUE",
             actual_shape="SCALAR",
@@ -392,12 +392,12 @@ PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             formal_presence=PresenceRule.OPTIONAL_FORWARD.value,
             formal_linkage=LinkageKind.FORTRAN_ABI.value,
         ),
-        "Plan probe #3 (_call_slot.py:920): OPTIONAL scalar forwarded to OPTIONAL assumed-rank (..) dummy emits invalid from_strides(..., 0) instead of from_scalar",
+        "Plan probe #3 (_call_slot.py:920, FIXED): OPTIONAL scalar forwarded to OPTIONAL assumed-rank (..) dummy constructs rank-0 descriptor via from_scalar",
         "tests/e2e_single/gap_call_slot_opt_fwd_scalar_assumed_rank.f90",
     ),
     (
         "m1_g04_opt_alloc_to_poly_class_star",
-        "gap",
+        "supported",
         dict(
             actual_storage="DESCRIPTOR",
             actual_shape="ARRAY",
@@ -408,12 +408,12 @@ PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             formal_presence=PresenceRule.OPTIONAL_PRESENCE.value,
             formal_linkage=LinkageKind.FORTRAN_ABI.value,
         ),
-        "Plan probe #4 (_call_slot.py:2824): unallocated ALLOCATABLE scalar/array passed to OPTIONAL CLASS(*) dummy bypasses presence guard, causing PRESENT=.TRUE. / null deref",
+        "Plan probe #4 (_call_slot.py:2824, FIXED): unallocated ALLOCATABLE scalar/array passed to OPTIONAL CLASS(*) dummy is presence-guarded with std::optional poly_desc hoisting",
         "tests/e2e_single/gap_call_slot_opt_alloc_to_poly.f90",
     ),
     (
         "m1_g05_paren_array_single_copy_invariant",
-        "gap",
+        "supported",
         dict(
             actual_storage="VALUE",
             actual_shape="ARRAY",
@@ -424,12 +424,12 @@ PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             formal_presence=PresenceRule.REQUIRED.value,
             formal_linkage=LinkageKind.FORTRAN_ABI.value,
         ),
-        "Plan probe #5 (_call_slot.py:1319+1645): parenthesized array (a) copies twice via copy_array_value/char_array_pack followed by value_of (and value-copies _array for DESCRIPTOR)",
+        "Plan probe #5 (_call_slot.py:1319+1645, FIXED): parenthesized array (a) obeys SlotState OWNED_TEMP single-copy invariant (zero redundant value_of / _array copies)",
         "tests/unit/test_gap_call_slot_paren_array_single_copy.py",
     ),
     (
         "m1_g06_alloc_short_char_pad_temp",
-        "gap",
+        "supported",
         dict(
             actual_storage="DESCRIPTOR",
             actual_shape="SCALAR",
@@ -440,7 +440,7 @@ PROBE_GAP_SPECS: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             formal_presence=PresenceRule.REQUIRED.value,
             formal_linkage=LinkageKind.FORTRAN_ABI.value,
         ),
-        "Plan probe #6 (_call_slot.py:2217-2247): short ALLOCATABLE CHARACTER scalar hitting needs_char_pad_temp emits invalid fstring<N>(fortran_char) and stale target_object(_char)",
+        "Plan probe #6 (_call_slot.py:2217-2247, FIXED): short ALLOCATABLE CHARACTER scalar hitting needs_char_pad_temp unwraps via char_value and transitions SlotState to LVALUE",
         "tests/unit/test_gap_call_slot_alloc_char_pad_temp.py",
     ),
 )

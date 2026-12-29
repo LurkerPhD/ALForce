@@ -250,6 +250,18 @@ def _actual_is_pointer_function(
     return False
 
 
+def _is_data_bound_ref(bound_ref: BoundReference | None, role: Role | None = None) -> bool:
+    """Whether *bound_ref* resolves to a data entity rather than a procedure."""
+    return bool(
+        bound_ref is not None
+        and any(tc.value.kind is EntityKind.DATA for tc in bound_ref.targets.cases)
+        and not (
+            role is not None
+            and (role.entity_kind is EntityKind.PROCEDURE or role.external)
+        )
+    )
+
+
 def _actual_is_definable(
     builder: SemanticBuilder,
     *,
@@ -266,14 +278,7 @@ def _actual_is_definable(
     dummy_is_array: bool = False,
 ) -> bool:
     """Whether the actual argument denotes a definable Fortran variable/subobject."""
-    bound_ref_is_data_obj = bool(
-        bound_ref is not None
-        and any(tc.value.kind is EntityKind.DATA for tc in bound_ref.targets.cases)
-        and not (
-            role is not None
-            and (role.entity_kind is EntityKind.PROCEDURE or role.external)
-        )
-    )
+    bound_ref_is_data_obj = _is_data_bound_ref(bound_ref, role)
     actual_is_call = (
         (actual_tag == "FunctionCall" and not bound_ref_is_data_obj and not actual_is_ptr_func)
         or (actual_node is not None and builder.call_override(actual_node) is not None)
@@ -429,6 +434,134 @@ def _designator_root_name(
             ).strip().lower()
         return ""
     return ""
+
+
+@dataclass(frozen=True, slots=True)
+class _AssocSelectorInfo:
+    selector_tag: str
+    role: Role | None
+    shape: ShapeState | None
+    is_section: bool
+    is_data_designator: bool
+    via_select_construct: bool
+
+
+def _resolve_assoc_selector(
+    state: OperationPlanState,
+    *,
+    actual_syntax: SourceNode | None,
+    actual_tag: str,
+    assoc_env: AssocBinding,
+    guard: GuardID,
+    actual_rank: int,
+    is_elem_slot: bool,
+) -> _AssocSelectorInfo | None:
+    """Resolve an ASSOCIATE / SELECT TYPE identifier actual to its underlying selector."""
+    if actual_syntax is None or actual_tag != "Identifier" or actual_rank <= 0:
+        return None
+    builder = state.builder
+    arena = state.arena
+    cur_name = _designator_root_name(builder, actual_syntax, actual_tag)
+    if not cur_name:
+        return None
+    cur_env: AssocBinding | None = assoc_env
+    seen_nodes: set[NodeID] = {actual_syntax.node_id}
+    via_select_construct = False
+    while cur_env is not None:
+        matched: AssocBinding | None = None
+        cursor: AssocBinding | None = cur_env
+        while cursor is not None:
+            if cursor.name == cur_name:
+                matched = cursor
+                break
+            cursor = cursor.prev
+        if matched is None or matched.parenthesized:
+            return None
+        via_select_construct = via_select_construct or matched.is_select_construct
+        sel_nid = matched.selector_node
+        if sel_nid in seen_nodes or not builder.has_source_node(sel_nid):
+            return None
+        seen_nodes.add(sel_nid)
+        sel_syntax = builder.source_node(sel_nid)
+        if source_scalar_bool(sel_syntax, "parenthesized", False):
+            return None
+        sel_sp = sel_syntax.node_id.structural_path
+        sel_tag = str(sel_sp[1]) if len(sel_sp) > 1 else ""
+        sel_ref_id = builder.ref_id_for_node(sel_nid)
+        sel_bref = state.references.get(sel_ref_id) if sel_ref_id is not None else None
+        if sel_tag == "Identifier" and sel_bref is None:
+            next_name = _designator_root_name(builder, sel_syntax, sel_tag)
+            if not next_name:
+                return None
+            cur_name = next_name
+            cur_env = matched.selector_env
+            continue
+        sel_is_substring = sel_tag == "SubstringRef"
+        sel_substr_base_ref = _resolve_substring_base_ref(
+            builder, state.references, sel_syntax, sel_bref, sel_is_substring
+        )
+        sel_role: Role | None = None
+        sel_shape: ShapeState | None = None
+        effective_bref = sel_bref or sel_substr_base_ref
+        if effective_bref is not None and effective_bref.targets.cases:
+            sel_eid = next(
+                (
+                    tc.value
+                    for tc in effective_bref.targets.cases
+                    if arena.satisfiable(arena.and_(guard, tc.guard)) is not Proof.NO
+                ),
+                None,
+            )
+            if sel_eid is not None:
+                sel_decls = resolve_actual_decls(
+                    builder,
+                    sel_syntax,
+                    sel_tag,
+                    state.get_b_decls(sel_eid),
+                    guard,
+                )
+                sel_role = next(
+                    (
+                        rc.value
+                        for sd in sel_decls
+                        for rc in sd.role.cases
+                        if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO
+                    ),
+                    None,
+                )
+                sel_shape = next(
+                    (
+                        sc.value
+                        for sd in sel_decls
+                        for sc in sd.shape.cases
+                        if arena.satisfiable(arena.and_(guard, sc.guard)) is not Proof.NO
+                    ),
+                    None,
+                )
+        is_data_ref = _is_data_bound_ref(sel_bref, sel_role)
+        section_bref = (
+            sel_bref
+            if sel_tag != "FunctionCall" or (is_data_ref and builder.call_override(sel_nid) is None)
+            else None
+        )
+        sel_is_section = _actual_is_section(
+            builder,
+            sel_syntax,
+            sel_tag,
+            section_bref,
+            actual_rank,
+            is_elem_slot=is_elem_slot,
+            is_substring=sel_is_substring,
+        )
+        return _AssocSelectorInfo(
+            selector_tag=sel_tag,
+            role=sel_role,
+            shape=sel_shape,
+            is_section=sel_is_section,
+            is_data_designator=sel_tag in ("Identifier", "MemberAccess") and is_data_ref,
+            via_select_construct=via_select_construct,
+        )
+    return None
 
 
 def _assoc_selector_is_definable(
@@ -599,6 +732,7 @@ def build_argument_plan(
         # by the descriptor/pack paths — NOT an address-required element.
         dummy_is_array=dummy_rank >= 1 and actual_rank == 0,
     )
+    eff_guard = guard if guard is not None else state.true_guard
     if (
         not definable
         and not binding.parenthesized
@@ -611,36 +745,64 @@ def build_argument_plan(
             actual_syntax=actual_syntax,
             actual_tag=actual_tag,
             assoc_env=assoc_env,
-            guard=guard if guard is not None else state.true_guard,
+            guard=eff_guard,
             formal_is_ptr=formal_is_ptr,
             dummy_intent=dummy_intent,
             dummy_is_array=dummy_rank >= 1 and actual_rank == 0,
         )
-    assumed_shape_actual = isinstance(actual_shape, ShapeSpec) and any(
-        f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases
+    is_elem_slot = bool(callee_is_elemental and actual_rank > 0)
+    assoc_info = (
+        _resolve_assoc_selector(
+            state,
+            actual_syntax=actual_syntax,
+            actual_tag=actual_tag,
+            assoc_env=assoc_env,
+            guard=eff_guard,
+            actual_rank=actual_rank,
+            is_elem_slot=is_elem_slot,
+        )
+        if (
+            actual_tag == "Identifier"
+            and bound_ref is None
+            and not binding.parenthesized
+            and assoc_env is not None
+            and actual_rank > 0
+        )
+        else None
+    )
+    inherit_assoc_storage = bool(
+        assoc_info is not None
+        and not assoc_info.is_section
+        and not assoc_info.via_select_construct
+        and assoc_info.is_data_designator
+    )
+    eff_role = assoc_info.role if (inherit_assoc_storage and assoc_info is not None and role is None) else role
+    eff_shape = assoc_info.shape if (inherit_assoc_storage and assoc_info is not None and actual_shape is None) else actual_shape
+    eff_tag = assoc_info.selector_tag if (inherit_assoc_storage and assoc_info is not None) else actual_tag
+    assumed_shape_actual = isinstance(eff_shape, ShapeSpec) and any(
+        f.value is ShapeForm.ASSUMED_SHAPE for f in eff_shape.form.cases
     )
     actual_is_assumed_size_val = (
-        actual_tag == "Identifier"
+        eff_tag == "Identifier"
         and not binding.parenthesized
-        and isinstance(actual_shape, ShapeSpec)
-        and any(f.value is ShapeForm.ASSUMED_SIZE for f in actual_shape.form.cases)
+        and isinstance(eff_shape, ShapeSpec)
+        and any(f.value is ShapeForm.ASSUMED_SIZE for f in eff_shape.form.cases)
     )
     dummy_is_assumed_rank_val = (
         isinstance(dummy_shape, ShapeSpec)
         and any(f.value is ShapeForm.ASSUMED_RANK for f in dummy_shape.form.cases)
     ) or any(d.strip() == ".." for d in iface_dims)
     descriptor = _actual_is_descriptor(
-        actual_tag=actual_tag,
+        actual_tag=eff_tag,
         case_rank=actual_rank,
-        role=role,
-        actual_shape=actual_shape,
+        role=eff_role,
+        actual_shape=eff_shape,
         actual_is_poly=_is_poly_type(actual_type),
         dummy_is_poly=_is_poly_type(dummy_type),
         formal_alloc_or_ptr=formal_alloc_or_ptr,
         actual_is_ptr_func=actual_is_ptr_func,
         is_passed_object=is_passed_object,
     )
-    is_elem_slot = bool(callee_is_elemental and actual_rank > 0)
     is_section = _actual_is_section(
         builder,
         actual_syntax,
@@ -649,10 +811,10 @@ def build_argument_plan(
         actual_rank,
         is_elem_slot=is_elem_slot,
         is_substring=is_substring,
-    )
+    ) or bool(assoc_info is not None and assoc_info.is_section)
     needs_pack = not is_elem_slot and (
         ((is_section or (assumed_shape_actual and actual_rank > 0)) and form is PassingKind.BY_REFERENCE)
-        or (role is not None and role.pointer and not role.contiguous and actual_rank > 0 and form is PassingKind.BY_REFERENCE)
+        or (eff_role is not None and eff_role.pointer and not eff_role.contiguous and actual_rank > 0 and form is PassingKind.BY_REFERENCE)
         or (is_substring and actual_rank > 0)
     )
     copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)

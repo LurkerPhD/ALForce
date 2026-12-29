@@ -228,6 +228,7 @@ class AssocBinding:
     parenthesized: bool
     prev: AssocBinding | None
     selector_env: AssocBinding | None
+    is_select_construct: bool = False
 
 
 @dataclass

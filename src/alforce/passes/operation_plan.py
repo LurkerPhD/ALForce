@@ -78,6 +78,8 @@ from alforce.hir.semantic_plans import (
 )
 from alforce.hir.source_model import (
     ActualKeywordToken,
+    ExpressionActual,
+    GuardedExpressionActual,
     NoSourceValue,
     PercentValueActual,
     SourceActual,
@@ -237,7 +239,9 @@ def _plan_calls(state: OperationPlanState) -> None:
                     if _an and isinstance(_sel_f, SourceChild) and builder.has_source_node(_sel_f.node_id):
                         construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
                         _sel_paren = source_scalar_bool(builder.source_node(_sel_f.node_id), "parenthesized", False)
-                        _inner_env = AssocBinding(_an, _sel_f.node_id, _sel_paren, cur_env, cur_env)
+                        _inner_env = AssocBinding(
+                            _an, _sel_f.node_id, _sel_paren, cur_env, cur_env, is_select_construct=True,
+                        )
                     elif _an:
                         construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
                     for _bfld in SOURCE_CONSTRUCT_BODY_FIELDS["SelectType"]:
@@ -289,6 +293,11 @@ def _plan_calls(state: OperationPlanState) -> None:
             elif isinstance(val, SourceFieldValueChoice):
                 for _valt in val.alternatives:
                     _assoc_stack.append((_valt.value, cur_env))
+            elif isinstance(val, SourceActual):
+                if isinstance(val.value, (ExpressionActual, PercentValueActual)):
+                    _assoc_stack.append((SourceChild(node_id=val.value.expression_node), cur_env))
+                elif isinstance(val.value, GuardedExpressionActual):
+                    _assoc_stack.append((val.value.choice, cur_env))
             elif isinstance(val, SourceMappingValue):
                 for _ent in val.entries:
                     if type(_ent.value) not in _skip_leaf_types:

@@ -152,7 +152,6 @@ def _lower_optional_forward_slot(
     expr = state.expr
     flag = state.flag
     length = state.length
-    eff_actual_is_descriptor = state.has_descriptor_storage
     before: list[CppStatement] = []
     after: list[CppStatement] = []
     condition = CppVariableRef(name=ptr_name or value_flag or "")
@@ -164,7 +163,7 @@ def _lower_optional_forward_slot(
     opt_fwd_presence_cond: CppExpression | None = None
 
     if ctx.passing is PassingKind.BY_VALUE:
-        if eff_actual_is_descriptor and ptr_name:
+        if state.has_descriptor_storage and ptr_name:
             from alforce.abi.names import target_object_fn_name
 
             pres_name = ctx.slot + "_fwd_pres"
@@ -202,14 +201,14 @@ def _lower_optional_forward_slot(
             actual_value = CppConditional(
                 condition=condition, when_true=value, when_false=empty
             )
-    elif ptr_name and eff_actual_is_descriptor != (ctx.passing is PassingKind.DESCRIPTOR):
+    elif ptr_name and state.has_descriptor_storage != (ctx.passing is PassingKind.DESCRIPTOR):
         fwd_name = ctx.slot + "_fwd"
         before.append(CppVarDecl(
             name=fwd_name,
             type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
             init_expr=CppLiteral(value="nullptr"),
         ))
-        if eff_actual_is_descriptor and ctx.passing is PassingKind.BY_REFERENCE:
+        if state.has_descriptor_storage and ctx.passing is PassingKind.BY_REFERENCE:
             if arg.actual_rank == 0:
                 from alforce.abi.names import target_object_fn_name
 

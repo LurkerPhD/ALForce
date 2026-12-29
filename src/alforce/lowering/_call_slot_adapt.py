@@ -176,7 +176,7 @@ def _eval_actual_state(ctx: _SlotContext) -> SlotState:
         active_guard=ctx.active_guard,
         arena=ctx.arena,
     )
-    eff_actual_is_descriptor = arg.actual_is_descriptor and not actual_is_non_ptr_shadow
+    is_desc_actual = arg.actual_is_descriptor and not actual_is_non_ptr_shadow
 
     storage: StorageForm
     if is_hollerith_nonchar:
@@ -185,11 +185,11 @@ def _eval_actual_state(ctx: _SlotContext) -> SlotState:
         storage = StorageForm.NULL_SENTINEL
     elif alloc_ptr_info.is_proc_pointer:
         storage = StorageForm.PROC
-    elif alloc_ptr_info.is_component_pointer and eff_actual_is_descriptor:
+    elif alloc_ptr_info.is_component_pointer and is_desc_actual:
         storage = StorageForm.POINTER_COMP
-    elif alloc_ptr_info.is_pointer and eff_actual_is_descriptor:
+    elif alloc_ptr_info.is_pointer and is_desc_actual:
         storage = StorageForm.POINTER_VAR
-    elif eff_actual_is_descriptor:
+    elif is_desc_actual:
         storage = StorageForm.DESCRIPTOR
     elif arg.actual_is_definable:
         storage = StorageForm.LVALUE
@@ -512,7 +512,6 @@ def _adapt_section_or_copy_in(ctx: _SlotContext, state: SlotState) -> SlotState:
         return state
 
     expr = state.expr
-    eff_actual_is_descriptor = state.has_descriptor_storage
     before: list[CppStatement] = []
     after: list[CppStatement] = []
 
@@ -521,7 +520,7 @@ def _adapt_section_or_copy_in(ctx: _SlotContext, state: SlotState) -> SlotState:
     )
     if (
         arg.actual_is_noncontiguous
-        and (arg.actual_is_section or (eff_actual_is_descriptor and not is_poly_actual))
+        and (arg.actual_is_section or (state.has_descriptor_storage and not is_poly_actual))
         and not binding.parenthesized
         and not arg.actual_is_substring
         and not arg.actual_is_char_array
@@ -679,7 +678,7 @@ def _adapt_section_or_copy_in(ctx: _SlotContext, state: SlotState) -> SlotState:
                 CppMethodCall(target=temp_ref, method="copy_to", args=[section_ref])
                 if arg.actual_is_char_array
                 else CppMethodCall(target=section_ref, method="assign_conforming", args=[temp_ref])
-                if eff_actual_is_descriptor and not arg.actual_is_section
+                if state.has_descriptor_storage and not arg.actual_is_section
                 else CppBinaryOp(left=section_ref, op=" = ", right=temp_ref)
             )
         after.append(CppExprStmt(expr_obj=copy_expr))
@@ -742,7 +741,7 @@ def _materialize_non_definable_actual(
     )
     expr = state.expr
     before: list[CppStatement] = []
-    actual_body_is_descriptor = state.body_is_descriptor(ctx)
+    body_is_desc = state.body_is_descriptor(ctx)
 
     # Single-copy invariant: if an earlier stage already produced an owned
     # temporary (e.g. copy_array_value, char_array_pack, or section_arg), skip
@@ -843,7 +842,7 @@ def _materialize_non_definable_actual(
             and isinstance(arg.actual_type, DerivedTypeExpr)
             and not arg.actual_type.polymorphic
             and not state.is_non_ptr_shadow
-            and not actual_body_is_descriptor
+            and not body_is_desc
             and ctx.passing is PassingKind.BY_REFERENCE
             and not binding.parenthesized
             and not arg.actual_is_section
@@ -869,7 +868,7 @@ def _materialize_non_definable_actual(
             and not ctx.is_poly_dummy
         )
         or (
-            actual_body_is_descriptor
+            body_is_desc
             and (
                 ctx.passing is PassingKind.DESCRIPTOR
                 or (
@@ -914,7 +913,7 @@ def _materialize_non_definable_actual(
 
         is_non_desc_char_ref = (
             isinstance(expr, CppVariableRef)
-            and not actual_body_is_descriptor
+            and not body_is_desc
             and isinstance(arg.actual_type, IntrinsicTypeExpr)
             and not isinstance(arg.actual_type.character_length, DeferredCharacterLength)
         )
@@ -1032,10 +1031,10 @@ def _materialize_non_definable_actual(
         copy_kind = "char_array_pack"
         copy_ctor_args = pack_args
         repacked_char_array = True
-    materialized_non_desc = repacked_char_array or new_expr is not orig_expr
+    repacked_or_replaced = repacked_char_array or new_expr is not orig_expr
     new_storage = (
         state.storage
-        if (state.is_hollerith or not materialized_non_desc)
+        if (state.is_hollerith or not repacked_or_replaced)
         else StorageForm.LVALUE
     )
     new_ownership = (
@@ -1076,20 +1075,20 @@ def _build_descriptor_actual(
 
     arg = ctx.arg
     binding = arg.actual_binding
-    actual_body_is_descriptor = state.body_is_descriptor(ctx)
+    body_is_desc = state.body_is_descriptor(ctx)
     should_wrap = (
         ctx.passing is PassingKind.DESCRIPTOR
         and (arg.dummy_rank > 0 or arg.dummy_is_assumed_rank)
         and not ctx.is_poly_dummy
         and (
-            not actual_body_is_descriptor
+            not body_is_desc
             or arg.actual_is_section
             or binding.parenthesized
             or interface_only_descriptor
             or state.is_repacked_char_array
             or state.is_pointer_actual
             or (arg.dummy_is_assumed_rank and arg.actual_rank > 0 and not ctx.formal_is_alloc_or_ptr)
-            or (arg.dummy_is_assumed_rank and arg.actual_rank == 0 and actual_body_is_descriptor)
+            or (arg.dummy_is_assumed_rank and arg.actual_rank == 0 and body_is_desc)
             or (
                 isinstance(arg.actual_type, DerivedTypeExpr)
                 and arg.actual_type.polymorphic
@@ -1126,7 +1125,7 @@ def _build_descriptor_actual(
         desc_type = fortran_descriptor_type_name(elem_type, 0)
         scalar_ptr_arg: CppExpression = (
             CppMethodCall(target=array_expr, method="data", args=[])
-            if actual_body_is_descriptor
+            if body_is_desc
             else CppUnaryOp(op="&", operand=array_expr)
         )
         before.append(CppVarDecl(

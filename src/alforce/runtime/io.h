@@ -1575,6 +1575,21 @@ struct list_stream {
     }
 };
 
+// Consume the trailing value separator of a completed list-directed token
+// (F2018 13.10.2): optional horizontal blanks followed by an optional comma
+// (or semicolon under DECIMAL='COMMA').  Any other character (including '\n',
+// '/', or the start of the next value) is put back so ~read_builder() keeps
+// record boundaries intact and the next token sees it.
+inline void consume_list_value_separator(list_stream& ls, int next_c) {
+    int c = next_c;
+    while (c == ' ' || c == '\t' || c == '\r') c = ls.get();
+    if ((c == ',' && !list_decimal_comma())
+            || (c == ';' && list_decimal_comma())) {
+        return;                        // consumed: this value's terminator
+    }
+    if (c != EOF) ls.unget(c);
+}
+
 inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
     int c;
     do {
@@ -1631,7 +1646,11 @@ inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
             if (c == q) {
                 int c2 = ls.get();
                 if (c2 == q) { if (n + 1 < cap) tok[n++] = (char)c2; continue; }
-                if (c2 != EOF) ls.unget(c2);
+                // Consume the value separator (optional blanks + `,`/`;`)
+                // following the closing quote, just as unquoted values do
+                // (F2018 13.10.2).  Leaving a trailing comma in the stream
+                // caused the next call to read it as a NULL value.
+                consume_list_value_separator(ls, c2);
                 break;
             }
         }
@@ -1653,16 +1672,7 @@ inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
             // ended, so consuming a non-separator here shifts every
             // following read by one byte — enough to change which token the
             // next read sees.  (LAPACK's `sec` driver spun on that shift.)
-            int c2 = c;
-            while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = ls.get();
-            // A separator AFTER blanks terminates THIS value rather than
-            // introducing the next one.
-            if ((c2 == ',' && !list_decimal_comma())
-                    || (c2 == ';' && list_decimal_comma())) {
-                break;                        // consumed: this value's terminator
-            }
-            if (c2 != EOF) ls.unget(c2);
-            else c = EOF;
+            consume_list_value_separator(ls, c);
             break;
         }
         // The separator itself is consumed, not data.

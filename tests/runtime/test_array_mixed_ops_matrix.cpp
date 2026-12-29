@@ -200,24 +200,34 @@ int main() {
         auto sl2_1 = fa1.slice(range{1, 2, 1}, range{1, 2, 1});
         auto sl2_2 = fa2.slice(range{1, 2, 1}, range{1, 2, 1});
         auto sl2_sum = sl2_1 + sl2_2;
-        static_assert(std::is_same_v<decltype(sl2_sum), arr<f2c_i2, 2>>);
+        static_assert(_is_ew_expr<decltype(sl2_sum)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(sl2_sum)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(sl2_sum)> == 2);
         CHECK_EQ(sl2_sum(1, 1), f2c_i2(2));
         CHECK_EQ(sl2_sum(2, 2), f2c_i2(5));
 
         auto sl2_scl = sl2_1 + f2c_i2(1);
-        static_assert(std::is_same_v<decltype(sl2_scl), arr<f2c_i2, 2>>);
+        static_assert(_is_ew_expr<decltype(sl2_scl)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(sl2_scl)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(sl2_scl)> == 2);
         CHECK_EQ(sl2_scl(1, 1), f2c_i2(2));
 
         auto sl2_lsub = f2c_i2(10) - sl2_1;
-        static_assert(std::is_same_v<decltype(sl2_lsub), arr<f2c_i2, 2>>);
+        static_assert(_is_ew_expr<decltype(sl2_lsub)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(sl2_lsub)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(sl2_lsub)> == 2);
         CHECK_EQ(sl2_lsub(1, 1), f2c_i2(9));
 
         // Cross-container: slice_view<2> + arr<f2c_i2, 2> & arr<f2c_i2, 1>
         auto sl2_m2 = sl2_1 + m2;
-        static_assert(std::is_same_v<decltype(sl2_m2), arr<f2c_i2, 2>>);
+        static_assert(_is_ew_expr<decltype(sl2_m2)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(sl2_m2)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(sl2_m2)> == 2);
         CHECK_EQ(sl2_m2(1, 1), f2c_i2(2));
         auto m2_sl2 = m2 - sl2_1;
-        static_assert(std::is_same_v<decltype(m2_sl2), arr<f2c_i2, 2>>);
+        static_assert(_is_ew_expr<decltype(m2_sl2)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(m2_sl2)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(m2_sl2)> == 2);
         CHECK_EQ(m2_sl2(1, 1), f2c_i2(0));
 
         // (d) part_ref_view
@@ -286,7 +296,9 @@ int main() {
         auto fac = fortran_array<f2c_c8, 2>::from_contiguous(craw, ext2, lb2);
         auto csl = fac.slice(range{1, 2, 1}, range{1, 2, 1});
         auto csl_r8 = csl + tiny;
-        static_assert(std::is_same_v<decltype(csl_r8), arr<f2c_c16, 2>>);
+        static_assert(_is_ew_expr<decltype(csl_r8)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(csl_r8)>, f2c_c16>);
+        static_assert(f2c_result_rank_v<decltype(csl_r8)> == 2);
         CHECK(near(csl_r8(1, 1).r, 1.0 + tiny, 1e-15));
     }
 

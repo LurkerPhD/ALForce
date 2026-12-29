@@ -502,12 +502,12 @@ public:
     // usable in constant expressions in C++17 — which is fine: a type is
     // literal as long as ONE constructor is constexpr.
 
-    constexpr fstring() : data_{} {
-        // Zero-filled: Fortran does not initialize CHARACTER variables, and
-        // zeros match its typical behavior (space-padding is applied on
-        // every assignment, not at declaration).
-        for (size_t i = 0; i < N; ++i) data_[i] = 0;
-    }
+    // Trivial default constructor: automatic stack locals (e.g. OpenFAST's
+    // CHARACTER(8196) :: ErrMsg2) skip the 8KB memset on every call, matching
+    // native Fortran default behavior; static/global/module objects remain
+    // zero-initialized in .bss with zero guard, and value-initialization
+    // (`fstring<N>{}`, used by --finit-local-zero and containers) zero-fills.
+    fstring() = default;
 
     // A POINTER to characters, length found by the terminator scan below.
     // A TEMPLATE (rather than a plain ``const char*`` parameter) so that an

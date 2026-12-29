@@ -1075,8 +1075,8 @@ struct arr {
         _p = _data.data();
     }
 
-    // Owning: variadic dimension constructor (uninitialized — see the
-    // dims ctor above for why).
+    // Owning: variadic dimension constructor (value-initialized; callers that
+    // immediately overwrite every element should use the `_uninit_tag` overload).
     template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_convertible_v<D, int> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
         _normalize_dims();

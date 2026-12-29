@@ -293,6 +293,12 @@ inline constexpr int f2c_max_rank = 15;
 template <typename T, int R>
 struct _ew_fa;
 
+template<typename V, typename = void>
+struct _is_desc_slice_view_t : std::false_type {};
+template<typename V>
+struct _is_desc_slice_view_t<V, std::void_t<decltype(V::_f2c_is_descriptor_slice)>>
+    : std::true_type {};
+
 template <typename T, int Rank>
 struct fortran_array {
     // The descriptor's RANK, mirroring ``f2c::arr``'s constant so a helper
@@ -1925,6 +1931,7 @@ public:
         // ``UBOUND`` is the element count, which is what the reference
         // compiler answers (measured on gap_dg_bound_7).
         static constexpr bool _f2c_is_descriptor_slice = true;
+        static constexpr bool _f2c_is_char_marker = _is_char_marker;
         static constexpr int _f2c_rank = R;
         int extent(int k) const { return static_cast<int>(_count(k)); }
         int lbound(int) const { return 1; }
@@ -2326,40 +2333,41 @@ public:
                     const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
                         _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
                     l = a < b ? a : b;
-                    h = a < b ? b : a;
+                    h = (a < b ? b : a) + static_cast<std::uintptr_t>(sizeof(T) - 1);
                 } else {
                     _byte_span_local(l, h);
+                    h += static_cast<std::uintptr_t>(sizeof(T) - 1);
                 }
                 if (h < lo || l > hi) return false;
                 if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
                     return false;
                 return true;
             }
-            arr<T, 1> to_arr() const {
-                arr<T, 1> r(_cnt);
+            arr<T, R> to_arr() const {
+                std::array<int, R> dims{};
+                for (int k = 0; k < R; ++k)
+                    dims[k] = static_cast<int>(_triplet_count(_start[k], _end[k], _step[k]));
+                arr<T, R> r(typename arr<T, R>::_uninit_tag{}, dims);
                 T* o = r.data();
-                if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
-                else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
+                if (_ln) {
+                    if (_stride == 1) { for (int i = 0; i < _cnt; ++i) o[i] = _p0[i]; }
+                    else              { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
+                } else {
+                    for (int i = 0; i < _cnt; ++i) o[i] = _atg(i);
+                }
                 return r;
             }
             template<int SR = R>
             arr<T, SR> to_arr_ranked() const {
                 static_assert(SR == R, "a slice_view _ew_leaf_t materializes at its own rank");
-                std::array<int, SR> dims{};
-                for (int k = 0; k < R; ++k)
-                    dims[k] = static_cast<int>(_triplet_count(_start[k], _end[k], _step[k]));
-                arr<T, SR> r(dims);
-                T* o = r.data();
-                if (_ln) { for (int i = 0; i < _cnt; ++i) o[i] = _at(i); }
-                else     { for (int i = 0; i < _cnt; ++i) o[i] = _atg(i); }
-                return r;
+                return to_arr();
             }
-            operator arr<T, 1>() const { return to_arr(); }
+            operator arr<T, R>() const { return to_arr(); }
 
             struct _f2c_nested_array_traits {
                 static constexpr bool is_array = true;
                 using value_type = T;
-                static constexpr int static_parent_rank = Rank;
+                static constexpr int static_parent_rank = R;
                 static constexpr int static_result_rank = R;
                 static constexpr bool is_contiguous_static = false;
                 static constexpr bool has_data = false;
@@ -2391,6 +2399,12 @@ public:
             int cnt = 0;
             if (!_linear(p0, st, cnt)) return {nullptr, 1, 0, {0}};
             return {p0, st, cnt, {cnt}};
+        }
+        template <typename U = T,
+                  std::enable_if_t<(R >= 2) && _is_ew_elem_v<U>
+                                   && !_is_char_marker, int> = 0>
+        __attribute__((always_inline)) _ew_leaf_t _ew_leaf() const {
+            return _ew_leaf_t(*this);
         }
 
         // The byte span this section's elements occupy, as a CONSERVATIVE
@@ -2481,6 +2495,47 @@ public:
                         }
                         return;
                     }
+                } else if constexpr (R == 2 || R == 3) {
+                    if (_arr->is_allocated()
+                        && _arr->_elem_span() == static_cast<ptrdiff_t>(sizeof(T))
+                        && _step[0] == 1
+                        && _arr->_stride_bytes(_dim[0]) == static_cast<ptrdiff_t>(sizeof(T))
+                        && cnt == static_cast<int>(m)) {
+                        char* db = reinterpret_cast<char*>(assoc_base_nonempty());
+                        const ptrdiff_t n0 = _count(0);
+                        const ptrdiff_t n1 = _count(1);
+                        const ptrdiff_t ds1 = assoc_stride_bytes(1);
+                        if constexpr (R == 2) {
+                            const S* sp = src;
+                            for (ptrdiff_t j = 0; j < n1; ++j, sp += n0) {
+                                T* __restrict dp = reinterpret_cast<T*>(db + j * ds1);
+                                if constexpr (std::is_same_v<std::decay_t<S>, T>
+                                              && std::is_trivially_copyable_v<T>) {
+                                    std::memcpy(dp, sp, static_cast<std::size_t>(n0) * sizeof(T));
+                                } else {
+                                    for (ptrdiff_t i = 0; i < n0; ++i) dp[i] = sp[i];
+                                }
+                            }
+                            return;
+                        } else {
+                            const ptrdiff_t n2 = _count(2);
+                            const ptrdiff_t ds2 = assoc_stride_bytes(2);
+                            const S* sp = src;
+                            for (ptrdiff_t k = 0; k < n2; ++k) {
+                                char* dbk = db + k * ds2;
+                                for (ptrdiff_t j = 0; j < n1; ++j, sp += n0) {
+                                    T* __restrict dp = reinterpret_cast<T*>(dbk + j * ds1);
+                                    if constexpr (std::is_same_v<std::decay_t<S>, T>
+                                                  && std::is_trivially_copyable_v<T>) {
+                                        std::memcpy(dp, sp, static_cast<std::size_t>(n0) * sizeof(T));
+                                    } else {
+                                        for (ptrdiff_t i = 0; i < n0; ++i) dp[i] = sp[i];
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
                 }
                 int i = 0;
                 _each([&](T* p) { if (i < cnt) *p = src[i]; ++i; });
@@ -2558,8 +2613,158 @@ public:
         // storage in column-major order; without this overload the
         // compiler-generated copy assignment would shallow-copy the view
         // fields into the temporary and silently drop every write.
+        // Direct non-overlapping store from another descriptor slice_view for
+        // trivially copyable numeric elements: bypasses to_arr() heap
+        // allocation and generic _each odometer while strictly upholding
+        // F2018 10.2.1.3 RHS-first overlap semantics (falls back on any
+        // overlap other than exact byte-identical self-assignment).
+        template <typename SrcView>
+        __attribute__((always_inline)) bool _try_assign_direct(const SrcView& src) {
+            if constexpr (_is_char_marker || std::is_void_v<T> || std::is_const_v<T>
+                          || !_is_array_elem_v<T> || std::is_same_v<T, bool>
+                          || !std::is_trivially_copyable_v<T>) {
+                (void)src;
+                return false;
+            } else {
+                using SV = std::decay_t<SrcView>;
+                if constexpr (!_is_desc_slice_view_t<SV>::value) {
+                    (void)src;
+                    return false;
+                } else {
+                    using S = typename SV::value_type;
+                    if constexpr (SV::_f2c_is_char_marker || std::is_void_v<S>
+                                  || !_is_array_elem_v<S> || std::is_same_v<S, bool>
+                                  || !std::is_trivially_copyable_v<S>) {
+                        (void)src;
+                        return false;
+                    } else {
+                        if (_empty() || src._empty()) return true;
+                        const T* dp0 = nullptr;
+                        std::ptrdiff_t dstep = 1;
+                        int dn = 0;
+                        const S* sp0 = nullptr;
+                        std::ptrdiff_t sstep = 1;
+                        int sn = 0;
+                        if (_linear(dp0, dstep, dn) && src._linear(sp0, sstep, sn)) {
+                            const int cnt = dn < sn ? dn : sn;
+                            if (cnt <= 0) return true;
+                            const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dp0);
+                            const std::uintptr_t db_end = reinterpret_cast<std::uintptr_t>(
+                                dp0 + static_cast<std::ptrdiff_t>(cnt - 1) * dstep);
+                            const std::uintptr_t dlo = da < db_end ? da : db_end;
+                            const std::uintptr_t dhi = (da < db_end ? db_end : da)
+                                                     + static_cast<std::uintptr_t>(sizeof(T) - 1);
+                            const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(sp0);
+                            const std::uintptr_t sb_end = reinterpret_cast<std::uintptr_t>(
+                                sp0 + static_cast<std::ptrdiff_t>(cnt - 1) * sstep);
+                            const std::uintptr_t slo = sa < sb_end ? sa : sb_end;
+                            const std::uintptr_t shi = (sa < sb_end ? sb_end : sa)
+                                                     + static_cast<std::uintptr_t>(sizeof(S) - 1);
+                            if constexpr (std::is_same_v<T, S>) {
+                                if (dn == sn && da == sa
+                                    && dstep * static_cast<std::ptrdiff_t>(sizeof(T))
+                                       == sstep * static_cast<std::ptrdiff_t>(sizeof(S))) {
+                                    return true;
+                                }
+                            }
+                            if (dhi < slo || shi < dlo) {
+                                T* __restrict dst = const_cast<T*>(dp0);
+                                if (dstep == 1 && sstep == 1) {
+                                    if constexpr (std::is_same_v<T, S>) {
+                                        std::memcpy(dst, sp0,
+                                                    static_cast<std::size_t>(cnt) * sizeof(T));
+                                    } else {
+                                        for (int i = 0; i < cnt; ++i)
+                                            dst[i] = static_cast<T>(sp0[i]);
+                                    }
+                                } else {
+                                    for (int i = 0; i < cnt; ++i)
+                                        dst[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                            static_cast<T>(sp0[static_cast<std::ptrdiff_t>(i) * sstep]);
+                                }
+                                return true;
+                            }
+                            return false;
+                        }
+                        if constexpr (SV::_f2c_rank == R && (R == 2 || R == 3)) {
+                            if (!_arr->is_allocated() || !src._arr->is_allocated())
+                                return false;
+                            if (assoc_elem_span() != static_cast<ptrdiff_t>(sizeof(T))
+                                || src.assoc_elem_span() != static_cast<ptrdiff_t>(sizeof(S)))
+                                return false;
+                            const ptrdiff_t n0 = assoc_extent(0);
+                            const ptrdiff_t n1 = assoc_extent(1);
+                            if (n0 != src.assoc_extent(0) || n1 != src.assoc_extent(1))
+                                return false;
+                            if constexpr (R == 3) {
+                                if (assoc_extent(2) != src.assoc_extent(2)) return false;
+                            }
+                            if (assoc_stride_bytes(0) != static_cast<ptrdiff_t>(sizeof(T))
+                                || src.assoc_stride_bytes(0) != static_cast<ptrdiff_t>(sizeof(S)))
+                                return false;
+                            uintptr_t dlo, dhi, slo, shi;
+                            _byte_span(dlo, dhi);
+                            src._byte_span(slo, shi);
+                            dhi += static_cast<uintptr_t>(sizeof(T) - 1);
+                            shi += static_cast<uintptr_t>(sizeof(S) - 1);
+                            char* db = reinterpret_cast<char*>(assoc_base_nonempty());
+                            const char* sb = reinterpret_cast<const char*>(src.assoc_base_nonempty());
+                            const ptrdiff_t ds1 = assoc_stride_bytes(1);
+                            const ptrdiff_t ss1 = src.assoc_stride_bytes(1);
+                            if constexpr (std::is_same_v<T, S>) {
+                                bool exact_self = (db == sb && ds1 == ss1);
+                                if constexpr (R == 3) {
+                                    exact_self = exact_self
+                                        && (assoc_stride_bytes(2) == src.assoc_stride_bytes(2));
+                                }
+                                if (exact_self) return true;
+                            }
+                            if (dhi < slo || shi < dlo) {
+                                if constexpr (R == 2) {
+                                    for (ptrdiff_t j = 0; j < n1; ++j) {
+                                        T* __restrict dp = reinterpret_cast<T*>(db + j * ds1);
+                                        const S* __restrict sp = reinterpret_cast<const S*>(sb + j * ss1);
+                                        if constexpr (std::is_same_v<T, S>) {
+                                            std::memcpy(dp, sp,
+                                                        static_cast<std::size_t>(n0) * sizeof(T));
+                                        } else {
+                                            for (ptrdiff_t i = 0; i < n0; ++i)
+                                                dp[i] = static_cast<T>(sp[i]);
+                                        }
+                                    }
+                                    return true;
+                                } else {
+                                    const ptrdiff_t n2 = assoc_extent(2);
+                                    const ptrdiff_t ds2 = assoc_stride_bytes(2);
+                                    const ptrdiff_t ss2 = src.assoc_stride_bytes(2);
+                                    for (ptrdiff_t k = 0; k < n2; ++k) {
+                                        char* dbk = db + k * ds2;
+                                        const char* sbk = sb + k * ss2;
+                                        for (ptrdiff_t j = 0; j < n1; ++j) {
+                                            T* __restrict dp = reinterpret_cast<T*>(dbk + j * ds1);
+                                            const S* __restrict sp = reinterpret_cast<const S*>(sbk + j * ss1);
+                                            if constexpr (std::is_same_v<T, S>) {
+                                                std::memcpy(dp, sp,
+                                                            static_cast<std::size_t>(n0) * sizeof(T));
+                                            } else {
+                                                for (ptrdiff_t i = 0; i < n0; ++i)
+                                                    dp[i] = static_cast<T>(sp[i]);
+                                            }
+                                        }
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+
         slice_view(const slice_view&) = default;
         slice_view& operator=(const slice_view& src) {
+            if (_try_assign_direct(src)) return *this;
             // ``src.to_arr()`` is a NON-OWNING view when the source section
             // is a contiguous run, so the two sections may be two designators
             // of one storage — the store goes through the RHS-first rule in
@@ -2592,6 +2797,47 @@ public:
             return *this;
         }
         slice_view& operator=(T val) {
+            if constexpr (!_is_char_marker && !std::is_void_v<T> && !std::is_const_v<T>
+                          && _is_array_elem_v<T> && !std::is_same_v<T, bool>) {
+                if (_empty()) return *this;
+                const T* p0 = nullptr;
+                std::ptrdiff_t st = 1;
+                int cnt = 0;
+                if (_linear(p0, st, cnt)) {
+                    T* dst = const_cast<T*>(p0);
+                    if (st == 1) {
+                        std::fill_n(dst, cnt, val);
+                    } else {
+                        for (int i = 0; i < cnt; ++i)
+                            dst[static_cast<std::ptrdiff_t>(i) * st] = val;
+                    }
+                    return *this;
+                }
+                if constexpr (R == 2 || R == 3) {
+                    if (_arr->is_allocated()
+                        && assoc_elem_span() == static_cast<ptrdiff_t>(sizeof(T))
+                        && assoc_stride_bytes(0) == static_cast<ptrdiff_t>(sizeof(T))) {
+                        char* db = reinterpret_cast<char*>(assoc_base_nonempty());
+                        const ptrdiff_t n0 = assoc_extent(0);
+                        const ptrdiff_t n1 = assoc_extent(1);
+                        const ptrdiff_t ds1 = assoc_stride_bytes(1);
+                        if constexpr (R == 2) {
+                            for (ptrdiff_t j = 0; j < n1; ++j)
+                                std::fill_n(reinterpret_cast<T*>(db + j * ds1), n0, val);
+                            return *this;
+                        } else {
+                            const ptrdiff_t n2 = assoc_extent(2);
+                            const ptrdiff_t ds2 = assoc_stride_bytes(2);
+                            for (ptrdiff_t k = 0; k < n2; ++k) {
+                                char* dbk = db + k * ds2;
+                                for (ptrdiff_t j = 0; j < n1; ++j)
+                                    std::fill_n(reinterpret_cast<T*>(dbk + j * ds1), n0, val);
+                            }
+                            return *this;
+                        }
+                    }
+                }
+            }
             _each([&](T* p) { *p = val; });
             return *this;
         }
@@ -2717,6 +2963,9 @@ public:
             if constexpr (_is_ew_expr<std::decay_t<SliceLike>>::value) {
                 if (_assign_ew(src)) return *this;
             }
+            if constexpr (_is_desc_slice_view_t<std::decay_t<SliceLike>>::value) {
+                if (_try_assign_direct(src)) return *this;
+            }
             return _assign_from_to_arr(src);
         }
 
@@ -2787,9 +3036,9 @@ public:
                     }
                 }
             }
-            arr<_value_elem_t, R> result(dims);
-            ptrdiff_t n = 1;
             if constexpr (_is_char_marker) {
+                arr<_value_elem_t, R> result(dims);
+                ptrdiff_t n = 1;
                 // A packed CHARACTER element is a VIEW over the section's
                 // own characters (``_elem_ptr`` already applies the
                 // descriptor's byte stride), so the value is that view
@@ -2802,10 +3051,45 @@ public:
                     result(n) = v;
                     ++n;
                 });
+                return result;
             } else {
-                _each([&](T* p) { result(n) = *p; ++n; });
+                arr<_value_elem_t, R> result(
+                    typename arr<_value_elem_t, R>::_uninit_tag{}, dims);
+                if constexpr ((R == 2 || R == 3) && _is_array_elem_v<T>
+                              && !std::is_same_v<T, bool>
+                              && std::is_trivially_copyable_v<T>) {
+                    if (es == static_cast<ptrdiff_t>(sizeof(T))
+                        && assoc_stride_bytes(0) == static_cast<ptrdiff_t>(sizeof(T))) {
+                        const char* sb = reinterpret_cast<const char*>(assoc_base_nonempty());
+                        const ptrdiff_t n0 = dims[0];
+                        const ptrdiff_t n1 = dims[1];
+                        const ptrdiff_t ss1 = assoc_stride_bytes(1);
+                        T* __restrict dst = result.data();
+                        if constexpr (R == 2) {
+                            for (ptrdiff_t j = 0; j < n1; ++j, dst += n0) {
+                                std::memcpy(dst, sb + j * ss1,
+                                            static_cast<std::size_t>(n0) * sizeof(T));
+                            }
+                            return result;
+                        } else {
+                            const ptrdiff_t n2 = dims[2];
+                            const ptrdiff_t ss2 = assoc_stride_bytes(2);
+                            for (ptrdiff_t k = 0; k < n2; ++k) {
+                                const char* sbk = sb + k * ss2;
+                                for (ptrdiff_t j = 0; j < n1; ++j, dst += n0) {
+                                    std::memcpy(dst, sbk + j * ss1,
+                                                static_cast<std::size_t>(n0) * sizeof(T));
+                                }
+                            }
+                            return result;
+                        }
+                    }
+                }
+                T* dst = result.data();
+                ptrdiff_t n = 0;
+                _each([&](T* p) { dst[n++] = *p; });
+                return result;
             }
-            return result;
         }
 
         // Binary arithmetic, scalar-mixed, comparison, and logical operators
@@ -3850,29 +4134,70 @@ public:
         else return cur + _desc_off<D + 1>(an...);
     }
 
+    template<int D, typename A0, typename... An>
+    __attribute__((always_inline)) ptrdiff_t _desc_off_contig(A0 a0, An... an) const {
+#ifdef F2C_ABI_IFORT
+        const ptrdiff_t cur = (D == 0)
+            ? (static_cast<ptrdiff_t>(a0) - _lbound(0)) * static_cast<ptrdiff_t>(sizeof(T))
+            : (static_cast<ptrdiff_t>(a0) - _lbound(D)) * _dims()[D].stride_bytes;
+#else
+        const ptrdiff_t cur = (D == 0)
+            ? (static_cast<ptrdiff_t>(a0) - _lbound(0))
+            : (static_cast<ptrdiff_t>(a0) - _lbound(D)) * _dims()[D].stride;
+#endif
+        if constexpr (sizeof...(An) == 0) return cur;
+        else return cur + _desc_off_contig<D + 1>(an...);
+    }
+
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     __attribute__((always_inline)) decltype(auto) operator()(I... idx) {
+        if constexpr (_is_char_marker) {
 #ifdef F2C_ABI_IFORT
-        const ptrdiff_t byte_off = _desc_off<0>(idx...);
+            return _marker_elem_bytes(_desc_off<0>(idx...));
 #else
-        const ptrdiff_t byte_off = _desc_off<0>(idx...) * _elem_span();
+            return _marker_elem_bytes(_desc_off<0>(idx...) * _elem_span());
 #endif
-        if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
-        else return *_elem_ptr_bytes_unchecked(byte_off);
+        } else {
+            if (_contig_fast_ok()) {
+#ifdef F2C_ABI_IFORT
+                return *_elem_ptr_bytes_unchecked(_desc_off_contig<0>(idx...));
+#else
+                return base()[_desc_off_contig<0>(idx...)];
+#endif
+            }
+#ifdef F2C_ABI_IFORT
+            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...));
+#else
+            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...) * _elem_span());
+#endif
+        }
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     __attribute__((always_inline)) decltype(auto) operator()(I... idx) const {
+        if constexpr (_is_char_marker) {
 #ifdef F2C_ABI_IFORT
-        const ptrdiff_t byte_off = _desc_off<0>(idx...);
+            return _marker_elem_bytes(_desc_off<0>(idx...));
 #else
-        const ptrdiff_t byte_off = _desc_off<0>(idx...) * _elem_span();
+            return _marker_elem_bytes(_desc_off<0>(idx...) * _elem_span());
 #endif
-        if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
-        else return *_elem_ptr_bytes_unchecked(byte_off);
+        } else {
+            if (_contig_fast_ok()) {
+#ifdef F2C_ABI_IFORT
+                return *_elem_ptr_bytes_unchecked(_desc_off_contig<0>(idx...));
+#else
+                return base()[_desc_off_contig<0>(idx...)];
+#endif
+            }
+#ifdef F2C_ABI_IFORT
+            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...));
+#else
+            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...) * _elem_span());
+#endif
+        }
     }
 
     // ── Public accessors mirroring f2c::arr's spelling ──────────────

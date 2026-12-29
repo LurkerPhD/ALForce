@@ -5341,7 +5341,8 @@ inline auto _reshape_rv(const A& source,
     r._dims = {};
     for (int k = 0; k < R; ++k) r._dims[k] = dims[k];
     r._lb.fill(1);
-    r._data.resize((int)total); r._p = r._data.data();
+    r._resize_data_uninit(static_cast<std::size_t>(total > 0 ? total : 0));
+    r._p = r._data.data();
     // The SOURCE's elements are read through array_traits/array_operand_at so
     // every representation (including strided views and native descriptors)
     // is walked in flat column-major order.
@@ -5382,6 +5383,17 @@ inline auto _reshape_rv(const A& source,
                                           : _reshape_pad_at<T>(pad, f - m);
         }
     } else {
+        if constexpr (array_traits<std::decay_t<A>>::has_data
+                      && std::is_same_v<T, typename array_traits<std::decay_t<A>>::value_type>
+                      && std::is_trivially_copyable_v<T>) {
+            if (total <= m && array_traits<std::decay_t<A>>::runtime_contiguous(source)) {
+                if (total > 0) {
+                    std::memcpy(r._data.data(), source.data(),
+                                static_cast<std::size_t>(total) * sizeof(T));
+                }
+                return r;
+            }
+        }
         for (long long lin = 0; lin < total; ++lin)
             r._data.data()[lin] = (lin < m) ? _reshape_copy_elem<T>(array_operand_at(source, (int)lin))
                                             : _reshape_pad_at<T>(pad, lin - m);

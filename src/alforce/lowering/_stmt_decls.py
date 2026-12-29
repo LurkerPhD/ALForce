@@ -1023,14 +1023,27 @@ def _lower_declaration(
                             and use_init is None
                             and not isinstance(cpp_t, CppArrayType)
                             and isinstance(tc.value, IntrinsicTypeExpr)
-                            and tc.value.category in (
-                                IntrinsicCategory.INTEGER,
-                                IntrinsicCategory.REAL,
-                                IntrinsicCategory.COMPLEX,
-                                IntrinsicCategory.LOGICAL,
+                            and (
+                                tc.value.category in (
+                                    IntrinsicCategory.INTEGER,
+                                    IntrinsicCategory.REAL,
+                                    IntrinsicCategory.COMPLEX,
+                                    IntrinsicCategory.LOGICAL,
+                                )
+                                or (
+                                    tc.value.category is IntrinsicCategory.CHARACTER
+                                    and (is_st_entry or state.finit_local_zero)
+                                    and isinstance(cpp_t, CppStringType)
+                                    and not cpp_t.deferred
+                                    and not cpp_t.pointer_view
+                                )
                             )
                         ):
-                            use_init = CppLiteral(value="{0}")
+                            use_init = (
+                                CppLiteral(value="{}")
+                                if tc.value.category is IntrinsicCategory.CHARACTER
+                                else CppLiteral(value="{0}")
+                            )
                     decl_entries.append(
                         (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and local_scalar_fill, is_st_entry)
                     )
@@ -1280,14 +1293,27 @@ def lower_bound_implicit_decls(
                 elif (
                     is_local_imp
                     and isinstance(c.value, IntrinsicTypeExpr)
-                    and c.value.category in (
-                        IntrinsicCategory.INTEGER,
-                        IntrinsicCategory.REAL,
-                        IntrinsicCategory.COMPLEX,
-                        IntrinsicCategory.LOGICAL,
+                    and (
+                        c.value.category in (
+                            IntrinsicCategory.INTEGER,
+                            IntrinsicCategory.REAL,
+                            IntrinsicCategory.COMPLEX,
+                            IntrinsicCategory.LOGICAL,
+                        )
+                        or (
+                            c.value.category is IntrinsicCategory.CHARACTER
+                            and (init_z or is_st_entry)
+                            and isinstance(cpp_t, CppStringType)
+                            and not cpp_t.deferred
+                            and not cpp_t.pointer_view
+                        )
                     )
                 ):
-                    z_expr = CppLiteral(value="{0}")
+                    z_expr = (
+                        CppLiteral(value="{}")
+                        if c.value.category is IntrinsicCategory.CHARACTER
+                        else CppLiteral(value="{0}")
+                    )
                 entries.append((inter, cpp_t, z_expr, False, is_st_entry))
         if not entries:
             continue

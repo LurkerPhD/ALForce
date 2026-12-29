@@ -195,3 +195,43 @@ def test_omp_default_none_local_mpa_and_submodule_clib_names(tmp_path: Path) -> 
     emitted = ctx._emitted[str(src)]
     assert "#pragma omp parallel for default(none)" in emitted["cpp"]
     _compile_cxx(tmp_path, "omp_mpa_submod", emitted, omp=True)
+
+
+def test_module_var_sharing_name_with_derived_component_stays_exported(tmp_path: Path) -> None:
+    """A derived-type component's module_name=='' NamePlan must not make a same-named module variable static (#27)."""
+    mod_src = tmp_path / "m_comp_shadow.f90"
+    use_src = tmp_path / "use_comp_shadow.f90"
+    mod_src.write_text(
+        """\
+module m_comp_shadow
+  implicit none
+  type :: holder_t
+    real(8), allocatable :: eigen_vec(:, :)
+  end type holder_t
+  type(holder_t), allocatable :: holders(:)
+  real(8), allocatable :: eigen_vec(:, :)
+end module m_comp_shadow
+""",
+        encoding="utf-8",
+    )
+    use_src.write_text(
+        """\
+subroutine fill_shadow(n)
+  use m_comp_shadow
+  implicit none
+  integer, intent(in) :: n
+  allocate(eigen_vec(n, n), holders(1))
+  allocate(holders(1)%eigen_vec(n, n))
+  eigen_vec(1, 1) = 42.0d0
+  holders(1)%eigen_vec(1, 1) = eigen_vec(1, 1)
+end subroutine fill_shadow
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(mod_src, extra_sources=[use_src])
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    mod_emitted = ctx._emitted[str(mod_src)]
+    use_emitted = ctx._emitted[str(use_src)]
+    assert "F2C_ABI_MODULE(m_comp_shadow, eigen_vec)" in mod_emitted["h"], mod_emitted["h"]
+    (tmp_path / "m_comp_shadow.h").write_text(mod_emitted["h"], encoding="utf-8")
+    _compile_cxx(tmp_path, "use_comp_shadow", use_emitted)

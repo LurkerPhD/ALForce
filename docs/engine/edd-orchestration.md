@@ -17,7 +17,48 @@
 
 ---
 
-## 0. 总览
+## 0. 总览与 Temporal / SQLite 控制面架构（L3）
+
+当前 EDD 编排运行在 **Temporal 持久化工作流 + `.alforce/state.db` (SQLite WAL) 唯一状态权威** 之上（`scripts_v2/orch/` 与 `scripts_v2/edd/`），通过 `continue_as_new` 保持数千 stem 语料的历史有界，并严格隔离读写面（`projection.py` 只读、`watch.py` 纯展示、`monitor.py` 与 `mcp_server.py` 暴露 15 个 Supervisor 工具）：
+
+```mermaid
+flowchart TB
+    CLI["CLI 入口\nscripts_v2/alforce_cli.py / orch/cli.py\n(run / stop / abort / status)"]
+
+    subgraph TEMP["Temporal 工作流层级 (scripts_v2/orch/ · 沙箱确定性)"]
+        EDD["EddWorkflow (16-unit)\nedd_workflow.py\nPreflight -> Baseline -> 逐 stem 推进\ncontinue_as_new 有界历史"]
+        BISECT["BisectWorkflow (10-unit)\nbisect_workflow.py\n二分批次定位坏 stem\ncontinue_as_new"]
+        FIX["FixWorkflow (10-unit 子工作流)\nfix_workflow.py\nError-to-Test Agent -> 校验 FAIL\n-> 提交 tests/gap_* -> Reconvert"]
+        TDD["TddWorkflow (7-unit 子工作流)\ntdd_workflow.py\nAgent 修 src/ -> 4 配置回归\n-> CodeReview -> commit src/"]
+        EDD -->|"可选二分批次"| BISECT
+        EDD -->|"stem 失败触发"| FIX
+        BISECT -->|"定位坏 stem"| FIX
+        FIX -->|"注册 todo_v2 后拉起"| TDD
+    end
+
+    subgraph ACT["Activities 与构建执行层 (scripts_v2/edd/)"]
+        EXEC["edd_activities / bisect_activities / fix_activities / tdd_activities\nreconcile.py -> f2c.py -> generic_builder.py + flip.py -> verify/suite.py"]
+    end
+
+    DB[(".alforce/state.db\nSQLite WAL 唯一状态权威\nunits / events / stems / todo / alerts / issues")]
+
+    subgraph OBS["只读投影、巡检与 Supervisor 控制面"]
+        PROJ["edd/projection.py (严格只读)"]
+        WATCH["edd/watch.py (Textual 纯展示看板)"]
+        MON["edd/monitor.py (定时巡检写 alerts)"]
+        MCP["edd/mcp_server.py (Supervisor MCP · 15 Tools)\nget_health / get_alerts / get_workflow_status\nget_agent_trace / stop_workflow / abort_workflow"]
+        PROJ --> WATCH
+    end
+
+    CLI -->|"Signal: request_stop / abort\nQuery: status"| TEMP
+    CLI -->|"status --json"| PROJ
+    TEMP -->|"调度细粒度 Activity"| ACT
+    ACT -->|"写入运行单元 / 事件 / 状态"| DB
+    DB --> PROJ
+    MON <-->|"巡检状态 / 写入告警"| DB
+    MCP <-->|"读取证据 / 操作告警与议题"| DB
+    MCP -.->|"stop_workflow / abort_workflow"| TEMP
+```
 
 ### 0.1 一句话职责表
 
@@ -36,27 +77,34 @@
 | `scripts_v2/edd/agent.py` | 60 | 外部 agent 调用的统一封装（prompt/label/timeout/日志） |
 | `scripts_v2/edd/f2c.py` | 192 | 转译器调用封装：扫源 → 生成状态 → 跑管线 → 整理产物 → 标 F2C_FAIL |
 
-### 0.2 依赖方向（谁调用谁）
+### 0.2 编排与构建侧模块依赖方向
 
-```
-config.py ──(resolve)──▶ scripts_v2/build_plan.py （把语料 config 变成 plan）
-   │                              │
-   │ Tuning.load()                │ plan 挂到 cfg['sources'] / cfg['source_to_dir'] / cfg['compile_facts']
-   ▼                              ▼
-context.EddContext ──▶ builder_seam.builder_for ──▶ generic_builder.GenericBuilder
-   │  (cfg, args)              （无 protocol 则 SystemExit(1)）
-   │
-   ├─ reconcile.ensure_current ──▶ f2c.run ──▶ convert_project.run_pipeline
-   │                                                   │
-   ├─ build.build_and_bench ─────▶ generic_builder._build_mixed ──▶ flat_cmake
-   │                          │
-   │                          └──▶ alcorpora.verify.reference.run_benchmark_suite
-   │                                        │
-   ├─ decision.classify ◀───────────────────┘（fail_details + BenchCounts）
-   │
-   ├─ dependency.build_index ◀── cpp_candidates/.f2c_work/parse.json
-   │
-   └─ verify.* ──▶ runner.py（tests/ 套件，与语料 verification_plan 是两条线）
+```mermaid
+flowchart TB
+    CFG["edd/config.py\nload_config() / Tuning.load()"]
+    PLAN["scripts_v2/build_plan.py\n解析 protocol -> sources / compile_facts"]
+    CTX["edd/context.py\nEddContext (cfg, args, stem_status)"]
+    SEAM["edd/builder_seam.py -> edd/generic_builder.py\nlayout_from_config -> GenericBuilder"]
+    REC["edd/reconcile.py -> edd/f2c.py\nensure_current() -> convert_project.run_pipeline"]
+    BLD["edd/build.py\nbuild_and_bench()"]
+    FLIP["edd/flip.py + alcorpora/flat_cmake.py\nselect() / reconcile_state() -> 扁平 CMakeLists.txt"]
+    BENCH["alcorpora/verify/reference.py\nrun_benchmark_suite() -> verify/suite.py"]
+    DEC["edd/decision.py\nselect_next_stem() / classify()"]
+    DEP["edd/dependency.py\nbuild_index() <- parse.json (MODULE/USE 拓扑)"]
+    VER["edd/verify.py -> edd/runner.py\ntests/ 4 配置回归与 todo_v2 同步"]
+
+    CFG --> PLAN --> CTX
+    CFG --> CTX
+    CTX --> SEAM
+    CTX --> REC
+    CTX --> BLD
+    BLD --> SEAM
+    SEAM --> FLIP
+    BLD --> BENCH
+    BENCH --> DEC
+    REC -.->|"parse.json"| DEP
+    DEP --> DEC
+    CTX --> VER
 ```
 
 关键事实：**语料验收（verification_plan）的解析与执行不在 `verify.py`**，而在

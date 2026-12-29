@@ -68,44 +68,46 @@ C++，每个替换都跑 **build + benchmark** 验证；失败的 stem 被隔离
 
 ---
 
-## 4. 一张数据流图
+## 4. 两仓三层系统全景架构图（L0）
 
-```
-   真实 Fortran 项目 (NASTRAN-95 / MYSTRAN / LAPACK / …)
-        │
-        │  ① PDD: admit.py / bench.py 先"真跑一遍",再抽协议
-        ▼
-   protocol.json + verification_plan.json          [ALCorpora/benchmark/<NNN>-<name>/]
-        │
-        │  ② 部署: f2c_<corpus>.json 把协议 + 本机事实(tree_root/target_dir/…)
-        │         交给 EDD 引擎
-        ▼
-   edd_loop.py allcpp -c f2c_<corpus>.json         ← 这是"验收门禁"
-        │
-        │  ③ EDD: 逐 stem 转换/二分法取集合转换 → build → benchmark
-        │     每个 stem 用 flip 决定"这次构建取 .f 还是 .cpp"
-        ▼
-   ┌──────────────── 失败 ────────────────┐
-   │  stem 编译失败 / 基准 DIFF / TIMEOUT    │
-   │        │                              │
-   │        │  ④ EDD --fix: error-to-test   │
-   │        ▼                              │
-   │  最小复现 tests/gap_<cause>.f          │  ← 必须是"当前转译器生成的 Cpp 会 FAIL、
-   │        │                                 原 Fortran 能正确跑"的用例
-   │        │  ⑤ 注册 todo_v2.yml (open)     │
-   │        ▼                              │
-   │  tdd_loop.py  (TDD: 改 src/)          │
-   │        │                              │
-   │        │  ⑥ 改 src/ → test.py run 全绿  │
-   │        ▼                              │
-   │  commit: fix: <id> — <reason>         │
-   │        │                              │
-   │        │  ⑦ reconvert (src/ 变了)      │
-   └────────┴──────────────► 回到 ③ 重测
-        │
-        │  ⑧ 全部 stem PASS → gate exit 0
-        ▼
-   更强的转译器 ──► 回到 ①,引入下一个语料
+```mermaid
+flowchart TB
+    subgraph REPO_CORP["子模块仓: ALCorpora/ (层 1 · PDD 语料协议层)"]
+        CORPUS["真实 Fortran 工程\nNASTRAN-95 / MYSTRAN / LAPACK / ..."]
+        ADMIT["admit.py / bench.py\nonboard/extract.py + seams.py + volatiles.py"]
+        PROTO["protocol.json + verification_plan.json\nTREE 占位符锚定 (alcorpora/tree_anchor.py)"]
+        CORPUS --> ADMIT --> PROTO
+    end
+
+    subgraph REPO_MAIN["主仓库: ALForce (编译器内核 + Temporal/SQLite EDD 引擎 + TDD 门禁)"]
+        subgraph KERNEL["转译器内核: src/alforce/"]
+            PIPE["7 步外层调度 (pipeline.py)\nDiscover / Survey / Preproc / Parse / Fallback / Transpile / Package"]
+            PASSES["16-Pass M2 Bound 管线 (pipeline_def.py)\nPass 0-7 收集 -> AST Purge -> Pass 8-13 求解封印 -> Pass 14-15 降维发射"]
+            RT["C++17 Header-Only Runtime (runtime/)\nUnitInfo 状态机 + fortran_io_bridge.h + char_scalar_traits + array_traits"]
+            PIPE --> PASSES --> RT
+        end
+
+        subgraph ORCH["层 2 · EDD 编排控制面: scripts_v2/orch/ + scripts_v2/edd/"]
+            TEMPORAL["Temporal 工作流层级\nEddWorkflow -> BisectWorkflow -> FixWorkflow -> TddWorkflow"]
+            DB[(".alforce/state.db\nSQLite WAL 唯一状态权威")]
+            OBS["只读观测与监督面\nprojection.py -> Textual watch.py\nMonitor 定时巡检 + Supervisor MCP (15 Tools)"]
+            BUILD["增量混编构建与基准裁决\ngeneric_builder.py + flip.py + alcorpora/verify/suite.py"]
+            TEMPORAL --> BUILD
+            TEMPORAL --> DB
+            OBS <--> DB
+        end
+
+        subgraph TDD["层 3 · TDD 最小复现与机械门禁: tests/ -> src/alforce/"]
+            GAP["tests/gap_*.f + todo_v2.yml\n(先提交可稳定复现的 FAIL 用例)"]
+            GATE["全量验证与静态门禁\ntest.py (4 配置: gfortran/ifort x i4/i8)\npytest / ruff / mypy / import-linter\ncheck_runtime_abi_hygiene.py / check_harness_invariants.py"]
+            GAP --> GATE
+        end
+    end
+
+    PROTO -->|"部署事实 f2c_corpus.json\n+ compile_commands.py"| TEMPORAL
+    BUILD -->|"调用转译器产出 cpp_candidates"| PIPE
+    BUILD -.->|"BUILD_FAIL / CRASHED / DIFF / TIMEOUT\nFixWorkflow 隔离最小复现"| GAP
+    GATE -->|"TddWorkflow 唯一授权修改 src/alforce/\n全绿后 reconvert 回到 EDD"| KERNEL
 ```
 
 **这张图里三个"绝不"**（违反会破坏整个机制）：

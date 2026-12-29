@@ -18,22 +18,55 @@
 
 ---
 
-## 0. 心智模型（一句话）
+## 0. 心智模型与门禁状态机
 
 一条**线性**的 pass 序列，所有 pass **共享同一个可变的 `PassContext`**，
 真正的数据流经 ctx 字段，而不是经 `run()` 的返回值。`run()` 的返回值（`data`）
 在 Phase 1 之后被**故意丢弃为 `None`**。依赖顺序靠每个 pass 声明的
 `requires` / `produces` 两张字符串集合在运行前后校验。
 
-```
-parse_result / SourceProgram ──pass 0..7──▶ SemanticBuilder ──pass 8..13──▶ BoundProgram ──pass 14──▶ ctx._cpp_units ──pass 15──▶ ctx._emitted
-                                                  │
-                                                  └── 所有 pass 读写同一个 ctx（LLVM AnalysisManager 角色）
+```mermaid
+flowchart LR
+    INIT["PassPipeline.run(ctx, parse_result)\nfail_fast=False (step6_transpile)"]
+    VDEP{"_validate_deps()\n孤儿 requires / 拓扑序检查"}
+    ERR0["PassResult.failure(E060)\n一个 Pass 都不跑"]
+
+    subgraph LOOP["顺序执行 16 Pass (PassContext 共享状态总线)"]
+        direction LR
+        GATE{"_dependency_gate(p)\nrequires - _produced"}
+        P1["Phase 1: Pass 0-7\n解码 / 作用域 / 声明 / 关联\n隐式 / 引用 / 集合校验"]
+        PURGE["AST Purge 门禁\npurge_ast_after_n_passes = 8\n_purge_ast_after_hir_conversion()"]
+        P2A["Phase 2A: Pass 8-11\nSolve / OperationPlan\nStorageLifecycle / NameExport"]
+        SEAL["Pass 12-13 不可变封印\nSemanticSeal (excluded_files)\n+ BoundValidation 禁旧 AST"]
+        REL1["release_intermediate_ir\nctx.semantic_builder = None\ngc.collect()"]
+        P14["Pass 14: BoundLowering\nEmissionContext -> _cpp_units\n释放 ctx.bound_program"]
+        P15["Pass 15: EmitPass\n无状态渲染 -> ctx._emitted"]
+        GATE --> P1 --> PURGE --> P2A --> SEAL --> REL1 --> P14 --> P15
+    end
+
+    INIT --> VDEP
+    VDEP -.->|"依赖非法"| ERR0
+    VDEP -->|"依赖合法"| GATE
 ```
 
-- `run()` 的主循环只把 `data`（返回值）作为**位置参数**传给下一个 pass（`infrastructure.py:252`）。
+```mermaid
+stateDiagram-v2
+    [*] --> ValidateDeps: "PassPipeline.run()"
+    ValidateDeps --> FailedE060: "孤儿 requires 或拓扑逆序"
+    ValidateDeps --> Phase1_Collect: "_produced = {parse_result}"
+    Phase1_Collect --> ASTPurged: "Pass 7 结束 / 清空 source_programs"
+    ASTPurged --> Phase2_SolvePlan: "Pass 8-11 (零 AST 访问)"
+    Phase2_SolvePlan --> SemanticSealed: "Pass 12 validate_and_seal() / 单文件 excluded_files"
+    SemanticSealed --> BoundValidated: "Pass 13 不可变与旧符号表隔离校验"
+    BoundValidated --> LoweredToCppIR: "Pass 14 BoundLowering + validate_translation_unit"
+    LoweredToCppIR --> EmittedCpp: "Pass 15 EmitPass -> ctx._emitted"
+    EmittedCpp --> [*]
+    FailedE060 --> [*]
+```
+
+- `run()` 的主循环只把 `data`（返回值）作为**位置参数**传给下一个 pass（`src/alforce/passes/infrastructure.py:L282`）。
 - ctx 是**引用传递**：`p.run(ctx, data)` 里 pass 直接修改 `ctx` 的字段。
-- 因此"谁产出了 `X`"由 `produces` 声明，而不是由返回值决定。
+- 因此"谁产出了 `X`"由 `produces` 声明（及单文件隔离场景下的 `PassResult.published_outputs` / `valid_files`），而不是由返回值决定。
 
 ---
 

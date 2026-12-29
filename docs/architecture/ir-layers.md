@@ -7,13 +7,23 @@
 
 ---
 
-## 1. 三层是什么
+## 1. IR 演进链与 `.f2cmod` 接口缓存
 
-```
-SourceProgram ──[Phase 1: collect]──▶ SemanticBuilder ──[Phase 2: solve/plan/seal]──▶ BoundProgram ──[lowering]──▶ CppIR ──[emit]──▶ C++ text
-   │                                         │                                            │                           │
-   │ 冻结源码语法 + 条件事件                  │ 唯一语义工作区                                │ 不可变、按 ID 寻址          │ C++ 语义
-   │ (parser / source_program_builder)       │ (SCC 求解与计划构建)                          │ 的已绑定语义 IR             │ (typed nodes)
+```mermaid
+flowchart LR
+    SP["SourceProgram\n冻结源码语法 + GuardArena 条件事件\n(parser/ + hir/source_model.py)"]
+    SB["SemanticBuilder\n唯一可变语义工作区\n(hir/semantic_builder.py)"]
+    BP["BoundProgram\n不可变、按 ID 寻址的已绑定语义 IR\n(hir/bound_program.py)"]
+    CIR["CppTranslationUnit (CppIR)\n纯 C++17 类型/语句/表达式 IR\n(cpp_ir/nodes.py + validation.py)"]
+    CPP["C++17 源码产物\n.cpp / .h / common_blocks.{h,cpp}\n(cpp_ir/emitter.py)"]
+    MOD[".f2cmod 接口缓存\n剥离执行体 + zlib 压缩 v3\n(hir/f2cmod.py)"]
+
+    SP -->|"Phase 1: Pass 0-7 收集\n(Pass 7 后 AST Purge 清空)"| SB
+    SB -->|"Phase 2A: Pass 8-12\nSCC 求解 / Plan 构建 / validate_and_seal"| BP
+    BP -->|"Pass 13 封印校验 -> Pass 14 Lowering\nEmissionContext + _call_slot"| CIR
+    CIR -->|"validate_translation_unit -> Pass 15 EmitPass"| CPP
+    BP -.->|"Pass 12 写出 semantic_verified"| MOD
+    MOD -.->|"跨批次 / 跨文件 Pass 0 加载"| SP
 ```
 
 | 层 | 代码位置 | 代表节点 |
@@ -45,18 +55,43 @@ SourceProgram ──[Phase 1: collect]──▶ SemanticBuilder ──[Phase 2: 
 
 ---
 
-## 3. 依赖方向（不许反向）
+## 3. 层间单向依赖约束（`import-linter` 6 条机械契约）
 
+`pyproject.toml`（`[tool.importlinter]` L142–203）在**传递级别**机械强制 6 条依赖契约，配合 `tests/unit/test_layer_imports.py` 按文件双保险门禁：
+
+```mermaid
+flowchart TB
+    STEPS["alforce.steps\n外层 7 步流水线外壳"]
+    PASSES["alforce.passes\n16-Pass 语义与编排核心"]
+    HIR["alforce.hir\nSourceProgram / SemanticBuilder / BoundProgram / f2cmod"]
+    LOWER["alforce.lowering\nEmissionContext / bound_* / _call_slot*"]
+    CPPIR["alforce.cpp_ir\nCppIR 节点 / validation / 无状态 emitter"]
+    ABI["alforce.abi\nAbiTarget / calling / mangle / gfortran_vtab"]
+
+    STEPS --> PASSES
+    PASSES --> HIR
+    PASSES --> ABI
+    PASSES -->|"契约4 仅 2 条精确豁免边:\nbound_lowering -> bound_context / bound_unit"| LOWER
+    PASSES -->|"契约5 仅 3 条直接豁免边:\nbound_lowering,emit_pass -> emitter\ninfrastructure -> nodes"| CPPIR
+    LOWER --> HIR
+    LOWER --> CPPIR
+    LOWER --> ABI
+    CPPIR --> ABI
+
+    LOWER -.->|"X 契约1: lowering 禁止导入 passes"| PASSES
+    CPPIR -.->|"X 契约2: cpp_ir 禁止导入 hir"| HIR
+    CPPIR -.->|"X 契约3: cpp_ir 禁止导入 passes"| PASSES
+    PASSES -.->|"X 契约6: passes 禁止导入 steps"| STEPS
 ```
-src/passes/  ──▶  src/lowering/  ──▶  src/cpp_ir/
-```
 
-- `lowering` 可以 import `cpp_ir` 和 `abi`；**反过来不行**；
-- `passes` 可以 import `lowering`/`cpp_ir`；**反过来不行**。
-
-这条由 `pyproject.toml [tool.importlinter]` 的 layer contract 声明
-（lowering↛passes、cpp_ir↛hir、cpp_ir↛passes、passes↛lowering 除编排者外），
-并在 `tests/unit/test_layer_imports.py` 里按文件断言。
+| 契约 | 源模块 | 禁止目标 | 精确豁免边 |
+| :-: | --- | --- | --- |
+| 1 | `alforce.lowering` | `alforce.passes` | 无（强制只经 `EmissionContext` / `BoundProgram` 交互） |
+| 2 | `alforce.cpp_ir` | `alforce.hir` | 无（CppIR 零 Fortran 语义） |
+| 3 | `alforce.cpp_ir` | `alforce.passes` | 无（Emitter 保持无状态纯渲染） |
+| 4 | `alforce.passes` | `alforce.lowering` | `bound_lowering -> bound_context`, `bound_lowering -> bound_unit` |
+| 5 | `alforce.passes` | `alforce.cpp_ir` | `bound_lowering -> emitter`, `emit_pass -> emitter`, `infrastructure -> nodes`（允许间接导入） |
+| 6 | `alforce.passes` | `alforce.steps` | 无（内核与 CLI/步骤脚本解耦） |
 
 ---
 

@@ -2769,7 +2769,7 @@ public:
             // is a contiguous run, so the two sections may be two designators
             // of one storage — the store goes through the RHS-first rule in
             // ``_store_flat``.
-            arr<T, R> av = src.to_arr();
+            auto av = src.to_arr();
             _store_flat(av.data(), static_cast<int>(av.capacity()));
             return *this;
         }

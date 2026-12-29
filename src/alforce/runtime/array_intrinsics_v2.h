@@ -5388,7 +5388,8 @@ inline auto _reshape_rv(const A& source,
                       && std::is_trivially_copyable_v<T>) {
             if (total <= m && array_traits<std::decay_t<A>>::runtime_contiguous(source)) {
                 if (total > 0) {
-                    std::memcpy(r._data.data(), source.data(),
+                    std::memcpy(r._data.data(),
+                                array_traits<std::decay_t<A>>::data(source),
                                 static_cast<std::size_t>(total) * sizeof(T));
                 }
                 return r;
@@ -5409,7 +5410,7 @@ inline auto _reshape_r(const A& source,
     using T = _reshape_elem_t<decltype(array_operand_at(source, 0))>;
     arr<T, R> r;
     if ((int)shape.size() != R) return r;
-    int dims[R]; int i = 0;
+    int dims[R] = {}; int i = 0;
     for (auto d : shape) dims[i++] = d;
     return _reshape_rv<R>(source, dims, pad, order);
 }

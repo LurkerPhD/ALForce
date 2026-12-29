@@ -18,6 +18,8 @@ from alforce.cpp_ir.expressions import (CppLiteral, CppExpression,
                                     CppArrayRef, CppFortranArrayRef)
 from alforce.abi.names import (
     default_int_type_name,
+    dtio_child_begin_fn_name,
+    dtio_child_end_fn_name,
 )
 
 
@@ -426,7 +428,11 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
         unit_init = _RN('_INTERNAL_UNIT_NUMBER')
     else:
         unit_init = stmt.unit or "6"
+    _is_ext_dtio = not stmt.internal_file
+    _is_ext_dtio_write = _is_ext_dtio and (not getattr(stmt, 'is_read', False))
     body.append(f"{itype} _f2c_dtio_unit = {unit_init};")
+    if _is_ext_dtio:
+        body.append(f"{dtio_child_begin_fn_name()}(_f2c_dtio_unit);")
     from alforce.type_mapping import fortran_descriptor_type_name as _fdt
     body.append(f"{_fdt(itype, 1)} _f2c_dtio_vlist = {{}};")
     if stmt.iostat_var is not None:
@@ -496,6 +502,10 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
         body.append(f"{stmt.proc_symbol}({_args});")
     if stmt.internal_file:
         body.append(f"{_RN('_DEFINED_IO_END')}({stmt.internal_file});")
+    elif _is_ext_dtio:
+        body.append(f"{dtio_child_end_fn_name()}(_f2c_dtio_unit);")
+        if _is_ext_dtio_write and stmt.terminate and (stmt.advance or "").upper() != "NO":
+            body.append(f"{_RN('_LISTDIRECTED_END')}(_f2c_dtio_unit);")
     _emit_io_body(body, [], ind, lines, block=True)
 
 

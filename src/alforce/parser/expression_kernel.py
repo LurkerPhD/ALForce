@@ -1967,6 +1967,16 @@ class ExpressionKernel:
                     and observation.kind is TokenKind.DELIMITER
                     and observation.value in (",", ")")):
                 return finish_member_range(frame, SyntaxAbsent())
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ":"):
+                step_colon = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(frame.evolve(
+                    phase=ExpressionPhase.WAIT_MEMBER_RANGE_STEP,
+                    member_range_upper=SyntaxAbsent(),
+                    member_range_step_colon=step_colon,
+                    member_punctuation=frame.member_punctuation + (step_colon,),
+                ))
             if observation is None or isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             return _call_expression(

@@ -1,0 +1,2 @@
+# main.f90 (PROGRAM + C++ stream writes/reads) is converted to C++; io_helper.f90 stays native Fortran.
+main.f90

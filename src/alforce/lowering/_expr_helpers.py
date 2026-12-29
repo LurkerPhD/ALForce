@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    pass
+    from alforce.hir.semantic_plans import NamePlan
 
 from alforce.abi.names import (
     complex_ctor_name,
@@ -93,7 +93,7 @@ _UNARY_OP_MAP: dict[str, str] = {
 # even when the argument is constant: folding ``SQRT(4.0)`` to ``2.0f`` hides
 # the type-directed helper (real ``std::sqrt`` vs complex ``f2c::csqrt``).
 _EXECUTABLE_MATH_INTRINSICS: frozenset[str] = frozenset({
-    "SQRT", "EXP", "LOG", "LOG10", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN",
+    "SQRT", "EXP", "LOG", "LOG10", "SIN", "COS", "TAN", "COTAN", "ASIN", "ACOS", "ATAN",
     "ATAN2", "SINH", "COSH", "TANH",
 })
 
@@ -466,6 +466,29 @@ def local_mod_param_array_eids(program: BoundProgram) -> frozenset[EntityID]:
         return frozenset(candidates.keys())
 
     return program.cached_analysis("local_mod_param_array_eids", _compute)
+
+
+def resolve_module_or_local_mpa_name(
+    program: BoundProgram,
+    eid: EntityID,
+    np: NamePlan,
+) -> tuple[str, str, bool]:
+    """Return ``(safe_name, effective_module_name, is_local_mpa)`` for an entity reference.
+
+    A single-TU module PARAMETER array (in ``local_mod_param_array_eids``) is
+    emitted at file scope as a bare ``static`` global rather than under
+    ``F2C_ABI_MODULE(mod, name)``.  Its ``NamePlan.emitted_name`` is the raw
+    module ABI spelling (un-escaped by ``NameExportPlanPass``), so every
+    reference site must route its file-scope spelling through
+    ``DEFAULT_TARGET.global_var_symbol(name, "")`` — the exact same authority
+    ``_emit_global_var`` uses for the definition.
+    """
+    is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(program)
+    if is_local_mpa:
+        from alforce.abi.target import DEFAULT_TARGET
+
+        return DEFAULT_TARGET.global_var_symbol(np.emitted_name, ""), "", True
+    return np.emitted_name, np.module_name, False
 
 
 def _coalesce_int_width_cases(

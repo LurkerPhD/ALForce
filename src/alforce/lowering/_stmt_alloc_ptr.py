@@ -81,7 +81,6 @@ from alforce.hir.semantic_values import (
 from alforce.hir.source_model import (
     SourceChild,
     SourceScalarValue,
-    SourceChoice,
     SourceMappingValue,
     SourceNode,
     SourceSequenceValue,
@@ -520,7 +519,9 @@ def _lower_allocate(
             elif isinstance(clen_alloc, AssumedCharacterLength):
                 tgt_n_al = entries.get("target")
                 len_param_base = (
-                    tgt_expr.name if isinstance(tgt_expr, CppVariableRef) else ""
+                    tgt_expr.reference_base()
+                    if isinstance(tgt_expr, CppVariableRef) and not tgt_expr.module_name
+                    else ""
                 )
                 if isinstance(tgt_n_al, SourceChild) and not len_param_base:
                     b_tgt = program.node(tgt_n_al.node_id)
@@ -1356,33 +1357,32 @@ def _lower_pointer_assignment(
 
 def _defined_assign_proc_names(program: BoundProgram, comp_tid: TypeID) -> set[str]:
     """Return specific procedure names bound to type-bound ASSIGNMENT(=) for *comp_tid*."""
+    if not program.has_type_layout(comp_tid):
+        return set()
+    layout = program.type_layout(comp_tid)
+    arena = program.guard_arena()
     names: set[str] = set()
-    td_node = program.node(comp_tid.defining_entity.declaration_node).syntax.source
-    def _collect_tbp(item: object) -> None:
-        if isinstance(item, SourceChild):
-            bsn = program.node(item.node_id).syntax.source
-            bname = (source_scalar_str(bsn, "name") or source_scalar_str(bsn, "binding_name")).strip().lower()
+    specific_targets: dict[str, set[str]] = {}
+    generic_refs: set[str] = set()
+    for bsgv in layout.binding_specs:
+        for bsc in bsgv.cases:
+            if arena.satisfiable(arena.and_(bsc.guard, layout.guard)) is Proof.NO:
+                continue
+            bspec = bsc.value
+            bname = bspec.name.strip().lower()
+            btarget = bspec.target.strip().lower()
             if bname == "assignment(=)":
-                for fld_n in ("generics", "specifics", "targets"):
-                    for g_it in source_field(bsn, fld_n):
-                        if hasattr(g_it, "value") and isinstance(g_it.value, str):
-                            names.add(g_it.value.strip().lower())
-                        elif isinstance(g_it, SourceSequenceValue):
-                            for sub in g_it.items:
-                                if hasattr(sub, "value") and isinstance(sub.value, str):
-                                    names.add(sub.value.strip().lower())
-                t_s = source_scalar_str(bsn, "target").strip().lower()
-                if t_s:
-                    names.add(t_s)
-        elif isinstance(item, SourceSequenceValue):
-            for sub in item.items:
-                _collect_tbp(sub)
-        elif isinstance(item, SourceChoice):
-            for alt in item.alternatives:
-                for sub in alt.items:
-                    _collect_tbp(sub)
-    for b_item in source_field(td_node, "bindings"):
-        _collect_tbp(b_item)
+                for g_name in bspec.generics:
+                    gn = g_name.strip().lower()
+                    if gn:
+                        names.add(gn)
+                        generic_refs.add(gn)
+                if btarget:
+                    names.add(btarget)
+            elif bname and btarget and not bspec.generics:
+                specific_targets.setdefault(bname, set()).add(btarget)
+    for gn in generic_refs:
+        names.update(specific_targets.get(gn, ()))
     return names
 
 
@@ -1429,7 +1429,7 @@ def _has_any_comp_defined_assign(
     _seen: frozenset[TypeID] = frozenset(),
 ) -> bool:
     """Return True if *tid* or any ancestor/component has a defined ASSIGNMENT(=)."""
-    if tid in _seen:
+    if tid in _seen or not program.has_type_layout(tid):
         return False
     seen_next = _seen | {tid}
     layout = program.type_layout(tid)

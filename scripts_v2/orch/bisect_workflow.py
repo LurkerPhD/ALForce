@@ -606,6 +606,7 @@ class BisectWorkflow:
                         slice_end=bbuild_res.slice_end,
                         split_depth=bbuild_res.split_depth,
                         is_retest=bbuild_res.is_retest,
+                        focus_tests=list(bbuild_res.focus_tests),
                     ),
                     BisectBatchBenchClassifyResult,
                     start_to_close_s=bench_timeout,

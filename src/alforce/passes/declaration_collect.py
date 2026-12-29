@@ -1999,7 +1999,12 @@ class DeclarationCollectPass(Pass):
                 if not isinstance(target, SourceChild) or not isinstance(value, SourceChild):
                     executable_guard = arena.or_(executable_guard, stmt_guard)
                     continue
-                parts = source_array_subscripts(builder.source_node(target.node_id))
+                target_node = builder.source_node(target.node_id)
+                tpath = target_node.node_id.structural_path
+                if len(tpath) < 2 or tpath[1] != "ArrayRef":
+                    executable_guard = arena.or_(executable_guard, stmt_guard)
+                    continue
+                parts = source_array_subscripts(target_node)
                 if parts is None or not parts[0]:
                     executable_guard = arena.or_(executable_guard, stmt_guard)
                     continue

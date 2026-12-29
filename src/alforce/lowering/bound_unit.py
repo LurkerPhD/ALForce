@@ -47,6 +47,7 @@ from alforce.lowering.bound_context import EmissionContext
 from alforce.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
 from alforce.lowering.bound_guards import (
     expr_const_in_domain,
+    expr_rank_in_domain,
     guarded_case_value,
     guarded_case_value_or_none,
     guarded_function,
@@ -795,6 +796,11 @@ def _lower_bound_program_impl(
                                     )
                                 )
                 mod_decl_init_stmts: list[CppStatement] = []
+                seen_constexpr_gvs: set[str] = {
+                    gv.name
+                    for gv in (*global_vars, *mod_gvs)
+                    if gv.is_constexpr or gv.is_constexpr_def
+                }
                 if isinstance(mod_body, SourceUnitBodySyntax):
                     for body_item in mod_body.source_order:
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
@@ -815,10 +821,8 @@ def _lower_bound_program_impl(
                                 elif isinstance(ms, CppVarDecl) and ms.is_constexpr and not is_ext_file:
                                     from alforce.abi.mangle import safe_ident as _safe_ident_gv
                                     safe_gv_name = _safe_ident_gv(ms.name)
-                                    if ms.init_expr is not None and not any(
-                                        (gv.is_constexpr or gv.is_constexpr_def) and gv.name == safe_gv_name
-                                        for gv in (*global_vars, *mod_gvs)
-                                    ):
+                                    if ms.init_expr is not None and safe_gv_name not in seen_constexpr_gvs:
+                                        seen_constexpr_gvs.add(safe_gv_name)
                                         mod_gvs.append(
                                             CppGlobalVar(
                                                 name=safe_gv_name,
@@ -1565,6 +1569,7 @@ def _lower_bound_program_impl(
                 )
                 init_str: str | None = None
                 init_expr = None
+                init_is_scalar_fill = False
                 is_comp_alloc = bool(comp_role and comp_role.allocatable)
                 is_comp_ptr = bool(comp_role and comp_role.pointer)
                 is_comp_proc_ptr = bool(is_comp_ptr and comp_role and comp_role.entity_kind is EntityKind.PROCEDURE)
@@ -1611,7 +1616,10 @@ def _lower_bound_program_impl(
                             else None
                         )
                         if ptgt_eid is not None and ptgt_eid.scope.kind is ScopeKind.MODULE:
-                            ptgt_expr = lower_bound_expr(program, ptgt_nid, int_width, real_width)
+                            ptgt_expr = lower_bound_expr(
+                                program, ptgt_nid, int_width, real_width,
+                                arena=arena, active_guard=case_guard,
+                            )
                             if not (isinstance(comp_t, IntrinsicTypeExpr) and comp_t.category is IntrinsicCategory.CHARACTER):
                                 init_expr = CppUnaryOp(op="&", operand=ptgt_expr)
                     if (
@@ -1674,26 +1682,10 @@ def _lower_bound_program_impl(
                                 break
                             init_nid = p_init.source_nodes[0]
                         cval = expr_const_in_domain(program, init_nid)
+                        is_scalar_init = False
                         if isinstance(cval, ScalarConstValue):
                             init_expr = lower_scalar_const_value(cval, comp_t, real_width, int_width=int_width)
-                            if (
-                                isinstance(m_cpp_type, CppArrayType)
-                                and isinstance(comp_shape, ShapeSpec)
-                                and comp_shape.dimensions
-                            ):
-                                dim_cnt = 1
-                                static_ok = True
-                                for c_dim in comp_shape.dimensions:
-                                    c_lo = guarded_case_value_or_none(c_dim.lower_value, case_guard, arena)
-                                    c_hi = guarded_case_value_or_none(c_dim.upper_value, case_guard, arena)
-                                    if isinstance(c_lo, int) and isinstance(c_hi, int):
-                                        dim_cnt *= max(0, c_hi - c_lo + 1)
-                                    else:
-                                        static_ok = False
-                                        break
-                                if static_ok and 0 < dim_cnt <= 4096:
-                                    s_txt = init_expr.render()
-                                    init_expr = CppLiteral(value="{" + ", ".join([s_txt] * dim_cnt) + "}")
+                            is_scalar_init = True
                         else:
                             from alforce.hir.semantic_values import ConstArrayValue
                             if isinstance(cval, ConstArrayValue):
@@ -1712,19 +1704,34 @@ def _lower_bound_program_impl(
                                         in2_src,
                                         int_width,
                                         real_width,
-                                        lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                                        lambda p, nid, iw, rw, lv: lower_bound_expr(
+                                            p, nid, iw, rw, lv, arena=arena, active_guard=case_guard,
+                                        ),
                                         elem_type_override=comp_t,
                                         for_var_decl=isinstance(m_cpp_type, CppArrayType),
                                     )
                                 else:
                                     init_expr = lower_bound_expr(
-                                        program, init_nid, int_width, real_width
+                                        program, init_nid, int_width, real_width,
+                                        arena=arena, active_guard=case_guard,
                                     )
+                                    is_scalar_init = (
+                                        expr_rank_in_domain(program, init_nid, case_guard, arena) == 0
+                                    )
+                        if (
+                            is_scalar_init
+                            and init_expr is not None
+                            and isinstance(m_cpp_type, CppArrayType)
+                            and isinstance(comp_shape, ShapeSpec)
+                            and comp_shape.dimensions
+                        ):
+                            init_is_scalar_fill = True
                 return CppStructMember(
                     name=comp_name,
                     type=m_cpp_type,
                     init=init_str,
                     init_expr=init_expr,
+                    init_is_scalar_fill=init_is_scalar_fill,
                     is_allocatable=is_comp_alloc,
                     is_zero_sized=is_comp_zero_sized,
                 )
@@ -1770,13 +1777,27 @@ def _lower_bound_program_impl(
                                 cg = arena.and_(trg, sg)
                                 if arena.satisfiable(cg) is not Proof.NO:
                                     m_cases.append((cg, [_build_cpp_member_for_case(comp, tc.value, cg)]))
-                if (
-                    len(m_cases) == 1
-                    and arena.implies(eff_ly_guard, m_cases[0][0]) is Proof.YES
-                ):
+                if not m_cases:
+                    continue
+                if len(m_cases) == 1 and arena.implies(eff_ly_guard, m_cases[0][0]) is Proof.YES:
                     cpp_members.extend(m_cases[0][1])
-                elif m_cases:
-                    cpp_members.extend(guarded_struct_members(program, arena, eff_ly_guard, m_cases))
+                else:
+                    for gm in guarded_struct_members(program, arena, eff_ly_guard, m_cases):
+                        if (
+                            gm.guarded_arms is not None
+                            and cpp_members
+                            and cpp_members[-1].guarded_arms is not None
+                            and [d for d, _ in cpp_members[-1].guarded_arms]
+                            == [d for d, _ in gm.guarded_arms]
+                        ):
+                            cpp_members[-1].guarded_arms = [
+                                (d, [*prev_arm, *cur_arm])
+                                for (d, prev_arm), (_, cur_arm) in zip(
+                                    cpp_members[-1].guarded_arms, gm.guarded_arms
+                                )
+                            ]
+                        else:
+                            cpp_members.append(gm)
             extends_name = ""
             extends_zero_sized = False
             if ly.parent_types and ly.parent_types[0].cases:

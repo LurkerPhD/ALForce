@@ -62,12 +62,7 @@ from alforce.hir.semantic_values import (
     ScopeID,
     TypeExpr,
 )
-from alforce.hir.source_model import (
-    SourceChild,
-    SourceChoice,
-    SourceFieldValueChoice,
-    SourceSequenceValue,
-)
+from alforce.hir.source_model import iter_source_value_child_node_ids
 from alforce.intrinsics import FORTRAN_INTRINSIC_TO_C
 from alforce.passes._op_plan_arg import build_argument_plan, intent_from_iface_attrs, resolve_actual_decls
 from alforce.passes._op_plan_state import (
@@ -783,50 +778,35 @@ def plan_intrinsic_calls(state: OperationPlanState) -> None:
     expr_const_map = state.expr_const_map
 
     unit_scope_by_node = {u.unit_node_id: u.unit_scope for u in builder.units()}
-    node_to_unit_scope: dict[NodeID, ScopeID] | None = None
+    node_to_scope: dict[NodeID, ScopeID] | None = None
 
-    def _get_node_to_unit_scope() -> dict[NodeID, ScopeID]:
-        nonlocal node_to_unit_scope
-        if node_to_unit_scope is not None:
-            return node_to_unit_scope
-        node_to_unit_scope = {}
-        _idx_stack: list[tuple[object, ScopeID]] = [
-            (SourceChild(node_id=_u.unit_node_id), _u.unit_scope)
+    def _get_node_to_scope() -> dict[NodeID, ScopeID]:
+        nonlocal node_to_scope
+        if node_to_scope is not None:
+            return node_to_scope
+        node_to_scope = {}
+        _idx_stack: list[tuple[NodeID, ScopeID]] = [
+            (_u.unit_node_id, _u.unit_scope)
             for _u in builder.units()
-            if _u.unit_node_id not in node_to_unit_scope
         ]
         while _idx_stack:
-            val, cur_scope = _idx_stack.pop()
-            if isinstance(val, SourceChild):
-                nid_c = val.node_id
-                if nid_c in node_to_unit_scope or not builder.has_source_node(nid_c):
-                    continue
-                next_scope = unit_scope_by_node.get(nid_c, cur_scope)
-                node_to_unit_scope[nid_c] = next_scope
-                _sn = builder.source_node(nid_c)
-                for _fld in _sn.fields:
-                    for _it in _fld.items:
-                        if isinstance(_it, (SourceChild, SourceSequenceValue, SourceChoice, SourceFieldValueChoice)) or hasattr(_it, "source_order") or hasattr(_it, "entries"):
-                            _idx_stack.append((_it, next_scope))
-            elif isinstance(val, SourceSequenceValue):
-                for _it in val.items:
-                    _idx_stack.append((_it, cur_scope))
-            elif isinstance(val, SourceChoice):
-                for _alt in val.alternatives:
-                    for _it in _alt.items:
-                        _idx_stack.append((_it, cur_scope))
-            elif isinstance(val, SourceFieldValueChoice):
-                for _valt in val.alternatives:
-                    _idx_stack.append((_valt.value, cur_scope))
-            elif hasattr(val, "source_order"):
-                for _bi in getattr(val, "source_order"):
-                    if hasattr(_bi, "child"):
-                        _idx_stack.append((getattr(_bi, "child"), cur_scope))
-            elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
-                for _ent in getattr(val, "entries"):
-                    if hasattr(_ent, "value"):
-                        _idx_stack.append((getattr(_ent, "value"), cur_scope))
-        return node_to_unit_scope
+            nid_c, cur_scope = _idx_stack.pop()
+            if nid_c in node_to_scope or not builder.has_source_node(nid_c):
+                continue
+            if nid_c in unit_scope_by_node:
+                next_scope = unit_scope_by_node[nid_c]
+            elif (_blk := builder.block_for_node(nid_c)) is not None:
+                next_scope = _blk.block_scope
+            else:
+                next_scope = cur_scope
+            node_to_scope[nid_c] = next_scope
+            _sn = builder.source_node(nid_c)
+            for _fld in _sn.fields:
+                for _it in _fld.items:
+                    for _child_nid in iter_source_value_child_node_ids(_it):
+                        if _child_nid not in node_to_scope:
+                            _idx_stack.append((_child_nid, next_scope))
+        return node_to_scope
 
     for nid, tgv in expr_type_map.items():
         if nid in state.call_plan_nodes or not builder.has_source_node(nid):
@@ -856,7 +836,7 @@ def plan_intrinsic_calls(state: OperationPlanState) -> None:
                     runtime_tgt = _im_spec.cpp_runtime_ref
                     break
         if not runtime_tgt:
-            _enc_scope = _get_node_to_unit_scope().get(nid)
+            _enc_scope = _get_node_to_scope().get(nid)
             if _enc_scope is not None:
                 _mod_res = builder.resolve_name_in_scope(_enc_scope, fn_name_ic.lower(), ic_guard)
                 for _mc in _mod_res.cases:

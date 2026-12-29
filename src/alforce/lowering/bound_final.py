@@ -33,10 +33,11 @@ from alforce.cpp_ir.expressions import (
     CppVariableRef,
 )
 from alforce.cpp_ir.nodes import (
-    CppCompound,
     CppExprStmt,
     CppFor,
     CppIf,
+    CppPreprocessorArm,
+    CppPreprocessorChoice,
     CppStatement,
     CppVarDecl,
 )
@@ -44,18 +45,23 @@ from alforce.hir.bound_program import BoundProgram
 from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import source_scalar_str
 from alforce.hir.semantic_plans import (
+    Initializer,
     LinkageKind,
     NoShape,
     ProcedurePlan,
     ShapeForm,
     ShapeSpec,
+    ShapeState,
     StorageLifetime,
+    TypeComponent,
+    TypeLayout,
 )
 from alforce.hir.semantic_values import (
     DerivedTypeExpr,
     EntityID,
     GuardedValue,
     GuardID,
+    IntrinsicCategory,
     IntrinsicTypeExpr,
     Role,
     ScopeID,
@@ -67,7 +73,6 @@ from alforce.intrinsics import runtime_name
 from alforce.lowering.bound_array import type_expr_to_cpp
 from alforce.lowering.bound_guards import (
     guarded_case_value_or_none,
-    guarded_comp_type_or_none,
     guarded_statements,
     uniform_guarded_value,
 )
@@ -198,14 +203,158 @@ def capture_finalizable_result_temp(
     return tref
 
 
-def _role_in(program: BoundProgram, entity_id: EntityID, guard: GuardID | None = None) -> Role | None:
+def _active_roles(program: BoundProgram, entity_id: EntityID, guard: GuardID | None = None) -> list[Role]:
     if not program.has_entity(entity_id):
-        return None
+        return []
     decls = program.entity(entity_id).declarations
     if not decls:
-        return None
+        return []
+    arena = program.guard_arena()
     g = guard if guard is not None else decls[0].guard
-    return guarded_case_value_or_none(decls[0].role, g, program.guard_arena())
+    out: list[Role] = []
+    for rc in decls[0].role.cases:
+        if arena.satisfiable(arena.and_(g, decls[0].guard, rc.guard)) is not Proof.NO:
+            if rc.value not in out:
+                out.append(rc.value)
+    return out
+
+
+def _comp_type_struct_key(t: TypeExpr) -> tuple[object, ...]:
+    if isinstance(t, IntrinsicTypeExpr):
+        if t.category is IntrinsicCategory.CHARACTER:
+            return (IntrinsicTypeExpr, t.category, type(t.character_length))
+        return (IntrinsicTypeExpr, t.category)
+    if isinstance(t, DerivedTypeExpr):
+        return (DerivedTypeExpr, t.type_id, t.polymorphic)
+    if isinstance(t, UnlimitedPolymorphicTypeExpr):
+        return (UnlimitedPolymorphicTypeExpr,)
+    return (type(t), t)
+
+
+def _shape_rank_key(shape: ShapeState) -> tuple[bool, int]:
+    if isinstance(shape, ShapeSpec):
+        return (True, len(shape.dimensions))
+    return (False, 0)
+
+
+def _iter_component_cases(
+    program: BoundProgram,
+    arena: GuardArena,
+    mgv: GuardedValue[TypeComponent],
+    domain: GuardID,
+) -> list[tuple[GuardID, TypeComponent, Role | None, TypeExpr | None, ShapeState]]:
+    """Return satisfiable ``(guard, comp, role, type, shape)`` slices of *mgv* under *domain*."""
+    result: list[tuple[GuardID, TypeComponent, Role | None, TypeExpr | None, ShapeState]] = []
+    for mcase in mgv.cases:
+        comp_g = arena.and_(domain, mcase.guard)
+        if arena.satisfiable(comp_g) is Proof.NO:
+            continue
+        comp = mcase.value
+        decls = program.entity(comp.entity).declarations if program.has_entity(comp.entity) else ()
+        role_groups: list[tuple[list[GuardID], Role | None]] = []
+        if decls:
+            decl_g = arena.and_(comp_g, decls[0].guard)
+            if arena.satisfiable(decl_g) is Proof.NO:
+                continue
+            if decls[0].role.cases:
+                for rc in decls[0].role.cases:
+                    rg = arena.and_(decl_g, rc.guard)
+                    if arena.satisfiable(rg) is Proof.NO:
+                        continue
+                    for rgs, rval in role_groups:
+                        if rval == rc.value:
+                            rgs.append(rg)
+                            break
+                    else:
+                        role_groups.append(([rg], rc.value))
+            else:
+                role_groups.append(([decl_g], None))
+        else:
+            role_groups.append(([comp_g], None))
+        for rgs, crole in role_groups:
+            rg = rgs[0] if len(rgs) == 1 else arena.or_(*rgs)
+            shape_groups: list[tuple[list[GuardID], tuple[bool, int], ShapeState]] = []
+            if comp.shape.cases:
+                for sc in comp.shape.cases:
+                    sg = arena.and_(rg, sc.guard)
+                    if arena.satisfiable(sg) is Proof.NO:
+                        continue
+                    skey = _shape_rank_key(sc.value)
+                    for sgs, sk, _ in shape_groups:
+                        if sk == skey:
+                            sgs.append(sg)
+                            break
+                    else:
+                        shape_groups.append(([sg], skey, sc.value))
+            else:
+                shape_groups.append(([rg], (False, 0), NoShape()))
+            for sgs, _skey, cshape in shape_groups:
+                sg = sgs[0] if len(sgs) == 1 else arena.or_(*sgs)
+                if not comp.type.cases:
+                    result.append((sg, comp, crole, None, cshape))
+                    continue
+                type_groups: list[tuple[list[GuardID], tuple[object, ...], TypeExpr]] = []
+                for tc in comp.type.cases:
+                    tg = arena.and_(sg, tc.guard)
+                    if arena.satisfiable(tg) is Proof.NO:
+                        continue
+                    tkey = _comp_type_struct_key(tc.value)
+                    for tgs, tk, _ in type_groups:
+                        if tk == tkey:
+                            tgs.append(tg)
+                            break
+                    else:
+                        type_groups.append(([tg], tkey, tc.value))
+                for tgs, _tkey, rep_ct in type_groups:
+                    tg = tgs[0] if len(tgs) == 1 else arena.or_(*tgs)
+                    result.append((tg, comp, crole, rep_ct, cshape))
+    return result
+
+
+def _emit_guarded_cases(
+    program: BoundProgram,
+    arena: GuardArena,
+    domain: GuardID,
+    cases: list[tuple[GuardID, list[CppStatement]]],
+) -> list[CppStatement]:
+    """Wrap *cases* in preprocessor guards relative to *domain*, omitting empty/redundant guards."""
+    non_empty = [(cg, stmts) for cg, stmts in cases if stmts]
+    if not non_empty:
+        return []
+    if len(non_empty) == 1 and arena.implies(domain, non_empty[0][0]) is Proof.YES:
+        return non_empty[0][1]
+    covered = arena.or_(*(cg for cg, _ in non_empty))
+    rem = arena.and_(domain, arena.not_(covered))
+    full_cases = list(non_empty)
+    if arena.satisfiable(rem) is not Proof.NO:
+        full_cases.append((rem, []))
+    return guarded_statements(program, arena, domain, full_cases)
+
+
+def _append_guarded_stmts(out: list[CppStatement], extra: list[CppStatement]) -> None:
+    """Append *extra* to *out*, merging adjacent identical preprocessor choice blocks."""
+    for stmt in extra:
+        if (
+            isinstance(stmt, CppPreprocessorChoice)
+            and out
+            and isinstance(out[-1], CppPreprocessorChoice)
+            and out[-1].end_directive == stmt.end_directive
+            and [(a.directive, a.condition) for a in out[-1].arms]
+            == [(a.directive, a.condition) for a in stmt.arms]
+        ):
+            out[-1] = CppPreprocessorChoice(
+                arms=[
+                    CppPreprocessorArm(
+                        directive=prev.directive,
+                        body=[*prev.body, *cur.body],
+                        condition=prev.condition,
+                    )
+                    for prev, cur in zip(out[-1].arms, stmt.arms)
+                ],
+                end_directive=out[-1].end_directive,
+            )
+        else:
+            out.append(stmt)
 
 
 def is_finalizable_type(
@@ -226,8 +375,8 @@ def is_finalizable_type(
     for mgv in layout.members:
         for mcase in mgv.cases:
             comp = mcase.value
-            crole = _role_in(program, comp.entity, mcase.guard)
-            if crole is not None and (crole.pointer or crole.allocatable):
+            croles = _active_roles(program, comp.entity, mcase.guard)
+            if croles and all(r.pointer or r.allocatable for r in croles):
                 continue
             for ct_case in comp.type.cases:
                 ct = ct_case.value
@@ -256,10 +405,10 @@ def has_alloc_or_finalizable_subcomp(
     for mgv in layout.members:
         for mcase in mgv.cases:
             comp = mcase.value
-            crole = _role_in(program, comp.entity, mcase.guard)
-            if crole is not None and crole.pointer:
+            croles = _active_roles(program, comp.entity, mcase.guard)
+            if croles and all(r.pointer for r in croles):
                 continue
-            if crole is not None and crole.allocatable:
+            if any(not r.pointer and r.allocatable for r in croles):
                 return True
             for ct_case in comp.type.cases:
                 ct = ct_case.value
@@ -288,16 +437,17 @@ def has_finalizable_subcomp(
     for mgv in layout.members:
         for mcase in mgv.cases:
             comp = mcase.value
-            crole = _role_in(program, comp.entity, mcase.guard)
-            if crole is not None and crole.pointer:
+            croles = _active_roles(program, comp.entity, mcase.guard)
+            if croles and all(r.pointer for r in croles):
                 continue
+            has_alloc = any(not r.pointer and r.allocatable for r in croles)
             for ct_case in comp.type.cases:
                 ct = ct_case.value
                 if isinstance(ct, UnlimitedPolymorphicTypeExpr) or (isinstance(ct, DerivedTypeExpr) and ct.polymorphic):
-                    if crole is not None and crole.allocatable:
+                    if has_alloc:
                         return True
                 elif isinstance(ct, DerivedTypeExpr):
-                    if crole is not None and crole.allocatable and is_finalizable_type(program, ct.type_id):
+                    if has_alloc and is_finalizable_type(program, ct.type_id):
                         return True
                     if has_finalizable_subcomp(program, ct.type_id, seen_next):
                         return True
@@ -313,43 +463,64 @@ def _final_proc_plan(program: BoundProgram, eid: EntityID) -> ProcedurePlan | No
     return plan if (plan is not None and plan.procedure == eid) else None
 
 
-def _select_applicable_final(
+def _select_applicable_finals(
     program: BoundProgram,
-    layout: object,
+    arena: GuardArena,
+    layout: TypeLayout,
     rank: int,
-) -> tuple[EntityID, ProcedurePlan | None, int, bool, GuardID] | None:
-    """Select rank-matching or elemental FINAL subroutine on *layout* per F2018 7.5.6.2(1)."""
+    domain: GuardID,
+) -> list[tuple[EntityID, ProcedurePlan | None, int, bool, GuardID]]:
+    """Select rank-matching or elemental FINAL subroutines active under *domain* per F2018 7.5.6.2(1)."""
     candidates: list[tuple[EntityID, ProcedurePlan | None, int, bool, bool, GuardID]] = []
-    for fgv in getattr(layout, "finals", ()):
+    for fgv in layout.finals:
         for fc in fgv.cases:
+            fg = arena.and_(domain, fc.guard)
+            if arena.satisfiable(fg) is Proof.NO:
+                continue
             feid = fc.value
             pplan = _final_proc_plan(program, feid)
             f_rank = 0
             f_elem = False
             f_assumed_shape = False
             if pplan is not None:
+                eff_pg = arena.and_(fg, pplan.guard)
+                if arena.satisfiable(eff_pg) is Proof.NO:
+                    continue
+                fg = eff_pg
                 f_elem = pplan.is_elemental
                 if pplan.formal_slots and pplan.formal_slots[0].cases:
-                    fd_slot = guarded_case_value_or_none(pplan.formal_slots[0], pplan.guard, program.guard_arena())
+                    fd_slot = guarded_case_value_or_none(pplan.formal_slots[0], fg, arena)
                     if fd_slot is None:
                         fd_slot = uniform_guarded_value(pplan.formal_slots[0])
                     fd_eid = fd_slot.dummy_entity
                     fd_decls = program.entity(fd_eid).declarations if program.has_entity(fd_eid) else ()
-                    fd_shape = guarded_case_value_or_none(fd_decls[0].shape, pplan.guard, program.guard_arena()) if fd_decls else None
+                    fd_shape = guarded_case_value_or_none(fd_decls[0].shape, fg, arena) if fd_decls else None
                     if isinstance(fd_shape, ShapeSpec):
                         f_rank = len(fd_shape.dimensions)
                         f_assumed_shape = any(
                             c.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_RANK)
                             for c in fd_shape.form.cases
                         )
-            candidates.append((feid, pplan, f_rank, f_elem, f_assumed_shape, fc.guard))
+            candidates.append((feid, pplan, f_rank, f_elem, f_assumed_shape, fg))
+    selected: list[tuple[EntityID, ProcedurePlan | None, int, bool, GuardID]] = []
+    covered: GuardID | None = None
     for feid, pplan, f_rank, _f_elem, f_assumed_shape, fguard in candidates:
-        if f_rank == rank:
-            return feid, pplan, f_rank, f_assumed_shape, fguard
+        if f_rank != rank:
+            continue
+        rem = fguard if covered is None else arena.and_(fguard, arena.not_(covered))
+        if arena.satisfiable(rem) is Proof.NO:
+            continue
+        selected.append((feid, pplan, f_rank, f_assumed_shape, rem))
+        covered = rem if covered is None else arena.or_(covered, rem)
     for feid, pplan, f_rank, f_elem, f_assumed_shape, fguard in candidates:
-        if f_elem and f_rank == 0:
-            return feid, pplan, f_rank, f_assumed_shape, fguard
-    return None
+        if not (f_elem and f_rank == 0):
+            continue
+        rem = fguard if covered is None else arena.and_(fguard, arena.not_(covered))
+        if arena.satisfiable(rem) is Proof.NO:
+            continue
+        selected.append((feid, pplan, f_rank, f_assumed_shape, rem))
+        covered = rem if covered is None else arena.or_(covered, rem)
+    return selected
 
 
 def _final_call_stmt(
@@ -357,25 +528,16 @@ def _final_call_stmt(
     feid: EntityID,
     pplan: ProcedurePlan | None,
     arg_expr: CppExpression,
-    guard: GuardID,
-    final_guard: GuardID | None = None,
 ) -> CppStatement:
     fnp = program.single_name_for(feid)
     if pplan is not None and pplan.linkage is LinkageKind.INTERNAL:
-        stmt: CppStatement = CppExprStmt(expr_obj=CppFunctionCall(name=fnp.emitted_name, args=[arg_expr]))
-    else:
-        sym = (
-            DEFAULT_TARGET.module_symbol(fnp.module_name, fnp.emitted_name)
-            if fnp.module_name
-            else DEFAULT_TARGET.mangle(fnp.emitted_name)
-        )
-        stmt = CppExprStmt(expr_obj=CppFunctionCall(name=sym, args=[arg_expr]))
-    if final_guard is not None:
-        arena = program.guard_arena()
-        if arena.implies(guard, final_guard) is not Proof.YES:
-            guarded = guarded_statements(program, arena, guard, [(final_guard, [stmt])])
-            return guarded[0] if len(guarded) == 1 else CppCompound(stmts=guarded)
-    return stmt
+        return CppExprStmt(expr_obj=CppFunctionCall(name=fnp.emitted_name, args=[arg_expr]))
+    sym = (
+        DEFAULT_TARGET.module_symbol(fnp.module_name, fnp.emitted_name)
+        if fnp.module_name
+        else DEFAULT_TARGET.mangle(fnp.emitted_name)
+    )
+    return CppExprStmt(expr_obj=CppFunctionCall(name=sym, args=[arg_expr]))
 
 
 def _wrap_array_descriptor_for_final(
@@ -511,11 +673,15 @@ def _flat_elem_loop(
         init_expr=CppStaticCast(target_type="ptrdiff_t", inner=ext_expr),
     )
     elem_ref = CppMethodCall(target=tref, method="flat_elem", args=[CppVariableRef(name=idx_name)])
+    body = body_fn(elem_ref)
+    if not body:
+        counter_fn[0] -= 1
+        return []
     loop = CppFor(
         init=f"ptrdiff_t {idx_name} = 0",
         cond_obj=CppBinaryOp(left=CppVariableRef(name=idx_name), op=" < ", right=CppVariableRef(name=n_name)),
         incr=f"++{idx_name}",
-        body=body_fn(elem_ref),
+        body=body,
     )
     return [tgt_decl, n_decl, loop]
 
@@ -552,6 +718,7 @@ def emit_finalize_object(
         layout = program.type_layout(type_expr.type_id)
     except (KeyError, ValueError, TypeError, AttributeError):
         return []
+    arena = program.guard_arena()
     g = guard if guard is not None else layout.guard
     stmts: list[CppStatement] = []
     cur_outer_type_str = (
@@ -566,9 +733,11 @@ def emit_finalize_object(
             res = CppMemberAccess(target=res, member=pm)
         return res
 
-    match = _select_applicable_final(program, layout, rank)
-    if match is not None:
-        feid, pplan, f_rank, f_assumed_shape, fguard = match
+    final_cases: list[tuple[GuardID, list[CppStatement]]] = []
+    for feid, pplan, f_rank, f_assumed_shape, fguard in _select_applicable_finals(
+        program, arena, layout, rank, g
+    ):
+        case_stmts: list[CppStatement] = []
         if rank == 0:
             base_arg = (
                 CppParenExpr(
@@ -577,7 +746,14 @@ def emit_finalize_object(
                 if (is_alloc and rank == 0)
                 else expr
             )
-            stmts.append(_final_call_stmt(program, feid, pplan, CppF2CArg(inner=base_arg, int_width=int_width, real_width=real_width), g, fguard))
+            case_stmts.append(
+                _final_call_stmt(
+                    program,
+                    feid,
+                    pplan,
+                    CppF2CArg(inner=base_arg, int_width=int_width, real_width=real_width),
+                )
+            )
         elif f_rank == rank and f_rank > 0:
             if f_assumed_shape:
                 pre_d, call_a = _wrap_array_descriptor_for_final(
@@ -592,86 +768,94 @@ def emit_finalize_object(
                     parent_chain=parent_chain,
                     outer_type_str=cur_outer_type_str,
                 )
-                stmts.extend(pre_d)
-                stmts.append(_final_call_stmt(program, feid, pplan, call_a, g, fguard))
+                case_stmts.extend(pre_d)
+                case_stmts.append(_final_call_stmt(program, feid, pplan, call_a))
             else:
-                stmts.append(
+                case_stmts.append(
                     _final_call_stmt(
                         program,
                         feid,
                         pplan,
                         CppFunctionCall(name=elem_ptr_of_fn_name(), args=[expr]),
-                        g,
-                        fguard,
                     )
                 )
         elif f_rank == 0:
-            stmts.extend(
-                _flat_elem_loop(
-                    expr,
-                    rank,
-                    ctr,
-                    lambda el: [
-                        _final_call_stmt(
-                            program,
-                            feid,
-                            pplan,
-                            CppF2CArg(inner=_apply_chain(el), int_width=int_width, real_width=real_width),
-                            g,
-                            fguard,
-                        )
-                    ],
-                )
-            )
+            def _elem_final_body(
+                el: CppExpression,
+                _feid: EntityID = feid,
+                _pplan: ProcedurePlan | None = pplan,
+            ) -> list[CppStatement]:
+                return [
+                    _final_call_stmt(
+                        program,
+                        _feid,
+                        _pplan,
+                        CppF2CArg(inner=_apply_chain(el), int_width=int_width, real_width=real_width),
+                    )
+                ]
 
-    def _emit_components_on(scalar_expr: CppExpression, *, include_parents: bool) -> list[CppStatement]:
+            case_stmts.extend(_flat_elem_loop(expr, rank, ctr, _elem_final_body))
+        if case_stmts:
+            final_cases.append((fguard, case_stmts))
+    _append_guarded_stmts(stmts, _emit_guarded_cases(program, arena, g, final_cases))
+
+    def _emit_components_on(
+        scalar_expr: CppExpression,
+        *,
+        include_parents: bool,
+        active_guard: GuardID,
+    ) -> list[CppStatement]:
         out: list[CppStatement] = []
         for mgv in layout.members:
-            comp = guarded_case_value_or_none(mgv, g, program.guard_arena())
-            if comp is None:
-                continue
-            crole = _role_in(program, comp.entity, g)
-            if crole is not None and (crole.pointer or crole.allocatable):
-                continue
-            ct = guarded_comp_type_or_none(comp.type, g, program.guard_arena())
-            if not isinstance(ct, DerivedTypeExpr) or not is_finalizable_type(program, ct.type_id):
-                continue
-            mname = DEFAULT_TARGET.safe_ident(
-                source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
-            )
-            cshape = guarded_case_value_or_none(comp.shape, g, program.guard_arena())
-            crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
-            out.extend(
-                emit_finalize_object(
+            member_cases: list[tuple[GuardID, list[CppStatement]]] = []
+            for cg, comp, crole, ct, cshape in _iter_component_cases(program, arena, mgv, active_guard):
+                if crole is not None and (crole.pointer or crole.allocatable):
+                    continue
+                if not isinstance(ct, DerivedTypeExpr) or not is_finalizable_type(program, ct.type_id):
+                    continue
+                mname = DEFAULT_TARGET.safe_ident(
+                    source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
+                )
+                crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
+                sub_stmts = emit_finalize_object(
                     program,
                     CppMemberAccess(target=scalar_expr, member=mname),
                     ct,
                     crank,
                     is_alloc=False,
                     is_poly=ct.polymorphic,
-                    guard=g,
+                    guard=cg,
                     int_width=int_width,
                     real_width=real_width,
                     counter=ctr,
                 )
-            )
+                if sub_stmts:
+                    member_cases.append((cg, sub_stmts))
+            _append_guarded_stmts(out, _emit_guarded_cases(program, arena, active_guard, member_cases))
         if include_parents:
             for pgv in layout.parent_types[:1]:
-                ptid = guarded_case_value_or_none(pgv, g, program.guard_arena())
-                if ptid is not None and is_finalizable_type(program, ptid):
+                parent_cases: list[tuple[GuardID, list[CppStatement]]] = []
+                for pcase in pgv.cases:
+                    pg = arena.and_(active_guard, pcase.guard)
+                    if arena.satisfiable(pg) is Proof.NO:
+                        continue
+                    ptid = pcase.value
+                    if not is_finalizable_type(program, ptid):
+                        continue
                     pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
-                    out.extend(
-                        emit_finalize_object(
-                            program,
-                            CppMemberAccess(target=scalar_expr, member=pname),
-                            DerivedTypeExpr(type_id=ptid, polymorphic=False, parameters=()),
-                            0,
-                            guard=g,
-                            int_width=int_width,
-                            real_width=real_width,
-                            counter=ctr,
-                        )
+                    sub_stmts = emit_finalize_object(
+                        program,
+                        CppMemberAccess(target=scalar_expr, member=pname),
+                        DerivedTypeExpr(type_id=ptid, polymorphic=False, parameters=()),
+                        0,
+                        guard=pg,
+                        int_width=int_width,
+                        real_width=real_width,
+                        counter=ctr,
                     )
+                    if sub_stmts:
+                        parent_cases.append((pg, sub_stmts))
+                _append_guarded_stmts(out, _emit_guarded_cases(program, arena, active_guard, parent_cases))
         return out
 
     if rank == 0:
@@ -686,45 +870,52 @@ def emit_finalize_object(
             if expr_is_poly_scalar_desc
             else expr
         )
-        stmts.extend(_emit_components_on(base_s, include_parents=True))
+        _append_guarded_stmts(stmts, _emit_components_on(base_s, include_parents=True, active_guard=g))
     else:
-        has_comp_fin = any(
-            (comp := guarded_case_value_or_none(mgv, g, program.guard_arena())) is not None
-            and not ((crole := _role_in(program, comp.entity, g)) is not None and (crole.pointer or crole.allocatable))
-            and isinstance((ct := guarded_comp_type_or_none(comp.type, g, program.guard_arena())), DerivedTypeExpr)
-            and is_finalizable_type(program, ct.type_id)
-            for mgv in layout.members
-        )
-        if has_comp_fin:
-            stmts.extend(
-                _flat_elem_loop(
-                    expr,
-                    rank,
-                    ctr,
-                    lambda el: _emit_components_on(_apply_chain(el), include_parents=False),
-                )
+        comp_fin_guards: list[GuardID] = []
+        for mgv in layout.members:
+            for cg, _comp, crole, ct, _cshape in _iter_component_cases(program, arena, mgv, g):
+                if crole is not None and (crole.pointer or crole.allocatable):
+                    continue
+                if isinstance(ct, DerivedTypeExpr) and is_finalizable_type(program, ct.type_id):
+                    comp_fin_guards.append(cg)
+        if comp_fin_guards:
+            fin_comp_g = arena.and_(g, arena.or_(*comp_fin_guards))
+            loop_stmts = _flat_elem_loop(
+                expr,
+                rank,
+                ctr,
+                lambda el: _emit_components_on(_apply_chain(el), include_parents=False, active_guard=fin_comp_g),
             )
+            _append_guarded_stmts(stmts, _emit_guarded_cases(program, arena, g, [(fin_comp_g, loop_stmts)]))
         for pgv in layout.parent_types[:1]:
-            ptid = guarded_case_value_or_none(pgv, g, program.guard_arena())
-            if ptid is not None and is_finalizable_type(program, ptid):
+            parent_cases_r: list[tuple[GuardID, list[CppStatement]]] = []
+            for pcase in pgv.cases:
+                pg = arena.and_(g, pcase.guard)
+                if arena.satisfiable(pg) is Proof.NO:
+                    continue
+                ptid = pcase.value
+                if not is_finalizable_type(program, ptid):
+                    continue
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
-                stmts.extend(
-                    emit_finalize_object(
-                        program,
-                        expr,
-                        DerivedTypeExpr(type_id=ptid, polymorphic=False, parameters=()),
-                        rank,
-                        is_alloc=False,
-                        is_poly=False,
-                        expr_is_abi_desc=False,
-                        guard=g,
-                        int_width=int_width,
-                        real_width=real_width,
-                        counter=ctr,
-                        parent_chain=(*parent_chain, pname),
-                        outer_type_str=cur_outer_type_str,
-                    )
+                sub_stmts = emit_finalize_object(
+                    program,
+                    expr,
+                    DerivedTypeExpr(type_id=ptid, polymorphic=False, parameters=()),
+                    rank,
+                    is_alloc=False,
+                    is_poly=False,
+                    expr_is_abi_desc=False,
+                    guard=pg,
+                    int_width=int_width,
+                    real_width=real_width,
+                    counter=ctr,
+                    parent_chain=(*parent_chain, pname),
+                    outer_type_str=cur_outer_type_str,
                 )
+                if sub_stmts:
+                    parent_cases_r.append((pg, sub_stmts))
+            _append_guarded_stmts(stmts, _emit_guarded_cases(program, arena, g, parent_cases_r))
     return stmts
 
 
@@ -752,89 +943,100 @@ def emit_finalize_and_dealloc_subcomponents(
         return []
     if not has_alloc_or_finalizable_subcomp(program, type_id):
         return []
+    arena = program.guard_arena()
     g = guard if guard is not None else layout.guard
 
-    def _on_scalar(sc_expr: CppExpression) -> list[CppStatement]:
+    def _on_scalar(sc_expr: CppExpression, active_guard: GuardID) -> list[CppStatement]:
         out: list[CppStatement] = []
+        from alforce.lowering._component_access import wrap_char_component_access as _wcca_bf
+        from alforce.lowering.bound_array import decl_cpp_type as _dcpt_bf
+
         for mgv in layout.members:
-            comp = guarded_case_value_or_none(mgv, g, program.guard_arena())
-            if comp is None:
-                continue
-            crole = _role_in(program, comp.entity, g)
-            if crole is not None and crole.pointer:
-                continue
-            ct = guarded_comp_type_or_none(comp.type, g, program.guard_arena())
-            mname = DEFAULT_TARGET.safe_ident(
-                source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
-            )
-            m_acc: CppExpression = CppMemberAccess(target=sc_expr, member=mname)
-            cshape = guarded_case_value_or_none(comp.shape, g, program.guard_arena())
-            crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
-            # A deferred-length ALLOCATABLE CHARACTER component is split
-            # record storage; its DEALLOCATE / ALLOCATED answer through the
-            # ``char_component_ref`` adapter, never the raw storage struct.
-            from alforce.lowering._component_access import wrap_char_component_access as _wcca_bf
-            from alforce.lowering.bound_array import decl_cpp_type as _dcpt_bf
-            if ct is not None:
-                m_acc = _wcca_bf(
-                    m_acc,
-                    _dcpt_bf(ct, cshape if isinstance(cshape, (ShapeSpec, NoShape)) else NoShape(),
-                             crole, int_width, real_width, program=program),
-                    sc_expr, mname, False,
+            member_cases: list[tuple[GuardID, list[CppStatement]]] = []
+            for cg, comp, crole, ct, cshape in _iter_component_cases(program, arena, mgv, active_guard):
+                if crole is not None and crole.pointer:
+                    continue
+                mname = DEFAULT_TARGET.safe_ident(
+                    source_scalar_str(program.node(comp.entity.declaration_node).syntax.source, "name").strip().lower()
                 )
-            if crole is not None and crole.allocatable:
-                sub_fin: list[CppStatement] = []
-                if isinstance(ct, DerivedTypeExpr) or isinstance(ct, UnlimitedPolymorphicTypeExpr):
-                    if not (isinstance(ct, DerivedTypeExpr) and ct.type_id in next_seen):
-                        sub_fin.extend(
-                            emit_finalize_object(
-                                program,
-                                m_acc,
-                                ct,
-                                crank,
-                                is_alloc=True,
-                                is_poly=isinstance(ct, UnlimitedPolymorphicTypeExpr) or ct.polymorphic,
-                                expr_is_abi_desc=False,
-                                guard=g,
-                                int_width=int_width,
-                                real_width=real_width,
-                                counter=ctr,
-                            )
-                        )
-                        if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic:
+                m_acc: CppExpression = CppMemberAccess(target=sc_expr, member=mname)
+                crank = len(cshape.dimensions) if isinstance(cshape, ShapeSpec) else 0
+                # A deferred-length ALLOCATABLE CHARACTER component is split
+                # record storage; its DEALLOCATE / ALLOCATED answer through the
+                # ``char_component_ref`` adapter, never the raw storage struct.
+                if ct is not None:
+                    m_acc = _wcca_bf(
+                        m_acc,
+                        _dcpt_bf(ct, cshape if isinstance(cshape, (ShapeSpec, NoShape)) else NoShape(),
+                                 crole, int_width, real_width, program=program),
+                        sc_expr, mname, False,
+                    )
+                if crole is not None and crole.allocatable:
+                    sub_fin: list[CppStatement] = []
+                    if isinstance(ct, (DerivedTypeExpr, UnlimitedPolymorphicTypeExpr)):
+                        if not (isinstance(ct, DerivedTypeExpr) and ct.type_id in next_seen):
                             sub_fin.extend(
-                                emit_finalize_and_dealloc_subcomponents(
-                                    program, m_acc, ct.type_id, crank,
-                                    is_alloc_outer=(crank == 0), guard=g, int_width=int_width, real_width=real_width, counter=ctr,
-                                    _seen_types=next_seen,
+                                emit_finalize_object(
+                                    program,
+                                    m_acc,
+                                    ct,
+                                    crank,
+                                    is_alloc=True,
+                                    is_poly=isinstance(ct, UnlimitedPolymorphicTypeExpr) or ct.polymorphic,
+                                    expr_is_abi_desc=False,
+                                    guard=cg,
+                                    int_width=int_width,
+                                    real_width=real_width,
+                                    counter=ctr,
                                 )
                             )
-                sub_fin.append(CppExprStmt(expr_obj=CppMethodCall(target=m_acc, method="deallocate", args=[])))
-                out.append(
-                    CppIf(
-                        cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[m_acc], is_intrinsic=True),
-                        then_body=sub_fin,
+                            if isinstance(ct, DerivedTypeExpr) and not ct.polymorphic:
+                                sub_fin.extend(
+                                    emit_finalize_and_dealloc_subcomponents(
+                                        program, m_acc, ct.type_id, crank,
+                                        is_alloc_outer=(crank == 0), guard=cg, int_width=int_width, real_width=real_width, counter=ctr,
+                                        _seen_types=next_seen,
+                                    )
+                                )
+                    sub_fin.append(CppExprStmt(expr_obj=CppMethodCall(target=m_acc, method="deallocate", args=[])))
+                    member_cases.append(
+                        (
+                            cg,
+                            [
+                                CppIf(
+                                    cond_obj=CppFunctionCall(name=runtime_name("ALLOCATED"), args=[m_acc], is_intrinsic=True),
+                                    then_body=sub_fin,
+                                )
+                            ],
+                        )
                     )
-                )
-            elif isinstance(ct, DerivedTypeExpr) and ct.type_id not in next_seen and has_alloc_or_finalizable_subcomp(program, ct.type_id):
-                out.extend(
-                    emit_finalize_and_dealloc_subcomponents(
+                elif isinstance(ct, DerivedTypeExpr) and ct.type_id not in next_seen and has_alloc_or_finalizable_subcomp(program, ct.type_id):
+                    sub_stmts = emit_finalize_and_dealloc_subcomponents(
                         program, m_acc, ct.type_id, crank,
-                        guard=g, int_width=int_width, real_width=real_width, counter=ctr,
+                        guard=cg, int_width=int_width, real_width=real_width, counter=ctr,
                         _seen_types=next_seen,
                     )
-                )
+                    if sub_stmts:
+                        member_cases.append((cg, sub_stmts))
+            _append_guarded_stmts(out, _emit_guarded_cases(program, arena, active_guard, member_cases))
         for pgv in layout.parent_types[:1]:
-            ptid = guarded_case_value_or_none(pgv, g, program.guard_arena())
-            if ptid is not None and ptid not in next_seen and has_alloc_or_finalizable_subcomp(program, ptid):
+            parent_cases: list[tuple[GuardID, list[CppStatement]]] = []
+            for pcase in pgv.cases:
+                pg = arena.and_(active_guard, pcase.guard)
+                if arena.satisfiable(pg) is Proof.NO:
+                    continue
+                ptid = pcase.value
+                if ptid in next_seen or not has_alloc_or_finalizable_subcomp(program, ptid):
+                    continue
                 pname = DEFAULT_TARGET.safe_ident(program.single_name_for(ptid.defining_entity).emitted_name)
-                out.extend(
-                    emit_finalize_and_dealloc_subcomponents(
-                        program, CppMemberAccess(target=sc_expr, member=pname), ptid, 0,
-                        guard=g, int_width=int_width, real_width=real_width, counter=ctr,
-                        _seen_types=next_seen,
-                    )
+                sub_stmts = emit_finalize_and_dealloc_subcomponents(
+                    program, CppMemberAccess(target=sc_expr, member=pname), ptid, 0,
+                    guard=pg, int_width=int_width, real_width=real_width, counter=ctr,
+                    _seen_types=next_seen,
                 )
+                if sub_stmts:
+                    parent_cases.append((pg, sub_stmts))
+            _append_guarded_stmts(out, _emit_guarded_cases(program, arena, active_guard, parent_cases))
         return out
 
     if rank == 0:
@@ -843,49 +1045,79 @@ def emit_finalize_and_dealloc_subcomponents(
                 inner=CppUnaryOp(op="*", operand=CppMethodCall(target=expr, method="data", args=[]))
             )
             if is_alloc_outer
-            else expr
+            else expr,
+            g,
         )
-    return _flat_elem_loop(expr, rank, ctr, _on_scalar)
+    cleanup_guards: list[GuardID] = []
+    for mgv in layout.members:
+        for cg, _comp, crole, ct, _cshape in _iter_component_cases(program, arena, mgv, g):
+            if crole is not None and crole.pointer:
+                continue
+            if (crole is not None and crole.allocatable) or (
+                isinstance(ct, DerivedTypeExpr)
+                and ct.type_id not in next_seen
+                and has_alloc_or_finalizable_subcomp(program, ct.type_id)
+            ):
+                cleanup_guards.append(cg)
+    for pgv in layout.parent_types[:1]:
+        for pcase in pgv.cases:
+            pg = arena.and_(g, pcase.guard)
+            if (
+                arena.satisfiable(pg) is not Proof.NO
+                and pcase.value not in next_seen
+                and has_alloc_or_finalizable_subcomp(program, pcase.value)
+            ):
+                cleanup_guards.append(pg)
+    if not cleanup_guards:
+        return []
+    cleanup_g = arena.and_(g, arena.or_(*cleanup_guards))
+    loop_stmts = _flat_elem_loop(expr, rank, ctr, lambda el: _on_scalar(el, cleanup_g))
+    return _emit_guarded_cases(program, arena, g, [(cleanup_g, loop_stmts)])
 
 
-def _has_default_init_component(
+def _default_init_guard(
     program: BoundProgram,
+    arena: GuardArena,
     type_id: TypeID,
     guard: GuardID,
     seen: frozenset[TypeID] = frozenset(),
-) -> bool:
-    """Return True if *type_id* or any nonpointer/nonallocatable ancestor/component has explicit default init."""
+) -> GuardID | None:
+    """Return the guard under *guard* where *type_id* has explicit default init, or None."""
     if type_id in seen:
-        return False
+        return None
     next_seen = seen | {type_id}
     layout = program.type_layout(type_id)
+    found: list[GuardID] = []
     for mgv in layout.members:
-        comp = guarded_case_value_or_none(mgv, guard, program.guard_arena())
-        if comp is None:
-            continue
-        decls = program.entity(comp.entity).declarations
-        if not decls:
-            continue
-        comp_decl = decls[0]
-        c_role = guarded_case_value_or_none(comp_decl.role, guard, program.guard_arena())
-        c_type = guarded_comp_type_or_none(comp_decl.type, guard, program.guard_arena())
-        c_init = guarded_case_value_or_none(comp_decl.initializer, guard, program.guard_arena())
-        if c_init is not None and not isinstance(c_init, type(None)):
-            from alforce.hir.semantic_plans import Initializer
-            if isinstance(c_init, Initializer):
-                return True
-        if (
-            isinstance(c_type, DerivedTypeExpr)
-            and not c_type.polymorphic
-            and (c_role is None or (not c_role.pointer and not c_role.allocatable))
-            and _has_default_init_component(program, c_type.type_id, guard, next_seen)
-        ):
-            return True
+        for cg, comp, c_role, c_type, _cshape in _iter_component_cases(program, arena, mgv, guard):
+            decls = program.entity(comp.entity).declarations if program.has_entity(comp.entity) else ()
+            if not decls:
+                continue
+            comp_decl = decls[0]
+            for ic in comp_decl.initializer.cases:
+                if isinstance(ic.value, Initializer):
+                    ig = arena.and_(cg, ic.guard)
+                    if arena.satisfiable(ig) is not Proof.NO:
+                        found.append(ig)
+            if (
+                isinstance(c_type, DerivedTypeExpr)
+                and not c_type.polymorphic
+                and (c_role is None or (not c_role.pointer and not c_role.allocatable))
+            ):
+                sub_g = _default_init_guard(program, arena, c_type.type_id, cg, next_seen)
+                if sub_g is not None:
+                    found.append(sub_g)
     for pgv in layout.parent_types:
-        ptid = guarded_case_value_or_none(pgv, guard, program.guard_arena())
-        if ptid is not None and _has_default_init_component(program, ptid, guard, next_seen):
-            return True
-    return False
+        for pcase in pgv.cases:
+            pg = arena.and_(guard, pcase.guard)
+            if arena.satisfiable(pg) is Proof.NO:
+                continue
+            sub_g = _default_init_guard(program, arena, pcase.value, pg, next_seen)
+            if sub_g is not None:
+                found.append(sub_g)
+    if not found:
+        return None
+    return arena.and_(guard, arena.or_(*found))
 
 
 def allocatable_intent_out_final_stmts(
@@ -1059,23 +1291,25 @@ def emit_intent_out_reset(
                 guard=guard, int_width=int_width, real_width=real_width, counter=ctr,
             )
         )
-        if _has_default_init_component(program, type_expr.type_id, guard):
+        arena = program.guard_arena()
+        init_g = _default_init_guard(program, arena, type_expr.type_id, guard)
+        if init_g is not None:
             t_cpp = emit_type(type_expr_to_cpp(type_expr, int_width, real_width, program=program))
+            reset_stmts: list[CppStatement]
             if rank == 0:
-                stmts.append(
+                reset_stmts = [
                     CppExprStmt(expr_obj=CppBinaryOp(left=var_ref, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
-                )
+                ]
             else:
-                stmts.extend(
-                    _flat_elem_loop(
-                        var_ref,
-                        rank,
-                        ctr,
-                        lambda el: [
-                            CppExprStmt(expr_obj=CppBinaryOp(left=el, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
-                        ],
-                    )
+                reset_stmts = _flat_elem_loop(
+                    var_ref,
+                    rank,
+                    ctr,
+                    lambda el: [
+                        CppExprStmt(expr_obj=CppBinaryOp(left=el, op=" = ", right=CppFunctionCall(name=t_cpp, args=[])))
+                    ],
                 )
+            _append_guarded_stmts(stmts, _emit_guarded_cases(program, arena, guard, [(init_g, reset_stmts)]))
 
     if not stmts:
         return []
@@ -1220,16 +1454,5 @@ def emit_scope_exit_cleanup(
                         per_arm_cleanups.append((g_rts, arm_stmts))
         if not per_arm_cleanups:
             continue
-        true_g = arena.true()
-        if (
-            len(per_arm_cleanups) == 1
-            and arena.implies(true_g, per_arm_cleanups[0][0]) is Proof.YES
-        ):
-            stmts.extend(per_arm_cleanups[0][1])
-        else:
-            covered = arena.or_(*(ga for ga, _ in per_arm_cleanups))
-            rem = arena.and_(true_g, arena.not_(covered))
-            if arena.satisfiable(rem) is not Proof.NO:
-                per_arm_cleanups.append((rem, []))
-            stmts.extend(guarded_statements(program, arena, true_g, per_arm_cleanups))
+        _append_guarded_stmts(stmts, _emit_guarded_cases(program, arena, arena.true(), per_arm_cleanups))
     return stmts

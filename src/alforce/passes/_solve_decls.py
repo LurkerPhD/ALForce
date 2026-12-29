@@ -612,7 +612,7 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                             continue
                         ent_scope = rc.entity_id.scope
                         ent_name = builder.entity_name(rc.entity_id).lower()
-                        for ent_arm in builder.decl_arms_for_scope(ent_scope).get(ent_name, ()):
+                        for ent_arm in builder.decl_arms_for_key(ent_scope, ent_name):
                             dt_inner = _derived_type_name_from_var_type(ent_arm.var_type)
                             if not dt_inner:
                                 continue
@@ -2297,6 +2297,117 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
 
     resolved_refs: dict[ReferenceID, BoundReference] = {}
 
+    def _write_dereferences_pointer_component(
+        ref_node_id: NodeID,
+        root_eid: EntityID,
+        eff_guard: GuardID,
+        is_pointer_assoc: bool,
+    ) -> bool:
+        """Return True iff writing *ref_node_id* defines a POINTER component's target (F2018 8.5.10 NOTE 3).
+
+        In a variable definition context (``is_pointer_assoc=False``), any POINTER
+        component along the component chain (e.g. ``D%work(i,j,k) = 0.0`` or
+        ``D%p%field = 1``) dereferences to its target, which is not a subobject of
+        the ``INTENT(IN)`` dummy.  In a pointer association context
+        (``is_pointer_assoc=True``, e.g. ``D%work => t`` or ``ALLOCATE(D%work)``),
+        only a POINTER strictly *preceding* the final component dereferences out of
+        the dummy; the final component itself is being re-associated as a subobject.
+        """
+        if not builder.has_source_node(ref_node_id):
+            return False
+        cur_n: Any = builder.source_node(ref_node_id)
+        cur_st = cur_n.node_id.structural_path
+        cur_tag = str(cur_st[1]) if len(cur_st) > 1 else ""
+        if cur_tag == "SubstringRef":
+            sub_tgt = source_single_field(cur_n, "target")
+            if isinstance(sub_tgt, SourceChild) and builder.has_source_node(sub_tgt.node_id):
+                cur_n = builder.source_node(sub_tgt.node_id)
+                cur_st = cur_n.node_id.structural_path
+                cur_tag = str(cur_st[1]) if len(cur_st) > 1 else ""
+        chain: list[str] = []
+        while cur_n is not None and cur_tag in ("MemberAccess", "MemberArrayRef"):
+            mname = source_scalar_str(cur_n, "member").strip().lower()
+            if mname:
+                chain.append(mname)
+            t_fld = source_single_field(cur_n, "target")
+            if isinstance(t_fld, SourceChild) and builder.has_source_node(t_fld.node_id):
+                cur_n = builder.source_node(t_fld.node_id)
+                cur_st = cur_n.node_id.structural_path
+                cur_tag = str(cur_st[1]) if len(cur_st) > 1 else ""
+            else:
+                break
+        if not chain:
+            return False
+        chain.reverse()
+        check_chain = chain[:-1] if is_pointer_assoc else chain
+        if not check_chain:
+            return False
+        root_tgv = entity_type_gvs.get(root_eid)
+        if root_tgv is None:
+            return False
+        sat_root_cases = [
+            c for c in root_tgv.cases
+            if arena.satisfiable(arena.and_(eff_guard, c.guard)) is not Proof.NO
+        ]
+        if not sat_root_cases:
+            return False
+        for rc_t in sat_root_cases:
+            cur_g = arena.and_(eff_guard, rc_t.guard)
+            cur_t: TypeExpr | None = rc_t.value
+            found_ptr = False
+            for mname in check_chain:
+                if not isinstance(cur_t, DerivedTypeExpr):
+                    break
+                dt_rec = builder.derived_type_for_id(cur_t.type_id)
+                if dt_rec is None:
+                    break
+                matched_m = next(
+                    (
+                        m for m in dt_rec.members
+                        if m.name == mname
+                        and arena.satisfiable(arena.and_(cur_g, m.guard)) is not Proof.NO
+                    ),
+                    None,
+                )
+                if matched_m is None:
+                    for anc_g, anc_dt in builder.derived_type_ancestors(cur_t.type_id, cur_g):
+                        if anc_dt.name == mname:
+                            cur_t = DerivedTypeExpr(type_id=anc_dt.type_id, polymorphic=False, parameters=())
+                            break
+                        anc_eff = arena.and_(cur_g, anc_g)
+                        matched_m = next(
+                            (
+                                m for m in anc_dt.members
+                                if m.name == mname
+                                and arena.satisfiable(arena.and_(anc_eff, m.guard)) is not Proof.NO
+                            ),
+                            None,
+                        )
+                        if matched_m is not None:
+                            cur_g = anc_eff
+                            break
+                    else:
+                        break
+                    if matched_m is None:
+                        continue
+                if matched_m.is_pointer:
+                    found_ptr = True
+                    break
+                m_tgv = entity_type_gvs.get(matched_m.entity_id)
+                if m_tgv is None:
+                    break
+                next_t = next(
+                    (
+                        mc.value for mc in m_tgv.cases
+                        if arena.satisfiable(arena.and_(cur_g, matched_m.guard, mc.guard)) is not Proof.NO
+                    ),
+                    None,
+                )
+                cur_t = next_t
+            if not found_ptr:
+                return False
+        return True
+
     for ref in builder.ref_records():
         res = builder.resolve_name_in_scope(ref.scope_id, ref.name, ref.guard)
         if arena.satisfiable(res.ambiguous_guard) is not Proof.NO:
@@ -2343,7 +2454,12 @@ def solve_declarations_and_refs(state: SemanticSolveState) -> None:
                 ]
                 if in_guards:
                     overlap = arena.and_(rc.guard, arena.or_(*in_guards))
-                    if arena.satisfiable(overlap) is not Proof.NO:
+                    if (
+                        arena.satisfiable(overlap) is not Proof.NO
+                        and not _write_dereferences_pointer_component(
+                            ref.node_id, eid, overlap, ref.is_pointer_assoc
+                        )
+                    ):
                         _emit_conf(
                             CellKey(ref.node_id, "R4", "intent_in_write"),
                             "E_CONFLICT",

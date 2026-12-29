@@ -479,6 +479,8 @@ def _swap_forall_outer_lhs_name(expr: CppExpression, snap_to_lhs: Mapping[str, s
     if isinstance(expr, CppArrayRef):
         if expr.name in snap_to_lhs:
             return _dc_replace_lhs(expr, name=snap_to_lhs[expr.name])
+    elif isinstance(expr, CppSubstringRef) and expr.base_expr is not None:
+        return _dc_replace_lhs(expr, base_expr=_swap_forall_outer_lhs_name(expr.base_expr, snap_to_lhs))
     elif isinstance(expr, (CppFortranArrayRef, CppVariableRef, CppSubstringRef, CppSliceRef)):
         snap_key = expr.safe_name or expr.name
         if snap_key in snap_to_lhs:

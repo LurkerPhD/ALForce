@@ -845,7 +845,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
                         orig = rc.edge.original_name.lower() if rc.edge is not None else low
                         arms = tuple(
                             a
-                            for a in self.builder.decl_arms_for_scope(rc.entity_id.scope).get(orig, ())
+                            for a in self.builder.decl_arms_for_key(rc.entity_id.scope, orig)
                             if a.entity_id == rc.entity_id
                         )
                         if arms:
@@ -1061,7 +1061,7 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.COMPLEX, 8), (origin,))]
         if fn_name == "INT1":
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 1), (origin,))]
-        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
+        if fn_name in ("INT2", "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "UNLINK", "FSEEK", "SLEEP", "SYSTEM"):
             if fn_name == "INT2":
                 return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 2), (origin,))]
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
@@ -1282,7 +1282,8 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
         if fn_name in (
             "SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP", "LOG", "ALOG", "DLOG", "CLOG",
             "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS",
-            "TAN", "DTAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
+            "TAN", "DTAN", "COTAN", "DCOTAN", "CCOTAN", "ZCOTAN",
+            "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
             "ASINH", "ACOSH", "ATANH", "SIND", "COSD", "TAND", "ATAND", "ATAN2D",
             "ERF", "ERFC", "GAMMA", "LGAMMA", "LOG_GAMMA",
             "FRACTION", "NEAREST", "RRSPACING", "SCALE", "SET_EXPONENT", "SPACING",
@@ -1558,5 +1559,19 @@ class _ConstTypesMixin(_ConstEvaluatorBase):
             return self.infer_expr_type_under_guard(
                 actuals[0][1], scope_id, active_guard, local_types=local_types
             )
+        mod_res_ct = self.builder.resolve_name_in_scope(scope_id, fn_name.lower(), active_guard)
+        out_im: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+        for mc in mod_res_ct.cases:
+            im_spec = self.builder.intrinsic_module_entity(mc.entity_id)
+            if (
+                im_spec is not None
+                and im_spec.kind_category == "intrinsic_proc"
+                and isinstance(im_spec.fortran_type, IntrinsicTypeExpr)
+            ):
+                cg = self.arena.and_(active_guard, mc.guard)
+                if self.arena.satisfiable(cg) is not Proof.NO:
+                    out_im.append((cg, im_spec.fortran_type, (origin,)))
+        if out_im:
+            return out_im
         return []
 

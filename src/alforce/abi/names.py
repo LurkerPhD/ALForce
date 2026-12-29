@@ -201,6 +201,19 @@ def char_array_elems_fn_name() -> str:
     return "f2c::char_array_elems"
 
 
+def char_array_c_ptr_fn_name() -> str:
+    """C++ name of the helper that exposes a CHARACTER object's contiguous
+    storage as C ``char*`` across a ``BIND(C)`` boundary (F2018 18.3.1).
+
+    The C-interoperable sibling of ``char_array_elems_fn_name``: returns
+    ``char*`` instead of the Fortran-ABI ``f2c::fstring<0>*`` marker so
+    ``BIND(C)`` call sites pass local ``array<fstring<1>>``, ``fstrs_view``,
+    character descriptors, and character scalars uniformly to ``char*``
+    parameters.  Owned here rather than hand-concatenated (Invariant 2).
+    """
+    return "f2c::char_array_c_ptr"
+
+
 def write_substr_all_fn_name() -> str:
     """C++ name of the helper that writes one substring range into EVERY
     element of a CHARACTER array (``r(:)(i:i) = c``).
@@ -770,6 +783,7 @@ _IO_RUNTIME_TOKENS = (
     "f2c::backspace", "f2c::endfile", "f2c::flush", "f2c::wait",
     "f2c::get_unit", "f2c::io_", "f2c::set_io", "f2c::find_unit",
     "f2c::is_iostat", "f2c::internal_read", "f2c::fortran_isatty",
+    "f2c::fortran_fstat",
 )
 _WRITE_RUNTIME_TOKENS = (
     "f2c::write", "write_builder", "f2c::sprintf", "sprintf_builder",
@@ -1211,3 +1225,13 @@ def ew_map_fn_name(rank: int) -> str:
 def as_rank_fn_name(rank: int) -> str:
     """Return the C++ runtime helper stamping a known compile-time rank onto a lazy/section expr."""
     return f"f2c::as_rank<{rank}>"
+
+
+def dtio_child_begin_fn_name() -> str:
+    """Return the C++ runtime helper entering an external defined-I/O child transfer."""
+    return "f2c::dtio_child_begin"
+
+
+def dtio_child_end_fn_name() -> str:
+    """Return the C++ runtime helper leaving an external defined-I/O child transfer."""
+    return "f2c::dtio_child_end"

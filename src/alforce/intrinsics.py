@@ -685,18 +685,21 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
 # for that rule rather than the rule.  A name absent here leaves the node
 # untyped, which is what H008 exempts an intrinsic call for.
 CHARACTER_RESULT_INTRINSICS: dict = {
-    "TRIM":    None,  # f2c::trim     — LEN_TRIM(STRING)
-    "ADJUSTL": None,  # f2c::adjustl  — LEN(STRING)
-    "ADJUSTR": None,  # f2c::adjstr   — LEN(STRING)
-    "CHAR":    1,     # static_cast<char> — LEN=1
-    "ACHAR":   1,     # static_cast<char> — LEN=1
-    "NEW_LINE": 1,    # f2c::new_line — LEN=1
-    "REPEAT":  None,  # f2c::repeat   — NCOPIES*LEN(STRING)
+    "TRIM":             None,  # f2c::trim             — LEN_TRIM(STRING)
+    "ADJUSTL":          None,  # f2c::adjustl          — LEN(STRING)
+    "ADJUSTR":          None,  # f2c::adjstr           — LEN(STRING)
+    "CHAR":             1,     # static_cast<char>     — LEN=1
+    "ACHAR":            1,     # static_cast<char>     — LEN=1
+    "NEW_LINE":         1,     # f2c::new_line         — LEN=1
+    "REPEAT":           None,  # f2c::repeat           — NCOPIES*LEN(STRING)
+    "COMPILER_VERSION": None,  # f2c::compiler_version — processor-dependent LEN (F2018 16.10.2.7)
+    "COMPILER_OPTIONS": None,  # f2c::compiler_options — processor-dependent LEN (F2018 16.10.2.6)
 }
 
 ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "DABS", "SQRT", "DSQRT",
     "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN",
+    "COTAN", "DCOTAN", "CCOTAN", "ZCOTAN",
     "ASIN", "ACOS", "ATAN", "DATAN",
     # ATAN2/DATAN2 are elemental (F2018 16.9.22), and their runtime helpers
     # (``f2c::atan2`` / ``atan2_double``) take two REAL scalars only, so an
@@ -853,6 +856,10 @@ FORTRAN_INTRINSIC_TO_C = {
     "DCOS":   "std::cos",
     "TAN":    "std::tan",
     "DTAN":   "std::tan",
+    "COTAN":  "f2c::cotan",
+    "DCOTAN": "f2c::cotan",
+    "CCOTAN": "f2c::cotan",
+    "ZCOTAN": "f2c::cotan",
     "ACOS":   "std::acos",
     "ASIN":   "std::asin",
     "EXP":    "std::exp",
@@ -1413,6 +1420,10 @@ FORTRAN_INTRINSIC_TO_C = {
     # single source on the C++ side is the runtime (io.h).
     "IS_IOSTAT_END": "f2c::is_iostat_end",
     "IS_IOSTAT_EOR": "f2c::is_iostat_eor",
+    # ISO_FORTRAN_ENV transformational functions (F2018 16.10.2.7 / 16.10.2.6):
+    # zero-argument default CHARACTER scalars of processor-dependent length.
+    "COMPILER_VERSION": "f2c::compiler_version",
+    "COMPILER_OPTIONS": "f2c::compiler_options",
     # MOVE_ALLOC(FROM, TO) — F2018 16.9.137, the intrinsic SUBROUTINE that
     # transfers FROM's allocation (and its bounds/type) to TO, deallocating
     # TO first if it is allocated and leaving FROM unallocated.  A subroutine
@@ -1547,6 +1558,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "FGETC":       "f2c::fortran_fgetc",
     "FPUTC":       "f2c::fortran_fputc",
     "FTELL":       "f2c::fortran_ftell",
+    "FSTAT":       "f2c::fortran_fstat",
+    "GETCWD":      "f2c::fortran_getcwd",
     "ISATTY":      "f2c::fortran_isatty",
     "UNLINK":      "f2c::unlink",
     "ABORT":       "f2c::abort",
@@ -1931,7 +1944,7 @@ OPERAND_TYPE_INTRINSICS = frozenset({
     # operand's type and kind.  ATAN2's two operands are required to have the
     # same type, so folding ``_promote`` over them is the standard's answer
     # rather than a choice between them.
-    "SQRT", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
+    "SQRT", "SIN", "COS", "TAN", "COTAN", "ASIN", "ACOS", "ATAN", "ATAN2",
     "SINH", "COSH", "TANH", "EXP", "LOG", "LOG10",
     # MOD/MODULO: "the value of the result is ...; the type and kind type
     # parameter are those of the arguments" (F2018 16.9.117 / 16.9.130) — the
@@ -2301,6 +2314,7 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP",
     "LOG", "ALOG", "DLOG", "CLOG", "LOG10", "ALOG10", "DLOG10",
     "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS", "TAN", "DTAN",
+    "COTAN", "DCOTAN", "CCOTAN", "ZCOTAN",
     "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
     "IAND", "IOR", "IEOR", "ISHFT", "ISHFTC", "IBSET", "IBCLR", "BTEST",
     "IBITS", "NOT", "POPCNT", "POPPAR", "LEADZ", "TRAILZ",
@@ -2329,11 +2343,12 @@ INTRINSIC_FUNCTION_NAMES: frozenset[str] = frozenset({
     "COMMAND_ARGUMENT_COUNT", "IARGC", "LNBLNK", "MCLOCK", "MCLOCK8", "TIME",
     "RAND", "RAN", "IRAND",
     "IS_CONTIGUOUS", "IS_IOSTAT_END", "IS_IOSTAT_EOR",
+    "COMPILER_VERSION", "COMPILER_OPTIONS",
     "IEEE_IS_FINITE", "IEEE_IS_NAN", "IEEE_SUPPORT_INF", "IEEE_SUPPORT_NAN", "IEEE_VALUE",
     "C_LOC", "C_FUNLOC", "C_ASSOCIATED", "C_SIZEOF",
     "SIZEOF", "STORAGE_SIZE", "TRANSFER", "LOC", "MALLOC", "MVBITS",
     "ALLOCATED", "ASSOCIATED", "NULL",
-    "FGETC", "FPUTC", "FTELL", "ISATTY", "UNLINK", "FSEEK", "SYSTEM",
+    "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "ISATTY", "UNLINK", "FSEEK", "SYSTEM",
 })
 
 INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({
@@ -2343,7 +2358,7 @@ INTRINSIC_SUBROUTINE_NAMES: frozenset[str] = frozenset({
     "FLUSH", "ABORT", "TRACEBACKQQ",
     "GETENV", "GET_ENVIRONMENT_VARIABLE", "GETARG", "GET_COMMAND", "GET_COMMAND_ARGUMENT",
     "EXECUTE_COMMAND_LINE", "EXIT", "MOVE_ALLOC", "FREE",
-    "FGETC", "FPUTC", "FTELL", "UNLINK", "FSEEK", "SLEEP", "SYSTEM", "PERROR",
+    "FGETC", "FPUTC", "FTELL", "FSTAT", "GETCWD", "UNLINK", "FSEEK", "SLEEP", "SYSTEM", "PERROR",
 })
 
 BUILTIN_ARG_STRATEGIES: frozenset[str] = frozenset({
@@ -2408,6 +2423,8 @@ BUILTIN_ARG_STRATEGY = {
     "fgetc":          "passthrough",
     "fputc":          "passthrough",
     "ftell":          "passthrough",
+    "fstat":          "passthrough",
+    "getcwd":         "passthrough",
     "unlink":         "passthrough",
     # MVBITS(FROM, FROMPOS, LEN, TO, TOPOS): only TO is INTENT(INOUT); FROM
     # and the three positions are INTENT(IN) and are read as VALUES, so the
@@ -2515,12 +2532,12 @@ INTRINSIC_PROCEDURE_SIGNATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     # REAL(4) → REAL(4): the elementary functions and the rounding ones.
     **{n: ("real", ("real",)) for n in (
         "ABS", "AINT", "ANINT", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN",
-        "ATANH", "COS", "SIN", "TAN", "COSH", "SINH", "TANH", "ALOG",
+        "ATANH", "COS", "SIN", "TAN", "COTAN", "COSH", "SINH", "TANH", "ALOG",
         "ALOG10", "EXP")},
     # DOUBLE PRECISION → DOUBLE PRECISION: the D-prefixed specifics.
     **{n: ("dbl", ("dbl",)) for n in (
         "DABS", "DINT", "DNINT", "DACOS", "DACOSH", "DASIN", "DASINH",
-        "DATAN", "DATANH", "DCOS", "DSIN", "DTAN", "DCOSH", "DSINH",
+        "DATAN", "DATANH", "DCOS", "DSIN", "DTAN", "DCOTAN", "DCOSH", "DSINH",
         "DTANH", "DLOG", "DLOG10", "DEXP")},
     # Two REAL operands.
     **{n: ("real", ("real", "real")) for n in ("SIGN", "AMOD", "DIM")},
@@ -2537,10 +2554,10 @@ INTRINSIC_PROCEDURE_SIGNATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "INDEX": ("int", ("char", "char")),
     # COMPLEX → COMPLEX.
     **{n: ("cplx", ("cplx",))
-       for n in ("CONJG", "CCOS", "CEXP", "CLOG", "CSIN", "CSQRT")},
+       for n in ("CONJG", "CCOS", "CEXP", "CLOG", "CSIN", "CSQRT", "CCOTAN")},
     **{n: ("dcplx", ("dcplx",))
        for n in ("DCONJG", "CDCOS", "CDEXP", "CDLOG", "CDSIN", "CDSQRT",
-                 "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT")},
+                 "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT", "ZCOTAN")},
     # COMPLEX → REAL (the modulus and the imaginary part).
     **{n: ("real", ("cplx",)) for n in ("CABS", "AIMAG")},
     **{n: ("dbl", ("dcplx",)) for n in ("CDABS", "ZABS", "DIMAG")},
@@ -2709,6 +2726,79 @@ INTRINSIC_MODULE_KIND_ARRAYS = {
         "CHARACTER_KINDS": [1],
     },
 }
+
+# Intrinsic-module derived types, typed pointer constants, and procedures
+# registered by HIR association closure (``alforce.hir.associations``).
+# Keeping the canonical name sets here allows ABI/stub layers (which must not
+# import ``alforce.hir``) to share the exact same authority table.
+INTRINSIC_MODULE_TYPES: dict[str, frozenset[str]] = {
+    "ISO_C_BINDING": frozenset({"c_ptr", "c_funptr"}),
+}
+
+INTRINSIC_MODULE_TYPED_CONSTANTS: dict[str, frozenset[str]] = {
+    "ISO_C_BINDING": frozenset({"c_null_ptr", "c_null_funptr"}),
+}
+
+INTRINSIC_MODULE_PROCEDURES: dict[str, frozenset[str]] = {
+    "ISO_C_BINDING": frozenset({
+        "c_loc",
+        "c_funloc",
+        "c_associated",
+        "c_sizeof",
+        "c_f_pointer",
+        "c_f_procpointer",
+    }),
+    "IEEE_ARITHMETIC": frozenset({
+        "ieee_value",
+        "ieee_is_nan",
+        "ieee_is_finite",
+        "ieee_support_inf",
+        "ieee_support_nan",
+        "ieee_is_normal",
+        "ieee_support_datatype",
+        "ieee_copy_sign",
+    }),
+    "OMP_LIB": frozenset({
+        "omp_get_num_threads",
+        "omp_get_max_threads",
+        "omp_get_thread_num",
+        "omp_get_num_procs",
+        "omp_in_parallel",
+        "omp_set_num_threads",
+        "omp_get_wtime",
+        "omp_get_wtick",
+    }),
+    "ISO_FORTRAN_ENV": frozenset({
+        "compiler_version",
+        "compiler_options",
+    }),
+    "IFPORT": frozenset({"isatty", "fstat", "getcwd"}),
+}
+
+
+def intrinsic_module_known_entities() -> dict[str, frozenset[str]]:
+    """Return ``{module_name_lower: frozenset(entity_name_lower)}`` across all intrinsic modules."""
+    acc: dict[str, set[str]] = {}
+    for mapping in (
+        INTRINSIC_MODULE_CONSTANTS,
+        INTRINSIC_MODULE_CONSTANT_VALUES,
+        INTRINSIC_MODULE_KINDS,
+        INTRINSIC_MODULE_KIND_ARRAYS,
+    ):
+        for mod_name, entries in mapping.items():
+            bucket = acc.setdefault(mod_name.lower(), set())
+            for ent_name in entries:
+                bucket.add(ent_name.lower())
+    for name_sets in (
+        INTRINSIC_MODULE_TYPES,
+        INTRINSIC_MODULE_TYPED_CONSTANTS,
+        INTRINSIC_MODULE_PROCEDURES,
+    ):
+        for mod_name, names in name_sets.items():
+            bucket = acc.setdefault(mod_name.lower(), set())
+            for ent_name in names:
+                bucket.add(ent_name.lower())
+    return {mod_name: frozenset(names) for mod_name, names in acc.items()}
 
 
 def intrinsic_module_kind_array(fortran_name: str) -> Optional[list]:

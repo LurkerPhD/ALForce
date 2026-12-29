@@ -187,6 +187,12 @@ class CppStructMember:
     # holds a pre-rendered string (literals), ``init_expr`` a node the
     # emitter renders.  At most one of the two is set.
     init_expr: Optional['CppExpression'] = None
+    # True when ``init`` / ``init_expr`` on an array component is a SCALAR
+    # broadcast initializer (F2018 7.5.4.6 / 10.2.1.3), matching
+    # ``CppVarDecl.init_is_scalar_fill``.  The emitter fills every element via
+    # ``farrs::filled(v)`` (or ``arr``'s fill constructor) instead of expanding
+    # an O(N) element list.
+    init_is_scalar_fill: bool = False
     # (owning module, Fortran procedure name) of a procedure-pointer
     # component's default initializer (``procedure(iface), pointer :: p =>
     # proc``).  Metadata for the header-include resolver

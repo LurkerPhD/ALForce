@@ -1160,46 +1160,65 @@ def _lower_bound_stmt_body(
                     )
                     if isinstance(lhs, CppSubstringRef):
                         lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
-                        len_target: CppExpression = (
-                            CppFortranArrayRef(
-                                name=lhs.name,
-                                safe_name=lhs.safe_name,
-                                indices=lhs.indices,
-                                module_name=lhs.module_name,
+                        if lhs.base_expr is not None:
+                            hi_w = (
+                                lhs.hi
+                                if lhs.hi is not None
+                                else CppStaticCast(
+                                    target_type="int",
+                                    inner=CppMethodCall(target=lhs.base_expr, method="len"),
+                                )
                             )
-                            if lhs.indices
-                            else CppVariableRef(
-                                name=lhs.name,
-                                safe_name=lhs.safe_name,
-                                module_name=lhs.module_name,
-                            )
-                        )
-                        hi_w = (
-                            lhs.hi
-                            if lhs.hi is not None
-                            else CppStaticCast(
-                                target_type="int",
-                                inner=CppMethodCall(target=len_target, method="len"),
-                            )
-                        )
-                        pair_stmts = [
-                            CppExprStmt(
-                                expr_obj=CppSubstringWrite(
+                            pair_stmts = [
+                                CppExprStmt(
+                                    expr_obj=CppMethodCall(
+                                        target=lhs.base_expr,
+                                        method="write_substr",
+                                        args=[lo_w, hi_w, rhs],
+                                    )
+                                )
+                            ]
+                        else:
+                            len_target: CppExpression = (
+                                CppFortranArrayRef(
+                                    name=lhs.name,
+                                    safe_name=lhs.safe_name,
+                                    indices=lhs.indices,
+                                    module_name=lhs.module_name,
+                                )
+                                if lhs.indices
+                                else CppVariableRef(
                                     name=lhs.name,
                                     safe_name=lhs.safe_name,
                                     module_name=lhs.module_name,
-                                    lo=lo_w,
-                                    hi=hi_w,
-                                    value=rhs,
-                                    indices=list(lhs.indices),
-                                    fortran_style_indices=lhs.fortran_style_indices,
-                                    flat_0based_indices=lhs.flat_0based_indices,
-                                    elem_form=lhs.elem_form,
-                                    raw_array_elem=lhs.raw_array_elem,
-                                    raw_array_lb=lhs.raw_array_lb,
                                 )
                             )
-                        ]
+                            hi_w = (
+                                lhs.hi
+                                if lhs.hi is not None
+                                else CppStaticCast(
+                                    target_type="int",
+                                    inner=CppMethodCall(target=len_target, method="len"),
+                                )
+                            )
+                            pair_stmts = [
+                                CppExprStmt(
+                                    expr_obj=CppSubstringWrite(
+                                        name=lhs.name,
+                                        safe_name=lhs.safe_name,
+                                        module_name=lhs.module_name,
+                                        lo=lo_w,
+                                        hi=hi_w,
+                                        value=rhs,
+                                        indices=list(lhs.indices),
+                                        fortran_style_indices=lhs.fortran_style_indices,
+                                        flat_0based_indices=lhs.flat_0based_indices,
+                                        elem_form=lhs.elem_form,
+                                        raw_array_elem=lhs.raw_array_elem,
+                                        raw_array_lb=lhs.raw_array_lb,
+                                    )
+                                )
+                            ]
                     elif (
                         isinstance(lhs, CppMethodCall)
                         and lhs.method in ("substr", "substr_from")

@@ -1489,13 +1489,10 @@ def _build_unit_scope_context(
         for plan in plans:
             if not plan.emitted_name:
                 continue
-            if plan.module_name and eid not in local_mpa and category == "parameter":
-                cpp_name = DEFAULT_TARGET.module_symbol(
-                    plan.module_name, plan.emitted_name,
-                )
-            elif plan.module_name and eid not in local_mpa:
-                cpp_name = DEFAULT_TARGET.module_symbol(
-                    plan.module_name, plan.emitted_name,
+            if plan.module_name:
+                cpp_name = DEFAULT_TARGET.global_var_symbol(
+                    plan.emitted_name,
+                    "" if eid in local_mpa else plan.module_name,
                 )
             else:
                 cpp_name = plan.emitted_name.lower()

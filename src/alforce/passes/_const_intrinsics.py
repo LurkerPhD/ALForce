@@ -504,7 +504,7 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                     return math.log(fv) if fv > 0.0 else None
                 return math.log10(fv) if fv > 0.0 else None
             return None
-        if fn_name in ("SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN", "ASIN", "DASIN", "ACOS", "DACOS", "ATAN", "DATAN", "SINH", "DSINH", "COSH", "DCOSH", "TANH", "DTANH") and len(vals) == 1:
+        if fn_name in ("SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN", "COTAN", "DCOTAN", "ASIN", "DASIN", "ACOS", "DACOS", "ATAN", "DATAN", "SINH", "DSINH", "COSH", "DCOSH", "TANH", "DTANH") and len(vals) == 1:
             v0 = vals[0]
             if not isinstance(v0, bool) and isinstance(v0, (int, float, Decimal)):
                 try:
@@ -518,6 +518,10 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                     res_t = math.cos(fx)
                 elif fn_name in ("TAN", "DTAN"):
                     res_t = math.tan(fx)
+                elif fn_name in ("COTAN", "DCOTAN"):
+                    tan_v = math.tan(fx)
+                    if tan_v != 0.0:
+                        res_t = 1.0 / tan_v
                 elif fn_name in ("ASIN", "DASIN") and -1.0 <= fx <= 1.0:
                     res_t = math.asin(fx)
                 elif fn_name in ("ACOS", "DACOS") and -1.0 <= fx <= 1.0:
@@ -1681,7 +1685,7 @@ class _ConstIntrinsicsMixin(_ConstEvaluatorBase):
                 if res_mg is not None:
                     out_mg.append((cg, res_mg, (*cp, node.origin)))
             return out_mg
-        if fn_name in ("SQRT", "DSQRT", "EXP", "DEXP", "LOG", "ALOG", "DLOG", "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN"):
+        if fn_name in ("SQRT", "DSQRT", "EXP", "DEXP", "LOG", "ALOG", "DLOG", "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN", "COTAN", "DCOTAN"):
             el_m = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
             if el_m:
                 return el_m

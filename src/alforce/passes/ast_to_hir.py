@@ -274,6 +274,17 @@ class FortranASTToHIRPass(Pass):
                 if new_u not in defined_mods and new_u not in _INTRINSIC_MODS:
                     queue.append(new_u)
 
+        def _can_resolve_external_module(dep_mod: str) -> bool:
+            if dep_mod in defined_mods or dep_mod in _INTRINSIC_MODS:
+                return True
+            if _find_f2cmod_for_module(dep_mod) is not None:
+                return True
+            if dep_mod in manifest_map:
+                return True
+            if _find_prebuilt_mod_for_module(dep_mod) is not None:
+                return True
+            return dep_mod in _ensure_source_mod_index()
+
         while queue:
             mname = queue.popleft()
             if mname in defined_mods or mname in _INTRINSIC_MODS:
@@ -319,7 +330,12 @@ class FortranASTToHIRPass(Pass):
                 continue
             from alforce.abi.gfortran_mod import gfortran_mod_to_fortran_stub
 
-            stub = gfortran_mod_to_fortran_stub(mod_cand, mname)
+            stub = gfortran_mod_to_fortran_stub(
+                mod_cand,
+                mname,
+                can_resolve_module=_can_resolve_external_module,
+                resolve_mod_path=_find_prebuilt_mod_for_module,
+            )
             if stub is None:
                 continue
             with tempfile.TemporaryDirectory(prefix="alforce-modstub-") as tmp_dir:

@@ -18,10 +18,14 @@
 #include <cstdio>
 #include <cctype>
 #include <ctime>
+#include <cerrno>
 #include <chrono>
 #include <type_traits>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/wait.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <direct.h>
 #endif
 #include "f2c_null.h"
 
@@ -1948,26 +1952,36 @@ template <typename T>
 struct has_first_elem_member<T,
                             std::void_t<decltype(std::declval<const T&>().first_elem())>>
     : std::true_type {};
+template <typename Src>
+inline void* char_storage_ptr(const Src& src) {
+    if constexpr (has_assoc_base_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.assoc_base()));
+    } else if constexpr (has_first_elem_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.first_elem()));
+    } else if constexpr (has_data_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.data()));
+    } else if constexpr (has_base_member<Src>::value) {
+        return const_cast<void*>(static_cast<const volatile void*>(src.base()));
+    } else {
+        return const_cast<void*>(static_cast<const volatile void*>(src));
+    }
+}
 }  // namespace detail
 
 template <typename Src>
 inline fstring<0>* char_array_elems(const Src& src) {
-    if constexpr (detail::has_assoc_base_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.assoc_base())));
-    } else if constexpr (detail::has_first_elem_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.first_elem())));
-    } else if constexpr (detail::has_data_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.data())));
-    } else if constexpr (detail::has_base_member<Src>::value) {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src.base())));
-    } else {
-        return reinterpret_cast<fstring<0>*>(
-            const_cast<void*>(static_cast<const volatile void*>(src)));
-    }
+    return reinterpret_cast<fstring<0>*>(detail::char_storage_ptr(src));
+}
+
+// Raw C ``char*`` pointer to the contiguous character storage of a CHARACTER
+// scalar or array (F2018 18.3.1 / 15.5.2.11).  Same storage-address lookup as
+// ``char_array_elems`` without the Fortran-ABI ``fstring<0>*`` marker, so a
+// BIND(C) ``char*`` parameter accepts ``array<fstring<1>>``, ``fstrs_view``,
+// ``fortran_array<fstring<0>, R>``, ``char_array_pack``, and scalar
+// ``fstring<N>`` / ``fstring_view`` / ``fstring_dyn`` uniformly.
+template <typename Src>
+inline char* char_array_c_ptr(const Src& src) {
+    return static_cast<char*>(detail::char_storage_ptr(src));
 }
 
 // ── A CHARACTER length is NONNEGATIVE (F2018 7.4.4.2) ─────────
@@ -4491,7 +4505,35 @@ inline std::string adjstr(const fortran_char& s) {
 }
 
 // ── INDEX(s, substring, back) — find substring position ──
-// Returns 0 if not found (Fortran convention)
+// Returns 0 if not found (Fortran convention).  Length-delimited byte search
+// so embedded NUL characters (e.g. ACHAR(0)) are matched as ordinary bytes
+// rather than terminating the needle (F2018 16.9.100).
+template<typename R = f2c_i4>
+inline R _index_bytes(const char* h, size_t hlen, const char* n, size_t nlen, bool back) {
+    if (nlen == 0) return back ? static_cast<R>(hlen + 1) : static_cast<R>(1);
+    if (!h || !n || nlen > hlen) return 0;
+    if (nlen == 1) {
+        if (back) {
+            for (size_t i = hlen; i-- > 0; ) {
+                if (h[i] == n[0]) return static_cast<R>(i + 1);
+            }
+        } else {
+            const char* p = static_cast<const char*>(std::memchr(h, n[0], hlen));
+            if (p) return static_cast<R>(p - h + 1);
+        }
+        return 0;
+    }
+    if (back) {
+        for (size_t i = hlen - nlen + 1; i-- > 0; ) {
+            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<R>(i + 1);
+        }
+    } else {
+        for (size_t i = 0; i + nlen <= hlen; ++i) {
+            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<R>(i + 1);
+        }
+    }
+    return 0;
+}
 
 template<typename R = f2c_i4, size_t N>
 R index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
@@ -4632,9 +4674,10 @@ inline R index(const fstring_view& s, char c, bool back = false) {
 template<typename R = f2c_i4, typename S>
 inline R index(const fstring_view& s, const substr_proxy<S>& sub, bool back = false) {
     const size_t n = sub.size();
-    if (n == 0) return 1;                                  // empty needle → 1
+    if (n == 0) return back ? static_cast<R>(s.capacity() + 1) : static_cast<R>(1);
     if (n == 1) return index<R>(s, sub.data()[0], back);    // hot case: no alloc
-    return index<R>(s, sub.str().c_str(), back);
+    const std::string needle = sub.str();
+    return _index_bytes<R>(s.data(), s.capacity(), needle.data(), needle.size(), back);
 }
 
 // Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare
@@ -4657,10 +4700,10 @@ inline R index(const fstring_view& s, const fstring<N>& sub, bool back = false) 
     return index(haystack, sub, back);
 }
 
-// Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi))
+// Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi) or ACHAR(0))
 template<typename R = f2c_i4>
 inline R index(const fstring_view& s, const std::string& sub, bool back = false) {
-    return index(s, sub.c_str(), back);
+    return _index_bytes<R>(s.data(), s.capacity(), sub.data(), sub.size(), back);
 }
 
 // Overload: fstring<N> + substring proxy (e.g. INDEX(LOW, IN_TEXT(i:i)) —
@@ -4670,15 +4713,16 @@ inline R index(const fstring_view& s, const std::string& sub, bool back = false)
 template<typename R = f2c_i4, size_t N, typename S>
 inline R index(const fstring<N>& s, const substr_proxy<S>& sub, bool back = false) {
     const size_t n = sub.size();
-    if (n == 0) return 1;                                   // empty needle → 1
+    if (n == 0) return back ? static_cast<R>(N + 1) : static_cast<R>(1);
     if (n == 1) return index<R>(s, sub.data()[0], back);     // hot case: no alloc
-    return index<R>(s, sub.str().c_str(), back);
+    const std::string needle = sub.str();
+    return _index_bytes<R>(s.data(), N, needle.data(), needle.size(), back);
 }
 
-// Overload: fstring<N> + std::string (substring result, e.g. s(i:j))
+// Overload: fstring<N> + std::string (substring result, e.g. s(i:j) or ACHAR(0))
 template<typename R = f2c_i4, size_t N>
 inline R index(const fstring<N>& s, const std::string& sub, bool back = false) {
-    return index(s, sub.c_str(), back);
+    return _index_bytes<R>(s.data(), N, sub.data(), sub.size(), back);
 }
 
 // ── Overloads: fstring_dyn (automatic-length CHARACTER, e.g.
@@ -4708,10 +4752,10 @@ inline R index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
     return index(haystack, sub, back);
 }
 
-// fstring_dyn + std::string (substring result, e.g. s(i:j))
+// fstring_dyn + std::string (substring result, e.g. s(i:j) or ACHAR(0))
 template<typename R = f2c_i4>
 inline R index(const fstring_dyn& s, const std::string& sub, bool back = false) {
-    return index(s, sub.c_str(), back);
+    return _index_bytes<R>(s.data(), s.capacity(), sub.data(), sub.size(), back);
 }
 
 // ── SCAN(s, set, back) — find first/last char in set ──
@@ -4766,7 +4810,15 @@ template<typename S> inline size_t _slen(const substr_proxy<S>& s) {
     return s.size();
 }
 template<typename S> inline const char* _sptr(const substr_proxy<S>& s) {
-    return s.data();
+    return s.size() ? s.data() : "";
+}
+template<typename SA, typename SB>
+inline size_t _slen(const _fstr_concat<SA, SB>& s) {
+    return detail::char_scalar_len(s);
+}
+template<typename SA, typename SB>
+inline const char* _sptr(const _fstr_concat<SA, SB>& s) {
+    return detail::char_scalar_data(s);
 }
 template<typename S> inline size_t _slen(const scalar_ptr<S>& s) {
     return s.ptr_ ? _slen(*s.ptr_) : 0;
@@ -4890,76 +4942,49 @@ R scan(const S& s, char c, bool back = false) {
 
 // ── INDEX(s, sub, back) — the operand-shape fallback ─────────────
 //
-// INDEX is a SUBSTRING search (F2018 16.9.118), not a character-set scan:
+// INDEX is a SUBSTRING search (F2018 16.9.100), not a character-set scan:
 // every character of the needle must match in sequence.  The overload set
-// above names one entry per spelling the lowering emits (literal / char /
-// fstring<N> / fstring_view / fstring_dyn / std::string); a shape it does not
-// name had NO entry at all — the deferred-length receiver (``fortran_char``)
-// reported by the corpus, and likewise ``INDEX(view, view)``.  This fallback
-// is written in terms of the ``_sptr`` / ``_slen`` pair, so it accepts
-// exactly the operand shapes this header defines as CHARACTER: a shape is
-// taught to the whole family by teaching it that pair (see ``scan``), never
-// by adding one more overload per intrinsic.
+// above names fast/legacy entries for common spellings; every other pair of
+// CHARACTER scalar operands — including literals, deferred-length
+// ``fortran_char``, ``fstring_dyn``, ``_fstr_concat``, and ``substr_proxy``
+// sections as either haystack or needle — is served by this fallback through
+// the single ``_sptr`` / ``_slen`` protocol pair (the same pair ``scan`` and
+// ``verify`` use).
 //
-// It is LESS specialized than every named overload above, so a spelling with
-// its own entry still gets it.  ``substr_proxy`` is EXCLUDED on purpose: a
-// section already binds the named ``index(..., const substr_proxy<S>&)``
-// overloads (which materialize a ``std::string`` first), and letting this
-// fallback take a proxy reads the section's OWNER through a view whose
-// lifetime is the full expression — a stack-use-after-scope, measured to
-// answer 0 at -O2 where the named overload answers the position.
-template<typename S, typename T>
-f2c_i4 _index_n(const S& s, const T& sub, bool back, int) {
-    const char* n = _sptr(sub);
-    const size_t nlen = n ? _slen(sub) : 0;
-    if (nlen == 0) return 1;                      // INDEX(s, '') = 1
-    const char* h = _sptr(s);
-    const size_t hlen = h ? _slen(s) : 0;
-    if (nlen > hlen) return 0;
-    if (back) {
-        for (size_t i = hlen - nlen + 1; i-- > 0; ) {
-            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<f2c_i4>(i + 1);
-        }
-    } else {
-        for (size_t i = 0; i + nlen <= hlen; ++i) {
-            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<f2c_i4>(i + 1);
-        }
-    }
-    return 0;
-}
-
-// The generic INDEX binds only when BOTH operands are CHARACTER AND neither is
-// a section (a section keeps its named overloads, above).
-template<typename X> struct _is_index_proxy : std::false_type {};
-template<typename S> struct _is_index_proxy<substr_proxy<S>> : std::true_type {};
-
+// Historically ``substr_proxy`` was excluded here because ``_sptr`` lacked a
+// direct ``substr_proxy`` overload and converted proxies to a temporary
+// ``std::string`` whose pointer dangled across statements in ``_index_n``.
+// Now ``_sptr(const substr_proxy<S>&)`` reads the live window directly AND
+// forwarding in a single call expression to ``_index_bytes<R>`` keeps any
+// temporary operand alive for the entire search, while also preserving
+// F2018's ``BACK=.TRUE.`` empty-needle result (``LEN(STRING) + 1``) and
+// arbitrary result kind ``R``.
 template<typename X, typename = void> struct _is_index_operand : std::false_type {};
 template<typename X>
 struct _is_index_operand<X, std::void_t<
         decltype(_slen(std::declval<const std::decay_t<X>&>())),
         decltype(_sptr(std::declval<const std::decay_t<X>&>()))>>
-    : std::integral_constant<bool, !_is_index_proxy<std::decay_t<X>>::value> {};
+    : std::true_type {};
 template<typename X>
 inline constexpr bool _is_index_operand_v = _is_index_operand<X>::value;
 
 template<typename R = f2c_i4, typename S, typename T,
          std::enable_if_t<_is_index_operand_v<S> && _is_index_operand_v<T>, int> = 0>
 inline R index(const S& s, const T& sub, bool back = false) {
-    return static_cast<R>(_index_n(s, sub, back, 0));
+    return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
 }
 
-// A SECTION as the HAYSTACK — ``INDEX(chrs(14:), expr)`` (F2018 9.4.2 makes
-// the section a CHARACTER value like any other).  The generic overload above
-// excludes proxies on purpose (a section already binds the named
-// ``index(..., const substr_proxy<S>&)`` overloads as its NEEDLE, and reading
-// the owner through a view there was a stack-use-after-scope).  Here the
-// proxy is the haystack, so it is MATERIALIZED first — one owned
-// ``std::string`` of the window — and the search then runs over that copy.
-// Without this the reference had no candidate at all (measured:
-// gap_dg_substr_5's ``INDEX(chrs(:12), expr)``).
+// A SECTION as the HAYSTACK — ``INDEX(chrs(14:), expr)`` (F2018 9.4.2).
+// Kept for non-``_is_index_operand`` needles such as bare ``char``
+// (``ACHAR(9)``); when ``sub`` itself satisfies ``_is_index_operand``,
+// dispatch straight to ``_index_bytes`` without allocating a copy of ``s``.
 template<typename R = f2c_i4, typename S, typename T>
 inline R index(const substr_proxy<S>& s, const T& sub, bool back = false) {
-    return index<R>(s.str(), sub, back);
+    if constexpr (_is_index_operand_v<T>) {
+        return _index_bytes<R>(_sptr(s), _slen(s), _sptr(sub), _slen(sub), back);
+    } else {
+        return index<R>(s.str(), sub, back);
+    }
 }
 
 // ── Padded comparison over any CHARACTER value ─────────────────
@@ -5845,6 +5870,66 @@ inline char_out_slot make_char_out_slot(substr_proxy<S> p) {
 template<typename T>
 inline char_out_slot make_char_out_slot(common_ref<T> s) {
     return make_char_out_slot(static_cast<T&>(s));
+}
+
+// ── GETCWD — GNU/IFPORT extension ────────────────────────────────
+// Stores the current working directory into C, left-justified and blank-padded
+// to C's declared CHARACTER length without a NUL terminator.  Returns 0 on
+// success or nonzero errno (ERANGE if C is too short; C is blanked on error).
+// Supports both function form `st = getcwd(c)` and subroutine form
+// `call getcwd(c [, status])`.  Uses the `fortran_` prefix to avoid hiding
+// POSIX `::getcwd` inside `namespace f2c`.
+template<typename Str>
+inline f2c_i4 fortran_getcwd(Str&& c) {
+    char_out_slot slot = make_char_out_slot(c);
+    std::vector<char> buf(4096);
+    int err = 0;
+    for (;;) {
+#if defined(_WIN32)
+        char* ok = ::_getcwd(buf.data(), static_cast<int>(buf.size()));
+#else
+        char* ok = ::getcwd(buf.data(), buf.size());
+#endif
+        if (ok != nullptr) {
+            err = 0;
+            break;
+        }
+        err = errno;
+        if (err == ERANGE && buf.size() < (size_t(1) << 20)) {
+            buf.resize(buf.size() * 2);
+            continue;
+        }
+        break;
+    }
+    if (err != 0) {
+        if (slot.data != nullptr && slot.len > 0) {
+            std::memset(slot.data, ' ', slot.len);
+        }
+        return static_cast<f2c_i4>(err);
+    }
+    const size_t path_len = std::strlen(buf.data());
+    if (path_len > slot.len) {
+        if (slot.data != nullptr && slot.len > 0) {
+            std::memset(slot.data, ' ', slot.len);
+        }
+        return static_cast<f2c_i4>(ERANGE);
+    }
+    if (slot.data != nullptr && slot.len > 0) {
+        if (path_len > 0) {
+            std::memcpy(slot.data, buf.data(), path_len);
+        }
+        if (path_len < slot.len) {
+            std::memset(slot.data + path_len, ' ', slot.len - path_len);
+        }
+    }
+    return f2c_i4(0);
+}
+
+template<typename Str, typename S>
+inline f2c_i4 fortran_getcwd(Str&& c, S& status) {
+    const f2c_i4 st = fortran_getcwd(c);
+    status = static_cast<S>(st);
+    return st;
 }
 
 inline std::string _char_in_str(const char* s) {
@@ -6959,6 +7044,25 @@ inline auto concat_arrays(const A& a, const B& b) {
     } else {
         return _cat_arr_arr(a, b);
     }
+}
+
+
+// ── ISO_FORTRAN_ENV COMPILER_VERSION() / COMPILER_OPTIONS() (F2018 16.10.2.7 / 16.10.2.6) ──
+// Both are zero-argument transformational functions returning a default
+// CHARACTER scalar of processor-dependent length.  Like TRIM / REPEAT, a
+// runtime-length CHARACTER result is represented as std::string so it composes
+// uniformly with assignment to fstring<N>/fstring_view/fstring_dyn/fortran_char,
+// LEN/LEN_TRIM/TRIM, concatenation, and formatted/list-directed I/O.
+inline std::string compiler_version() {
+#if defined(__VERSION__)
+    return std::string("ALForce (C++ " __VERSION__ ")");
+#else
+    return std::string("ALForce C++17");
+#endif
+}
+
+inline std::string compiler_options() {
+    return std::string("-std=c++17");
 }
 
 

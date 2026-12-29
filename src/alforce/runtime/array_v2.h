@@ -32,6 +32,10 @@ template<> struct common_type<f2c_c16, f2c_r4>  { using type = f2c_c16; };
 template<> struct common_type<f2c_r4,  f2c_c16> { using type = f2c_c16; };
 template<> struct common_type<f2c_c16, int>     { using type = f2c_c16; };
 template<> struct common_type<int,     f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c16, f2c_i1>  { using type = f2c_c16; };
+template<> struct common_type<f2c_i1,  f2c_c16> { using type = f2c_c16; };
+template<> struct common_type<f2c_c16, f2c_i2>  { using type = f2c_c16; };
+template<> struct common_type<f2c_i2,  f2c_c16> { using type = f2c_c16; };
 template<> struct common_type<f2c_c16, f2c_i8>  { using type = f2c_c16; };
 template<> struct common_type<f2c_i8,  f2c_c16> { using type = f2c_c16; };
 template<> struct common_type<f2c_c8,  f2c_r8>  { using type = f2c_c16; };
@@ -40,6 +44,10 @@ template<> struct common_type<f2c_c8,  f2c_r4>  { using type = f2c_c8;  };
 template<> struct common_type<f2c_r4,  f2c_c8>  { using type = f2c_c8;  };
 template<> struct common_type<f2c_c8,  int>     { using type = f2c_c8;  };
 template<> struct common_type<int,     f2c_c8>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_c8,  f2c_i1>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_i1,  f2c_c8>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_c8,  f2c_i2>  { using type = f2c_c8;  };
+template<> struct common_type<f2c_i2,  f2c_c8>  { using type = f2c_c8;  };
 template<> struct common_type<f2c_c8,  f2c_i8>  { using type = f2c_c8;  };
 template<> struct common_type<f2c_i8,  f2c_c8>  { using type = f2c_c8;  };
 } // namespace std
@@ -3705,6 +3713,29 @@ public:
     // loop with no resize: the shape is a compile-time fact.
     void fill(const T& v) { for (int i = 0; i < _total; ++i) _buf[i] = v; }
 
+    // Build an inline statically-shaped array with every element initialized
+    // to ``v``.  ``farrs`` intentionally declares no constructor so it stays
+    // an aggregate (preserving braced element-list initialization ``= {a, b}``
+    // and exact inline ABI layout ``sizeof == _total * sizeof(T)``).  A static
+    // factory preserves both invariants while letting scalar-broadcast default
+    // initializers of arbitrary size avoid expanding into an O(N) braced list.
+    //
+    // Taking ``const U&`` (defaulted to ``T``) preserves exact string-literal
+    // array-reference binding (``fstring<N>(const char(&)[M])`` with embedded
+    // NULs), accepts braced-init-lists for ``T``, and converts once before
+    // filling.
+    template<typename U = T>
+    static constexpr farrs filled(const U& v) {
+        farrs r{};
+        if constexpr (_total > 0) {
+            const T val = static_cast<T>(v);
+            for (int i = 0; i < _total; ++i) r._buf[i] = val;
+        } else {
+            (void)v;
+        }
+        return r;
+    }
+
     // ``set_lbound`` — a module array may declare a non-1 lower bound
     // (``DIMENSION X(0:9)``); the bounds are template arguments here, so
     // there is nothing to set at runtime.  The member exists so a generated
@@ -3760,14 +3791,11 @@ public:
         _as_arr() = il;
         return *this;
     }
-    // Copy assignment must write the ELEMENTS (the implicit one would be
-    // deleted anyway since the operand is an lvalue array member), so a
-    // module array copy in generated code lands in storage, not in a
-    // rebinding.
-    farrs& operator=(const farrs& v) {
-        for (int i = 0; i < _total; ++i) _buf[i] = v._buf[i];
-        return *this;
-    }
+    // Copy construction and copy assignment stay implicitly declared (Rule of
+    // Zero): C++ copies the ``T _buf[_total]`` member element-by-element, keeps
+    // ``farrs`` trivially copyable for trivially copyable ``T``, preserves
+    // aggregate status, and avoids ``-Wdeprecated-copy`` when returning by
+    // value from ``filled()``.
     template<typename V, typename = decltype(std::declval<V>().to_arr())>
     farrs& operator+=(const V& v) { _as_arr() += v; return *this; }
     template<typename V, typename = decltype(std::declval<V>().to_arr())>
@@ -5248,6 +5276,78 @@ F2C_ARR_LOGICAL_OP(||)
 F2C_ARR_EW_LOGICAL_OP(&&)
 F2C_ARR_EW_LOGICAL_OP(||)
 #undef F2C_ARR_EW_LOGICAL_OP
+
+// ── LOGICAL .AND. / .OR. between an array and a scalar (F2018 10.1.5.1, 10.1.5.4) ──
+// Logical intrinsic operations are elemental and conform an array operand
+// with a scalar operand in either order (``arr .AND. scalar``,
+// ``scalar .AND. arr``, ``arr .OR. scalar``, ``scalar .OR. arr``).  The scalar
+// operand in generated C++ may be ``bool`` (from a scalar relational expr),
+// ``f2c_l4``/``f2c_l8``/``f2c_l1``/``f2c_l2``, or a scalar wrapper exposing
+// ``explicit operator bool()`` (``common_ref``, ``data_var``, ``scalar_ptr``).
+// Excluding ``_has_to_arr`` keeps the scalar overloads disjoint from the
+// array-array overloads above; excluding ``_is_arr_type`` on the generic
+// ``_has_to_arr`` wrapper keeps it disjoint from the ``arr<T,N>`` overloads.
+template <typename S>
+inline constexpr bool _is_logical_scalar_v =
+    !_has_to_arr<std::decay_t<S>>::value &&
+    std::is_constructible_v<bool, const std::decay_t<S>&>;
+
+#define F2C_ARR_LOGICAL_SCALAR_OP(OP)                                         \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_is_logical_array_elem_v<T>                     \
+                              && _is_logical_scalar_v<S>, int> = 0>           \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const S& s) {        \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int n = a.capacity();                                           \
+        const int as = a.elem_step();                                         \
+        const bool sv = static_cast<bool>(s);                                 \
+        const T* ap = a.data();                                               \
+        f2c_l4* __restrict rp = r.data();                                     \
+        if (as == 1) {                                                        \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = f2c_l4((static_cast<bool>(ap[i]) OP sv)               \
+                                   ? F2C_LOGICAL_TRUE_4 : 0);                 \
+        } else {                                                              \
+            for (int i = 0; i < n; ++i)                                       \
+                rp[i] = f2c_l4((static_cast<bool>(ap[i * as]) OP sv)          \
+                                   ? F2C_LOGICAL_TRUE_4 : 0);                 \
+        }                                                                     \
+        return r;                                                             \
+    }                                                                         \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_is_logical_array_elem_v<T>                     \
+                              && _is_logical_scalar_v<S>, int> = 0>           \
+    inline arr<f2c_l4, N> operator OP(const S& s, const arr<T,N>& a) {        \
+        return a OP s;                                                        \
+    }
+F2C_ARR_LOGICAL_SCALAR_OP(&&)
+F2C_ARR_LOGICAL_SCALAR_OP(||)
+#undef F2C_ARR_LOGICAL_SCALAR_OP
+
+#define F2C_ARR_EW_LOGICAL_SCALAR_OP(OP)                                      \
+    template<typename A, typename S,                                          \
+             std::enable_if_t<_has_to_arr<A>::value                           \
+                              && !_is_arr_type<std::decay_t<A>>::value        \
+                              && _is_logical_array_elem_v<                    \
+                                     _to_arr_elem_t<std::decay_t<A>>>         \
+                              && _is_logical_scalar_v<S>,                     \
+                              int> = 0>                                       \
+    inline auto operator OP(const A& a, const S& s) {                         \
+        return a.to_arr() OP s;                                               \
+    }                                                                         \
+    template<typename A, typename S,                                          \
+             std::enable_if_t<_has_to_arr<A>::value                           \
+                              && !_is_arr_type<std::decay_t<A>>::value        \
+                              && _is_logical_array_elem_v<                    \
+                                     _to_arr_elem_t<std::decay_t<A>>>         \
+                              && _is_logical_scalar_v<S>,                     \
+                              int> = 0>                                       \
+    inline auto operator OP(const S& s, const A& a) {                         \
+        return s OP a.to_arr();                                               \
+    }
+F2C_ARR_EW_LOGICAL_SCALAR_OP(&&)
+F2C_ARR_EW_LOGICAL_SCALAR_OP(||)
+#undef F2C_ARR_EW_LOGICAL_SCALAR_OP
 
 // ── Same-element arrays of DIFFERENT rank ───────────────────────────────
 // Fortran requires the two operands of an array comparison to be

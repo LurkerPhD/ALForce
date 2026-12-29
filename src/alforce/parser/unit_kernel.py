@@ -502,6 +502,14 @@ def _try_read_simple_dims(
         return None
 
 
+def _is_stmt_sep(tok: ReadToken | None) -> bool:
+    """True when *tok* is a Fortran statement separator (EOL or ';', F2018 6.3.2.5)."""
+    return tok is not None and (
+        tok.kind is TokenKind.EOL
+        or (tok.kind is TokenKind.DELIMITER and tok.value == ";")
+    )
+
+
 def _consume_eols(cur: BranchCursor) -> BranchCursor:
     if cur.returns is None:
         inp = cur.current.input
@@ -4503,8 +4511,7 @@ class UnitKernel:
                 and item.last_return is None
                 and frame.phase is not InterfacePhase.BODY_LOOP
                 and not (frame.phase is InterfacePhase.RETURN
-                         and item.last_token is not None
-                         and item.last_token.kind is TokenKind.EOL)):
+                         and _is_stmt_sep(item.last_token))):
             return ReadTokenEffect(consume=False)
         obs = None if isinstance(raw_obs, CanonicalTokenChoice) else raw_obs
 
@@ -4519,7 +4526,7 @@ class UnitKernel:
         if frame.phase is InterfacePhase.HEADER:
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError("unexpected EOF in INTERFACE header")
-            if obs.kind is TokenKind.EOL:
+            if _is_stmt_sep(obs):
                 return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
             if not frame.header_kind and obs.kind is TokenKind.KEYWORD and obs.value.upper() in ("OPERATOR", "ASSIGNMENT"):
                 return ContinueProductionEffect(frame.evolve(header_kind=obs.value.upper()))
@@ -4582,7 +4589,7 @@ class UnitKernel:
                 return CallProductionEffect(
                     seg_child, ident.return_port,
                     frame.evolve(phase=InterfacePhase.AFTER_BODY_SEGMENT))
-            if obs is not None and obs.kind is TokenKind.EOL:
+            if _is_stmt_sep(obs):
                 return ReadTokenEffect(consume=True)
             if obs is None or obs.kind is TokenKind.EOF:
                 raise ValueError(f"unclosed INTERFACE {frame.name} at EOF")
@@ -4629,7 +4636,7 @@ class UnitKernel:
             return ContinueProductionEffect(frame.evolve(phase=InterfacePhase.BODY_LOOP))
 
         if frame.phase is InterfacePhase.RETURN:
-            eol_done = item.last_token is not None and item.last_token.kind is TokenKind.EOL
+            eol_done = _is_stmt_sep(item.last_token)
             if not eol_done and obs is not None and obs.kind is not TokenKind.EOF:
                 return ReadTokenEffect(consume=True)
             return _stmt_result(_build_interface_node(frame))

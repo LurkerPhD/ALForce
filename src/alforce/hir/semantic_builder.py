@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
 from enum import Enum
 from itertools import product
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar, cast
 
 from alforce.hir.associations import (
@@ -2276,6 +2277,7 @@ class CollectedRefRecord:
     guard: GuardID
     origin: OriginID
     is_write: bool
+    is_pointer_assoc: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2339,7 +2341,7 @@ class SemanticBuilder:
     )
     _sealed: bool = False
     _cells: dict[CellKey, SemanticCell] = field(default_factory=dict)
-    _dependencies: dict[CellKey, list[CellKey]] = field(default_factory=dict)
+    _dependencies: dict[CellKey, dict[CellKey, None]] = field(default_factory=dict)
     _scopes: list[ScopeID] = field(default_factory=list)
     _nodes: dict[NodeID, BoundNode] = field(default_factory=dict)
     _root_node_ids: list[NodeID] = field(default_factory=list)
@@ -2477,6 +2479,8 @@ class SemanticBuilder:
 
     _identity_guard_programs: dict[int, bool] = field(default_factory=dict)
     _decl_arms_by_scope: dict[ScopeID, dict[str, list[CollectedDeclArm]]] = field(default_factory=dict)
+    _decl_arms_by_entity: dict[EntityID, list[CollectedDeclArm]] = field(default_factory=dict)
+    _decl_arms_for_scope_cache: dict[ScopeID, Mapping[str, tuple[CollectedDeclArm, ...]]] = field(default_factory=dict)
     _scope_decls_by_key_cache: dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]] | None = None
 
     def __post_init__(self) -> None:
@@ -2645,9 +2649,7 @@ class SemanticBuilder:
             self._cells[dependent] = SemanticCell(key=dependent)
         if dependency not in self._cells:
             self._cells[dependency] = SemanticCell(key=dependency)
-        edges = self._dependencies.setdefault(dependent, [])
-        if dependency not in edges:
-            edges.append(dependency)
+        self._dependencies.setdefault(dependent, {})[dependency] = None
 
     def solve_sccs(
         self,
@@ -2665,24 +2667,24 @@ class SemanticBuilder:
         for root in list(self._cells):
             if root in indices:
                 continue
-            call_stack: list[tuple[CellKey, int]] = [(root, 0)]
+            call_stack: list[tuple[CellKey, Iterator[CellKey]]] = [
+                (root, iter(self._dependencies.get(root, ())))
+            ]
             indices[root] = lowlink[root] = index_counter
             index_counter += 1
             tarjan_stack.append(root)
             on_stack.add(root)
 
             while call_stack:
-                node, dep_pos = call_stack[-1]
-                deps = self._dependencies.get(node, ())
-                if dep_pos < len(deps):
-                    call_stack[-1] = (node, dep_pos + 1)
-                    dep = deps[dep_pos]
+                node, dep_iter = call_stack[-1]
+                dep = next(dep_iter, None)
+                if dep is not None:
                     if dep not in indices:
                         indices[dep] = lowlink[dep] = index_counter
                         index_counter += 1
                         tarjan_stack.append(dep)
                         on_stack.add(dep)
-                        call_stack.append((dep, 0))
+                        call_stack.append((dep, iter(self._dependencies.get(dep, ()))))
                     elif dep in on_stack:
                         lowlink[node] = min(lowlink[node], indices[dep])
                     continue
@@ -4266,7 +4268,14 @@ class SemanticBuilder:
                 if target_unit is not None or iface_proc is not None:
                     candidates.append((sp_name, target_unit, iface_proc, target_entry))
 
-        def _types_match(act_t: object, dum_t: TypeExpr | None, dum_is_proc: bool = False) -> bool:
+        act_fopts = self.file_compile_options(scope_id.file_id)
+
+        def _types_match(
+            act_t: object,
+            dum_t: TypeExpr | None,
+            dum_fopts: FileCompileOptions,
+            dum_is_proc: bool = False,
+        ) -> bool:
             if isinstance(act_t, ProcedureActualType):
                 return dum_is_proc
             if dum_is_proc:
@@ -4288,16 +4297,7 @@ class SemanticBuilder:
                 return False
             if act_t.category is not dum_t.category:
                 return False
-            def _eff_kw(tp: IntrinsicTypeExpr) -> int:
-                if isinstance(tp.kind, ExplicitKind) and isinstance(tp.kind.expression, IntegerLiteral):
-                    return tp.kind.expression.value
-                if tp.category in (IntrinsicCategory.INTEGER, IntrinsicCategory.LOGICAL):
-                    return self.int_width
-                if tp.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX):
-                    return self.real_width
-                return 1
-
-            return _eff_kw(act_t) == _eff_kw(dum_t)
+            return act_fopts.effective_width(act_t) == dum_fopts.effective_width(dum_t)
 
         elem_fallback: tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None, CollectedEntryRecord | None] | None = None
         for sp_name, u_rec, i_proc, e_rec in candidates:
@@ -4306,6 +4306,7 @@ class SemanticBuilder:
                     continue
                 if not is_subroutine and u_rec.unit_kind != "Function":
                     continue
+                dum_fopts = self.file_compile_options(u_rec.unit_scope.file_id)
                 dnames = list(e_rec.dummy_names if e_rec is not None else u_rec.dummy_names)
                 d_opt: dict[str, bool] = {}
                 d_type: dict[str, TypeExpr | None] = {}
@@ -4398,6 +4399,7 @@ class SemanticBuilder:
                     continue
                 if not is_subroutine and not i_proc.return_type:
                     continue
+                dum_fopts = self.file_compile_options(i_proc.scope_id.file_id)
                 dnames = list(i_proc.param_names)
                 d_opt = {dn: "OPTIONAL" in i_proc.param_attrs.get(dn, ()) for dn in dnames}
                 d_proc = {
@@ -4443,7 +4445,10 @@ class SemanticBuilder:
                     pos += 1
                 matched[dn] = (act_t, act_r)
                 dt_cands_dn = d_types_all[dn] if u_rec is not None else [d_type[dn]]
-                if not any(_types_match(act_t, cand_dt, d_proc.get(dn, False)) for cand_dt in dt_cands_dn):
+                if not any(
+                    _types_match(act_t, cand_dt, dum_fopts, d_proc.get(dn, False))
+                    for cand_dt in dt_cands_dn
+                ):
                     ok = False
                     break
                 if act_r != d_rank[dn] and not (is_elem and d_rank[dn] == 0 and act_r > 0):
@@ -4765,18 +4770,29 @@ class SemanticBuilder:
         self._require_open_write("entities")
         self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
         self._decl_arms_by_scope.setdefault(arm.scope_id, {}).setdefault(arm.var_name, []).append(arm)
+        self._decl_arms_by_entity.setdefault(arm.entity_id, []).append(arm)
         self._scope_decls_by_key_cache = None
+        self._decl_arms_for_scope_cache.pop(arm.scope_id, None)
 
     def decl_arms_for_scope(self, scope_id: ScopeID) -> Mapping[str, tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
+        cached = self._decl_arms_for_scope_cache.get(scope_id)
+        if cached is not None:
+            return cached
         by_name = self._decl_arms_by_scope.get(scope_id)
-        if not by_name:
-            return {}
-        return {name: tuple(arms) for name, arms in by_name.items()}
+        built = MappingProxyType(
+            {name: tuple(arms) for name, arms in by_name.items()} if by_name else {}
+        )
+        self._decl_arms_for_scope_cache[scope_id] = built
+        return built
 
     def decl_arms_for_key(self, scope_id: ScopeID, var_name: str) -> tuple[CollectedDeclArm, ...]:
         self._require_open_read()
         return tuple(self._decl_arms.get((scope_id, var_name), ()))
+
+    def decl_arms_for_entity(self, entity_id: EntityID) -> tuple[CollectedDeclArm, ...]:
+        self._require_open_read()
+        return tuple(self._decl_arms_by_entity.get(entity_id, ()))
 
     def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
@@ -4793,10 +4809,25 @@ class SemanticBuilder:
         arms: Sequence[CollectedDeclArm],
     ) -> None:
         self._require_open_write("entities")
+        old_arms = self._decl_arms.get((scope_id, var_name), ())
         arms_list = list(arms)
         self._decl_arms[(scope_id, var_name)] = arms_list
         self._decl_arms_by_scope.setdefault(scope_id, {})[var_name] = arms_list
+        if old_arms:
+            old_ids = {id(a) for a in old_arms}
+            for eid in {a.entity_id for a in old_arms}:
+                remaining = [
+                    a for a in self._decl_arms_by_entity.get(eid, ())
+                    if id(a) not in old_ids
+                ]
+                if remaining:
+                    self._decl_arms_by_entity[eid] = remaining
+                else:
+                    self._decl_arms_by_entity.pop(eid, None)
+        for arm in arms_list:
+            self._decl_arms_by_entity.setdefault(arm.entity_id, []).append(arm)
         self._scope_decls_by_key_cache = None
+        self._decl_arms_for_scope_cache.pop(scope_id, None)
 
     def set_entity_name(self, entity_id: EntityID, name: str) -> None:
         self._require_open_write("entities")
@@ -5140,6 +5171,8 @@ class SemanticBuilder:
         self._write_plans.clear()
         self._bound_declarations.clear()
         self._decl_arms_by_scope.clear()
+        self._decl_arms_by_entity.clear()
+        self._decl_arms_for_scope_cache.clear()
         self._scope_decls_by_key_cache = None
         self._derived_types_by_scope_name.clear()
         self._procedure_plans_cache = None

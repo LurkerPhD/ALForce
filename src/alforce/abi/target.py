@@ -641,12 +641,15 @@ class AbiTarget:
 
         A PUBLIC module variable is defined by the defining module and
         referenced through its module-mangled symbol; every other global
-        variable is referenced by its bare name — variable names are never
-        underscore-mangled (that is a procedure convention).
+        variable lives at bare file scope in the C++ global namespace and
+        must pass through ``safe_ident`` so it cannot collide with C++
+        keywords, C/POSIX global functions (e.g. ``fadd`` from ``<cmath>``),
+        or runtime header macros.  Variable names are never underscore-mangled
+        (that is a procedure convention).
         """
         if module_name:
             return self.module_symbol(module_name, name)
-        return name
+        return self.safe_ident(name)
 
     def char_len_module_symbol(self, module: str, name: str) -> str:
         """Symbol for a deferred-length ALLOCATABLE CHARACTER module variable.

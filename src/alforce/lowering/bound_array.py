@@ -747,11 +747,9 @@ def lower_array_ref_or_call(
                 raise ValueError(f"substring node missing ReferenceID: {node_id}")
             eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
             np = program.single_name_for(eid)
-            safe_name = np.emitted_name
-            from alforce.lowering.bound_expr import local_mod_param_array_eids
+            from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
 
-            is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(program)
-            eff_mod = "" if is_local_mpa else np.module_name
+            safe_name, eff_mod, is_local_mpa = resolve_module_or_local_mpa_name(program, eid, np)
             return CppSubstringRef(
                 name=safe_name if (eff_mod or is_local_mpa) else base_name,
                 safe_name=safe_name,
@@ -766,7 +764,7 @@ def lower_array_ref_or_call(
         tgt_st = tgt_syn.node_id.structural_path
         tgt_tag = str(tgt_st[1]) if len(tgt_st) > 1 else ""
         has_base_range_or_vec = False
-        if tgt_tag == "ArrayRef":
+        if tgt_tag in ("ArrayRef", "MemberArrayRef"):
             _ap_sub = source_array_subscripts(tgt_syn)
             has_base_range_or_vec = bool(
                 _ap_sub is not None
@@ -809,11 +807,9 @@ def lower_array_ref_or_call(
             if tgt_ref_id is not None:
                 eid = guarded_case_value(program.reference(tgt_ref_id).targets, tgt_bnode.source_guard, program.guard_arena())
                 np = program.single_name_for(eid)
-                safe_name = np.emitted_name
-                from alforce.lowering.bound_expr import local_mod_param_array_eids
+                from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
 
-                is_local_mpa = bool(np.module_name) and eid in local_mod_param_array_eids(program)
-                eff_mod = "" if is_local_mpa else np.module_name
+                safe_name, eff_mod, is_local_mpa = resolve_module_or_local_mpa_name(program, eid, np)
                 arr_base = (
                     safe_name
                     if (eff_mod or is_local_mpa)
@@ -843,7 +839,7 @@ def lower_array_ref_or_call(
                 )
 
         const_sub = expr_const_in_domain(program, node_id)
-        if const_sub is not None and not isinstance(const_sub, ConstArrayValue):
+        if const_sub is not None and not isinstance(const_sub, ConstArrayValue) and not is_lhs:
             return lower_const_scalar(const_sub, expr_type_in_domain(program, node_id), real_width)
         parent = lower_expr(program, base_target_id, int_width, real_width, local_vars)
         base_rank = expr_rank_in_domain(program, base_target_id)
@@ -860,6 +856,18 @@ def lower_array_ref_or_call(
                 name=runtime_name("ELEM_SUBSTR_RANKED" if base_rank > 1 else "ELEM_SUBSTR", int_width, real_width),
                 args=[parent, lo_e, hi_e],
                 is_intrinsic=True,
+            )
+        from alforce.lowering._component_access import is_char_component_access_expr
+
+        if (
+            tgt_tag in ("MemberAccess", "MemberArrayRef")
+            and not source_scalar_bool(tgt_syn, "parenthesized", False)
+            and (isinstance(parent, CppMemberAccess) or is_char_component_access_expr(parent))
+        ):
+            return CppSubstringRef(
+                base_expr=parent,
+                lo=lo_e,
+                hi=hi_e,
             )
         if (
             isinstance(parent, CppStringLiteral)
@@ -910,11 +918,9 @@ def lower_array_ref_or_call(
             raise ValueError(f"{tag} missing ReferenceID: {node_id}")
         arr_eid = guarded_case_value(program.reference(ref_id).targets, program.node(node_id).source_guard, program.guard_arena())
         np = program.single_name_for(arr_eid)
-        safe_name = np.emitted_name
-        from alforce.lowering.bound_expr import local_mod_param_array_eids
+        from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
 
-        is_local_mpa = bool(np.module_name) and arr_eid in local_mod_param_array_eids(program)
-        mod_name = "" if is_local_mpa else np.module_name
+        safe_name, mod_name, is_local_mpa = resolve_module_or_local_mpa_name(program, arr_eid, np)
         raw_base = (
             safe_name
             if (mod_name or is_local_mpa)

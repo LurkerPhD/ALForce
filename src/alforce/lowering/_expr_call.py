@@ -73,6 +73,7 @@ from alforce.hir.source_model import (
 from alforce.intrinsics import (
     BOZ_CONVERSION_VALUE_ARITY,
     BOZ_FIXED_RESULT_WIDTH,
+    FORTRAN_INTRINSIC_TO_C,
     KEYWORD_DUMMY_ORDER,
     KIND_SELECTOR_VALUE_ARITY,
     MASK_KIND_INTRINSICS,
@@ -1118,7 +1119,7 @@ def _lower_func_call_expr(
                         ]
                         _synth_targets = {
                             v.runtime_target for v in _active_vars
-                            if v.runtime_target and "::" not in v.runtime_target
+                            if v.runtime_target and ("::" not in v.runtime_target or fn_name not in FORTRAN_INTRINSIC_TO_C)
                         }
                         if len(_synth_targets) == 1:
                             synth_cname = next(iter(_synth_targets))
@@ -1135,7 +1136,7 @@ def _lower_func_call_expr(
                         and not program.entity(_eid).declarations
                     ):
                         _emitted = program.single_name_for(_eid).emitted_name
-                        if _emitted and "::" not in _emitted:
+                        if _emitted and ("::" not in _emitted or fn_name not in FORTRAN_INTRINSIC_TO_C):
                             synth_cname = _emitted
                             break
         ordered_entry = ORDERED_ARGUMENT_INTRINSICS.get(fn_name)

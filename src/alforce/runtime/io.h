@@ -1005,6 +1005,78 @@ inline f2c_l4 fortran_isatty(T unit) {
     return f2c_l4(::isatty(fileno(fp)) != 0 ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
+// FSTAT(UNIT, SARRAY [, STATUS]) — GNU/IFPORT extension: fill rank-1 integer
+// array SARRAY with POSIX stat(2) fields for the file connected to UNIT.
+// Elements 1..12 match both GNU gfortran (13 elements) and Intel IFPORT
+// (12 elements); element 13 (st_blocks) is written when SARRAY has at least
+// 13 elements.  Returns 0 on success or nonzero errno on failure, leaving
+// SARRAY untouched on failure.  Uses the `fortran_` prefix so unqualified
+// POSIX `fstat(fd, &st)` calls inside `namespace f2c` remain unambiguous.
+template <typename U, typename Arr>
+inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
+    const int u = static_cast<int>(unit);
+    units().flush_unf_buf(u);
+    FILE* fp = units().get_fp(u);
+    if (fp == nullptr) {
+        return static_cast<f2c_i4>(EBADF);
+    }
+    std::fflush(fp);
+    const int fd = fileno(fp);
+    if (fd < 0) {
+        return static_cast<f2c_i4>(EBADF);
+    }
+    struct stat sb;
+    if (::fstat(fd, &sb) != 0) {
+        const int err = errno;
+        return static_cast<f2c_i4>(err != 0 ? err : EBADF);
+    }
+    const int64_t vals[13] = {
+        static_cast<int64_t>(sb.st_dev),
+        static_cast<int64_t>(sb.st_ino),
+        static_cast<int64_t>(sb.st_mode),
+        static_cast<int64_t>(sb.st_nlink),
+        static_cast<int64_t>(sb.st_uid),
+        static_cast<int64_t>(sb.st_gid),
+        static_cast<int64_t>(sb.st_rdev),
+        static_cast<int64_t>(sb.st_size),
+        static_cast<int64_t>(sb.st_atime),
+        static_cast<int64_t>(sb.st_mtime),
+        static_cast<int64_t>(sb.st_ctime),
+#if defined(_WIN32)
+        static_cast<int64_t>(-1),
+        static_cast<int64_t>(-1),
+#else
+        static_cast<int64_t>(sb.st_blksize),
+        static_cast<int64_t>(sb.st_blocks),
+#endif
+    };
+    const int n = static_cast<int>(sarray.size());
+    const int lb = static_cast<int>(sarray.lbound(0));
+    const int count = n < 13 ? n : 13;
+    using Elem = std::decay_t<decltype(sarray(lb))>;
+    for (int i = 0; i < count; ++i) {
+        sarray(lb + i) = static_cast<Elem>(vals[i]);
+    }
+    return f2c_i4(0);
+}
+
+template <typename U, typename Arr, typename S>
+inline f2c_i4 fortran_fstat(U unit, Arr&& sarray, S& status) {
+    const f2c_i4 st = fortran_fstat(unit, sarray);
+    status = static_cast<S>(st);
+    return st;
+}
+
+template <typename U, typename T>
+inline f2c_i4 fortran_fstat(U unit, common_ref<T> sarray) {
+    return fortran_fstat(unit, static_cast<T&>(sarray));
+}
+
+template <typename U, typename T, typename S>
+inline f2c_i4 fortran_fstat(U unit, common_ref<T> sarray, S& status) {
+    return fortran_fstat(unit, static_cast<T&>(sarray), status);
+}
+
 // UNLINK(FILE [, STATUS]) — remove FILE.  STATUS is 0 on success and the
 // nonzero errno the removal failed with otherwise, which is what gfortran's
 // `_gfortran_unlink_i4_sub` reports.  It is templated for the same reason
@@ -1503,6 +1575,21 @@ struct list_stream {
     }
 };
 
+// Consume the trailing value separator of a completed list-directed token
+// (F2018 13.10.2): optional horizontal blanks followed by an optional comma
+// (or semicolon under DECIMAL='COMMA').  Any other character (including '\n',
+// '/', or the start of the next value) is put back so ~read_builder() keeps
+// record boundaries intact and the next token sees it.
+inline void consume_list_value_separator(list_stream& ls, int next_c) {
+    int c = next_c;
+    while (c == ' ' || c == '\t' || c == '\r') c = ls.get();
+    if ((c == ',' && !list_decimal_comma())
+            || (c == ';' && list_decimal_comma())) {
+        return;                        // consumed: this value's terminator
+    }
+    if (c != EOF) ls.unget(c);
+}
+
 inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
     int c;
     do {
@@ -1559,7 +1646,11 @@ inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
             if (c == q) {
                 int c2 = ls.get();
                 if (c2 == q) { if (n + 1 < cap) tok[n++] = (char)c2; continue; }
-                if (c2 != EOF) ls.unget(c2);
+                // Consume the value separator (optional blanks + `,`/`;`)
+                // following the closing quote, just as unquoted values do
+                // (F2018 13.10.2).  Leaving a trailing comma in the stream
+                // caused the next call to read it as a NULL value.
+                consume_list_value_separator(ls, c2);
                 break;
             }
         }
@@ -1581,16 +1672,7 @@ inline bool read_list_token(list_stream& ls, char* tok, size_t cap) {
             // ended, so consuming a non-separator here shifts every
             // following read by one byte — enough to change which token the
             // next read sees.  (LAPACK's `sec` driver spun on that shift.)
-            int c2 = c;
-            while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = ls.get();
-            // A separator AFTER blanks terminates THIS value rather than
-            // introducing the next one.
-            if ((c2 == ',' && !list_decimal_comma())
-                    || (c2 == ';' && list_decimal_comma())) {
-                break;                        // consumed: this value's terminator
-            }
-            if (c2 != EOF) ls.unget(c2);
-            else c = EOF;
+            consume_list_value_separator(ls, c);
             break;
         }
         // The separator itself is consumed, not data.
@@ -3293,10 +3375,22 @@ struct read_builder {
         end_of_file = false;
         return true;
     }
-    read_builder&& pos(f2c_i4 p) { 
-        // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
-        if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
-        return std::move(*this); 
+    read_builder&& pos(f2c_i4 p) {
+        // Fortran stream POS= is 1-based byte position → C: seek to (p-1).
+        // Adopted streams read via pread at _pread_base without moving the
+        // shared kernel offset, so update _pread_base directly there.
+        if (fp && p > 0) {
+            if (_pread_base >= 0) _pread_base = static_cast<int64_t>(p - 1);
+            else { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
+        }
+        return std::move(*this);
+    }
+    read_builder&& pos(f2c_i8 p) {
+        if (fp && p > 0) {
+            if (_pread_base >= 0) _pread_base = static_cast<int64_t>(p - 1);
+            else { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
+        }
+        return std::move(*this);
     }
     read_builder&& unformatted() { is_unformatted = true; return std::move(*this); }
 
@@ -3579,13 +3673,27 @@ struct read_builder {
     // 1 and left words 2..10 blank, so the deck was unparseable and the job
     // died in XRCARD.  ``is_fstring`` is the trait the scalar STRING branch
     // dispatches on, so this predicate and that branch cannot disagree.
+    template<typename X, typename = void>
+    struct _has_capacity_member : std::false_type {};
+    template<typename X>
+    struct _has_capacity_member<X, std::void_t<decltype(
+        std::declval<const X&>().capacity())>> : std::true_type {};
+
+    // ``is_read_array`` requires BOTH a typed element ``data()`` pointer and
+    // an element-count ``capacity()``.  ``fstrs_view`` (whose ``data()`` is a
+    // raw byte buffer and whose ``capacity()`` is the single-element LEN, not
+    // the element count) and ``fstrs_view::section`` (which has no
+    // ``capacity()``) are excluded so they route through the ``_has_to_arr``
+    // element-wise read path below.
     template<typename X>
     struct is_read_array
         : std::integral_constant<bool,
               f2c_has_data_ptr<std::decay_t<X>>::value
+              && _has_capacity_member<std::decay_t<X>>::value
               && !is_fstring<std::decay_t<X>>::value
               && !is_fstring_dyn<std::decay_t<X>>::value
-              && !is_scalar_ptr<std::decay_t<X>>::value> {};
+              && !is_scalar_ptr<std::decay_t<X>>::value
+              && !std::is_same_v<std::decay_t<X>, fstrs_view>> {};
 
     // Does the format text carry a DT edit descriptor?  A cheap pre-test so
     // the parse below runs only for the formats that can answer _dt_item();
@@ -4860,32 +4968,42 @@ struct read_builder {
             } else if (fmt && !_record_consumed) {
                 // Adopted Fortran-runtime stream: the pread record path
                 // (_read_sequential_record) already advanced past the record
-                // including its newline and synced the shared fd offset, so
-                // no record-boundary fixup is needed here.  The look-ahead
-                // below would corrupt the shared offset anyway: libc fseeko
-                // on the unbuffered adopted stream uses a stale SEEK_CUR
-                // base and mis-rewinds (observed lseek to the record start
-                // instead of -1 — gap_mixed_io_rewind).
+                // including its newline, so no record-boundary fixup is needed
+                // here.  The look-ahead below would corrupt the shared offset
+                // anyway: libc fseeko on the unbuffered adopted stream uses a
+                // stale SEEK_CUR base and mis-rewinds (observed lseek to the
+                // record start instead of -1 — gap_mixed_io_rewind).
+                // Do NOT return early: fall through so IOSTAT=/IOMSG=/EOF/error
+                // handling and the tail sync to the Fortran runtime all run.
                 if (!_info && unit_num != 0 && units().is_adopted_unit(unit_num)) {
                     clearerr(fp);
-                    // Publish the post-record offset to the Fortran runtime
-                    // (see the destructor tail): the pread path advanced past
-                    // the record including its newline, and a native Fortran
-                    // READ on this unit must continue at the next record.
-                    f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
-                    return;
-                }
-                // For empty-format READ (just advance record), consume until
-                // newline — but ONLY when the record read stopped short of
-                // it.  ``_consume_record`` already read the record through
-                // its newline, and consuming to the NEXT one swallowed a
-                // whole record per such READ (measured: gap_dg_read_x_eof
-                // lost its third record).
-                if (read_fmt_detail::fmt_is_dataless(fmt)) {
+                    // pread never updates stdio's EOF flag; end_of_file is the
+                    // authoritative EOF signal for adopted streams.
+                    was_eof = false;
+                } else if (read_fmt_detail::fmt_is_dataless(fmt)) {
+                    // For empty-format READ (just advance record), consume until
+                    // newline — but ONLY when the record read stopped short of
+                    // it.  ``_consume_record`` already read the record through
+                    // its newline, and consuming to the NEXT one swallowed a
+                    // whole record per such READ (measured: gap_dg_read_x_eof
+                    // lost its third record).
                     if (!_record_ended_with_nl) {
                         int c;
                         do { c = fgetc(fp); } while (c != '\n' && c != EOF);
                         clearerr(fp);
+                    }
+                } else if (!_adv_no && unit_num != 0 && !is_active_internal_unit(unit_num)
+                           && _unit_info() && _unit_info()->dtio_child_depth > 0) {
+                    // Child formatted READ inside defined derived-type input
+                    // (F2018 12.6.4.8.3): do not discard the rest of the
+                    // current record so the next child transfer (formatted or
+                    // list-directed) continues from the exact position left by
+                    // this statement.
+                    long _unread = (long)(_record_len - _record_offset)
+                                   + (_record_ended_with_nl ? 1L : 0L);
+                    if (_unread > 0 && _record_offset >= 0 && _record_offset <= _record_len) {
+                        clearerr(fp);
+                        fseeko(fp, -_unread, SEEK_CUR);
                     }
                 } else {
                     // The record-boundary probe below exists ONLY for
@@ -4969,8 +5087,7 @@ struct read_builder {
             // trailer marker); consume the marker here so the fixup below
             // advances past data + trailer.  STREAM access has no record
             // markers — an empty read is a no-op there.
-            if (is_unformatted && rec_num == 0 && !_unf_record_advanced
-                    && (_unformatted_rec_marker_read || !_is_stream())) {
+            if (is_unformatted && rec_num == 0 && !_unf_record_advanced && !_is_stream()) {
                 if (!_unformatted_rec_marker_read)
                     _unformatted_read_marker();
                 _skip_unformatted_record_body();
@@ -5138,10 +5255,14 @@ struct read_builder {
             // list-directed paths advance _pread_base directly via pread
             // without touching the shared kernel fd offset).
             if (!_info && unit_num != 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num)) {
-                if (!fmt && !is_unformatted && rec_num == 0) {
+                if ((!fmt && !is_unformatted && rec_num == 0)
+                        || (is_unformatted && _is_stream())) {
+                    if (is_unformatted && _is_stream()) {
+                        try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
+                    }
                     units().set_adopted_read_offset(unit_num, _pread_base);
                 }
-                f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
+                units().sync_read_position_to_fortran(unit_num, units().adopted_read_offset(unit_num));
             }
             // Mixed build, C++-opened unit (non-adopted): the unit carries
             // a SECOND connection registered with the Fortran runtime

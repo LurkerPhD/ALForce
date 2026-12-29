@@ -432,7 +432,7 @@ def _lower_member_expr(
             )
             _comp_is_storage = _icst_em(_comp_cpp_type)
     if tag == "MemberArrayRef":
-        from alforce.abi.names import open_section_arg
+        from alforce.abi.names import open_section_arg, sec_elided_name
         arr_parts = source_array_subscripts(syntax)
         if (
             is_scalar_char_comp
@@ -475,7 +475,8 @@ def _lower_member_expr(
                     )
                     if sub.step_node is not None:
                         st_s = lower_bound_expr(program, sub.step_node, int_width, real_width, local_vars, optional_bindings=optional_bindings, non_ptr_shadows=non_ptr_shadows, active_guard=active_guard).render()
-                        slice_args.append(CppLiteral(value=f"{{{lo_s or '1'}, {hi_s or '0'}, {st_s}}}"))
+                        elided = sec_elided_name()
+                        slice_args.append(CppLiteral(value=f"{{{lo_s or elided}, {hi_s or elided}, {st_s}}}"))
                     else:
                         slice_args.append(CppLiteral(value=open_section_arg(lo_s, hi_s)))
                 elif sub.expr_node is not None:

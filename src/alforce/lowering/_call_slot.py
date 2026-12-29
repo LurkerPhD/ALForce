@@ -210,7 +210,7 @@ def _length(
                         role is not None
                         and role.dummy
                         and (role.allocatable or role.pointer)
-                        and expr.name == dname
+                        and expr.reference_base() == dname
                         and isinstance(typ, IntrinsicTypeExpr)
                         and typ.category is IntrinsicCategory.CHARACTER
                     ):
@@ -559,7 +559,7 @@ def _build_slot_context(
         target_is_bind_c=target_is_bind_c,
         non_ptr_shadows=non_ptr_shadows,
         bind_c_formal_type=bind_c_formal_type,
-        inline_value=inline_value,
+        inline_value=inline_value and not target_is_bind_c,
         is_subroutine_call=is_subroutine_call,
         active_guard=active_guard,
         arena=arena,
@@ -1176,8 +1176,15 @@ def _lower_scalar_substring_slot(
     """Lower a scalar CHARACTER substring actual without parentheses or pad temp."""
     from alforce.abi.call_lowering import substring_arg_parts
     from alforce.abi.names import default_int_type_name
-    from alforce.cpp_ir.cpp_types import CppFundamentalType
-    from alforce.cpp_ir.expressions import CppBinaryOp, CppFunctionCall, CppLiteral, CppSubstringRef, CppVariableRef
+    from alforce.cpp_ir.cpp_types import CppFundamentalType, CppNamedType
+    from alforce.cpp_ir.expressions import (
+        CppBinaryOp,
+        CppFunctionCall,
+        CppLiteral,
+        CppMemberAccess,
+        CppSubstringRef,
+        CppVariableRef,
+    )
     from alforce.cpp_ir.nodes import CppVarDecl
     from alforce.intrinsics import runtime_name
     from alforce.type_mapping import f2c_len_type_name
@@ -1194,12 +1201,15 @@ def _lower_scalar_substring_slot(
             return _is_pure_expr(e_p.left) and _is_pure_expr(e_p.right)
         if isinstance(e_p, CppStaticCast):
             return _is_pure_expr(e_p.inner)
+        if isinstance(e_p, CppMemberAccess):
+            return _is_pure_expr(e_p.target) and all(_is_pure_expr(idx_m) for idx_m in e_p.indices)
         return False
 
     before: list[CppStatement] = []
     after: list[CppStatement] = []
     if (
-        all(_is_pure_expr(idx_p) for idx_p in expr.indices)
+        (expr.base_expr is None or _is_pure_expr(expr.base_expr))
+        and all(_is_pure_expr(idx_p) for idx_p in expr.indices)
         and (expr.lo is None or _is_pure_expr(expr.lo))
         and (expr.hi is None or _is_pure_expr(expr.hi))
     ):
@@ -1219,20 +1229,43 @@ def _lower_scalar_substring_slot(
                 None,
             )
 
-    index_refs: list[CppExpression] = []
-    for index, subscript in enumerate(expr.indices):
-        index_name = f"{ctx.slot}_index_{index}"
-        before.append(CppVarDecl(name=index_name, type=CppFundamentalType("auto", 0), init_expr=subscript))
-        index_refs.append(CppVariableRef(name=index_name))
-    expr = replace(expr, indices=index_refs)
+    if expr.base_expr is not None:
+        base_name = f"{ctx.slot}_base"
+        before.append(
+            CppVarDecl(name=base_name, type=CppNamedType(name="decltype(auto)"), init_expr=expr.base_expr)
+        )
+        expr = replace(expr, base_expr=CppVariableRef(name=base_name))
+    else:
+        index_refs: list[CppExpression] = []
+        for index, subscript in enumerate(expr.indices):
+            index_name = f"{ctx.slot}_index_{index}"
+            before.append(CppVarDecl(name=index_name, type=CppFundamentalType("auto", 0), init_expr=subscript))
+            index_refs.append(CppVariableRef(name=index_name))
+        expr = replace(expr, indices=index_refs)
     lo = expr.lo or CppLiteral(value="1")
     hi = expr.hi or CppFunctionCall(name=runtime_name("LEN"), args=[replace(expr, base_only=True)])
     lo_name, hi_name = ctx.slot + "_lo", ctx.slot + "_hi"
     before.extend([
-        CppVarDecl(name=lo_name, type=CppFundamentalType("auto", 0), init_expr=lo),
-        CppVarDecl(name=hi_name, type=CppFundamentalType("auto", 0), init_expr=hi),
+        CppVarDecl(name=lo_name, type=CppFundamentalType("int", 0), init_expr=CppStaticCast(target_type="int", inner=lo)),
+        CppVarDecl(name=hi_name, type=CppFundamentalType("int", 0), init_expr=CppStaticCast(target_type="int", inner=hi)),
     ])
     lo_ref, hi_ref = CppVariableRef(name=lo_name), CppVariableRef(name=hi_name)
+    hoisted_sub = replace(expr, lo=lo_ref, hi=hi_ref)
+    sub_parts_hoisted = substring_arg_parts(hoisted_sub, ctx.int_width, ctx.real_width)
+    if sub_parts_hoisted is not None:
+        wrapped_sub, sec_len_sub = sub_parts_hoisted
+        return (
+            before,
+            wrapped_sub,
+            flag,
+            (
+                CppStaticCast(target_type=f2c_len_type_name(), inner=sec_len_sub)
+                if ctx.arg.hidden_char_len_needed
+                else None
+            ),
+            after,
+            None,
+        )
     address = replace(expr, lo=lo_ref, hi=hi_ref, address_mode=True)
     size = CppFunctionCall(
         name=f"std::max<{default_int_type_name(8)}>",
@@ -1576,7 +1609,9 @@ def _materialize_non_definable_actual(
 ) -> tuple[CppExpression, bool, bool]:
     """Materialize parenthesized, pointer-function-result, or non-definable actuals.
 
-    Returns ``(expr, repacked_char_array, materialized_non_desc)``.
+    Returns ``(expr, repacked_char_array, materialized_non_desc)`` where
+    ``materialized_non_desc`` is True whenever *expr* was converted away from a
+    descriptor representation into a materialized value/lvalue expression.
     """
     from alforce.abi.names import (
         char_array_pack_type_name,
@@ -1614,6 +1649,7 @@ def _materialize_non_definable_actual(
         name = ctx.slot + "_value"
         if (
             arg.actual_rank == 0
+            and not is_hollerith_nonchar
             and isinstance(arg.actual_type, IntrinsicTypeExpr)
             and arg.actual_type.category is IntrinsicCategory.CHARACTER
         ):
@@ -1625,13 +1661,45 @@ def _materialize_non_definable_actual(
                     args=[CppFunctionCall(name=char_value_fn_name(), args=[expr])],
                 ),
             ))
+        elif (
+            arg.actual_rank == 0
+            and not is_hollerith_nonchar
+            and isinstance(arg.actual_type, IntrinsicTypeExpr)
+        ):
+            # Materialize scalar intrinsic parenthesized actuals at their exact
+            # Fortran ABI storage width (e.g. f2c_l4/f2c_l8 rather than 1-byte
+            # C++ bool deduced by ``auto`` from relational/logical expressions,
+            # or full-width f2c_i8 under -i8).
+            val_cpp = _cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program)
+            if val_cpp == CppFundamentalType("void", 0):
+                val_cpp = ctx.dummy_type
+            value_type = (
+                CppFundamentalType("auto", 0)
+                if val_cpp == CppFundamentalType("void", 0)
+                else val_cpp
+            )
+            if arg.actual_type.category is IntrinsicCategory.LOGICAL:
+                from alforce.cpp_ir.expressions import CppAsLogical
+
+                init_val: CppExpression = CppAsLogical(inner=expr)
+            else:
+                init_val = CppFunctionCall(name=value_of_fn_name(), args=[expr])
+            before.append(CppVarDecl(
+                name=name,
+                type=value_type,
+                init_expr=init_val,
+            ))
         else:
             before.append(CppVarDecl(
                 name=name,
                 type=CppFundamentalType("auto", 0),
                 init_expr=CppFunctionCall(name=value_of_fn_name(), args=[expr]),
             ))
-        return CppVariableRef(name=name), False, True
+        is_poly_scalar = arg.actual_rank == 0 and (
+            isinstance(arg.actual_type, UnlimitedPolymorphicTypeExpr)
+            or (isinstance(arg.actual_type, DerivedTypeExpr) and arg.actual_type.polymorphic)
+        )
+        return CppVariableRef(name=name), False, not is_poly_scalar
 
     if (
         act_is_ptr_var
@@ -1683,6 +1751,10 @@ def _materialize_non_definable_actual(
             and not arg.actual_is_section
             and not ctx.is_poly_dummy
         )
+        # A scalar or array descriptor actual bound to a non-descriptor
+        # BY_REFERENCE dummy associates with its target object (F2018 15.5.2.4,
+        # and F2018 15.5.2.12 for unallocated/disassociated OPTIONAL actuals);
+        # keep the descriptor intact for f2c::target_object / elem_ptr_of.
         or (
             actual_body_is_descriptor
             and (
@@ -1816,6 +1888,7 @@ def _materialize_non_definable_actual(
         else:
             before.append(CppVarDecl(name=name, type=value_type, init_expr=init_scalar_val))
 
+    orig_expr = expr
     expr = inline_scalar_value if inline_scalar_value is not None else CppVariableRef(name=name)
     repacked_char_array = False
     if arg.actual_is_char_array:
@@ -1835,7 +1908,8 @@ def _materialize_non_definable_actual(
         ))
         expr = CppVariableRef(name=packed_name)
         repacked_char_array = True
-    return expr, repacked_char_array, True
+    materialized_non_desc = repacked_char_array or expr is not orig_expr
+    return expr, repacked_char_array, materialized_non_desc
 
 
 def _lower_formal_pointer_slot(
@@ -2212,7 +2286,7 @@ def _adapt_bind_c_arg(
     eff_actual_is_descriptor: bool,
 ) -> CppExpression:
     """Adapt an actual argument for a BIND(C) target procedure."""
-    from alforce.abi.names import char_array_elems_fn_name, elem_ptr_of_fn_name
+    from alforce.abi.names import char_array_c_ptr_fn_name, elem_ptr_of_fn_name
     from alforce.cpp_ir.emitter import emit_type
     from alforce.cpp_ir.expressions import CppF2CArg, CppFunctionCall, CppMethodCall
     from alforce.hir.semantic_plans import PassingKind
@@ -2224,14 +2298,13 @@ def _adapt_bind_c_arg(
     if arg.representation is PassingKind.DESCRIPTOR:
         return CppF2CArg(inner=expr, int_width=ctx.int_width, real_width=ctx.real_width)
     if arg.actual_rank > 0:
+        if arg.actual_is_char_array:
+            return CppFunctionCall(name=char_array_c_ptr_fn_name(), args=[expr])
         if eff_actual_is_descriptor:
-            return CppFunctionCall(
-                name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
-                args=[expr],
-            )
+            return CppFunctionCall(name=elem_ptr_of_fn_name(), args=[expr])
         return CppMethodCall(target=expr, method="data")
     if isinstance(arg.actual_type, IntrinsicTypeExpr) and arg.actual_type.category is IntrinsicCategory.CHARACTER:
-        return CppConstCast(target_type="char*", inner=CppMethodCall(target=expr, method="data", args=[]))
+        return CppFunctionCall(name=char_array_c_ptr_fn_name(), args=[expr])
     if (
         eff_actual_is_descriptor
         and arg.actual_rank == 0
@@ -2924,7 +2997,7 @@ def _slot_parts(
         target_is_bind_c=target_is_bind_c,
         non_ptr_shadows=non_ptr_shadows,
         bind_c_formal_type=bind_c_formal_type,
-        inline_value=inline_value,
+        inline_value=inline_value and not target_is_bind_c,
         is_subroutine_call=is_subroutine_call,
         active_guard=active_guard,
         arena=arena,
@@ -2978,7 +3051,15 @@ def _slot_parts(
     cray_res = _lower_cray_pointee_slot(ctx, flag, length)
     if cray_res is not None:
         return cray_res
-    if arg.actual_is_substring and arg.actual_rank == 0 and not binding.parenthesized and not arg.needs_char_pad_temp:
+    from alforce.cpp_ir.expressions import CppSubstringRef
+
+    if (
+        arg.actual_is_substring
+        and arg.actual_rank == 0
+        and not binding.parenthesized
+        and not arg.needs_char_pad_temp
+        and isinstance(expr, CppSubstringRef)
+    ):
         return _lower_scalar_substring_slot(ctx, expr, flag)
 
     # Stage 2: section/copy-in adaptation, materialization, and representation bridging.

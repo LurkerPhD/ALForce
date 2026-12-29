@@ -290,7 +290,6 @@ def _lower_optional_forward_slot(
                                 args=[CppUnaryOp(op="*", operand=CppVariableRef(name=copy_name))]))]))
                 before.append(CppIf(cond_obj=condition, then_body=then_stmts))
         else:
-            rank = arg.actual_rank or arg.dummy_rank
             elem_type = (
                 fstring_type_name(0)
                 if arg.actual_is_char_array
@@ -298,27 +297,40 @@ def _lower_optional_forward_slot(
                     _cpp_type(arg.actual_type, ctx.int_width, ctx.real_width, program=ctx.program)
                 )
             )
-            desc_type = fortran_descriptor_type_name(elem_type, rank)
             desc_name = ctx.slot + "_desc"
-            before.append(CppVarDecl(
-                name=desc_name,
-                type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>"),
-            ))
-            is_opt_assumed_size = arg.actual_is_assumed_size and not arg.actual_is_section
-            extents, lower_bounds, strides = _build_descriptor_dims(
-                expr, rank, is_assumed_size=is_opt_assumed_size
-            )
-            ptr = CppFunctionCall(
-                name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
-                args=[expr],
-            )
-            desc_args = [ptr, extents, lower_bounds, strides]
-            if arg.actual_is_char_array and length is not None:
-                desc_args.append(length)
+            if arg.actual_rank == 0 and arg.dummy_is_assumed_rank:
+                desc_type = fortran_descriptor_type_name(elem_type, 0)
+                before.append(CppVarDecl(
+                    name=desc_name,
+                    type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>"),
+                ))
+                desc_ctor = CppFunctionCall(
+                    name=desc_type + "::from_scalar",
+                    args=[CppUnaryOp(op="&", operand=expr)],
+                )
+            else:
+                rank = arg.actual_rank or arg.dummy_rank
+                desc_type = fortran_descriptor_type_name(elem_type, rank)
+                before.append(CppVarDecl(
+                    name=desc_name,
+                    type=CppTemplateType(kind="optional", name=f"std::optional<{desc_type}>"),
+                ))
+                is_opt_assumed_size = arg.actual_is_assumed_size and not arg.actual_is_section
+                extents, lower_bounds, strides = _build_descriptor_dims(
+                    expr, rank, is_assumed_size=is_opt_assumed_size
+                )
+                ptr = CppFunctionCall(
+                    name=char_array_elems_fn_name() if arg.actual_is_char_array else elem_ptr_of_fn_name(),
+                    args=[expr],
+                )
+                desc_args = [ptr, extents, lower_bounds, strides]
+                if arg.actual_is_char_array and length is not None:
+                    desc_args.append(length)
+                desc_ctor = CppFunctionCall(name=desc_type + "::from_strides", args=desc_args)
             before.append(CppIf(cond_obj=condition, then_body=[
                 CppExprStmt(expr_obj=CppMethodCall(
                     target=CppVariableRef(name=desc_name), method="emplace",
-                    args=[CppFunctionCall(name=desc_type + "::from_strides", args=desc_args)])),
+                    args=[desc_ctor])),
                 CppExprStmt(expr_obj=CppBinaryOp(
                     left=CppVariableRef(name=fwd_name), op=" = ",
                     right=CppF2CArg(

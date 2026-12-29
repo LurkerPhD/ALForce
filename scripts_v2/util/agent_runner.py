@@ -936,6 +936,12 @@ def _probe_command(args: list[str]) -> list[str]:
     return cmd
 
 
+def _is_preflight_ok(text: str) -> bool:
+    """Return True if *text* is a bare OK confirmation (tolerating punctuation/markdown/case)."""
+    cleaned = text.strip().strip('`*_"\'').strip().rstrip('.!。！').strip()
+    return cleaned.upper() == 'OK'
+
+
 def _run_probe(cmd: list[str], env: dict, cwd: Optional[str], out) -> None:
     # Let the OS resolve exactly the same exe token, cwd and PATH for both
     # calls. Resolving here in the parent can select a different binary.
@@ -964,14 +970,14 @@ def _run_probe(cmd: list[str], env: dict, cwd: Optional[str], out) -> None:
     if is_agy and _output_format(cmd) in ('json', 'stream-json'):
         result = _agy_result(stdout)
         confirmed = (result.get('status') == 'SUCCESS' and
-                     isinstance(result.get('response'), str) and result['response'].strip() == 'OK')
+                     isinstance(result.get('response'), str) and _is_preflight_ok(result['response']))
     elif _is_stream_json_cmd(cmd):
         parser = get_parser(Path(cmd[0]).name)
         events = [ev for ln in stdout.splitlines() for ev in parser.parse_line(ln)]
         has_error = any(ev.kind == 'final' and ev.is_error for ev in events)
-        confirmed = (not has_error) and extract_final_text(events).strip() == 'OK'
+        confirmed = (not has_error) and _is_preflight_ok(extract_final_text(events))
     else:
-        confirmed = stdout.strip() == 'OK'
+        confirmed = _is_preflight_ok(stdout)
     if not confirmed:
         raise AgentCallFailed('preflight: agent did not return OK')
 

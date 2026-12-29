@@ -171,6 +171,26 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output
         ar.run_agent("task", args=args, env={"PATH": str(tmp_path / "bin"), "CODEX_MODE": "fail"})
 
 
+def test_preflight_ok_tolerates_punctuation_and_rejects_errors(tmp_path: Path) -> None:
+    """Preflight accepts bare OK with trailing punctuation/markdown/case (e.g. 'OK.\\n')."""
+    for ok_text in ("OK", "OK.\n", "ok!", "**OK.**", "`OK`"):
+        assert ar._is_preflight_ok(ok_text) is True
+    for bad_text in ("", "ERROR", "OK, but auth failed", "quota exceeded"):
+        assert ar._is_preflight_ok(bad_text) is False
+
+    _make_fake_stream_cli(
+        tmp_path,
+        "agy",
+        """
+import json
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK.\\n"}}))
+""",
+    )
+    args = ["agy", "chat", "--output-format", "stream-json", "{prompt}"]
+    rc = ar.run_agent("task", args=args, env={"PATH": str(tmp_path / "bin")})
+    assert rc == 0
+
+
 def test_edd_agent_run_announces_log_path_before_invocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

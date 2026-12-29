@@ -37,7 +37,7 @@ alforce = "alforce.pipeline:cli_main"
 alf2c = "alforce.pipeline:cli_main"
 
 [project.optional-dependencies]
-test = ["pytest>=9.0"]
+test = ["pytest>=9.0", "setuptools>=68.0"]
 dev = [
     "pytest>=9.0",
     "ruff>=0.16",

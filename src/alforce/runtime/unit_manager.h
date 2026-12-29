@@ -1400,8 +1400,16 @@ public:
         it->second.fortran_runtime_fd = -1;
         if (pos >= 0) {
             auto it2 = units_.find(unit);
-            if (it2 != units_.end() && it2->second.fp)
-                f2c_sync_fortran_logical_position(unit, it2->second.fp, pos);
+            if (it2 != units_.end() && it2->second.fp) {
+                if (it2->second.is_stream) {
+                    f2c_sync_fortran_stream_position(
+                        unit, it2->second.fp, pos,
+                        /*for_write=*/it2->second.can_write_flag,
+                        !it2->second.is_unformatted);
+                } else {
+                    f2c_sync_fortran_logical_position(unit, it2->second.fp, pos);
+                }
+            }
         }
     }
 
@@ -2473,6 +2481,10 @@ public:
         return _adopted_count.load(std::memory_order_relaxed) > 0;
     }
 
+    bool has_fortran_connections() const {
+        return _fortran_conn_count.load(std::memory_order_relaxed) > 0;
+    }
+
     bool registered_with_fortran(int unit) {
         std::lock_guard<std::recursive_mutex> _lk(mu_);
         UnitInfo* inf = _find_info_ptr(unit);
@@ -2889,12 +2901,17 @@ private:
     // where rehash could move the UnitInfo object the pointer names.
     mutable std::recursive_mutex mu_;
     std::atomic<int> _adopted_count{0};
+    std::atomic<int> _fortran_conn_count{0};
     void _recompute_adopted_count_unlocked() {
-        int n = 0;
+        int adopted = 0;
+        int fortran_conns = 0;
         for (const auto& kv : units_) {
-            if (kv.second.is_open && kv.second.is_adopted) ++n;
+            if (!kv.second.is_open) continue;
+            if (kv.second.is_adopted) ++adopted;
+            if (kv.second.has_fortran_connection()) ++fortran_conns;
         }
-        _adopted_count.store(n, std::memory_order_relaxed);
+        _adopted_count.store(adopted, std::memory_order_relaxed);
+        _fortran_conn_count.store(fortran_conns, std::memory_order_relaxed);
     }
     static constexpr int _FAST_UNIT_CAP = 1024;
     std::atomic<UnitInfo*> _fast_units[_FAST_UNIT_CAP]{};
@@ -3007,8 +3024,10 @@ F2C_RT_INLINE void UnitManager::sync_position_from_fortran(int unit) {
                 // to reach the next record start.  Unformatted records
                 // carry size markers (never a newline) and an EOF
                 // position reads no byte, so both are unaffected.
-                char probe = 0;
-                if (pread(fd, &probe, 1, off) == 1 && probe == '\n') off++;
+                if (!it->second.is_unformatted) {
+                    char probe = 0;
+                    if (pread(fd, &probe, 1, off) == 1 && probe == '\n') off++;
+                }
                 pos = off;
             }
         }
@@ -3370,7 +3389,15 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
     if (_gfortran_st_open || for_open)
         units_[unit].registered_with_fortran = true;
 #else
-    units_[unit].registered_with_fortran = false;
+    // Keep sequential/direct units off the per-statement bridge when
+    // F2C_MIXED_BUILD is omitted (perf gate 02ea79219 for fully-converted
+    // executables linked against libgfortran), while still marking
+    // ACCESS='STREAM' units whose second connection was just opened via
+    // register_with_fortran_runtime() so mixed incremental builds
+    // (converted PROGRAM + native Fortran helpers) keep stream POS=
+    // coherent across C++ and Fortran I/O.
+    units_[unit].registered_with_fortran =
+        info.is_stream && (_gfortran_st_open || for_open);
 #endif
     _sync_fast_slot(unit, &units_[unit]);
     _recompute_adopted_count_unlocked();
@@ -3871,8 +3898,9 @@ inline void f2c_sync_position_from_fortran(int unit) {
 #if !defined(F2C_MIXED_BUILD)
     // Pure-C++ / converted-PROGRAM session: keep the per-statement FLUSH off
     // the pure-C++ hot path (preserving perf gate 02ea79219), while still
-    // flushing and syncing whenever at least one adopted Fortran unit is live.
-    if (!UnitManager::instance().has_adopted_units()) return;
+    // flushing and syncing whenever at least one adopted or Fortran-registered
+    // unit is live.
+    if (!UnitManager::instance().has_fortran_connections()) return;
 #endif
     f2c_flush_fortran_unit(unit);
     UnitManager::instance().sync_position_from_fortran(unit);

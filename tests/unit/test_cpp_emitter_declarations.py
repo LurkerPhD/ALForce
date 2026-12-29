@@ -438,3 +438,36 @@ def test_parameter_constants_appear_on_only_their_chosen_side():
     header, cpp = emit_header(tu), emit_translation_unit(tu)
     assert "constexpr int public_value = 42;" in header and "public_value" not in cpp
     assert "constexpr int file_value = 11;" in cpp and "file_value" not in header
+
+
+def test_struct_member_scalar_fill_fallback_preserves_non1_lower_bounds():
+    """Fallback f2c::array scalar-fill member initializers must preserve non-1 lower bounds (#28)."""
+    from alforce.cpp_ir.nodes import CppStructDef, CppStructMember
+
+    sd = CppStructDef(
+        name="s_non1",
+        members=[
+            CppStructMember(
+                name="sym1d",
+                type=CppArrayType(element_type=_type(), extents=["n"], lower_bounds=["-2"]),
+                init_expr=CppLiteral(value="7"),
+                init_is_scalar_fill=True,
+            ),
+            CppStructMember(
+                name="mixed2d",
+                type=CppArrayType(element_type=_type(), extents=["6", "0"], lower_bounds=["-2", "5"]),
+                init_expr=CppLiteral(value="9"),
+                init_is_scalar_fill=True,
+            ),
+            CppStructMember(
+                name="default1d",
+                type=CppArrayType(element_type=_type(), extents=["n"], lower_bounds=["1"]),
+                init_expr=CppLiteral(value="3"),
+                init_is_scalar_fill=True,
+            ),
+        ],
+    )
+    header = emit_header(CppTranslationUnit(header_name="s_non1.h", struct_defs=[sd]))
+    assert "set_lbound(0, -2)" in header, header
+    assert "set_lbound(1, 5)" in header, header
+    assert "f2c::array<int> default1d = f2c::array<int>(n, 3);" in header, header

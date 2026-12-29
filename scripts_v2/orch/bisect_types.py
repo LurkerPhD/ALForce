@@ -258,6 +258,7 @@ class BisectBatchBuildResult:
     slice_end: int = 0
     split_depth: int = 0
     is_retest: bool = False
+    focus_tests: list[str] = field(default_factory=list)
     skipped: bool = False
 
 
@@ -293,6 +294,7 @@ class BisectBatchBenchClassifyInput:
     slice_end: int = 0
     split_depth: int = 0
     is_retest: bool = False
+    focus_tests: list[str] = field(default_factory=list)
 
 
 @dataclass

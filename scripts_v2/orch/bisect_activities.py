@@ -296,35 +296,78 @@ def _build_mixed_only(
     return bool(ok), str(build_output or '')
 
 
+def _extract_failed_test_names(fail_details: str) -> list[str]:
+    """Parse failed test case names from ``extract_fail_details`` summary text.
+
+    Lines look like ``FAIL AWT_YFree_WTurb (reported ***Failed) (298.2s)`` or
+    ``TIMEOUT case_x (300.1s)`` joined by ``'; '``.  Synthetic summary ids
+    (``'suite'``) and generic ``'DIFF'`` markers are excluded so callers never
+    pass an un-discoverable name to ``ctest -R``.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for part in (fail_details or '').split(';'):
+        tokens = part.strip().split()
+        if len(tokens) < 2:
+            continue
+        verb, name = tokens[0], tokens[1]
+        if verb not in ('FAIL', 'CRASHED', 'TIMEOUT', 'SLOW'):
+            continue
+        if not name or name == 'suite' or name.startswith('('):
+            continue
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _rebuild_remaining_layer_queue(ctx: Any) -> list[tuple[int, list[str]]]:
+    """Rebuild ``layer_queue`` excluding stems already clean, bad, or queued in ``batch_queue``."""
+    queued = {k for b, _, _ in (getattr(ctx, 'batch_queue', None) or ()) for k in b}
+    done = set(getattr(ctx, 'clean', set()) or ()) | set(getattr(ctx, 'bad', set()) or ())
+    skip = queued | done
+    rebuilt: list[tuple[int, list[str]]] = []
+    for li, ks in bisect_mods._build_layer_queue(ctx):
+        rem = [k for k in ks if k not in skip]
+        if rem:
+            rebuilt.append((li, rem))
+    return rebuilt
+
+
 def _run_bench_only(
     ctx: Any,
     *,
     keep_going: bool = False,
+    only: list[str] | None = None,
+    record_metrics: bool = True,
 ) -> tuple[str, str, float]:
     """Run the benchmark suite on the already-built ``ctx.build_curr``."""
     bench_start = time.monotonic()
-    bench_output, bench_ok = bench.run_benchmark_suite(
-        None,
-        cfg=ctx.cfg,
-        origin_dir=ctx.origin_dir,
-        keep_going=keep_going,
-        build_dir=ctx.build_curr,
-    )
+    kwargs: dict[str, Any] = {
+        'cfg': ctx.cfg,
+        'origin_dir': ctx.origin_dir,
+        'keep_going': keep_going,
+        'build_dir': ctx.build_curr,
+    }
+    if only is not None:
+        kwargs['only'] = list(only)
+    bench_output, bench_ok = bench.run_benchmark_suite(None, **kwargs)
     bench_elapsed = time.monotonic() - bench_start
     fail_details = bench.extract_fail_details(bench_output, bench_ok)
     bench_cpu = bench.parse_total_cpu(bench_output, ctx.cfg)
     time_s = bench_cpu if bench_cpu is not None else bench_elapsed
     suffix = ' (cpu)' if bench_cpu is not None else ' (wall)'
+    scope_tag = f' [focus:{len(only)}]' if only else ''
     if bench_ok and not fail_details:
-        log.action(f'benchmark OK — {time_s:.3f}s{suffix}', action=Action.OK)
+        log.action(f'benchmark{scope_tag} OK — {time_s:.3f}s{suffix}', action=Action.OK)
     else:
         log.action(
-            f'benchmark FAIL — {time_s:.3f}s{suffix} '
+            f'benchmark{scope_tag} FAIL — {time_s:.3f}s{suffix} '
             f'({fail_details or "DIFF (unknown)"})',
             action=Action.FAIL,
         )
     db_p = getattr(ctx, 'db_path', None)
-    if db_p is not None:
+    if db_p is not None and record_metrics:
         stem_map = getattr(ctx, 'stem_status', {}) or {}
         n_total = len(stem_map)
         n_cpp = sum(
@@ -890,6 +933,22 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         load_bisect_state=True,
     )
 
+    # Strip any already-clean/bad stems from queued batches before building
+    # so resumed or rebuilt queues never waste a full bench on proven stems.
+    bm = _ensure_batch_meta(ctx)
+    done_stems = set(getattr(ctx, 'clean', ()) or ()) | set(getattr(ctx, 'bad', ()) or ())
+    while ctx.batch_queue:
+        top_batch, top_level, top_parent = ctx.batch_queue[-1]
+        rem_batch = [k for k in top_batch if k not in done_stems]
+        if not rem_batch:
+            ctx.batch_queue.pop()
+            if bm:
+                bm.pop()
+            continue
+        if len(rem_batch) != len(top_batch):
+            ctx.batch_queue[-1] = (rem_batch, top_level, top_parent)
+        break
+
     if not ctx.batch_queue:
         bisect_mods.bisect_layer_start(ctx)
 
@@ -917,6 +976,7 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
     slice_end = int(meta.get('slice_end') or 0) or (slice_start + len(batch) - 1)
     split_depth = int(meta.get('split_depth') or 0)
     is_retest = bool(meta.get('is_retest', False))
+    focus_tests = [str(t) for t in (meta.get('focus_tests') or ()) if str(t)]
 
     # Cross-workflow --resume guard: never link a resumed batch to a parent unit
     # that belonged to a different Temporal workflow execution.
@@ -1004,6 +1064,7 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
             'slice_end': slice_end,
             'split_depth': split_depth,
             'is_retest': is_retest,
+            'focus_tests': list(focus_tests),
         }
 
     res = run_unit(
@@ -1036,6 +1097,7 @@ def u_bisect_batch_build(inp: BisectBatchBuildInput) -> BisectBatchBuildResult:
         slice_end=int(d.get('slice_end', slice_end) or 0),
         split_depth=int(d.get('split_depth', split_depth) or 0),
         is_retest=bool(d.get('is_retest', is_retest)),
+        focus_tests=list(d.get('focus_tests') or focus_tests),
         skipped=res.skipped,
     )
 
@@ -1091,9 +1153,42 @@ def u_bisect_batch_bench_classify(
             passed = bool(ctx.build_ok) and not ctx.fail_details
         else:
             if inp.build_ok:
-                bench_output, fail_details, bench_elapsed = _run_bench_only(
-                    ctx, keep_going=False
-                )
+                focus_tests = [str(t) for t in (inp.focus_tests or ()) if str(t)]
+                focused_failed = False
+                bench_output = ''
+                fail_details = ''
+                bench_elapsed = 0.0
+                if focus_tests:
+                    # Fast-prune: when bisecting a parent failure (or retesting
+                    # a fix), check the known failing test(s) first.  If any
+                    # still fails we can SPLIT/NEEDS_FIX immediately; if all
+                    # pass we MUST run the full suite before promoting to PASS.
+                    try:
+                        f_out, f_fail, f_elapsed = _run_bench_only(
+                            ctx,
+                            keep_going=False,
+                            only=focus_tests,
+                            record_metrics=False,
+                        )
+                        f_bc = count.BenchCounts.parse(f_out)
+                        f_passed = (
+                            f_bc.crash == 0
+                            and f_bc.timeout == 0
+                            and f_bc.diff == 0
+                            and not f_fail
+                        )
+                        if not f_passed:
+                            focused_failed = True
+                            bench_output = f_out
+                            fail_details = f_fail
+                            bench_elapsed = f_elapsed
+                    except bench.PlanRunError:
+                        # Unknown/synthetic test id — fall back to full suite.
+                        focused_failed = False
+                if not focused_failed:
+                    bench_output, fail_details, bench_elapsed = _run_bench_only(
+                        ctx, keep_going=False
+                    )
                 ctx.output = (build_output + '\n' + bench_output) if build_output else bench_output
                 ctx.fail_details = fail_details
                 ctx.bench_elapsed = bench_elapsed
@@ -1342,6 +1437,7 @@ def u_bisect_batch_bench_classify(
             child_depth = int(cur_meta['split_depth']) + 1
             layer_idx = cur_meta['layer']
             layer_total = int(cur_meta['layer_total'])
+            child_focus = _extract_failed_test_names(ctx.fail_details)
             child_meta_forward: list[dict[str, Any]] = []
             for sb in sub_batches:
                 lo = pos
@@ -1356,6 +1452,7 @@ def u_bisect_batch_bench_classify(
                     'slice_end': hi,
                     'split_depth': child_depth,
                     'is_retest': False,
+                    'focus_tests': list(child_focus),
                 })
             ctx.batch_queue.extend(
                 (sb, inp.batch_level + 1, inp.cur_seq)
@@ -1470,9 +1567,10 @@ def u_bisect_after_fix(inp: BisectAfterFixInput) -> BisectAfterFixResult:
                 'slice_end': s_hi,
                 'split_depth': int(inp.split_depth or 0),
                 'is_retest': True,
+                'focus_tests': _extract_failed_test_names(inp.fail_details),
             })
             if getattr(ctx, 'deps', None) is not None:
-                ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
+                ctx.layer_queue = _rebuild_remaining_layer_queue(ctx)
             log.action(
                 f'{key} fix done — re-verifying immediately',
                 action=Action.VERIFY,
@@ -1482,7 +1580,7 @@ def u_bisect_after_fix(inp: BisectAfterFixInput) -> BisectAfterFixResult:
             if key not in ctx.suspect:
                 ctx.suspect.append(key)
             if getattr(ctx, 'deps', None) is not None:
-                ctx.layer_queue = bisect_mods._build_layer_queue(ctx)
+                ctx.layer_queue = _rebuild_remaining_layer_queue(ctx)
             log.action(
                 f'{key} fix needs retry — keeping suspect',
                 action=Action.WARN,

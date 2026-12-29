@@ -44,8 +44,10 @@ GRAPH_NAME = webprogress.GRAPH_NAME
 
 
 def bisect_has_batch(ctx) -> bool:
-    return bool(getattr(ctx, 'batch_queue', [])) or \
-        bool(getattr(ctx, 'layer_queue', []))
+    done = set(getattr(ctx, 'clean', ()) or ()) | set(getattr(ctx, 'bad', ()) or ())
+    if any(k not in done for b, _, _ in (getattr(ctx, 'batch_queue', None) or ()) for k in b):
+        return True
+    return any(k not in done for _, ks in (getattr(ctx, 'layer_queue', None) or ()) for k in ks)
 
 
 def _split(keys, n_batches):
@@ -143,9 +145,12 @@ def _build_layer_queue(ctx) -> list[tuple[int, list[str]]]:
     applied HERE (not inside the shared helper) so this flow keeps its exact
     semantics: only stems that are both suspects and known are scheduled.
     """
+    queued = {k for b, _, _ in (getattr(ctx, 'batch_queue', None) or ()) for k in b}
+    done = set(getattr(ctx, 'clean', ()) or ()) | set(getattr(ctx, 'bad', ()) or ())
+    skip = queued | done
     return dependency.layered_groups(
         ctx.deps,
-        {k for k in ctx.suspect if k in ctx.stem_status},
+        {k for k in ctx.suspect if k in ctx.stem_status and k not in skip},
         getattr(ctx, 'stem_line_counts', {}))
 
 
@@ -807,8 +812,12 @@ def bisect_layer_start(ctx) -> str:
     if ctx.batch_queue:
         return NEXT
 
+    done = set(getattr(ctx, 'clean', ()) or ()) | set(getattr(ctx, 'bad', ()) or ())
     while ctx.layer_queue and not ctx.batch_queue:
         layer_idx, keys = ctx.layer_queue.pop(0)
+        keys = [k for k in keys if k not in done]
+        if not keys:
+            continue
         ctx.cur_layer = layer_idx
         statuses = _effective_statuses(ctx)
         ready = [k for k in keys if ctx.deps.producer_ready(k, statuses)]

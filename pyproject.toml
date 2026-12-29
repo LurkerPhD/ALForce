@@ -62,7 +62,7 @@ include = ["alforce*"]
 version = { attr = "alforce.__version__" }
 
 [tool.setuptools.package-data]
-alforce = ["runtime/*.h"]
+alforce = ["runtime/*.h", "runtime/**/*.h"]
 
 [tool.ruff]
 target-version = "py312"

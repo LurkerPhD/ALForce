@@ -57,14 +57,9 @@ class FortranASTToHIRPass(Pass):
         f2cmod_headers_out: Dict[Any, str] | None = None,
     ) -> tuple[list[Any], dict[Any, str], set[Any]]:
         """Discover and load external modules via ``.f2cmod`` or raw Fortran scan."""
-        _INTRINSIC_MODS = frozenset({
-            "iso_c_binding",
-            "iso_fortran_env",
-            "ieee_arithmetic",
-            "ieee_exceptions",
-            "ieee_features",
-            "omp_lib",
-        })
+        from alforce.intrinsics import STANDARD_INTRINSIC_MODULES
+
+        _INTRINSIC_MODS = STANDARD_INTRINSIC_MODULES
         _MOD_DEF_RE = re.compile(r"^\s*module\s+([a-zA-Z_]\w*)\b", re.IGNORECASE | re.MULTILINE)
         _FORTRAN_EXTS = frozenset({".f", ".for", ".ftn", ".f90", ".f95", ".f03", ".f08", ".F", ".F90", ".F95", ".F03", ".F08"})
         _SKIP_DIRS = frozenset({"CMakeFiles", "__pycache__", ".git", ".venv", "build", "modules", "ref", "cpp"})

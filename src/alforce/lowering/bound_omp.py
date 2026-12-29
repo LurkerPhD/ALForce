@@ -1469,9 +1469,7 @@ def _build_unit_scope_context(
     from alforce.abi.target import DEFAULT_TARGET
     from alforce.hir.bound_program import MissingBoundRecord
     from alforce.hir.semantic_values import EntityKind, ScopeKind
-    from alforce.lowering._expr_helpers import local_mod_param_array_eids
 
-    local_mpa = local_mod_param_array_eids(program)
     owner_path = unit_node.structural_path[2:]
     unit_file = unit_node.origin.file_id
     param_names: set[str] = set()
@@ -1489,13 +1487,10 @@ def _build_unit_scope_context(
         for plan in plans:
             if not plan.emitted_name:
                 continue
-            if plan.module_name:
-                cpp_name = DEFAULT_TARGET.global_var_symbol(
-                    plan.emitted_name,
-                    "" if eid in local_mpa else plan.module_name,
-                )
-            else:
-                cpp_name = plan.emitted_name.lower()
+            cpp_name = DEFAULT_TARGET.global_var_symbol(
+                plan.emitted_name.lower(),
+                plan.module_name,
+            )
             cpp_lower = cpp_name.lower()
             sym = OmpEntitySymbol(
                 entity_id=eid,

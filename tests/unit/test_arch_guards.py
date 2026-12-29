@@ -613,7 +613,7 @@ def test_no_cjk_in_src_and_runtime():
     """Python and C++ source/comments under src/alforce/ must be in English."""
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
     violations = []
-    for pattern in ("**/*.py", "runtime/*.h"):
+    for pattern in ("**/*.py", "runtime/**/*.h"):
         for path in sorted(SRC.glob(pattern)):
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if cjk_re.search(line):

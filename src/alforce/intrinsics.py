@@ -2578,6 +2578,15 @@ BUILTIN_RUNTIME_NAME = {
     "second": "f2c::second",
 }
 
+# Runtime helpers returning ``f2c_i4`` (POSIX ``errno`` / IFPORT ``INTEGER(4)``)
+# whose bare GNU intrinsic form widens to the build's default INTEGER under
+# ``-fdefault-integer-8`` (measured on gfortran 15: bare ``FSTAT`` returns
+# default INTEGER = kind 8 under ``-i8``, whereas bare ``GETCWD`` and Intel
+# ``IFPORT`` ``FSTAT``/``GETCWD`` always return ``INTEGER(4)``).
+DEFAULT_INT_WIDENED_INTRINSICS: frozenset[str] = frozenset({
+    "FSTAT",
+})
+
 
 # ── Intrinsic-module entities (USE, INTRINSIC :: module) ─────────
 # Standard intrinsic modules (IEEE_ARITHMETIC, ISO_FORTRAN_ENV, ...) have no
@@ -2727,52 +2736,75 @@ INTRINSIC_MODULE_KIND_ARRAYS = {
     },
 }
 
-# Intrinsic-module derived types, typed pointer constants, and procedures
-# registered by HIR association closure (``alforce.hir.associations``).
-# Keeping the canonical name sets here allows ABI/stub layers (which must not
-# import ``alforce.hir``) to share the exact same authority table.
-INTRINSIC_MODULE_TYPES: dict[str, frozenset[str]] = {
-    "ISO_C_BINDING": frozenset({"c_ptr", "c_funptr"}),
+# Intrinsic-module derived types, typed pointer constants, and procedures.
+# This is the single authority read by both HIR association closure
+# (``alforce.hir.associations``) and ABI/stub layers (``alforce.abi.gfortran_mod``)
+# without creating an ``abi -> hir`` dependency.
+#
+# Type descriptors use plain ``(category, kind_or_len)`` tuples:
+#   ("INTEGER", None)   -> default INTEGER
+#   ("INTEGER", 4)      -> INTEGER(4)
+#   ("INTEGER", 8)      -> INTEGER(8)
+#   ("REAL", None)      -> default REAL
+#   ("REAL", 8)         -> REAL(8)
+#   ("LOGICAL", None)   -> default LOGICAL
+#   ("CHARACTER", "*")  -> CHARACTER(LEN=*)
+INTRINSIC_MODULE_TYPE_SPECS: dict[str, dict[str, tuple[tuple[str, int | str | None], str]]] = {
+    "ISO_C_BINDING": {
+        "c_ptr":    (("INTEGER", 8), "void*"),
+        "c_funptr": (("INTEGER", 8), "void*"),
+    },
 }
 
-INTRINSIC_MODULE_TYPED_CONSTANTS: dict[str, frozenset[str]] = {
-    "ISO_C_BINDING": frozenset({"c_null_ptr", "c_null_funptr"}),
+# Typed constants referencing a derived type from the same intrinsic module:
+# ``entity_name -> (derived_type_name, cpp_runtime_ref)``.
+INTRINSIC_MODULE_TYPED_CONSTANT_SPECS: dict[str, dict[str, tuple[str, str]]] = {
+    "ISO_C_BINDING": {
+        "c_null_ptr":    ("c_ptr", "nullptr"),
+        "c_null_funptr": ("c_funptr", "nullptr"),
+    },
 }
 
-INTRINSIC_MODULE_PROCEDURES: dict[str, frozenset[str]] = {
-    "ISO_C_BINDING": frozenset({
-        "c_loc",
-        "c_funloc",
-        "c_associated",
-        "c_sizeof",
-        "c_f_pointer",
-        "c_f_procpointer",
-    }),
-    "IEEE_ARITHMETIC": frozenset({
-        "ieee_value",
-        "ieee_is_nan",
-        "ieee_is_finite",
-        "ieee_support_inf",
-        "ieee_support_nan",
-        "ieee_is_normal",
-        "ieee_support_datatype",
-        "ieee_copy_sign",
-    }),
-    "OMP_LIB": frozenset({
-        "omp_get_num_threads",
-        "omp_get_max_threads",
-        "omp_get_thread_num",
-        "omp_get_num_procs",
-        "omp_in_parallel",
-        "omp_set_num_threads",
-        "omp_get_wtime",
-        "omp_get_wtick",
-    }),
-    "ISO_FORTRAN_ENV": frozenset({
-        "compiler_version",
-        "compiler_options",
-    }),
-    "IFPORT": frozenset({"isatty", "fstat", "getcwd"}),
+# Procedures exported by intrinsic modules:
+# ``entity_name -> ((category, kind_or_len), cpp_runtime_ref)``.
+INTRINSIC_MODULE_PROCEDURE_SPECS: dict[str, dict[str, tuple[tuple[str, int | str | None], str]]] = {
+    "ISO_C_BINDING": {
+        "c_loc":           (("INTEGER", 8), "f2c::c_loc"),
+        "c_funloc":        (("INTEGER", 8), "f2c::c_funloc"),
+        "c_associated":    (("LOGICAL", None), "f2c::c_associated"),
+        "c_sizeof":        (("INTEGER", 8), "f2c::c_sizeof"),
+        "c_f_pointer":     (("INTEGER", None), "f2c::c_f_pointer"),
+        "c_f_procpointer": (("INTEGER", None), "f2c::c_f_procpointer"),
+    },
+    "IEEE_ARITHMETIC": {
+        "ieee_value":            (("REAL", None), "f2c::ieee_value"),
+        "ieee_is_nan":           (("LOGICAL", None), "f2c::ieee_is_nan"),
+        "ieee_is_finite":        (("LOGICAL", None), "f2c::ieee_is_finite"),
+        "ieee_support_inf":      (("LOGICAL", None), "f2c::ieee_support_inf"),
+        "ieee_support_nan":      (("LOGICAL", None), "f2c::ieee_support_nan"),
+        "ieee_is_normal":        (("LOGICAL", None), "f2c::ieee_is_normal"),
+        "ieee_support_datatype": (("LOGICAL", None), "f2c::ieee_support_datatype"),
+        "ieee_copy_sign":        (("REAL", None), "f2c::ieee_copy_sign"),
+    },
+    "OMP_LIB": {
+        "omp_get_num_threads": (("INTEGER", None), "omp_get_num_threads"),
+        "omp_get_max_threads": (("INTEGER", None), "omp_get_max_threads"),
+        "omp_get_thread_num":  (("INTEGER", None), "omp_get_thread_num"),
+        "omp_get_num_procs":   (("INTEGER", None), "omp_get_num_procs"),
+        "omp_in_parallel":     (("LOGICAL", None), "omp_in_parallel"),
+        "omp_set_num_threads": (("INTEGER", None), "omp_set_num_threads"),
+        "omp_get_wtime":       (("REAL", 8), "omp_get_wtime"),
+        "omp_get_wtick":       (("REAL", 8), "omp_get_wtick"),
+    },
+    "ISO_FORTRAN_ENV": {
+        "compiler_version": (("CHARACTER", "*"), FORTRAN_INTRINSIC_TO_C["COMPILER_VERSION"]),
+        "compiler_options": (("CHARACTER", "*"), FORTRAN_INTRINSIC_TO_C["COMPILER_OPTIONS"]),
+    },
+    "IFPORT": {
+        "isatty": (("LOGICAL", None), "f2c::fortran_isatty"),
+        "fstat":  (("INTEGER", 4), "f2c::fortran_fstat"),
+        "getcwd": (("INTEGER", 4), "f2c::fortran_getcwd"),
+    },
 }
 
 
@@ -2784,19 +2816,13 @@ def intrinsic_module_known_entities() -> dict[str, frozenset[str]]:
         INTRINSIC_MODULE_CONSTANT_VALUES,
         INTRINSIC_MODULE_KINDS,
         INTRINSIC_MODULE_KIND_ARRAYS,
+        INTRINSIC_MODULE_TYPE_SPECS,
+        INTRINSIC_MODULE_TYPED_CONSTANT_SPECS,
+        INTRINSIC_MODULE_PROCEDURE_SPECS,
     ):
         for mod_name, entries in mapping.items():
             bucket = acc.setdefault(mod_name.lower(), set())
             for ent_name in entries:
-                bucket.add(ent_name.lower())
-    for name_sets in (
-        INTRINSIC_MODULE_TYPES,
-        INTRINSIC_MODULE_TYPED_CONSTANTS,
-        INTRINSIC_MODULE_PROCEDURES,
-    ):
-        for mod_name, names in name_sets.items():
-            bucket = acc.setdefault(mod_name.lower(), set())
-            for ent_name in names:
                 bucket.add(ent_name.lower())
     return {mod_name: frozenset(names) for mod_name, names in acc.items()}
 
@@ -2810,9 +2836,19 @@ def intrinsic_module_kind_array(fortran_name: str) -> Optional[list]:
     return None
 
 
-INTRINSIC_MODULE_NAMES: frozenset = frozenset().union(
+INTRINSIC_MODULE_NAMES: frozenset[str] = frozenset().union(
     INTRINSIC_MODULE_CONSTANTS.keys(),
+    INTRINSIC_MODULE_CONSTANT_VALUES.keys(),
     INTRINSIC_MODULE_KINDS.keys(),
+    INTRINSIC_MODULE_KIND_ARRAYS.keys(),
+    INTRINSIC_MODULE_TYPE_SPECS.keys(),
+    INTRINSIC_MODULE_TYPED_CONSTANT_SPECS.keys(),
+    INTRINSIC_MODULE_PROCEDURE_SPECS.keys(),
+    {"IEEE_EXCEPTIONS", "IEEE_FEATURES", "OMP_LIB_KINDS"},
+)
+
+STANDARD_INTRINSIC_MODULES: frozenset[str] = frozenset(
+    m.lower() for m in INTRINSIC_MODULE_NAMES
 )
 
 

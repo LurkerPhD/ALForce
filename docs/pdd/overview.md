@@ -54,7 +54,44 @@ import（如 `from alcorpora.private_protocol import Protocol`），没有 `impo
 
 ---
 
-## 1. 包总体：模块清单、职责、依赖方向
+## 1. 包总体：PDD 准入到增量混编验证闭环（L3）
+
+```mermaid
+flowchart LR
+    subgraph ADMIT["1. PDD 语料准入 (ALCorpora/admit.py + onboard/)"]
+        RAW["真实 Fortran 工程检出"]
+        SEAM["seams.py + agent.py\n5 类类型化判断契约\nnative_commands / prepare_ops\nfacts / declaration / protocol_gap"]
+        EXT["onboard/extract.py + make_extract.py\n+ selfcheck.py\n捕获编译命令与链接产物"]
+        VOL["volatiles.py (capture_twice)\n时钟移位双跑测出易变行 shape"]
+        RAW --> SEAM --> EXT --> VOL
+    end
+
+    subgraph ART["2. 两份机器无关协议产物 (TREE 占位符锚定)"]
+        PROTO["protocol.json\n(private_protocol.py)\ncompile_commands 超集\nunits / products / tests / generated_inputs"]
+        VPLAN["verification_plan.json\n(verification_plan.py)\ncases / staging / run / golden\nassertions / chains / summary"]
+    end
+
+    subgraph BUILD["3. 增量混编构建 (主仓 EDD + alcorpora/flat_cmake.py)"]
+        PARSE["build_plan.py + tree_anchor.py\nexpand_tree() 绑定本机目录"]
+        FLIP["edd/flip.py\nreconcile_state() 模块闭包降级\nselect(): stem 选 .f.o 或 .cpp.o"]
+        CMAKE["flat_cmake.py\n生成扁平 CMakeLists.txt + .rsp\nadd_custom_command + C++ 重链 + CTest 注册"]
+        PARSE --> FLIP --> CMAKE
+    end
+
+    subgraph VERIFY["4. CTest / 基准裁决闭环 (alcorpora/verify/)"]
+        REF["verify/reference.py\nrun_benchmark_suite()"]
+        SUITE["verify/suite.py + compare.py\n按 plan 执行 process/ctest 套件\n重启链目录隔离 + 数值容差/锁步比对"]
+        VERDICT["裁决输出\nPASS / DIFF / CRASHED / TIMEOUT / SLOW"]
+        REF --> SUITE --> VERDICT
+    end
+
+    EXT --> PROTO
+    VOL --> VPLAN
+    PROTO --> PARSE
+    VPLAN --> REF
+    CMAKE -->|"产物二进制 / 构建树"| REF
+    VERDICT -.->|"失败回灌 EDD FixWorkflow"| FLIP
+```
 
 ### 1.1 每个模块一句话职责
 
@@ -72,29 +109,35 @@ import（如 `from alcorpora.private_protocol import Protocol`），没有 `impo
 | `onboard/` | 抽取器：从**已有的构建树**读出 `Protocol` 与 `verification_plan.json`。 |
 | `verify/` | 执行器：把 plan 跑起来、按 plan 的规则裁决。 |
 
-### 1.2 依赖方向（由实际 import 扫描得出）
+### 1.2 包内依赖方向（由实际 import 扫描得出）
 
-实测的包内 import 图（`ast` 扫描，排除 `__pycache__`）：
+```mermaid
+flowchart TB
+    ANCHOR["tree_anchor.py (L0)\nTREE 占位符 / 两仓共享接缝"]
+    SEAMS["seams.py (L0)\n5 类类型化契约"]
+    PP["private_protocol.py (L1)\nProtocol / CompileEntry / Product"]
+    VP["verification_plan.py (L1)\nVerificationPlan Schema"]
+    FC["flat_cmake.py (L2)\n扁平 CMakeLists.txt 渲染"]
+    CC["compile_commands.py (L2)\n编译数据库解析"]
+    OL["output_layout.py (L2)\n输出目录映射"]
+    AG["agent.py (L2)\nSeam Agent 缓存调用"]
+    VOL["volatiles.py (L2)\n双跑易变行测量"]
+    ONB["onboard/ (L3)\nextract.py <-> make_extract.py -> selfcheck.py"]
+    VER["verify/ (L3)\ncli.py -> reference.py -> suite.py -> compare.py"]
 
-```
-              tree_anchor  ◄───────────────┬──────────────┐
-                   ▲                      │              │
-                   │                      │              │
-        private_protocol ◄──── flat_cmake │              │
-             ▲    ▲                 ▲    │              │
-             │    │                 │    │              │
-   compile_commands  │         onboard/selfcheck         │
-        ▲            │                                    │
-        │            │                                    │
-   output_layout     │                          verification_plan ◄── volatile
-        ▲            │                                                   ▲
-        │            └── onboard/extract                                 │
-        │                                                                 │
-   onboard/make_extract  ◄── onboard/extract                    verify/cli
-                                                                  ▲
-                                                          verify/reference ─► verify/{suite,counts,log}
-                                                                  ▲
-                                                            verify/suite ─► verify/compare
+    PP --> ANCHOR
+    VP --> PP
+    FC --> PP
+    CC --> ANCHOR
+    OL --> CC
+    AG --> SEAMS
+    VOL --> VP
+    ONB --> PP
+    ONB --> OL
+    ONB --> FC
+    VER --> VP
+    VER --> PP
+    VER --> OL
 ```
 
 按层的文字描述（箭头 =「依赖」）：

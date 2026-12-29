@@ -102,6 +102,7 @@ from alforce.hir.semantic_values import (
     ReferenceID,
     Role,
     ScalarConstValue,
+    ScopeKind,
     TypeExpr,
     UnlimitedPolymorphicTypeExpr,
 )
@@ -747,11 +748,11 @@ def lower_array_ref_or_call(
                 raise ValueError(f"substring node missing ReferenceID: {node_id}")
             eid = guarded_case_value(program.reference(ref_id).targets, bnode.source_guard, program.guard_arena())
             np = program.single_name_for(eid)
-            from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
-
-            safe_name, eff_mod, is_local_mpa = resolve_module_or_local_mpa_name(program, eid, np)
+            safe_name = np.emitted_name
+            eff_mod = np.module_name
+            is_file_static = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
             return CppSubstringRef(
-                name=safe_name if (eff_mod or is_local_mpa) else base_name,
+                name=safe_name if (eff_mod or is_file_static) else base_name,
                 safe_name=safe_name,
                 lo=lo_e,
                 hi=hi_e,
@@ -807,12 +808,12 @@ def lower_array_ref_or_call(
             if tgt_ref_id is not None:
                 eid = guarded_case_value(program.reference(tgt_ref_id).targets, tgt_bnode.source_guard, program.guard_arena())
                 np = program.single_name_for(eid)
-                from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
-
-                safe_name, eff_mod, is_local_mpa = resolve_module_or_local_mpa_name(program, eid, np)
+                safe_name = np.emitted_name
+                eff_mod = np.module_name
+                is_file_static = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
                 arr_base = (
                     safe_name
-                    if (eff_mod or is_local_mpa)
+                    if (eff_mod or is_file_static)
                     else (
                         source_scalar_str(tgt_syn, "name")
                         or source_scalar_str(tgt_syn, "base_name")
@@ -918,12 +919,12 @@ def lower_array_ref_or_call(
             raise ValueError(f"{tag} missing ReferenceID: {node_id}")
         arr_eid = guarded_case_value(program.reference(ref_id).targets, program.node(node_id).source_guard, program.guard_arena())
         np = program.single_name_for(arr_eid)
-        from alforce.lowering.bound_expr import resolve_module_or_local_mpa_name
-
-        safe_name, mod_name, is_local_mpa = resolve_module_or_local_mpa_name(program, arr_eid, np)
+        safe_name = np.emitted_name
+        mod_name = np.module_name
+        is_file_static = arr_eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
         raw_base = (
             safe_name
-            if (mod_name or is_local_mpa)
+            if (mod_name or is_file_static)
             else (
                 raw_ident
                 or safe_name

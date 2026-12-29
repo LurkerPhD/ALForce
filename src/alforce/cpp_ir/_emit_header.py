@@ -476,10 +476,25 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                     and not m.array_extents):
                 dim_args = ", ".join(cpp_arr.extents)
                 if len(cpp_arr.extents) == 1:
-                    init = f" = {mtype}({dim_args}, {raw_init})"
+                    fill_ctor = f"{mtype}({dim_args}, {raw_init})"
                 else:
-                    init = (f" = {mtype}(std::array<int, {len(cpp_arr.extents)}>"
-                            f"{{{dim_args}}}, {raw_init})")
+                    fill_ctor = (f"{mtype}(std::array<int, {len(cpp_arr.extents)}>"
+                                 f"{{{dim_args}}}, {raw_init})")
+                _lbs = [str(b).strip() for b in (cpp_arr.lower_bounds or [])]
+                non_default_lbs = [
+                    (dim_idx, lb)
+                    for dim_idx, lb in enumerate(_lbs)
+                    if dim_idx < len(cpp_arr.extents) and lb and lb != "1"
+                ]
+                if non_default_lbs:
+                    lb_sets = " ".join(
+                        f"_f2c_a.set_lbound({dim_idx}, {lb});"
+                        for dim_idx, lb in non_default_lbs
+                    )
+                    init = (f" = []() {{ {mtype} _f2c_a = {fill_ctor}; "
+                            f"{lb_sets} return _f2c_a; }}()")
+                else:
+                    init = f" = {fill_ctor}"
             else:
                 init = f" = {raw_init}" if raw_init else ""
             _z = "F2C_NO_UNIQUE_ADDRESS " if m.is_zero_sized else ""

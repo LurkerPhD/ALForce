@@ -192,9 +192,6 @@ class BoundLoweringPass(Pass):
             real_width=int(ctx.real_width),
             output_dirs=output_dirs,
             f2cmod_headers=ctx.f2cmod_file_headers,
-            allow_local_mpa=not (
-                bool(ctx.mod_out_dir) or ctx.session_has_program_override is not None
-            ),
             gfortran_vtab_orders=_gfortran_vtab_orders(ctx, program, abi),
             diagnostics=dc,
         )

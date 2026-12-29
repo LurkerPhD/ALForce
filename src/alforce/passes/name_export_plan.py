@@ -7,7 +7,7 @@ from alforce.hir.guards import GuardArena, Proof
 from alforce.hir.semantic_builder import SemanticBuilder, make_guarded_value
 from alforce.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, LinkageKind,
                                     NameKind, NamePlan, ProcedureActualInfo,
-                                    ProcedureActualKind, ProcedurePlan, Visibility)
+                                    ProcedureActualKind, ProcedurePlan, ShapeSpec, Visibility)
 from alforce.hir.semantic_values import (
     CoverageEvidenceKind,
     DerivedTypeExpr,
@@ -95,6 +95,53 @@ class NameExportPlanPass(Pass):
                 ent.entity_id.item_position,
             ),
         )
+        # Classify single-TU module PARAMETER arrays that are never referenced
+        # from another file (when not emitting separate-compilation .f2cmod
+        # headers).  NameExportPlanPass is the single authority for their
+        # file-scope static C++ name and empty module_name, matching Submodule
+        # file-scope static globals so lowering/OpenMP/emitter never re-derive
+        # or override NamePlan.
+        allow_local_mpa = not (
+            bool(ctx.mod_out_dir) or ctx.session_has_program_override is not None
+        )
+        external_fids = frozenset(builder.external_file_ids())
+        local_mpa_eids: set[EntityID] = set()
+        if allow_local_mpa:
+            mpa_candidates: dict[EntityID, FileID] = {}
+            for entity in sorted_entities:
+                eid = entity.entity_id
+                if (
+                    eid.scope.kind is not ScopeKind.MODULE
+                    or eid.scope not in units_by_scope
+                    or eid.scope.file_id in external_fids
+                    or eid.kind is not EntityKind.DATA
+                    or not entity.declarations
+                ):
+                    continue
+                is_comp_mpa = any(
+                    rc.value.component for decl in entity.declarations for rc in decl.role.cases
+                )
+                if is_comp_mpa:
+                    continue
+                is_param = any(
+                    rc.value.parameter for decl in entity.declarations for rc in decl.role.cases
+                )
+                is_arr = any(
+                    isinstance(sc.value, ShapeSpec)
+                    for decl in entity.declarations
+                    for sc in decl.shape.cases
+                )
+                if is_param and is_arr:
+                    mpa_candidates[eid] = eid.scope.owner_node.origin.file_id
+            if mpa_candidates:
+                for ref_id, bref in builder.references():
+                    r_file = ref_id.node_id.origin.file_id
+                    for tc in bref.targets.cases:
+                        owner_file = mpa_candidates.get(tc.value)
+                        if owner_file is not None and r_file != owner_file:
+                            mpa_candidates.pop(tc.value, None)
+                local_mpa_eids = set(mpa_candidates.keys())
+
         # Phase A: reserve all FIXED_ABI names in their namespace scope before ALLOCATED names.
         fixed_names: dict[object, str] = {}
         for entity in sorted_entities:
@@ -109,7 +156,12 @@ class NameExportPlanPass(Pass):
             elif proc is not None and proc.linkage is not LinkageKind.INTERNAL:
                 fixed_names[eid] = proc.fixed_abi_name
                 occupied_by_scope.setdefault(eid.scope.file_id, set()).add(proc.fixed_abi_name)
-            elif eid.scope.kind is ScopeKind.MODULE and eid.scope in units_by_scope and eid.kind is not EntityKind.DERIVED_TYPE:
+            elif (
+                eid.scope.kind is ScopeKind.MODULE
+                and eid.scope in units_by_scope
+                and eid.kind is not EntityKind.DERIVED_TYPE
+                and eid not in local_mpa_eids
+            ):
                 decls = entity.declarations
                 is_comp = any(role.value.component for decl in decls for role in decl.role.cases)
                 is_ext_iface_proc = (
@@ -195,6 +247,19 @@ class NameExportPlanPass(Pass):
                     emitted_name = abi.mangle(raw_name.lower())
                     name_kind = NameKind.FIXED_ABI
                     vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
+                elif eid in local_mpa_eids:
+                    mod_name = ""
+                    emitted_name = _alloc_unique(eid.scope.file_id, abi.safe_ident(raw_name.lower()))
+                    name_kind = NameKind.ALLOCATED
+                    g_pub = arena.and_(domain, builder.module_export_guard(eid.scope, raw_name.lower()))
+                    g_priv = arena.and_(domain, arena.not_(g_pub))
+                    vis_cases = []
+                    if arena.satisfiable(g_pub) is not Proof.NO:
+                        vis_cases.append(GuardedCase(g_pub, Visibility.EXPORTED, ()))
+                    if arena.satisfiable(g_priv) is not Proof.NO:
+                        vis_cases.append(GuardedCase(g_priv, Visibility.PRIVATE, ()))
+                    if not vis_cases:
+                        vis_cases = [GuardedCase(domain, Visibility.PRIVATE, ())]
                 else:
                     mod_unit = units_by_scope[eid.scope]
                     mod_name = mod_unit.name
@@ -213,7 +278,14 @@ class NameExportPlanPass(Pass):
                 from alforce.abi.mangle import escape_intrinsic_ident
 
                 base_name = escape_intrinsic_ident(raw_name) if eid.kind is EntityKind.DATA else abi.safe_ident(raw_name.lower())
-                emitted_name = _alloc_unique(eid.scope, base_name)
+                # Submodule-scope data entities are emitted as file-scope static globals,
+                # so allocate uniqueness against the translation unit's file_id.
+                alloc_ns: object = (
+                    eid.scope.file_id
+                    if eid.scope.kind is ScopeKind.SUBMODULE and eid.kind is EntityKind.DATA
+                    else eid.scope
+                )
+                emitted_name = _alloc_unique(alloc_ns, base_name)
                 name_kind = NameKind.ALLOCATED
                 vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
             vis_gv = make_guarded_value(

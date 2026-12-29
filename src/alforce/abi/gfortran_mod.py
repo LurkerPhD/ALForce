@@ -1190,19 +1190,18 @@ def _decode_mod_stub(
                 elif msrc is not None and not msrc[1]:
                     mmod = msrc[0]
                     mdep = _get_dep_info(mmod)
-                    if mdep is not None:
-                        if msym.name.lower() in mdep.exported_names:
-                            _add_use_import(
-                                mmod,
-                                False,
-                                msym.name.lower(),
-                                msym.name.lower(),
-                                is_public=False,
-                                sym_id=msym.sym_id,
-                            )
-                            extra_mnames.append(msym.name.lower())
-                        elif gname in mdep.exported_names:
-                            _add_use_import(mmod, False, gname, gname, is_public=True)
+                    if mdep is None or msym.name.lower() in mdep.exported_names:
+                        _add_use_import(
+                            mmod,
+                            False,
+                            msym.name.lower(),
+                            msym.name.lower(),
+                            is_public=False,
+                            sym_id=msym.sym_id,
+                        )
+                        extra_mnames.append(msym.name.lower())
+                    elif gname in mdep.exported_names:
+                        _add_use_import(mmod, False, gname, gname, is_public=True)
                 elif msrc is None:
                     if "GENERIC" not in msym.attr_tokens:
                         _add_local_proc(msym)

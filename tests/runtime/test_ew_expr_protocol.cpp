@@ -133,16 +133,24 @@ int main() {
     }
 
     // 5. Complex scalar * arrs_section (arithmetic and complex sections)
+    // Per F2018 10.1.5.2.1 Table 10.2: c8 * r8 -> c16, c8 * r4 -> c8.
     {
         double raw[] = {1.0, 2.0, 3.0, 4.0};
         int off[] = {0, 0}, step[] = {1, 2}, cnt[] = {2, 2}, ext[] = {2, 2};
         arrs_section<double, 2> sd(raw, off, step, cnt, ext);
         f2c_c8 c8{1.0f, 2.0f};
-        auto ec8 = c8 * sd;
+        auto ec16_mix = c8 * sd;
+        static_assert(std::is_same_v<decltype(ec16_mix)::value_type, f2c_c16>);
+        CHECK(near(ec16_mix.flat_elem(0).r, 1.0, 1e-12));
+        CHECK(near(ec16_mix.flat_elem(0).i, 2.0, 1e-12));
+        CHECK(near(ec16_mix.flat_elem(3).r, 4.0, 1e-12));
+        CHECK(near(ec16_mix.flat_elem(3).i, 8.0, 1e-12));
+
+        float fraw[] = {1.0f, 2.0f, 3.0f, 4.0f};
+        arrs_section<float, 2> sf(fraw, off, step, cnt, ext);
+        auto ec8 = c8 * sf;
         static_assert(std::is_same_v<decltype(ec8)::value_type, f2c_c8>);
         CHECK(near(ec8.flat_elem(0).r, 1.0, 1e-6));
-        CHECK(near(ec8.flat_elem(0).i, 2.0, 1e-6));
-        CHECK(near(ec8.flat_elem(3).r, 4.0, 1e-6));
         CHECK(near(ec8.flat_elem(3).i, 8.0, 1e-6));
 
         f2c_c16 craw[] = {{1.0, 1.0}, {2.0, -1.0}, {0.0, 3.0}, {-1.0, 2.0}};

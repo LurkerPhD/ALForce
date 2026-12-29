@@ -913,6 +913,8 @@ inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c, T& status) {
         status = -1;
         return status;
     }
+    if (UnitInfo* inf = units().find_info(unit))
+        inf->flush_pending_output(fp);
     const int ch = fgetc(fp);
     if (ch == EOF) {
         // End-of-file BLANKS the argument; a unit that is not connected (the
@@ -947,6 +949,8 @@ inline f2c_i4 fortran_fputc(f2c_i4 unit, const f2c::fstring<N>& c, T& status) {
         status = -1;
         return status;
     }
+    if (UnitInfo* inf = units().find_info(unit))
+        inf->invalidate_position_cache();
     status = (fputc(c.data()[0], fp) == EOF) ? -1 : 0;
     return status;
 }
@@ -958,6 +962,8 @@ inline f2c_i4 fortran_fputc(f2c_i4 unit, const char* c, T& status) {
         status = -1;
         return status;
     }
+    if (UnitInfo* inf = units().find_info(unit))
+        inf->invalidate_position_cache();
     status = (fputc(c[0], fp) == EOF) ? -1 : 0;
     return status;
 }
@@ -982,6 +988,10 @@ inline f2c_i4 fortran_fputc(f2c_i4 unit, const char* c) {
 template <typename T>
 inline void fortran_ftell(f2c_i4 unit, T& offset) {
     FILE* fp = units().get_fp(unit);
+    if (fp != nullptr) {
+        if (UnitInfo* inf = units().find_info(unit))
+            inf->flush_pending_output(fp);
+    }
     offset = (fp == nullptr) ? static_cast<T>(-1)
                              : static_cast<T>(std::ftell(fp));
 }
@@ -1026,6 +1036,8 @@ inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
         return static_cast<f2c_i4>(EBADF);
     }
     struct stat sb;
+    if (UnitInfo* inf = units().find_info(static_cast<int>(unit)))
+        inf->flush_pending_output(fp);
     if (::fstat(fd, &sb) != 0) {
         const int err = errno;
         return static_cast<f2c_i4>(err != 0 ? err : EBADF);
@@ -2292,12 +2304,9 @@ struct read_builder {
             if (units().is_connected(unit_num)) {
                 auto& _na = units().get_info(unit_num);
                 if (_eor_cond || _record_len <= 0) {
-                    _na.nonadv_pending = false;
+                    _na.clear_nonadv_read_state();
                 } else {
-                    _na.nonadv_pending = true;
-                    _na.nonadv_len = _record_len;
-                    std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
-                    _na.nonadv_off = _record_offset;
+                    _na.set_nonadv_read_state(_record_buf, _record_len, _record_offset);
                 }
             }
         } catch (...) {}
@@ -3420,7 +3429,7 @@ struct read_builder {
             int32_t _end_marker = 0;
             _unf_pread_bytes(&_end_marker, sizeof(int32_t));
             // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
-            try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
+            try { units().get_info(unit_num).set_unformatted_rec_end(_pread_base); } catch (...) {}
             units().set_adopted_read_offset(unit_num, _pread_base);
         } else {
             long _cur = ftell(fp);
@@ -3440,7 +3449,7 @@ struct read_builder {
             // Record position for boundary tracking
             long _pos = ftell(fp);
             if (_pos >= 0) {
-                if (UnitInfo* _inf = _unit_info()) _inf->unformatted_rec_end = _pos;
+                if (UnitInfo* _inf = _unit_info()) _inf->set_unformatted_rec_end(_pos);
             }
         }
     }
@@ -4089,6 +4098,23 @@ struct read_builder {
                 // discard the rest of the line, which is what a
                 // character-at-a-time reader depends on.
                 _nonadv_active = false;
+            } else if (item_index == 0 && !_adv_no && rec_num == 0 && !_src
+                       && unit_num != 0 && !is_active_internal_unit(unit_num)
+                       && _unit_info() && _unit_info()->nonadv_pending) {
+                // Advancing formatted READ following a non-advancing READ
+                // (F2018 12.6.4.5): resume from the unread tail of the
+                // current record and clear nonadv_pending so this statement
+                // finishes advancing past that record.
+                UnitInfo* _na = _unit_info();
+                _record_len = _na->nonadv_len;
+                if (_record_len > (int)sizeof(_record_buf) - 1)
+                    _record_len = (int)sizeof(_record_buf) - 1;
+                if (_record_len > 0)
+                    std::memcpy(_record_buf, _na->nonadv_buf, (size_t)_record_len);
+                _record_buf[_record_len] = '\0';
+                _record_offset = _na->nonadv_off;
+                _record_ended_with_nl = true;
+                _na->clear_nonadv_read_state();
             } else if (item_index == 0) {
                 _record_buf[0] = '\0';
                 _record_offset = 0;
@@ -4959,6 +4985,18 @@ struct read_builder {
             // Capture EOF state BEFORE any fgetc/clearerr calls in the
             // destructor (those destroy the EOF flag).
             bool was_eof = _list_pread_active() ? false : (feof(fp) != 0);
+            // Any advancing READ (including dataless formatted or
+            // list-directed) consumes and clears a pending non-advancing
+            // record left by an earlier ADVANCE='NO' READ.
+            if (!_adv_no && unit_num != 0 && !is_active_internal_unit(unit_num)) {
+                if (UnitInfo* _na = _unit_info()) {
+                    if (__builtin_expect(_na->nonadv_pending, 0)) {
+                        if (fmt && read_fmt_detail::fmt_is_dataless(fmt))
+                            _record_ended_with_nl = true;
+                        _na->clear_nonadv_read_state();
+                    }
+                }
+            }
             if (rec_num != 0) {
                 // Direct access: position past record boundary
                 auto& _rd_info = units().get_info(unit_num);
@@ -5172,22 +5210,6 @@ struct read_builder {
                                                 : (fmt ? 5005 : 5010));
 #endif
             } else if (end_of_file || was_eof) {
-                // The READ ran out of data: the logical position is now PAST
-                // the end-of-file record (see UnitInfo::eof_read_pending),
-                // which changes what the next BACKSPACE means.  Sequential
-                // connections only (a DIRECT/STREAM read past the end is an
-                // error, and an adopted stream's record bookkeeping belongs
-                // to the Fortran runtime, whose own BACKSPACE is delegated).
-                if (unit_num != 0 && rec_num == 0) {
-                    if (UnitInfo* _eof_info = _unit_info()) {
-                        if (!_eof_info->is_stream && !_eof_info->is_adopted)
-                            _eof_info->eof_read_pending = true;
-                    } else if (units().is_connected(unit_num)) {
-                        auto& _eof_info = units().get_info(unit_num);
-                        if (!_eof_info.is_stream && !_eof_info.is_adopted)
-                            _eof_info.eof_read_pending = true;
-                    }
-                }
                 // End-of-file: iostat < 0
                 // gfortran internal files: EOF after successful FORMATTED
                 // reads is NOT an error — the records are padded with spaces
@@ -5201,15 +5223,23 @@ struct read_builder {
 #endif
                 {
                     iostat_ptr.assign(iostat_end);
-                    // Leave the unit in the "an EOF read was the last
-                    // transfer" state: the BACKSPACE that follows does not
-                    // move (see UnitInfo::eof_read_pending).
-                    if (unit_num != 0) {
+                    // The READ ran out of data: the logical position is now
+                    // PAST the end-of-file record (see
+                    // UnitInfo::eof_read_pending), which changes what the
+                    // next BACKSPACE means.  Sequential connections only (a
+                    // DIRECT/STREAM read past the end is an error, and an
+                    // adopted stream's record bookkeeping belongs to the
+                    // Fortran runtime, whose own BACKSPACE is delegated).
+                    if (unit_num != 0 && rec_num == 0) {
                         if (UnitInfo* _eof_info = _unit_info()) {
-                            _eof_info->eof_read_pending = true;
+                            if (!_eof_info->is_stream && !_eof_info->is_adopted)
+                                _eof_info->eof_read_pending = true;
                         } else if (units().is_connected(unit_num)) {
-                            try { units().get_info(unit_num).eof_read_pending = true; }
-                            catch (...) {}
+                            try {
+                                auto& _eof_info = units().get_info(unit_num);
+                                if (!_eof_info.is_stream && !_eof_info.is_adopted)
+                                    _eof_info.eof_read_pending = true;
+                            } catch (...) {}
                         }
                     }
                 }
@@ -5258,7 +5288,7 @@ struct read_builder {
                 if ((!fmt && !is_unformatted && rec_num == 0)
                         || (is_unformatted && _is_stream())) {
                     if (is_unformatted && _is_stream()) {
-                        try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
+                        try { units().get_info(unit_num).set_unformatted_rec_end(_pread_base); } catch (...) {}
                     }
                     units().set_adopted_read_offset(unit_num, _pread_base);
                 }
@@ -5839,7 +5869,8 @@ struct inquire_unit_builder {
             std::string acc5 = in4.access;
             for (auto& c : acc5) c = toupper((unsigned char)c);
             long long here = units().adopted_read_offset(unit);
-            if (in4.fp) {
+            if (in4.is_open && in4.fp) {
+                in4.flush_pending_output(in4.fp);
                 long t = ftell(in4.fp);
                 // ftell is 0-based and, for the read path, sits at EOF where
                 // the runtime has consumed only part of the file — so it is
@@ -5866,15 +5897,11 @@ struct inquire_unit_builder {
             // reported an empty file for a unit that has no file at all.
             long end = -1;
             if (in5.is_open && in5.fp) {
-                // A sequential-UNFORMATTED connection keeps whole records in
-                // the user-space buffer (unit_manager), so the FILE* is
-                // short of what the program has written.  A SIZE= inquiry is
-                // a sync point for both reference compilers (gfortran
-                // documents the implicit flush), so the buffered records
-                // must land before the length is read — otherwise a program
-                // that wrote 100 records and asks their size is told about
-                // the ones that happen to have overflowed the buffer.
-                units().flush_unf_buf(unit);
+                // Flush pending user-space unformatted or fast-append output
+                // and invalidate position caches while PRESERVING
+                // nonadv_pending (R3: INQUIRE(SIZE=) during non-advancing
+                // READ must not discard the pending record).
+                in5.flush_pending_output(in5.fp);
                 long cur = ftell(in5.fp);
                 if (fseek(in5.fp, 0, SEEK_END) == 0) end = ftell(in5.fp);
                 if (cur >= 0) fseek(in5.fp, cur, SEEK_SET);   // restore

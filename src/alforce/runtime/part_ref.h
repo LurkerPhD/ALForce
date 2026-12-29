@@ -415,57 +415,8 @@ inline part_ref_rows<std::decay_t<Base>, Accs...> part_ref_rows_of(
     return part_ref_rows<std::decay_t<Base>, Accs...>(base, accs...);
 }
 
-// ── Comparison against a SCALAR ──────────────────────────────────
-// ``a%c .ne. 0`` is an array-vs-scalar comparison, so the result is a
-// LOGICAL array (F2018 10.1.5.2.2) — the same answer ``arr OP scalar``
-// gives.  Only the arr-vs-scalar block exists in array_v2.h (keyed on the
-// concrete ``arr`` type), so the view states its own.
-// Both sides are materialized at the FLAT rank — this view's own — because
-// an ARRAY operand (``a%c /= reshape(x, [2,2,3])``) states its own rank, and
-// an ``arr<T,1> OP arr<T,3>`` pair has no candidate at all.  The flat
-// (column-major element) order is the ONE order every operand here shares,
-// which is exactly the rule ``_cmp_common_rank`` applies to the to_arr()
-// family; restating it here keeps this header's comparisons consistent with
-// them instead of adding a second, rank-blind overload set.
-// An operand of a part-reference comparison, at the FLAT rank: an ARRAY is
-// materialized through the runtime's own hook (so a rank-N operand becomes
-// the same rank-1 container this view is), and a SCALAR is returned as it
-// stands.
-template<typename S, std::enable_if_t<_has_to_arr<std::decay_t<S>>::value,
-                                      int> = 0>
-inline auto _pr_flat(const S& s) {
-    auto a = s.to_arr();
-    using _T = typename decltype(a)::value_type;
-    // OWNING, deliberately: ``to_arr()`` on an ``arr`` returns a REFERENCE
-    // to that very object, so a view built over it would point into a
-    // temporary whose lifetime ends with this function (measured: every
-    // element compared unequal — garbage bytes read from freed storage).
-    // A rank-1 container of the same elements is what the comparison needs
-    // anyway: the other side is this view's own flat ``to_arr()``.
-    const int n = static_cast<int>(a.capacity());
-    arr<_T, 1> r;
-    r._dims[0] = n;
-    r._lb.fill(1);
-    r._data.resize(static_cast<std::size_t>(n));
-    r._p = r._data.data();
-    const _T* __restrict sp = a.data();
-    _T* __restrict rp = r._data.data();
-    for (int i = 0; i < n; ++i) rp[i] = sp[i];
-    return r;
-}
-template<typename S, std::enable_if_t<!_has_to_arr<std::decay_t<S>>::value,
-                                      int> = 0>
-inline const S& _pr_flat(const S& s) { return s; }
-
-// Is this operand itself a part reference?  A comparison between two of them
-// (``a%c /= b%c``) has BOTH sides array-shaped, so each of the two overloads
-// below would match it — one taking the left operand as the view and the
-// other the right — and the call is ambiguous.  It is the same element-wise
-// comparison of two flat arrays either way, so it takes its own overload.
-template<typename S>
-struct _is_part_ref : std::false_type {};
-template<typename Base, typename Acc>
-struct _is_part_ref<part_ref_view<Base, Acc>> : std::true_type {};
+// Arithmetic, comparison, and logical (!, &&, ||) operators for part_ref_view
+// route through the unified array_traits operator layer in array_v2.h.
 
 template<typename Base, typename Acc>
 struct array_traits<part_ref_view<Base, Acc>> {
@@ -501,41 +452,6 @@ struct array_traits<part_ref_view<Base, Acc>> {
     }
     static arr<value_type, 1> copy_owned_flat(const _pv& a) { return a.to_arr(); }
 };
-
-#define F2C_PART_REF_CMP_SCALAR(OP)                                           \
-    template<typename Base, typename Acc, typename S,                          \
-             std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \
-    inline auto operator OP(const part_ref_view<Base, Acc>& a, const S& s) {   \
-        return a.to_arr() OP _pr_flat(s);                                      \
-    }                                                                          \
-    template<typename Base, typename Acc, typename S,                          \
-             std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \
-    inline auto operator OP(const S& s, const part_ref_view<Base, Acc>& a) {   \
-        return _pr_flat(s) OP a.to_arr();                                      \
-    }                                                                          \
-    template<typename B1, typename A1, typename B2, typename A2>               \
-    inline auto operator OP(const part_ref_view<B1, A1>& a,                    \
-                            const part_ref_view<B2, A2>& b) {                  \
-        return a.to_arr() OP b.to_arr();                                       \
-    }
-F2C_PART_REF_CMP_SCALAR(==)
-F2C_PART_REF_CMP_SCALAR(!=)
-F2C_PART_REF_CMP_SCALAR(<)
-F2C_PART_REF_CMP_SCALAR(>)
-F2C_PART_REF_CMP_SCALAR(<=)
-F2C_PART_REF_CMP_SCALAR(>=)
-#undef F2C_PART_REF_CMP_SCALAR
-
-// ── Logical NOT of a part reference, elementally ────────────────────
-// ``.NOT. x%c`` over an array of derived type is a LOGICAL array operation
-// (F2018 10.1.5), and the view's flat materialization is exactly the operand
-// ``arr``'s own ``operator!`` takes — the same one-rule answer the
-// comparison set above gives.  Without it ``any(.not. results%outcome)`` had
-// no candidate (measured: gap_dg_finalize_50, "no match for 'operator!'").
-template<typename Base, typename Acc>
-inline auto operator!(const part_ref_view<Base, Acc>& a) {
-    return !a.to_arr();
-}
 
 // ── ALLOCATED of a part reference ───────────────────────────────────
 // ``ALLOCATED(x%a)`` asks the COMPONENT's allocation status, and the

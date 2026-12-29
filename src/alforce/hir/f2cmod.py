@@ -38,20 +38,13 @@ from alforce.hir.source_model import (
     SourceUnitBodySyntax,
 )
 
+from alforce.intrinsics import STANDARD_INTRINSIC_MODULES
+
 F2CMOD_VERSION = 3
 _F2CMOD_MAGIC = b"F2CM\x00\x03"
 _MAX_F2CMOD_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 
-_INTRINSIC_MODULES = frozenset({
-    "iso_fortran_env",
-    "iso_c_binding",
-    "ieee_arithmetic",
-    "ieee_exceptions",
-    "ieee_features",
-    "omp_lib",
-    "omp_lib_kinds",
-    "ifport",
-})
+_INTRINSIC_MODULES = STANDARD_INTRINSIC_MODULES
 
 
 def _node_tag(node: SourceNode) -> str:

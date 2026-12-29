@@ -173,38 +173,129 @@ if bad:
     rm -rf "$index_tmpdir"
 fi
 
-# ── C++ runtime zero-warning gate (only when src/runtime/ or tests/runtime/ changed) ──
-if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/)'; then
-    echo "[pre-commit] C++ runtime changed — checking -Wall -Wextra -Wpedantic -Werror..."
+# ── C++ runtime staged-snapshot zero-warning & ABI hygiene gate ──
+if echo "$staged" | grep -qE '^(src/alforce/runtime/|tests/runtime/|scripts_v2/util/check_runtime_abi_hygiene\.py$)'; then
+    echo "[pre-commit] C++ runtime changed — exporting staged snapshot for -Werror + ABI hygiene checks..."
+    rt_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/precommit-runtime.XXXXXX")
     rt_cpp_staged=$(echo "$staged" | grep -E '^tests/runtime/.*\.cpp$' || true)
-    for cc in g++ clang++; do
-        if ! command -v "$cc" >/dev/null 2>&1; then
-            continue
+    if ! (
+        if [ -n "$(git ls-files -- src/alforce/runtime)" ]; then
+            git ls-files -z -- src/alforce/runtime | git checkout-index -z --stdin --prefix="$rt_tmpdir/"
         fi
-        for abi in F2C_ABI_GFORTRAN F2C_ABI_IFORT; do
-            if ! echo '#include "runtime/common.h"' | "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src/alforce -I src/alforce/runtime "-D$abi" -x c++ -; then
-                echo "[pre-commit] FAILED: C++ runtime headers must compile with zero warnings ($cc -D$abi)."
-                echo "[pre-commit] (override with: git commit --no-verify)"
-                exit 1
-            fi
-        done
-        while IFS= read -r rt_cpp; do
-            if [ -z "$rt_cpp" ] || [ ! -f "$rt_cpp" ]; then
-                continue
-            fi
-            rt_defs="-DF2C_COMPILER_GFORTRAN -DF2C_FC_GFORTRAN"
-            case "$rt_cpp" in
-                *ifort*) ;;
-                *) rt_defs="$rt_defs -DF2C_ABI_GFORTRAN" ;;
-            esac
-            if ! "$cc" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I src/alforce $rt_defs "$rt_cpp"; then
-                echo "[pre-commit] FAILED: $rt_cpp must compile with zero warnings ($cc)."
-                echo "[pre-commit] (override with: git commit --no-verify)"
-                exit 1
-            fi
-        done <<< "$rt_cpp_staged"
-    done
-    echo "[pre-commit] C++ runtime -Werror gate OK."
+        if [ -n "$(git ls-files -- tests/runtime)" ]; then
+            git ls-files -z -- tests/runtime | git checkout-index -z --stdin --prefix="$rt_tmpdir/"
+        fi
+        if [ -n "$(git ls-files -- scripts_v2/util/check_runtime_abi_hygiene.py)" ]; then
+            git ls-files -z -- scripts_v2/util/check_runtime_abi_hygiene.py | git checkout-index -z --stdin --prefix="$rt_tmpdir/"
+        fi
+    ); then
+        rm -rf "$rt_tmpdir"
+        echo "[pre-commit] FAILED: could not export staged runtime snapshot."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
+
+    hygiene_script="$rt_tmpdir/scripts_v2/util/check_runtime_abi_hygiene.py"
+    if [ ! -f "$hygiene_script" ]; then
+        hygiene_script="scripts_v2/util/check_runtime_abi_hygiene.py"
+    fi
+    if [ -f "$hygiene_script" ] && [ -d "$rt_tmpdir/src/alforce/runtime" ]; then
+        echo "[pre-commit] runtime ABI hygiene: scanning staged src/alforce/runtime/**/*.h ..."
+        if ! python3 "$hygiene_script" --runtime-dir "$rt_tmpdir/src/alforce/runtime"; then
+            rm -rf "$rt_tmpdir"
+            echo "[pre-commit] FAILED: runtime ABI hygiene gate failed on staged snapshot."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
+
+    # Check staged runtime/common.h across all 8 ABI/mixed combos PLUS
+    # representative formal-entry I/O & string probes (which #include
+    # "runtime/common.h" — NEVER standalone io.h/fortran_string.h, per E2)
+    # PLUS any staged tests/runtime/*.cpp, all against the staged snapshot.
+    if [ -d "$rt_tmpdir/src/alforce/runtime" ]; then
+        if ! RT_TMPDIR="$rt_tmpdir" RT_CPP_STAGED="$rt_cpp_staged" python3 -c '
+import concurrent.futures, os, pathlib, shutil, subprocess, sys, time
+
+rt_tmpdir = pathlib.Path(os.environ["RT_TMPDIR"])
+inc_alforce = str(rt_tmpdir / "src" / "alforce")
+inc_runtime = str(rt_tmpdir / "src" / "alforce" / "runtime")
+staged_cpps = [
+    line.strip()
+    for line in os.environ.get("RT_CPP_STAGED", "").splitlines()
+    if line.strip()
+]
+
+# Representative formal-entry I/O & string probes (#include "runtime/common.h")
+# verify real template instantiation on runtime header edits without standalone
+# sub-header includes.
+rep_probes = [
+    "tests/runtime/test_unit_manager_lifecycle.cpp",
+    "tests/runtime/formatted_logical_read.cpp",
+    "tests/runtime/test_char_scalar_traits.cpp",
+    "tests/runtime/trim_accepts_a_common_character.cpp",
+]
+probe_rels = []
+for rel in rep_probes + staged_cpps:
+    if rel not in probe_rels and (rt_tmpdir / rel).is_file():
+        probe_rels.append(rel)
+
+compilers = [cc for cc in ("g++", "clang++") if shutil.which(cc)]
+if not compilers:
+    print("[pre-commit] C++ runtime check: neither g++ nor clang++ installed — skipping.")
+    sys.exit(0)
+
+jobs = []
+for cc in compilers:
+    for abi in ("F2C_ABI_GFORTRAN", "F2C_ABI_IFORT"):
+        for mixed in ([], ["-DF2C_MIXED_BUILD"]):
+            label = f"{cc} -D{abi}" + (f" {mixed[0]}" if mixed else "") + " runtime/common.h"
+            cmd = [
+                cc, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-fsyntax-only", "-I", inc_alforce, "-I", inc_runtime,
+                f"-D{abi}", *mixed, "-x", "c++", "-",
+            ]
+            jobs.append((label, cmd, "#include \"runtime/common.h\"\n"))
+    for rel in probe_rels:
+        rt_defs = ["-DF2C_COMPILER_GFORTRAN", "-DF2C_FC_GFORTRAN"]
+        if "ifort" not in rel:
+            rt_defs.append("-DF2C_ABI_GFORTRAN")
+        label = f"{cc} {rel}"
+        cmd = [
+            cc, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+            "-fsyntax-only", "-I", inc_alforce, *rt_defs, str(rt_tmpdir / rel),
+        ]
+        jobs.append((label, cmd, None))
+
+t0 = time.monotonic()
+def _run(job):
+    label, cmd, stdin_text = job
+    r = subprocess.run(cmd, input=stdin_text, text=True, capture_output=True)
+    return label, r.returncode, r.stdout, r.stderr
+
+workers = min(len(jobs), os.cpu_count() or 4, 16)
+failed = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    for label, rc, out, err in ex.map(_run, jobs):
+        if rc != 0:
+            failed.append((label, out, err))
+dt = time.monotonic() - t0
+if failed:
+    for label, out, err in failed:
+        print(f"[pre-commit] FAILED: {label}", file=sys.stderr)
+        if out:
+            print(out, file=sys.stderr)
+        if err:
+            print(err, file=sys.stderr)
+    sys.exit(1)
+print(f"[pre-commit] C++ runtime staged-snapshot gate OK ({len(jobs)} checks in {dt:.2f}s).")
+'; then
+            rm -rf "$rt_tmpdir"
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
+    rm -rf "$rt_tmpdir"
 fi
 
 # ── harness invariant gate (scripts_v2/, configs/(default_)?config.json, .github/skills/, AGENTS.md) ──

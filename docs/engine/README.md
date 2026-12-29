@@ -21,17 +21,16 @@
 > `edd_mods.edd_flow()`（`scripts_v2/edd/modules/edd_mods.py:635`），由
 > `mod.run_flow`（`scripts_v2/edd/mod.py:111`）解释执行。
 
-## 一张图
+## 控制面总览图
 
-```
-  CLI (alforce_cli.py) ──run/stop/abort──▶ Temporal + Worker (EddWorkflow / FixWorkflow / TddWorkflow / BisectWorkflow)
-         │                                       │
-         │ status [--json]                       ▼ write units / events / stems / todo
-         └──────────────▶  .alforce/state.db (SQLite WAL) ◀──write alerts── Monitor (定时巡检)
-                                 │                  ▲
-           projection.py (只读)  │                  │ MCP Tools (127.0.0.1:7234/mcp)
-                                 ▼                  ▼
-                     Textual 看板 (watch)    Supervisor Agent (Claude / Codex / AGY)
+```mermaid
+flowchart LR
+    CLI["CLI (alforce_cli.py)"] -->|"run / stop / abort"| TEMP["Temporal + Worker\nEddWorkflow / BisectWorkflow\nFixWorkflow / TddWorkflow"]
+    TEMP -->|"写入 units / events / stems / todo"| DB[(".alforce/state.db\nSQLite WAL")]
+    CLI -->|"status --json"| DB
+    MON["Monitor 定时巡检"] -->|"写入 alerts"| DB
+    DB -->|"projection.py (严格只读)"| WATCH["Textual 看板 (watch.py)"]
+    DB <-->|"Supervisor MCP\n127.0.0.1:7234/mcp (15 Tools)"| SUP["Supervisor Agent\n(Claude / Codex / AGY)"]
 ```
 
 完整控制面架构图见 [`../../assets/harness-control-plane.svg`](../../assets/harness-control-plane.svg)，数据闭环见 [`../../assets/corpus-pipeline.svg`](../../assets/corpus-pipeline.svg)，细节见 [`edd-loop.md`](edd-loop.md) 与 [`edd-orchestration.md`](edd-orchestration.md)。

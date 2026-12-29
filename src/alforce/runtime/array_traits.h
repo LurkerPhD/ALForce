@@ -161,6 +161,12 @@ enum class char_length_kind {
     external_cpp,   // std::string
 };
 
+// Strip reference and top-level cv-qualifiers WITHOUT array-to-pointer decay
+// (C++20 std::remove_cvref_t), so ``const char (&)[N]`` keeps its array bound
+// ``char[N]`` when querying ``char_scalar_traits<T>``.
+template<typename T>
+using remove_cvref_t = std::remove_cv_t<std::remove_reference_t<T>>;
+
 // Closed opt-in capability registry for scalar CHARACTER representations.
 // Array representations (e.g. fstrs_view) remain solely in array_traits<A>.
 // Specializations live in fortran_string.h where all string types are visible.
@@ -177,15 +183,16 @@ struct char_scalar_traits {
 
 template<typename T>
 inline constexpr bool is_char_scalar_v =
-    char_scalar_traits<std::decay_t<T>>::is_char_scalar;
+    char_scalar_traits<remove_cvref_t<T>>::is_char_scalar;
 
 // Closed marker for F2C runtime CHARACTER scalar types (fstring<N>,
 // fstring_view, fstring_dyn, substr_proxy<S>, fortran_char,
-// char_component_ref).  Single source of truth shared by is_fstring_like,
-// byte-size inquiries, and unified operators.
+// char_component_ref, _fstr_concat, and scalar_ptr/common_ref wrapping them).
+// Single source of truth shared by is_fstring_like, byte-size inquiries, and
+// unified operators.
 template<typename T>
 struct is_f2c_char_scalar
-    : std::bool_constant<char_scalar_traits<std::decay_t<T>>::is_f2c_char> {};
+    : std::bool_constant<char_scalar_traits<remove_cvref_t<T>>::is_f2c_char> {};
 
 template<typename T>
 inline constexpr bool is_f2c_char_scalar_v =
@@ -193,19 +200,125 @@ inline constexpr bool is_f2c_char_scalar_v =
 
 template<typename T>
 inline constexpr bool is_char_writable_v =
-    char_scalar_traits<std::decay_t<T>>::is_writable;
+    char_scalar_traits<remove_cvref_t<T>>::is_writable;
 
 template<typename T>
 inline constexpr bool is_char_aliased_v =
-    char_scalar_traits<std::decay_t<T>>::is_aliased;
+    char_scalar_traits<remove_cvref_t<T>>::is_aliased;
 
 template<typename T>
 inline constexpr bool is_char_abi_scalar_v =
-    char_scalar_traits<std::decay_t<T>>::is_abi_scalar;
+    char_scalar_traits<remove_cvref_t<T>>::is_abi_scalar;
 
 template<typename A, typename B>
 inline constexpr bool is_f2c_char_binary_op_v =
     is_char_scalar_v<A> && is_char_scalar_v<B>
     && (is_f2c_char_scalar_v<A> || is_f2c_char_scalar_v<B>);
+
+// ── Fortran numeric type promotion (F2018 10.1.5.2.1 Table 10.2) ──
+// Never delegates narrow integer pairs to std::common_type (which widens
+// int8_t + int16_t to 4-byte int via C++ integral promotion, violating
+// Fortran kind(1_1 + 1_2) == 2 — E3).  Exact rules verified against gfortran:
+//   - Same type T, T          -> T (no integral promotion)
+//   - Int(k1)  op Int(k2)     -> Int(max(k1, k2))
+//   - Real(k1) op Int(k2)     -> Real(k1)  (e.g. r4 + i8 -> r4)
+//   - Real(k1) op Real(k2)    -> Real(max(k1, k2))
+//   - Cmplx(k) op Int(*)      -> Cmplx(k)
+//   - Cmplx(k) op Real(r)     -> Cmplx(max(k, r))  (e.g. c8 + r8 -> c16)
+//   - Cmplx(k) op Cmplx(m)    -> Cmplx(max(k, m))
+namespace detail {
+
+template<typename T>
+inline constexpr bool _is_fortran_complex_v =
+    std::is_same_v<std::decay_t<T>, f2c_c8>
+    || std::is_same_v<std::decay_t<T>, f2c_c16>;
+
+template<typename T>
+inline constexpr bool _is_fortran_int_v =
+    std::is_integral_v<std::decay_t<T>>
+    && !std::is_same_v<std::decay_t<T>, bool>;
+
+template<typename T>
+inline constexpr bool _is_fortran_numeric_v =
+    _is_fortran_int_v<T>
+    || std::is_floating_point_v<std::decay_t<T>>
+    || _is_fortran_complex_v<T>;
+
+template<typename A, typename B, typename Enable = void>
+struct _fortran_common_type_impl {};
+
+template<typename T>
+struct _fortran_common_type_impl<
+    T, T, std::enable_if_t<_is_fortran_numeric_v<T> || std::is_same_v<T, bool>>> {
+    using type = T;
+};
+
+template<typename A, typename B>
+struct _fortran_common_type_impl<
+    A, B,
+    std::enable_if_t<!std::is_same_v<A, B>
+                     && _is_fortran_numeric_v<A>
+                     && _is_fortran_numeric_v<B>>> {
+private:
+    static auto _deduce() {
+        if constexpr (_is_fortran_complex_v<A> || _is_fortran_complex_v<B>) {
+            if constexpr (std::is_same_v<A, f2c_c16> || std::is_same_v<B, f2c_c16>
+                          || (std::is_floating_point_v<A> && sizeof(A) >= sizeof(f2c_r8))
+                          || (std::is_floating_point_v<B> && sizeof(B) >= sizeof(f2c_r8))) {
+                return f2c_c16{};
+            } else {
+                return f2c_c8{};
+            }
+        } else if constexpr (std::is_floating_point_v<A> && std::is_floating_point_v<B>) {
+            if constexpr (sizeof(A) > sizeof(B)) return A{};
+            else if constexpr (sizeof(B) > sizeof(A)) return B{};
+            else return std::common_type_t<A, B>{};
+        } else if constexpr (std::is_floating_point_v<A>) {
+            return A{};
+        } else if constexpr (std::is_floating_point_v<B>) {
+            return B{};
+        } else {
+            // Both are non-bool integers: keep wider kind without widening to int.
+            if constexpr (std::is_signed_v<A> == std::is_signed_v<B>) {
+                if constexpr (sizeof(A) > sizeof(B)) return A{};
+                else if constexpr (sizeof(B) > sizeof(A)) return B{};
+                else if constexpr (sizeof(A) < sizeof(int)) return A{};
+                else return std::common_type_t<A, B>{};
+            } else {
+                return std::common_type_t<A, B>{};
+            }
+        }
+    }
+public:
+    using type = decltype(_deduce());
+};
+
+// C++ bool + arithmetic fallback (for legacy arr<bool, N> helpers if any).
+template<typename A, typename B>
+struct _fortran_common_type_impl<
+    A, B,
+    std::enable_if_t<!std::is_same_v<A, B>
+                     && ((std::is_same_v<A, bool> && std::is_arithmetic_v<B>)
+                         || (std::is_same_v<B, bool> && std::is_arithmetic_v<A>))>> {
+    using type = std::common_type_t<A, B>;
+};
+
+}  // namespace detail
+
+template<typename A, typename B>
+struct fortran_common_type
+    : detail::_fortran_common_type_impl<std::decay_t<A>, std::decay_t<B>> {};
+
+template<typename A, typename B>
+using fortran_common_type_t = typename fortran_common_type<A, B>::type;
+
+template<typename A, typename B, typename = void>
+struct has_fortran_common_type : std::false_type {};
+template<typename A, typename B>
+struct has_fortran_common_type<A, B, std::void_t<fortran_common_type_t<A, B>>>
+    : std::true_type {};
+template<typename A, typename B>
+inline constexpr bool has_fortran_common_type_v =
+    has_fortran_common_type<A, B>::value;
 
 }  // namespace f2c

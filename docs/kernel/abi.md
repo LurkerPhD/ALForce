@@ -1,6 +1,35 @@
 # ALForce 内核设计文档 — ABI 层（调用约定 / 名字修饰 / 参数包装）
 
-> **架构已更新**：当前主线已合入 `.f2cmod` 跨文件模块接口摘要（`src/abi/f2cmod.py`）与 `f2c::abi_call(...)` 调用点适配（`src/runtime/f2c_call_helpers.h` + `src/lowering/bound_call.py`）；下文中提及的历史模块 `call_hir.py` / `unit_hir.py` / `blockdata.py` 现已对应为 `src/lowering/bound_call.py`、`src/lowering/bound_unit.py` 与 `src/passes/storage_lifecycle_plan.py`。
+> **架构已更新**：当前主线已合入 `.f2cmod` 跨文件模块接口摘要（`src/alforce/hir/f2cmod.py`）、`abi/gfortran_vtab.py` 虚表顺序探测、`_call_slot_{state,optional,adapt,abi}.py` 正交实参降维与 `EmitPass` 会话级 `F2C_MIXED_BUILD` 门控；下文中提及的历史模块 `call_hir.py` / `unit_hir.py` / `blockdata.py` 现已对应为 `src/alforce/lowering/bound_call.py`、`src/alforce/lowering/bound_unit.py` 与 `src/alforce/passes/storage_lifecycle_plan.py`。
+
+## 0. 双向二进制兼容 ABI 与 `F2C_MIXED_BUILD` 混编链接拓扑
+
+ALForce 在调用约定、符号修饰、描述符内存布局、虚表槽位顺序和运行时链接方式五条轴线上实现 Fortran ↔ C++17 双向零胶水二进制兼容：
+
+```mermaid
+flowchart TB
+    subgraph PY_ABI["编译期 ABI 单一权威 (src/alforce/abi/)"]
+        TARGET["abi/target.py (AbiTarget)\nCXX_KEYWORDS + glibc 冲突转义\nF2C_ABI_PROC / F2C_ABI_MODULE / MAIN__"]
+        CALLING["abi/calling.py + call_lowering.py\nvoid* 传参约定 / 隐藏 CHARACTER 长度槽\nBIND(C) 裸 C 边界 / VALUE 入口拷贝"]
+        VTAB["abi/gfortran_vtab.py\nprobe_vtab_binding_orders()\n向参考 gfortran .mod 探测 TBP 虚表槽位序"]
+    end
+
+    subgraph CPP_MACRO["C++17 头文件 ABI 映射 (runtime/abi_mangle.h)"]
+        MANGLE["链接符号宏\ngfortran: name_ / __mod_MOD_name / __asm__ _F.mod_MOD_v\nifort: name_ / mod_mp_name_"]
+        CONVS["目标差异收敛\n延迟可分配字符: gfortran (char**, size_t*) vs ifort 48B 描述符\nLOGICAL .TRUE.: gfortran=1 vs ifort=-1\nCONTAINS 闭包跳板: proc_stubs + proc_pool[256] + proc_scope"]
+    end
+
+    GATE{"EmitPass 会话级门控\nemitter.py:L74-105\nsession_has_program 与\nhas_native_external_modules"}
+
+    PURE["纯 C++ 可执行链接 (未定义 F2C_MIXED_BUILD)\n已转译 PROGRAM + 无磁盘原生模块\nFortran 运行时符号保持 weak 判空跳过\n启用 UnitInfo 格式化纯追加快路径"]
+
+    MIXED["混编可执行链接 (#define F2C_MIXED_BUILD)\n原生 Fortran PROGRAM 或存在磁盘原生模块\n1. C++ <-> Fortran 双向调用 / COMMON 共享 / dope vector 别名\n2. ifort 静态 libifcore.a 强引用 for_inquire/flushqq_/__msportlib_d_fseek_i8\n3. 激活 detail/fortran_io_bridge.h 双连接 I/O 位置同步"]
+
+    PY_ABI --> CPP_MACRO
+    CPP_MACRO --> GATE
+    GATE -->|"纯 C++ 会话"| PURE
+    GATE -->|"混编会话"| MIXED
+```
 
 > 读者假定：**完全不了解本项目**。
 > 纪律：本文所有事实来自**代码本身**（类/字段定义、函数体、分支、常量表、字面量表、C++ 宏展开）。

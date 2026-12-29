@@ -52,6 +52,7 @@ from alforce.hir.semantic_values import (
     IntrinsicTypeExpr,
     NodeID,
     ReferenceID,
+    ScopeKind,
     TypeExpr,
 )
 from alforce.hir.source_model import (
@@ -78,7 +79,6 @@ from alforce.lowering.bound_array import (
 from alforce.lowering._expr_call import _lower_func_call_expr
 from alforce.lowering._expr_helpers import (
     _BINARY_OP_MAP,
-    _LOCAL_MPA_ENABLED,
     _STR_REL_SUFFIX,
     _bind_call_args,
     _UNARY_OP_MAP,
@@ -87,21 +87,17 @@ from alforce.lowering._expr_helpers import (
     _is_unpadded_cpp_str_expr,
     _lower_literal_node,
     _narrow_int_cases,
-    local_mod_param_array_eids,
     lower_hollerith_expr,
     lower_scalar_const_value,
-    resolve_module_or_local_mpa_name,
 )
 from alforce.lowering._expr_member import _lower_member_expr
 
 __all__ = [
     "_BINARY_OP_MAP",
-    "_LOCAL_MPA_ENABLED",
     "_bind_call_args",
     "_UNARY_OP_MAP",
     "_extract_call_actuals",
     "_lower_literal_node",
-    "local_mod_param_array_eids",
     "lower_bound_expr",
     "lower_bound_field_expr",
     "lower_hollerith_expr",
@@ -109,7 +105,6 @@ __all__ = [
     "lower_scalar_const_value",
     "lower_scalar_param_expr",
     "operand_field_arms",
-    "resolve_module_or_local_mpa_name",
 ]
 
 
@@ -570,18 +565,16 @@ def lower_bound_expr(
             )
             if folded_param is not None:
                 return folded_param
-            safe_name, eff_mod, is_local_mpa = resolve_module_or_local_mpa_name(
-                program, target_eid, np
-            )
-            expr_raw_name = raw_name or safe_name
-            if eff_mod:
+            if np.module_name:
                 from alforce.lowering.bound_stmt import module_var_ref_expr
 
                 return module_var_ref_expr(program, target_eid, np)
+            is_file_static_ref = target_eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+            expr_raw_name = raw_name or np.emitted_name
             return CppVariableRef(
-                name=safe_name if is_local_mpa else expr_raw_name,
-                safe_name=safe_name,
-                module_name=eff_mod,
+                name=np.emitted_name if is_file_static_ref else expr_raw_name,
+                safe_name=np.emitted_name,
+                module_name="",
             )
 
         active_exprs: list[tuple[GuardID, CppExpression]] = []

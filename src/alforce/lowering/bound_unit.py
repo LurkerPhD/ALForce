@@ -424,26 +424,19 @@ def lower_bound_program(
     real_width: int,
     output_dirs: Mapping[Path, str],
     f2cmod_headers: Mapping[FileID, str] | None = None,
-    allow_local_mpa: bool = True,
     gfortran_vtab_orders: Mapping[tuple[str, str], Sequence[str]] | None = None,
     diagnostics: DiagnosticCollector | None = None,
 ) -> list[CppTranslationUnit]:
     """Lower all root PROGRAM units in a sealed BoundProgram into CppTranslationUnits."""
-    from alforce.lowering.bound_expr import _LOCAL_MPA_ENABLED
-
-    mpa_token = _LOCAL_MPA_ENABLED.set(allow_local_mpa)
-    try:
-        return _lower_bound_program_impl(
-            emit_ctx,
-            int_width=int_width,
-            real_width=real_width,
-            output_dirs=output_dirs,
-            f2cmod_headers=f2cmod_headers,
-            gfortran_vtab_orders=gfortran_vtab_orders,
-            diagnostics=diagnostics,
-        )
-    finally:
-        _LOCAL_MPA_ENABLED.reset(mpa_token)
+    return _lower_bound_program_impl(
+        emit_ctx,
+        int_width=int_width,
+        real_width=real_width,
+        output_dirs=output_dirs,
+        f2cmod_headers=f2cmod_headers,
+        gfortran_vtab_orders=gfortran_vtab_orders,
+        diagnostics=diagnostics,
+    )
 
 
 def _lower_bound_program_impl(
@@ -796,6 +789,26 @@ def _lower_bound_program_impl(
                                     )
                                 )
                 mod_decl_init_stmts: list[CppStatement] = []
+                mod_local_static_names: set[str] = (
+                    {
+                        np_ms.emitted_name
+                        for np_ms in program.names
+                        if np_ms.entity.kind is EntityKind.DATA
+                        and np_ms.entity.scope.owner_node == root_id
+                        and not np_ms.module_name
+                        and np_ms.emitted_name
+                        and not (
+                            program.has_entity(np_ms.entity)
+                            and any(
+                                rc.value.component
+                                for decl in program.entity(np_ms.entity).declarations
+                                for rc in decl.role.cases
+                            )
+                        )
+                    }
+                    if not is_ext_file
+                    else set()
+                )
                 seen_constexpr_gvs: set[str] = {
                     gv.name
                     for gv in (*global_vars, *mod_gvs)
@@ -869,6 +882,10 @@ def _lower_bound_program_impl(
                                             gv_init = "{}"
                                     from alforce.type_mapping import module_array_is_farrs
 
+                                    is_file_static = (
+                                        unit_tag == "Submodule" or ms.name in mod_local_static_names
+                                    )
+                                    eff_gv_mod = "" if is_file_static else mod_name
                                     if (
                                         isinstance(ms.type, CppArrayType)
                                         and ms.type.extents
@@ -882,7 +899,7 @@ def _lower_bound_program_impl(
                                                 expr_obj=CppBinaryOp(
                                                     left=CppVariableRef(
                                                         name=ms.name,
-                                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                                        module_name=eff_gv_mod,
                                                     ),
                                                     op=" = ",
                                                     right=(
@@ -904,7 +921,7 @@ def _lower_bound_program_impl(
                                                 expr_obj=CppMethodCall(
                                                     target=CppVariableRef(
                                                         name=ms.name,
-                                                        module_name="" if unit_tag == "Submodule" else mod_name,
+                                                        module_name=eff_gv_mod,
                                                     ),
                                                     method="bind_to" if ms.type.deferred else "bind_address",
                                                     args=[ms.init_expr],
@@ -912,21 +929,13 @@ def _lower_bound_program_impl(
                                             )
                                         )
                                         gv_init = "{}"
-                                    from alforce.lowering.bound_expr import local_mod_param_array_eids
-
-                                    local_mpa_names = {
-                                        program.single_name_for(eid).emitted_name
-                                        for eid in local_mod_param_array_eids(program)
-                                        if eid.scope.owner_node == root_id
-                                    }
-                                    is_mod_param_arr = ms.name in local_mpa_names
                                     mod_gvs.append(
                                         CppGlobalVar(
                                             name=ms.name,
                                             type=ms.type,
-                                            is_extern=(unit_tag != "Submodule" and not is_mod_param_arr),
-                                            is_static=(unit_tag == "Submodule" or is_mod_param_arr),
-                                            module_name="" if (unit_tag == "Submodule" or is_mod_param_arr) else mod_name,
+                                            is_extern=(not is_file_static),
+                                            is_static=is_file_static,
+                                            module_name=eff_gv_mod,
                                             init=gv_init,
                                         )
                                     )

@@ -12,30 +12,43 @@
 
 ---
 
-## 1. 总览
+## 1. 总览（7 步外层流水线 + 16-Pass 管线 + Fallback 隔离旁路）
 
+```mermaid
+flowchart LR
+    SRC["Fortran 源码 / compile_commands.json"] --> S1["1. Discover\nstep1_discover.py\n多 ABI 分片 + Kahn 拓扑分批"]
+    S1 --> S2["2. Survey\nstep_survey.py\n正则预扫 -> survey.json"]
+    S2 --> S3["3. Preproc\nstep2_preproc.py\nSourceEventBundle + TokenDAG"]
+    S3 --> S4["4. Parse\nstep3_parse.py\nFortranLexer/Parser + GuardArena"]
+
+    S4 -.->|"单文件解析失败"| FB1["5. Fallback (解析旁路)\nstep_fallback.py\n查 survey.json 产出占位 .h/.cpp"]
+    S4 -->|"SourceProgram 内存直传"| P1
+
+    subgraph CORE["6. Transpile 核心管线 (step6_transpile.py · fail_fast=False)"]
+        direction LR
+        P1["Phase 1: Pass 0-7 (8 Pass)\n解码 / 校验 / 作用域 / 声明\n关联闭包 / 隐式 / 引用 / 收集校验"]
+        PURGE["AST Purge 分水岭\npurge_ast_after_n_passes = 8\n清空 SourceProgram"]
+        P2["Phase 2A: Pass 8-11\nSemanticSolve / OperationPlan\nStorageLifecycle / NameExport"]
+        SEAL["Pass 12-13: 不可变封印\nSemanticSeal (excluded_files)\n+ BoundValidation 禁旧 AST"]
+        LOW["Pass 14: BoundLowering\nEmissionContext + _call_slot\n+ validate_translation_unit"]
+        EMIT["Pass 15: EmitPass\ncpp_ir/emitter.py 无状态渲染\n会话级 F2C_MIXED_BUILD"]
+        P1 --> PURGE --> P2 --> SEAL --> LOW --> EMIT
+    end
+
+    SEAL -.->|"semantic_verified\n剥离执行体"| F2CMOD[".f2cmod 跨文件接口缓存\nhir/f2cmod.py (zlib v3)"]
+    F2CMOD -.->|"跨批/跨文件加载"| P1
+
+    SEAL -.->|"单文件 H007/H008/E040/E012\n或 Seal 剔除"| FB2["_write_fallback_headers\n仅产出占位 .h (不写伪正确 .cpp)\n不阻断同批次健康文件"]
+    LOW -.->|"单单元 CppIR 校验失败"| FB2
+
+    EMIT --> OUT["C++17 产物 (.cpp/.h/.map.json)\ncommon_blocks.{h,cpp} + runtime/*.h"]
+    OUT --> S7["7. Package\nstep7_package.py -> f2c_report.json"]
 ```
-.f / .f90
-   │  lexer + parser（S1–S3，guarded parser → SourceProgram）
-   ▼
-parse.json / live SourceProgram
-   │
-   │  ┌──────────────────────── 16 passes ────────────────────────┐
-   │  │ Phase 1 (8)  源码解码与语义收集:                          │
-   │  │              SourceProgram → SemanticBuilder (collection) │
-   │  │              [index 7 完成后销毁原始 SourceProgram]        │
-   │  │ Phase 2 (8)  语义求解、规划、密封与降级发射:              │
-   │  │              SemanticSolve → Plans → SemanticSeal         │
-   │  │              → BoundValidation → BoundLowering → Emit     │
-   │  └───────────────────────────────────────────────────────────┘
-   ▼
-.cpp / .h  (ctx._emitted)
-```
 
-入口：`create_full_pipeline()` (`src/passes/pipeline_def.py:28-32`) 返回一个
-`PassPipeline`，并设置 `purge_ast_after_n_passes = 8`。
+入口：`create_full_pipeline()` (`src/alforce/passes/pipeline_def.py:28-32`) 返回一个
+`PassPipeline`（含 14 个语义分析 Pass 0–13 与 2 个后端 Pass 14–15，共 16 Pass），并设置 `purge_ast_after_n_passes = 8`。
 
-调度：`src/steps/step6_transpile.py`（transpile 这一步）。
+调度：`src/alforce/steps/step6_transpile.py`（transpile 这一步，采用 `fail_fast=False` 配合单文件失败隔离旁路）。
 
 | Phase | 列表 | 数量 |
 | ----- | ---- | ---- |
@@ -87,8 +100,8 @@ parse.json / live SourceProgram
 | 14 | `BoundLoweringPass` (`bound-lowering`) | `src/passes/bound_lowering.py` | 编排 `src/lowering/bound_*.py` 将 `BoundProgram` 降级为 `CppTranslationUnit` 列表（`ctx._cpp_units`） |
 | 15 | `EmitPass` (`emit`) | `src/passes/emit_pass.py` | 驱动 `CppEmitter` 将 `ctx._cpp_units` 发射为 `.cpp`/`.h` 源码文本（`ctx._emitted`） |
 
-`SemanticSealPass`（#12）之后，`BoundProgram` 不可再写；`BoundValidationPass`（#13）确保没有未解析引用或悬空计划流入 lowering；`BoundLoweringPass`（#14）只通过 `BoundContext` 与 `src/lowering/bound_*.py` 消费 `BoundProgram` 并产出 `CppIR`。
-`EmitPass`（#15）的 `requires` 只有 `{"_cpp_units", "mixed_build"}`，`produces` 只有 `{"_emitted"}`。emitter 本身是无状态的（`src/cpp_ir/emitter.py`）。
+`SemanticSealPass`（#12）之后，`BoundProgram` 不可再写；`BoundValidationPass`（#13）确保没有未解析引用或悬空计划流入 lowering；`BoundLoweringPass`（#14）只通过 `EmissionContext` 与 `src/alforce/lowering/bound_*.py` 消费 `BoundProgram` 并产出经 `validate_translation_unit` 校验的 `CppIR`。
+`EmitPass`（#15）的 `requires` 为 `{"_cpp_units", "mixed_build", "source_flag_ids_by_path", "external_module_file_ids", "f2cmod_file_headers"}`，`produces` 只有 `{"_emitted"}`。emitter 本身是无状态的（`src/alforce/cpp_ir/emitter.py`）。
 
 ---
 
@@ -126,4 +139,4 @@ parse.json / live SourceProgram
 F2C_TIME_PASSES=1 python3 scripts_v2/run_pipeline.py <input>
 ```
 
-或 `--time-passes`。单次转译任务内部是对共享 `PassContext` 的顺序遍历；在多文件/大语料场景下，`src/pipeline.py` 会按 `MODULE` 生产者/消费者关系做拓扑分层（Kahn 分层）+ 多进程均衡分批并行转译，并通过 `.f2cmod`（`src/abi/f2cmod.py`）跨层传递模块接口与类型元数据。
+或 `--time-passes`。单次转译任务内部是对共享 `PassContext` 的顺序遍历；在多文件/大语料场景下，`src/alforce/pipeline.py` 会按 `MODULE` 生产者/消费者关系做拓扑分层（Kahn 分层）+ 多进程均衡分批并行转译，并通过 `.f2cmod`（`src/alforce/hir/f2cmod.py`）跨层传递模块接口与类型元数据。

@@ -100,7 +100,7 @@ def test_runtime_containers_expose_no_subscript_operator():
     """
     runtime = ROOT / "src" / "alforce" / "runtime"
     hits = []
-    for p in sorted(runtime.glob("*.h")):
+    for p in sorted(runtime.rglob("*.h")):
         for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
             s = ln.strip()
             if s.startswith(("//", "*", "/*")):
@@ -113,7 +113,7 @@ def test_runtime_containers_expose_no_subscript_operator():
 
     # 正例：平坦访问器还在，且是那个具名函数 —— 否则上面那条可以靠"把能力
     # 删光"通过（库内部遍历会编不过，门禁却绿）。
-    flat = [p.name for p in sorted(runtime.glob("*.h"))
+    flat = [p.name for p in sorted(runtime.rglob("*.h"))
             if "flat_elem" in p.read_text(errors="ignore")]
     assert flat, "flat_elem 一个都不在了 —— 库内部的按槽位遍历没有访问器可用"
 

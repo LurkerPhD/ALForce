@@ -924,13 +924,23 @@ def _plan_calls(state: OperationPlanState) -> None:
                         fact.type_expr if fact is not None and fact.type_expr is not None else NoTypeExpr()
                     )
                     actual_rank = fact.rank if fact is not None else 0
+                    actual_syntax = builder.source_node(actual_node) if actual_node else None
+                    actual_tag = str(actual_syntax.node_id.structural_path[1]) if actual_syntax and len(actual_syntax.node_id.structural_path) > 1 else ""
                     ref_id = builder.ref_id_for_node(actual_node) if actual_node else None
                     bound_ref = references.get(ref_id) if ref_id else None
-                    target_entities: list[tuple[GuardID, EntityID | None]] = (
-                        [(tc.guard, tc.value) for tc in bound_ref.targets.cases]
-                        if bound_ref and bound_ref.targets.cases
-                        else [(active, None)]
-                    )
+                    if bound_ref and bound_ref.targets.cases:
+                        target_entities: list[tuple[GuardID, EntityID | None]] = [
+                            (tc.guard, tc.value) for tc in bound_ref.targets.cases
+                        ]
+                        covered_targets = arena.or_(*(tc.guard for tc in bound_ref.targets.cases))
+                        rem_target_guard = arena.and_(active, arena.not_(covered_targets))
+                        if (
+                            actual_tag == "FunctionCall"
+                            and arena.satisfiable(rem_target_guard) is not Proof.NO
+                        ):
+                            target_entities.append((rem_target_guard, None))
+                    else:
+                        target_entities = [(active, None)]
                     form = (
                         PassingKind.BY_VALUE
                         if unwrapped_pct_val or (actual_opt and isinstance(actual_opt.value, PercentValueActual))
@@ -945,8 +955,6 @@ def _plan_calls(state: OperationPlanState) -> None:
                         )
                     )
                     dummy_intent = formal.intent if formal else intent_from_iface_attrs(iface_attrs)
-                    actual_syntax = builder.source_node(actual_node) if actual_node else None
-                    actual_tag = str(actual_syntax.node_id.structural_path[1]) if actual_syntax and len(actual_syntax.node_id.structural_path) > 1 else ""
                     dummy_type_cases: list[tuple[GuardID, TypeExpr | NoTypeExpr]]
                     formal_decls = builder.bound_declarations(formal.dummy_entity) if formal else ()
                     formal_alloc_or_ptr_opt = bool(
@@ -1073,7 +1081,7 @@ def _plan_calls(state: OperationPlanState) -> None:
                                                 actual_node=actual_node,
                                                 actual_syntax=actual_syntax,
                                                 actual_tag=actual_tag,
-                                                bound_ref=bound_ref,
+                                                bound_ref=bound_ref if entity is not None else None,
                                                 form=form,
                                                 conversion=conversion,
                                                 presence=presence,

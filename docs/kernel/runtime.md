@@ -1,8 +1,70 @@
-# C++ 运行时库 (`src/runtime/`) 开发设计文档
+# C++ 运行时库 (`src/alforce/runtime/`) 开发设计文档
 
-本文档逐层描述 alforce 生成的 C++ 代码所依赖的 **header-only C++ 运行时**。目标读者是
+本文档逐层描述 alforce 生成的 C++ 代码所依赖的 **header-only C++17 运行时**。目标读者是
 完全不熟悉本项目的 agent：只要读完本文，就应能理解每个头文件的职责、每个公共 API 的
 签名与语义、以及生成代码与运行时之间的契约。
+
+> **架构已更新（`refactor/v0.2.0-swarm`）**：最新运行时已完成四项结构收口并由静态门禁 `scripts_v2/util/check_runtime_abi_hygiene.py`（W1，`ENFORCE_IO_STATE_METHODS = True`）机械守护：
+> 1. **`UnitInfo` 5 方法正交 I/O 状态机**（`runtime/unit_manager.h:L440-585`）；
+> 2. **`detail/fortran_io_bridge.h` 混编 I/O 隔离桥**（18 条 `static_assert` 锁定 `GFORTRAN_8` 布局 + `ifort && F2C_MIXED_BUILD` 强符号）；
+> 3. **`char_scalar_traits<T>` 单一标量字符串协议**（`array_traits.h:L174` + `fortran_string.h:L163-360`）；
+> 4. **`array_traits<A>` + `fortran_common_type_t<A,B>`** 非侵入数组协议与 F2018 Table 10.2 精确数值提升（`array_traits.h:L1-324`）。
+
+## 0. C++17 Header-Only Runtime 总览与四大架构支柱
+
+```mermaid
+flowchart TB
+    GEN["生成的 C++17 翻译单元 (.cpp/.h)\n#include runtime/common.h + runtime/abi_mangle.h\n显式定宽标量 f2c_i*/r*/l*/c* + 会话级 F2C_MIXED_BUILD"]
+
+    subgraph P1["支柱 1: ABI 与闭包边界 (abi_mangle.h + common.h)"]
+        MANGLE["F2C_ABI_PROC / F2C_ABI_MODULE / F2C_ABI_CHAR_LEN_SYM\nF2C_ABI_ALLOC_CHAR_{RES,DUMMY}_*\nF2C_LOGICAL_TRUE_{4,8} (gfortran=1 / ifort=-1)\nCONTAINS 闭包跳板: proc_stubs + proc_pool[256] + proc_scope"]
+    end
+
+    subgraph P2["支柱 2: UnitInfo 5 方法正交 I/O 状态机 (unit_manager.h)"]
+        UNIT["1. can_use_formatted_fast_append()\n2. invalidate_position_cache() (保 nonadv_pending/record_open)\n3. flush_pending_output() (落盘 UnfBuf/stdio 后清缓存)\n4. finalize_open_record() (Tn 尾填充 + 换行)\n5. reset_on_reposition() / reset_connection_state()\n+ thread_local internal_io_frame (DTIO -10/-6)"]
+    end
+
+    subgraph P3["支柱 3: 零开销字符与数组协议 (array_traits.h)"]
+        CHAR["char_scalar_traits 单一标量协议 (fortran_string.h)\nfstring / fstring_view / fstring_dyn / substr_proxy\nfortran_char / _fstr_concat (排除 fstrs_view)\n统一 _slen/_sptr 与空格补齐 fortran_str_compare"]
+        ARR["array_traits + fortran_common_type_t\n非侵入特化 (无 CRTP 基类, 保 standard-layout)\narr / farrs / fstrs_view / 惰性 _ew_*\nbyte-exact POD fortran_array (40B gfortran / 48B ifx)\n严格 F2018 Table 10.2 数值提升 (防 int8+int16->int)"]
+    end
+
+    subgraph BRIDGE["混编隔离桥 + W1 静态门禁"]
+        IOB["detail/fortran_io_bridge.h\n唯一授权 Fortran 运行时 ABI 桥接文件\nGFORTRAN_8 参数块 (18 条 static_assert) + 弱 _gfortran_st_*\nifort+F2C_MIXED_BUILD 强符号 for_inquire/flushqq_/fseek"]
+        W1["scripts_v2/util/check_runtime_abi_hygiene.py (W1 门禁)\n1. 禁止桥外出现私有编译器 ABI 布局与魔数\n2. ENFORCE_IO_STATE_METHODS=True 禁止桥外直接改写 5 个 I/O 状态字段"]
+    end
+
+    NATIVE["原生 Fortran 运行时与混编对象\nlibgfortran.so / 静态 libifcore.a"]
+
+    GEN --> P1
+    GEN --> P2
+    GEN --> P3
+    UNIT <-->|"双连接位置同步"| IOB
+    IOB <-->|"弱/强 C ABI 符号"| NATIVE
+    W1 -.->|"静态守护"| UNIT
+    W1 -.->|"静态守护"| IOB
+```
+
+### `UnitInfo` 5 方法正交状态迁移（`unit_manager.h:L440-585`）
+
+```mermaid
+stateDiagram-v2
+    [*] --> Closed: "初始态"
+    Closed --> OpenCached: "OPEN / 首次顺序格式化追加\ncan_use_formatted_fast_append() == true"
+    Closed --> OpenUncached: "OPEN (混编/无格式/DIRECT/READ)"
+    OpenCached --> OpenCached: "纯追加 WRITE\nadvance_formatted_append()"
+    OpenCached --> OpenUncached: "INQUIRE / 读切换 / 非追加\ninvalidate_position_cache()\n(保留 nonadv_pending 与 record_open)"
+    OpenCached --> OpenRecordOpen: "ADVANCE='NO' WRITE\nrecord_nonadv_cursor_pos()"
+    OpenUncached --> OpenRecordOpen: "ADVANCE='NO' WRITE"
+    OpenRecordOpen --> OpenUncached: "推进 WRITE / 关闭前\nfinalize_open_record() (Tn pad + 换行)"
+    OpenUncached --> OpenUncached: "同步点 (UnfBuf / stdio)\nflush_pending_output()"
+    OpenCached --> Repositioned: "REWIND / BACKSPACE / ENDFILE\nreset_on_reposition()"
+    OpenUncached --> Repositioned: "reset_on_reposition()"
+    OpenRecordOpen --> Repositioned: "finalize_open_record() -> reset_on_reposition()"
+    Repositioned --> OpenUncached: "后续 I/O"
+    OpenUncached --> Closed: "CLOSE -> reset_connection_state()"
+    OpenCached --> Closed: "CLOSE -> reset_connection_state()"
+```
 
 > **方法论声明**：本文所有结论均来自**代码本身**（类/函数签名、模板参数、宏、`static_assert`、
 > 常量）。docstring / 注释可能已经过时，因此仅用于**定位**，不作为事实依据。

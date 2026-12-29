@@ -29,7 +29,7 @@ def test_pyproject_uses_alforce_src_layout_and_bundles_runtime_headers():
     find_cfg = data["tool"]["setuptools"]["packages"]["find"]
     assert find_cfg["where"] == ["src"]
     assert find_cfg["include"] == ["alforce*"]
-    assert data["tool"]["setuptools"]["package-data"]["alforce"] == ["runtime/*.h"]
+    assert data["tool"]["setuptools"]["package-data"]["alforce"] == ["runtime/*.h", "runtime/**/*.h"]
 
 
 def test_release_workflow_configures_trusted_publishing():

@@ -13,6 +13,8 @@ Locks in the structural guarantees of the `_call_slot*.py` refactor:
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
@@ -29,6 +31,7 @@ from alforce.lowering._call_slot_state import (
     SlotState,
     StorageForm,
 )
+from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CALL_SLOT_MODULES = sorted((REPO_ROOT / "src" / "alforce" / "lowering").glob("_call_slot*.py"))
@@ -115,3 +118,90 @@ def test_w4_inline_value_bind_c_unified_in_single_place() -> None:
 def test_w4_submodules_are_focused_and_bounded(mod_path: Path) -> None:
     line_count = len(mod_path.read_text(encoding="utf-8").splitlines())
     assert line_count < 1400, f"{mod_path.name} is too large ({line_count} lines)"
+
+
+def test_w4_pointer_function_and_proc_ptr_dummy_actuals(tmp_path: Path) -> None:
+    """Pointer-returning function actuals preserve target identity and proc-ptr actuals pass &p to POINTER dummies."""
+    src = """\
+module m_w4_ptr_proc
+  implicit none
+  abstract interface
+    integer function fn_iface(k)
+      integer, intent(in) :: k
+    end function fn_iface
+  end interface
+  type :: holder_t
+    procedure(fn_iface), pointer, nopass :: fp => null()
+  end type holder_t
+contains
+  integer function add_ten(k)
+    integer, intent(in) :: k
+    add_ten = k + 10
+  end function add_ten
+
+  subroutine call_pp(pp, x, res)
+    procedure(fn_iface), pointer, intent(in) :: pp
+    integer, intent(in) :: x
+    integer, intent(out) :: res
+    res = pp(x)
+  end subroutine call_pp
+end module m_w4_ptr_proc
+
+program p_w4_ptr_proc
+  use m_w4_ptr_proc
+  implicit none
+  integer, target :: z
+  procedure(fn_iface), pointer :: p => null()
+  type(holder_t) :: h
+  integer :: r1, r2
+
+  z = 0
+  call set_one(get_ptr())
+  p => add_ten
+  h%fp => add_ten
+  call call_pp(p, 5, r1)
+  call call_pp(h%fp, 7, r2)
+  print '(3(I0,1X))', z, r1, r2
+contains
+  function get_ptr() result(rp)
+    integer, pointer :: rp
+    rp => z
+  end function get_ptr
+
+  subroutine set_one(x)
+    integer, target :: x
+    integer, pointer :: tp
+    tp => x
+    if (.not. associated(tp, z)) stop 1
+    x = 1
+  end subroutine set_one
+end program p_w4_ptr_proc
+"""
+    f90 = tmp_path / "w4_ptr_proc.f90"
+    f90.write_text(src, encoding="utf-8")
+
+    ctx, res, _ = _run_bound_pipeline(f90, fail_fast=True)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    em = ctx._emitted[str(f90)]
+    (tmp_path / f"{f90.stem}.h").write_text(em["h"], encoding="utf-8")
+    cpp = tmp_path / f"{f90.stem}.cpp"
+    cpp.write_text(em["cpp"], encoding="utf-8")
+
+    exe = tmp_path / "w4_ptr_proc_cxx"
+    comp = subprocess.run(
+        [
+            "g++", "-std=c++17", "-O1", "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer", "-fno-strict-aliasing",
+            f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}",
+            str(cpp), "-o", str(exe),
+        ],
+        capture_output=True, text=True,
+    )
+    assert comp.returncode == 0, f"{comp.stderr}\n{em['cpp']}"
+    run = subprocess.run(
+        [str(exe)], capture_output=True, text=True,
+        env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"),
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "1 15 17"
+

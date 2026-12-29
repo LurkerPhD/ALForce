@@ -177,6 +177,7 @@ def _eval_actual_state(ctx: _SlotContext) -> SlotState:
         arena=ctx.arena,
     )
     is_desc_actual = arg.actual_is_descriptor and not actual_is_non_ptr_shadow
+    is_ptr_func = alloc_ptr_info.is_pointer and act_tag == "FunctionCall"
 
     storage: StorageForm
     if is_hollerith_nonchar:
@@ -187,7 +188,7 @@ def _eval_actual_state(ctx: _SlotContext) -> SlotState:
         storage = StorageForm.PROC
     elif alloc_ptr_info.is_component_pointer and is_desc_actual:
         storage = StorageForm.POINTER_COMP
-    elif alloc_ptr_info.is_pointer and is_desc_actual:
+    elif alloc_ptr_info.is_pointer and (is_desc_actual or is_ptr_func):
         storage = StorageForm.POINTER_VAR
     elif is_desc_actual:
         storage = StorageForm.DESCRIPTOR

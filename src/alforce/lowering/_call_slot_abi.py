@@ -743,12 +743,35 @@ def _adapt_fortran_abi_arg(
                             is_proc_ptr_val = True
                             break
 
-    if (
-        is_proc_ptr_val
-        and not ctx.formal_is_alloc_or_ptr
-        and (ctx.passing is PassingKind.BY_REFERENCE or ctx.formal_is_nonptr_proc_dummy)
-    ):
-        return state, expr
+    if is_proc_ptr_val:
+        if ctx.formal_is_alloc_or_ptr and not binding.parenthesized:
+            new_state = state
+            if not isinstance(expr, CppVariableRef) and (
+                not arg.actual_is_definable
+                or (
+                    len(act_syntax_src.node_id.structural_path) > 1
+                    and str(act_syntax_src.node_id.structural_path[1]) == "FunctionCall"
+                )
+            ):
+                desc_rval_name = ctx.slot + "_desc_rval"
+                decl = CppVarDecl(
+                    name=desc_rval_name, type=CppFundamentalType("auto", 0), init_expr=expr
+                )
+                expr = CppVariableRef(name=desc_rval_name)
+                new_state = replace(state.with_before(decl), expr=expr)
+            return (
+                new_state,
+                CppConstCast(
+                    target_type="void*",
+                    inner=CppStaticCast(
+                        target_type="const void*", inner=CppUnaryOp(op="&", operand=expr)
+                    ),
+                ),
+            )
+        if not ctx.formal_is_alloc_or_ptr and (
+            ctx.passing is PassingKind.BY_REFERENCE or ctx.formal_is_nonptr_proc_dummy
+        ):
+            return state, expr
 
     if (
         ctx.is_subroutine_call

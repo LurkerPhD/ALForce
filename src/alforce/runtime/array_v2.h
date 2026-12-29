@@ -4389,6 +4389,10 @@ inline auto operator/(const A& a, const B& b)
 }
 
 // Element-wise COMPARISON over any non-arr array_traits operand pair.
+// Exact complement of F2C_EW_CMP_OP: excludes only pairs where at least one
+// side is an _ew_* tree AND both sides are lazy _ew_operand_v (so non-_ew
+// array_traits views like part_ref_view / ptr_array / slice_view<R>=2 paired
+// with a lazy _ew_* expression like ``c * 2`` route cleanly here).
 // Trailing decltype keeps invalid element orderings (e.g. COMPLEX <) cleanly
 // SFINAE-rejected rather than hard-erroring in the body.
 #define F2C_TRAITS_ARR_CMP_OP(OP)                                              \
@@ -4397,8 +4401,9 @@ inline auto operator/(const A& a, const B& b)
                               && _is_materializable_array_v<B>                 \
                               && !(_is_arr_type<std::decay_t<A>>::value        \
                                    && _is_arr_type<std::decay_t<B>>::value)    \
-                              && !_is_ew_expr<std::decay_t<A>>::value          \
-                              && !_is_ew_expr<std::decay_t<B>>::value,         \
+                              && !((_is_ew_expr<std::decay_t<A>>::value        \
+                                    || _is_ew_expr<std::decay_t<B>>::value)    \
+                                   && _ew_operand_v<A> && _ew_operand_v<B>),   \
                               int> = 0>                                        \
     inline auto operator OP(const A& a, const B& b)                            \
         -> decltype(_cmp_operand<_cmp_common_rank<A, B>()>(a)                  \
@@ -4541,7 +4546,9 @@ inline constexpr bool _is_wrapped_cmp_scalar_v =
     template<typename A, typename S,                                          \
              std::enable_if_t<_is_materializable_array_v<A>                   \
                               && !_is_arr_type<std::decay_t<A>>::value        \
-                              && !_is_ew_expr<std::decay_t<A>>::value         \
+                              && !(_is_ew_expr<std::decay_t<A>>::value        \
+                                   && (std::is_arithmetic_v<std::decay_t<S>>  \
+                                       || detail::_is_fortran_complex_v<S>))  \
                               && !is_f2c_array_v<S>                           \
                               && !_has_to_arr<std::decay_t<S>>::value         \
                               && !_is_wrapped_cmp_scalar_v<S, IS_EQ>,         \
@@ -4553,7 +4560,9 @@ inline constexpr bool _is_wrapped_cmp_scalar_v =
     template<typename S, typename A,                                          \
              std::enable_if_t<_is_materializable_array_v<A>                   \
                               && !_is_arr_type<std::decay_t<A>>::value        \
-                              && !_is_ew_expr<std::decay_t<A>>::value         \
+                              && !(_is_ew_expr<std::decay_t<A>>::value        \
+                                   && (std::is_arithmetic_v<std::decay_t<S>>  \
+                                       || detail::_is_fortran_complex_v<S>))  \
                               && !is_f2c_array_v<S>                           \
                               && !_has_to_arr<std::decay_t<S>>::value         \
                               && !_is_wrapped_cmp_scalar_v<S, IS_EQ>,         \

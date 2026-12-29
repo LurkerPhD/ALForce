@@ -413,5 +413,73 @@ int main() {
         CHECK(static_cast<bool>(pl_and(1)) && !static_cast<bool>(pl_and(2)));
     }
 
+    // ── 7. Symmetry between non-_ew array_traits views and lazy _ew_* expressions ──
+    // Regression probe for gap_dg_cshift_2: part_ref_view / ptr_array / slice_view<R>=2
+    // paired with lazy _ew_bin / _ew_map in BOTH directions for arithmetic, comparison,
+    // and logical ops (incl. rank-3 part_ref_view vs rank-3 _ew_bin).
+    {
+        struct Cell3 { int val; f2c_l4 ok; };
+        arr<Cell3, 3> tb(2, 2, 2);
+        arr<int, 3> c(2, 2, 2);
+        for (int k = 1; k <= 2; ++k)
+            for (int j = 1; j <= 2; ++j)
+                for (int i = 1; i <= 2; ++i) {
+                    const int v = i + 2 * (j - 1) + 4 * (k - 1);
+                    c(i, j, k) = v;
+                    tb(i, j, k) = {v * 2, f2c_l4((v % 2 == 0) ? F2C_LOGICAL_TRUE_4 : 0)};
+                }
+        auto pv = part_ref(tb, [](Cell3& e) -> int& { return e.val; });
+        auto pv_ok = part_ref(tb, [](Cell3& e) -> f2c_l4& { return e.ok; });
+
+        // Comparison both directions against lazy _ew_bin (c * 2)
+        auto ne_lr = (pv != (c * 2));
+        auto ne_rl = ((c * 2) != pv);
+        auto eq_lr = (pv == (c * 2));
+        auto lt_lr = (pv < (c * 2 + 1));
+        auto gt_rl = ((c * 2 + 1) > pv);
+        for (int i = 1; i <= 8; ++i) {
+            CHECK(!static_cast<bool>(ne_lr(i)));
+            CHECK(!static_cast<bool>(ne_rl(i)));
+            CHECK(static_cast<bool>(eq_lr(i)));
+            CHECK(static_cast<bool>(lt_lr(i)));
+            CHECK(static_cast<bool>(gt_rl(i)));
+        }
+
+        // Arithmetic both directions against lazy _ew_bin
+        auto add_lr = pv + (c * 2);
+        auto sub_rl = (c * 2) - pv;
+        CHECK_EQ(add_lr.flat_elem(0), 4);
+        CHECK_EQ(add_lr.flat_elem(7), 32);
+        CHECK_EQ(sub_rl.flat_elem(0), 0);
+        CHECK_EQ(sub_rl.flat_elem(7), 0);
+
+        // Logical both directions against lazy _ew_map comparison
+        auto log_lr = pv_ok && ((c * 2) > 4);
+        auto log_rl = ((c * 2) > 4) && pv_ok;
+        CHECK(!static_cast<bool>(log_lr(1)));
+        CHECK(!static_cast<bool>(log_lr(2)));
+        CHECK(static_cast<bool>(log_lr(4)));
+        CHECK(static_cast<bool>(log_rl(4)));
+
+        // ptr_array and rank-2 slice_view vs lazy _ew_bin
+        int raw4[4] = {2, 4, 6, 8};
+        std::ptrdiff_t ext2[2] = {2, 2}, lb2[2] = {1, 1};
+        auto fa2 = fortran_array<int, 2>::from_contiguous(raw4, ext2, lb2);
+        auto sl2 = fa2.slice(range{1, 2, 1}, range{1, 2, 1});
+        arr<int, 2> base2(2, 2);
+        base2(1, 1) = 1; base2(2, 1) = 2; base2(1, 2) = 3; base2(2, 2) = 4;
+        auto sl_eq = (sl2 == (base2 * 2));
+        auto sl_eq_r = ((base2 * 2) == sl2);
+        CHECK(static_cast<bool>(sl_eq(1, 1)) && static_cast<bool>(sl_eq(2, 2)));
+        CHECK(static_cast<bool>(sl_eq_r(1, 1)) && static_cast<bool>(sl_eq_r(2, 2)));
+
+        ptr_array<int, 2> pa2;
+        pa2.bind_to(base2);
+        auto pa_lt = (pa2 < (base2 * 2));
+        auto pa_gt_r = ((base2 * 2) > pa2);
+        CHECK(static_cast<bool>(pa_lt(1, 1)) && static_cast<bool>(pa_lt(2, 2)));
+        CHECK(static_cast<bool>(pa_gt_r(1, 1)) && static_cast<bool>(pa_gt_r(2, 2)));
+    }
+
     return rt_check::done();
 }

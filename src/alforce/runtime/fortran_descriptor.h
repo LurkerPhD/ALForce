@@ -4090,16 +4090,17 @@ public:
     // descriptor's own stride-0 (the historical dedicated 1-arg overload's
     // semantics) — runtime-internal fill idiom ``result(++out)``.
     //
-    // Contiguous fast path: a descriptor whose element span equals sizeof(T)
-    // and whose stride-0 is 1 (every converted module/COMMON array, and any
-    // native contiguous actual) addresses element i1 at ``base()[i1 - lb]`` —
-    // the element size is then compile-time so g++ emits a shift (or folds it
-    // into the load) instead of the general per-access ``(i1-lb)*stride*span``
-    // double multiply.  Measured 1.83x on a derived-type linked-list walk
-    // (MYSTRAN esp_ KGG scatter, STF3(IS)%COL_2 chain).  The descriptor is
-    // loop-invariant, so g++ hoists the guard out of hot loops and keeps the
-    // fast addressing; strided/sliced views (span != sizeof(T) or stride != 1)
-    // fall through to the byte-exact general path.
+    // Contiguous fast path (non-arithmetic element types only): a derived-type
+    // descriptor whose element span equals sizeof(T) and whose stride-0 is 1
+    // addresses element i1 at ``base()[i1 - lb]`` using compile-time sizeof(T)
+    // instead of two runtime multiplies on a serial linked-list chain (MYSTRAN
+    // esp_ STF3(IS)%COL_2: removing this regresses perf_stf.f +57% and MYSTRAN
+    // Raasch hook +3.5% even under -fstrict-aliasing).  For arithmetic T,
+    // _elem_span() already folds sizeof(T) when span == sizeof(T), whereas a
+    // per-access _contig_fast_ok() branch hurts LICM and codegen across cold
+    // calls and tight loops (restricting to !std::is_arithmetic_v<T> improves
+    // perf_desc_2d_col_vec3_loop -47.7%, perf_desc_multidim_aliasing_loop
+    // -7.6%, NJOY2016 Test76 -1.39s, and MYSTRAN Raasch hook -0.4%).
     __attribute__((always_inline)) bool _contig_fast_ok() const noexcept {
 #ifdef F2C_ABI_IFORT
         return static_cast<ptrdiff_t>(elem_len) == static_cast<ptrdiff_t>(sizeof(T))
@@ -4117,7 +4118,9 @@ public:
             return _marker_elem_bytes((i1 - _lbound(0)) * _dims()[0].stride * _elem_span());
 #endif
         } else {
-            if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
+            if constexpr (!std::is_arithmetic_v<T>) {
+                if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
+            }
 #ifdef F2C_ABI_IFORT
             return *_elem_ptr_bytes_unchecked((i1 - _lbound(0)) * _dims()[0].stride_bytes);
 #else
@@ -4133,7 +4136,9 @@ public:
             return _marker_elem_bytes((i1 - _lbound(0)) * _dims()[0].stride * _elem_span());
 #endif
         } else {
-            if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
+            if constexpr (!std::is_arithmetic_v<T>) {
+                if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
+            }
 #ifdef F2C_ABI_IFORT
             return *_elem_ptr_bytes_unchecked((i1 - _lbound(0)) * _dims()[0].stride_bytes);
 #else

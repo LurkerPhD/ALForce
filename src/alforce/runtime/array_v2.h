@@ -2123,18 +2123,26 @@ struct arr {
     // Scalar assignment (copies value to all elements)
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     void operator=(U val) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) alias_store(_view_ptr + i, val); }
-        else { std::fill(_data.begin(), _data.end(), val); }
+        const T v = static_cast<T>(val);
+        if (_is_view()) { for (int i = 0; i < capacity(); i++) alias_store<T>(_view_ptr + i, v); }
+        else { std::fill(_data.begin(), _data.end(), v); }
     }
-    // Non-arithmetic scalar assignment (e.g. f2c::fstring<N>).
+    // Non-arithmetic scalar assignment (e.g. f2c::fstring<N>, common_ref<U>).
     // Array-shaped operands (any type exposing to_arr(), e.g. a
     // fortran_array slice_view) are excluded — they bind the
     // to_arr()-based array assignment instead of this scalar path.
     template<typename U = T, std::enable_if_t<!_is_array_elem_v<U>
         && !_has_to_arr<std::decay_t<U>>::value, int> = 0>
     void operator=(const U& val) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
-        else { for (int i = 0; i < static_cast<int>(_data.size()); i++) _data.data()[i] = val; }
+        if constexpr (_is_alias_memcpy_v<T> && is_common_ref<std::decay_t<U>>::value) {
+            using UV = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+            const T v = static_cast<T>(static_cast<UV>(val));
+            if (_is_view()) { for (int i = 0; i < capacity(); i++) alias_store<T>(_view_ptr + i, v); }
+            else { std::fill(_data.begin(), _data.end(), v); }
+        } else {
+            if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
+            else { for (int i = 0; i < static_cast<int>(_data.size()); i++) _data.data()[i] = val; }
+        }
     }
 
     // Initializer list (resizes owning 1D arrays when sizes differ;

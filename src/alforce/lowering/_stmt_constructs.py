@@ -112,7 +112,7 @@ from alforce.hir.source_model import (
     SourceNode,
     SourceSequenceValue,
 )
-from alforce.intrinsics import METADATA_INQUIRY_INTRINSICS, runtime_name
+from alforce.intrinsics import runtime_name
 from alforce.lowering.bound_array import (
     type_expr_to_cpp,
     type_expr_to_cpp as _type_expr_to_cpp,
@@ -647,70 +647,6 @@ def _entity_is_loop_invariant(
     return not _cpp_expr_or_stmts_may_modify(body, root_cpp)
 
 
-def _identifier_root_designator(
-    program: BoundProgram,
-    node_id: NodeID,
-) -> tuple[EntityID, str] | None:
-    """Resolve a bare Identifier node to its target entity and emitted C++ name."""
-    bnode = program.node(node_id)
-    syn = bnode.syntax.source
-    sp = syn.node_id.structural_path
-    tag = str(sp[1]) if isinstance(sp, tuple) and len(sp) > 1 else ""
-    if tag != "Identifier":
-        return None
-    if not isinstance(bnode.records, tuple):
-        return None
-    ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)
-    if ref_id is None:
-        return None
-    bref = program.reference(ref_id)
-    if len(bref.targets.cases) != 1:
-        return None
-    eid = uniform_guarded_value(bref.targets)
-    if not program.has_entity(eid):
-        return None
-    return eid, program.single_name_for(eid).emitted_name
-
-
-def _is_metadata_inquiry_end(
-    program: BoundProgram,
-    arena: GuardArena,
-    end_fld: object,
-    end_expr: CppExpression,
-    body: Sequence[CppStatement],
-) -> bool:
-    """Return True if *end_expr* is a metadata inquiry over invariant designators.
-
-    An inquiry like ``SIZE(a)`` answers a property of ``a``'s descriptor
-    (F2018 15.5.2.3) rather than reading element values, so it is loop
-    invariant whenever every non-constant actual designator cannot be
-    redefined across *body*.  Keeping the call in the loop bound avoids
-    hoisting it into a synthetic ``_do_end_<n>`` prelude outside an enclosing
-    OpenMP region; the Fortran variables the inquiry names are the ones the
-    source's ``shared``/``private`` clauses already cover.
-    """
-    if not isinstance(end_expr, CppFunctionCall) or not isinstance(end_fld, SourceChild):
-        return False
-    plan = program.intrinsic_plan_for_node(end_fld.node_id)
-    if plan is None:
-        return False
-    g = program.node(end_fld.node_id).source_guard
-    variant = guarded_case_value_or_none(plan.variant, g, arena)
-    if variant is None or variant.intrinsic_name.upper() not in METADATA_INQUIRY_INTRINSICS:
-        return False
-    if not variant.actuals:
-        return False
-    for actual in variant.actuals:
-        if expr_const_in_domain(program, actual.node_id, g, arena) is not None:
-            continue
-        root = _identifier_root_designator(program, actual.node_id)
-        if root is None:
-            return False
-        if not _entity_is_loop_invariant(program, arena, root[0], body, root[1]):
-            return False
-    return True
-
-
 def _is_loop_invariant_end(
     program: BoundProgram,
     arena: GuardArena,
@@ -720,8 +656,6 @@ def _is_loop_invariant_end(
     var_cpp: str,
 ) -> bool:
     """Return True if *end_expr* is a scalar lvalue guaranteed invariant across *body*."""
-    if _is_metadata_inquiry_end(program, arena, end_fld, end_expr, body):
-        return True
     root_ref = _member_access_root_var(end_expr)
     if root_ref is None or root_ref.name == var_cpp:
         return False
@@ -1167,7 +1101,7 @@ def _lower_do_loop_impl(
         pre_fast = [
             CppVarDecl(
                 name=end_n,
-                type=CppFundamentalType(name=default_int_type_name(int_width), size=int_width),
+                type=CppFundamentalType(name=default_int_type_name(eff_int_w), size=eff_int_w),
             ),
             CppExprStmt(
                 expr_obj=CppBinaryOp(

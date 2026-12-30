@@ -3843,9 +3843,15 @@ struct read_builder {
             // single bulk transfer.
             bool _contiguous = true;
             if constexpr (has_size_and_bracket<Arr>::value) {
-                if (n > 1)
-                    _contiguous = static_cast<const void*>(&arr.flat_elem(1))
-                               == static_cast<const void*>(arr.data() + 1);
+                if constexpr (std::is_lvalue_reference_v<decltype(arr.flat_elem(0))>) {
+                    if (n > 1)
+                        _contiguous = static_cast<const void*>(&arr.flat_elem(1))
+                                   == static_cast<const void*>(arr.data() + 1);
+                } else if constexpr (is_f2c_array_v<std::decay_t<Arr>>) {
+                    _contiguous = array_traits<std::decay_t<Arr>>::runtime_contiguous(arr);
+                } else {
+                    _contiguous = false;
+                }
             }
             if (!_contiguous) {
                 for (size_t _i = 0; _i < n; ++_i) {
@@ -3875,9 +3881,11 @@ struct read_builder {
                     _got += _one;
                     if (_one < _ew) break;
                 }
-            } else if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
-                // An OWNING (or whole-array view) operand: its elements are
-                // one contiguous run, so the record transfers in one read.
+            } else if constexpr (_is_arr_type<std::decay_t<Arr>>::value
+                                 || is_f2c_array_v<std::decay_t<Arr>>) {
+                // An OWNING (or whole-array contiguous view) operand: its
+                // elements are one contiguous run, so the record transfers
+                // in one read.
                 _got = _unf_seq_read(arr.data(), _want);
             } else {
                 // A SECTION-shaped operand (``a(1:9:2)``, a part reference):
@@ -3889,10 +3897,17 @@ struct read_builder {
                 // filled bda(1..5) with the two interleaved sections' values
                 // instead of bda(1),bda(3),... The elements are transferred
                 // in array element order (F2018 9.5.3.3), one at a time.
-                for (size_t _i = 0; _i < n; ++_i) {
-                    size_t _one = _unf_seq_read(&arr.flat_elem((int)_i), sizeof(T));
-                    _got += _one;
-                    if (_one < sizeof(T)) break;
+                if constexpr (std::is_lvalue_reference_v<decltype(arr.flat_elem(0))>) {
+                    for (size_t _i = 0; _i < n; ++_i) {
+                        size_t _one = _unf_seq_read(&arr.flat_elem((int)_i), sizeof(T));
+                        _got += _one;
+                        if (_one < sizeof(T)) break;
+                    }
+                } else {
+                    for (size_t _i = 0; _i < n; ++_i) {
+                        (*this), arr.flat_elem(static_cast<int>(_i));
+                    }
+                    return *this;
                 }
             }
             if (_got == 0 && !_unf_short_record && !_unf_corrupt)

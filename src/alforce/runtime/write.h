@@ -5138,9 +5138,9 @@ struct write_builder {
         if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            ido.for_each([this](const T& val) { _unf_append_bytes(&val, sizeof(T)); });
+            ido.for_each([this](const T& val) { (*this), val; });
         } else if (fmt) {
-            ido.for_each([this](const T& val) { write_one_fmt(val); });
+            ido.for_each([this](const T& val) { this->write_one_fmt(val); });
         } else {
             ido.for_each([this](const T& val) { this->write_one_default(val); });
             // prev_char is preserved from the last write_one_default call
@@ -5163,10 +5163,10 @@ struct write_builder {
         if (is_unformatted) {
             _unformatted_begin_record();
             rows.for_each([this](const auto& val) {
-                _unf_append_bytes(&val, sizeof(std::decay_t<decltype(val)>));
+                (*this), val;
             });
         } else if (fmt) {
-            rows.for_each([this](const auto& val) { write_one_fmt(val); });
+            rows.for_each([this](const auto& val) { this->write_one_fmt(val); });
         } else {
             rows.for_each([this](const auto& val) {
                 this->write_one_default(val);
@@ -5183,11 +5183,11 @@ struct write_builder {
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
-                _unf_append_bytes(&val, sizeof(std::decay_t<decltype(val)>));
+                (*this), val;
             });
         } else if (fmt) {
             ido.for_each([this](const auto& val) {
-                write_one_fmt(val);
+                this->write_one_fmt(val);
             });
         } else {
             // List-directed

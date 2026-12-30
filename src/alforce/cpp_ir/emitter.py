@@ -619,12 +619,12 @@ def emit_fwd_decl(func: CppFunction,
                 parts.append(emit_fwd_decl(arm.function, param_void_ptr_name))
         parts.append(func.guard_end_directive)
         return "\n".join(parts)
-    ret = _render_function_return_type(func)
+    static_kw = "static " if (func.is_static_helper or func.is_internal_linkage) else ""
+    ret = _render_function_return_type(func, prefix=static_kw)
     params = _render_guarded_params(
         func.params, lambda p, used: _fmt_fwd_param(p, used, param_void_ptr_name, func.is_bind_c))
     fname = _abi_fwd_decl_name(func)
-    static_kw = "static " if (func.is_static_helper or func.is_internal_linkage) else ""
-    decl = f"{static_kw}{ret} {fname}({params});"
+    decl = f"{ret} {fname}({params});"
     if not func.omp_directives:
         return decl
     pragma_lines: list[str] = []

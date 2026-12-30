@@ -1528,11 +1528,42 @@ inline constexpr f2c_i8 pow(f2c_i8 x, int m) {
 }
 
 // ── Fortran-style exponentiation: x**y with real base ──
-// For real (non-complex) operands, use std::pow for real exponents
-// and pow_int for integer exponents.
+// For real (non-complex) operands, use a pure (no-errno) libm pow binding so
+// compilers can CSE repeated Fortran x**y calls (matching gfortran's default
+// -fno-math-errno), fast-path compile-time integer/half-integer real exponents,
+// and use pow_int for integer exponents.
+
+namespace detail {
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" double f2c_libm_pow(double, double) noexcept __asm__("pow") __attribute__((const));
+extern "C" float  f2c_libm_powf(float, float) noexcept __asm__("powf") __attribute__((const));
+#endif
+} // namespace detail
 
 inline f2c_r4 pow(f2c_r4 x, f2c_r4 y) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(y)) {
+        if (y == 0.0f) return 1.0f;
+        if (y == 1.0f) return x;
+        if (y == 2.0f) return x * x;
+        if (y == 3.0f) return x * x * x;
+        if (y == -1.0f) return 1.0f / x;
+        if (y == -2.0f) return 1.0f / (x * x);
+        if (x > 0.0f) {
+            if (y == 0.5f)  return std::sqrt(x);
+            if (y == -0.5f) return 1.0f / std::sqrt(x);
+            if (y == 1.5f)  return x * std::sqrt(x);
+            if (y == -1.5f) return 1.0f / (x * std::sqrt(x));
+            if (y == 2.5f)  return (x * x) * std::sqrt(x);
+            if (y == -2.5f) return 1.0f / ((x * x) * std::sqrt(x));
+            if (y == -3.5f) return 1.0f / ((x * x * x) * std::sqrt(x));
+            if (y == -4.5f) { f2c_r4 x2 = x * x; return 1.0f / ((x2 * x2) * std::sqrt(x)); }
+        }
+    }
+    return detail::f2c_libm_powf(x, y);
+#else
     return static_cast<f2c_r4>(std::pow(x, y));
+#endif
 }
 
 inline f2c_r4 pow(f2c_r4 x, f2c_i4 m) {
@@ -1543,7 +1574,30 @@ inline f2c_r4 pow(f2c_r4 x, f2c_i4 m) {
 // f2c_r4 overloads above never cover an f2c_r8 operand — these are always
 // needed.
 inline f2c_r8 pow(f2c_r8 x, f2c_r8 y) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(y)) {
+        if (y == 0.0) return 1.0;
+        if (y == 1.0) return x;
+        if (y == 2.0) return x * x;
+        if (y == 3.0) return x * x * x;
+        if (y == 4.0) { f2c_r8 x2 = x * x; return x2 * x2; }
+        if (y == -1.0) return 1.0 / x;
+        if (y == -2.0) return 1.0 / (x * x);
+        if (x > 0.0) {
+            if (y == 0.5)  return std::sqrt(x);
+            if (y == -0.5) return 1.0 / std::sqrt(x);
+            if (y == 1.5)  return x * std::sqrt(x);
+            if (y == -1.5) return 1.0 / (x * std::sqrt(x));
+            if (y == 2.5)  return (x * x) * std::sqrt(x);
+            if (y == -2.5) return 1.0 / ((x * x) * std::sqrt(x));
+            if (y == -3.5) return 1.0 / ((x * x * x) * std::sqrt(x));
+            if (y == -4.5) { f2c_r8 x2 = x * x; return 1.0 / ((x2 * x2) * std::sqrt(x)); }
+        }
+    }
+    return detail::f2c_libm_pow(x, y);
+#else
     return std::pow(x, y);
+#endif
 }
 
 inline f2c_r8 pow(f2c_r8 x, f2c_i4 m) {
@@ -1553,7 +1607,7 @@ inline f2c_r8 pow(f2c_r8 x, f2c_i4 m) {
 // Mixed precision: double ** float — disambiguates overload resolution
 // when arg1 is f2c_r8 (REAL*8) and arg2 is f2c_r4 (default REAL).
 inline f2c_r8 pow(f2c_r8 x, f2c_r4 y) {
-    return std::pow(x, static_cast<f2c_r8>(y));
+    return pow(x, static_cast<f2c_r8>(y));
 }
 
 // An INTEGER base with a REAL exponent: under -i8 a real literal is f2c_r8,

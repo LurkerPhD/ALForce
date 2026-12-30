@@ -300,6 +300,16 @@ template <typename V>
 struct _is_ew_expr<V, std::void_t<typename V::_f2c_ew_tag>> : std::true_type {};
 // Which operand pairs build such a tree (defined with the nodes).
 // Which operand pairs build such a tree (defined with the nodes).
+#ifndef F2C_IVDEP
+#if defined(__clang__)
+#define F2C_IVDEP _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define F2C_IVDEP _Pragma("GCC ivdep")
+#else
+#define F2C_IVDEP
+#endif
+#endif
+
 template<typename A, typename B> struct _ew_pair_ok;
 // How an operand takes part in such a tree:
 //   1 = a tree node (_ew_*)
@@ -2059,8 +2069,15 @@ struct arr {
                      reinterpret_cast<std::uintptr_t>(d + (m > 0 ? m - 1 : 0)),
                      reinterpret_cast<std::uintptr_t>(d), 1))
             return false;
-        if (e._lin()) { for (int i = 0; i < m; ++i) alias_store(d + i, static_cast<T>(e._at(i))); }
-        else          { for (int i = 0; i < m; ++i) alias_store(d + i, static_cast<T>(e._atg(i))); }
+        if (e._unit()) {
+            F2C_IVDEP
+            for (int i = 0; i < m; ++i) alias_store(d + i, static_cast<T>(e._at_u(i)));
+        } else if (e._lin()) {
+            F2C_IVDEP
+            for (int i = 0; i < m; ++i) alias_store(d + i, static_cast<T>(e._at(i)));
+        } else {
+            for (int i = 0; i < m; ++i) alias_store(d + i, static_cast<T>(e._atg(i)));
+        }
         return true;
     }
 
@@ -2987,7 +3004,11 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
             const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(d);
             const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(d + (m - 1));
             if (e._clash(first, last, first, 1)) return false;
-            if (e._lin()) {
+            if (e._unit()) {
+                F2C_IVDEP
+                for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at_u(i));
+            } else if (e._lin()) {
+                F2C_IVDEP
                 for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
             } else {
                 for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._atg(i));
@@ -3002,8 +3023,15 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
                 return false;
             if (e._lin()) {
                 if (dstep == 1) {
-                    for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
+                    if (e._unit()) {
+                        F2C_IVDEP
+                        for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at_u(i));
+                    } else {
+                        F2C_IVDEP
+                        for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
+                    }
                 } else {
+                    F2C_IVDEP
                     for (int i = 0; i < m; ++i) d[static_cast<std::ptrdiff_t>(i) * dstep] = static_cast<T>(e._at(i));
                 }
             } else {
@@ -7164,8 +7192,18 @@ public:
             }
         }
         if (e._lin()) {
-            if (dstep == 1) { for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i)); }
-            else            { for (int i = 0; i < m; ++i) d[static_cast<long long>(i) * dstep] = static_cast<T>(e._at(i)); }
+            if (dstep == 1) {
+                if (e._unit()) {
+                    F2C_IVDEP
+                    for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at_u(i));
+                } else {
+                    F2C_IVDEP
+                    for (int i = 0; i < m; ++i) d[i] = static_cast<T>(e._at(i));
+                }
+            } else {
+                F2C_IVDEP
+                for (int i = 0; i < m; ++i) d[static_cast<long long>(i) * dstep] = static_cast<T>(e._at(i));
+            }
         } else {
             for (int i = 0; i < m; ++i) d[static_cast<long long>(i) * dstep] = static_cast<T>(e._atg(i));
         }
@@ -7268,6 +7306,7 @@ struct _ew_sec {
         }
     }
     __attribute__((always_inline)) bool _lin() const { return _ln; }
+    __attribute__((always_inline)) bool _unit() const { return _ln && _stride == 1; }
     __attribute__((always_inline)) int _n() const { return _cnt; }
     __attribute__((always_inline)) int size() const { return _cnt; }
     __attribute__((always_inline)) int section_rank() const { return _lf.section_rank(); }
@@ -7280,6 +7319,7 @@ struct _ew_sec {
         else { (void)c0; (void)c1; return false; }
     }
     __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+    __attribute__((always_inline)) T _at_u(int i) const { return alias_load<T>(_p0 + i); }
     __attribute__((always_inline)) T _at2(int i0, int i1) const {
         return _p0[static_cast<std::ptrdiff_t>(i0) * _s0 + static_cast<std::ptrdiff_t>(i1) * _s1];
     }
@@ -7349,6 +7389,7 @@ struct _ew_flat {
     int _cnt = 0;
     std::array<int, R> _dims{};
     __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) bool _unit() const { return _stride == 1; }
     __attribute__((always_inline)) int _n() const { return _cnt; }
     __attribute__((always_inline)) int size() const { return _cnt; }
     __attribute__((always_inline)) int _parent_extent(int d) const {
@@ -7361,6 +7402,7 @@ struct _ew_flat {
     __attribute__((always_inline)) T _at(int i) const {
         return alias_load<T>(_p0 + static_cast<std::ptrdiff_t>(i) * _stride);
     }
+    __attribute__((always_inline)) T _at_u(int i) const { return alias_load<T>(_p0 + i); }
     __attribute__((always_inline)) T _at2(int i0, int i1) const {
         const std::ptrdiff_t idx = static_cast<std::ptrdiff_t>(i0)
             + static_cast<std::ptrdiff_t>(i1) * static_cast<std::ptrdiff_t>(_dims[0]);
@@ -7441,6 +7483,7 @@ struct _ew_spread_1d {
     int _dim = 1;
     int _ncopies = 0;
     __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) bool _unit() const { return false; }
     __attribute__((always_inline)) int _n() const {
         return (_ncopies > 0 && _src_n > 0 && (_dim == 1 || _dim == 2)) ? (_src_n * _ncopies) : 0;
     }
@@ -7458,6 +7501,7 @@ struct _ew_spread_1d {
         const int idx = _dim == 1 ? (i / _ncopies) : (i % _src_n);
         return _src[static_cast<std::ptrdiff_t>(idx) * _src_step];
     }
+    __attribute__((always_inline)) T _at_u(int i) const { return _at(i); }
     __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
         return _parent_extent(0) == c0 && _parent_extent(1) == c1;
     }
@@ -7547,9 +7591,11 @@ struct _ew_scl {
     using value_type = S;
     S _v;
     __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) bool _unit() const { return true; }
     __attribute__((always_inline)) int _n() const { return __INT_MAX__; }
     __attribute__((always_inline)) bool _can_at2(int, int) const { return true; }
     __attribute__((always_inline)) S _at(int) const { return _v; }
+    __attribute__((always_inline)) S _at_u(int) const { return _v; }
     __attribute__((always_inline)) S _at2(int, int) const { return _v; }
     S _atg(int) const { return _v; }
     __attribute__((always_inline)) bool _clash(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::ptrdiff_t) const { return false; }
@@ -7592,6 +7638,7 @@ struct _ew_bin {
     L _l;
     Rt _r;
     __attribute__((always_inline)) bool _lin() const { return _l._lin() && _r._lin(); }
+    __attribute__((always_inline)) bool _unit() const { return _l._unit() && _r._unit(); }
     __attribute__((always_inline)) int _n() const { return _l._n() < _r._n() ? _l._n() : _r._n(); }
     __attribute__((always_inline)) int size() const { return _n(); }
     __attribute__((always_inline)) int extent(int d) const {
@@ -7620,6 +7667,7 @@ struct _ew_bin {
         return _ew_can_at2_of(_l, c0, c1) && _ew_can_at2_of(_r, c0, c1);
     }
     __attribute__((always_inline)) value_type _at(int i) const { return _ew_apply<Op>(_l._at(i), _r._at(i)); }
+    __attribute__((always_inline)) value_type _at_u(int i) const { return _ew_apply<Op>(_l._at_u(i), _r._at_u(i)); }
     template<typename LL = L, typename RR = Rt,
              typename = std::void_t<decltype(std::declval<const LL&>()._at2(0, 0)),
                                     decltype(std::declval<const RR&>()._at2(0, 0))>>
@@ -7688,6 +7736,7 @@ struct _ew_neg {
     static constexpr int _f2c_rank = f2c_parent_rank_v<E>;
     E _e;
     __attribute__((always_inline)) bool _lin() const { return _e._lin(); }
+    __attribute__((always_inline)) bool _unit() const { return _e._unit(); }
     __attribute__((always_inline)) int _n() const { return _e._n(); }
     __attribute__((always_inline)) int size() const { return _n(); }
     __attribute__((always_inline)) int extent(int d) const {
@@ -7715,6 +7764,7 @@ struct _ew_neg {
         return _ew_can_at2_of(_e, c0, c1);
     }
     __attribute__((always_inline)) value_type _at(int i) const { return static_cast<value_type>(-_e._at(i)); }
+    __attribute__((always_inline)) value_type _at_u(int i) const { return static_cast<value_type>(-_e._at_u(i)); }
     template<typename EE = E,
              typename = std::void_t<decltype(std::declval<const EE&>()._at2(0, 0))>>
     __attribute__((always_inline)) value_type _at2(int i0, int i1) const { return static_cast<value_type>(-_e._at2(i0, i1)); }
@@ -7787,6 +7837,7 @@ struct _ew_own {
           _stride(static_cast<std::ptrdiff_t>(_a._is_view() ? _a.elem_step() : 1)),
           _cnt(_a.capacity()) {}
     __attribute__((always_inline)) bool _lin() const { return true; }
+    __attribute__((always_inline)) bool _unit() const { return _stride == 1; }
     __attribute__((always_inline)) int _n() const { return _cnt; }
     __attribute__((always_inline)) int size() const { return _cnt; }
     __attribute__((always_inline)) int extent(int d) const { return _parent_extent(d); }
@@ -7801,6 +7852,7 @@ struct _ew_own {
     __attribute__((always_inline)) T _at(int i) const {
         return _stride == 1 ? _p[i] : _p[static_cast<std::ptrdiff_t>(i) * _stride];
     }
+    __attribute__((always_inline)) T _at_u(int i) const { return _p[i]; }
     __attribute__((always_inline)) T _at2(int i0, int i1) const {
         return _at(i0 + i1 * _a._dims[0]);
     }
@@ -7873,6 +7925,14 @@ struct _ew_map : private Fn {
     }
 
     template<std::size_t... Is>
+    __attribute__((always_inline)) bool _unit_impl(std::index_sequence<Is...>) const {
+        return (... && std::get<Is>(_args)._unit());
+    }
+    __attribute__((always_inline)) bool _unit() const {
+        return _unit_impl(std::index_sequence_for<Args...>{});
+    }
+
+    template<std::size_t... Is>
     __attribute__((always_inline)) int _n_impl(std::index_sequence<Is...>) const {
         int m = __INT_MAX__;
         ((m = std::get<Is>(_args)._n() < m ? std::get<Is>(_args)._n() : m), ...);
@@ -7904,6 +7964,14 @@ struct _ew_map : private Fn {
     }
     __attribute__((always_inline)) value_type _at(int i) const {
         return _at_impl(i, std::index_sequence_for<Args...>{});
+    }
+
+    template<std::size_t... Is>
+    __attribute__((always_inline)) value_type _at_u_impl(int i, std::index_sequence<Is...>) const {
+        return static_cast<const Fn&>(*this)(std::get<Is>(_args)._at_u(i)...);
+    }
+    __attribute__((always_inline)) value_type _at_u(int i) const {
+        return _at_u_impl(i, std::index_sequence_for<Args...>{});
     }
 
     template<std::size_t... Is>

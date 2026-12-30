@@ -97,6 +97,9 @@ class fstring_view;
 class fstring_dyn;
 class fortran_char;
 class char_component_ref;
+namespace detail {
+struct _char_value_dyn;
+} // namespace detail
 template<typename S> class substr_proxy;
 template<typename T> struct common_ref;
 template<typename SA, typename SB> struct _fstr_concat;
@@ -2152,6 +2155,11 @@ public:
         if (len_ > 0) std::memcpy(buf_, s.data(), len_);
     }
 
+    // Zero-copy steal from ``f2c::char_value(fstring_dyn&&)`` (e.g. nested
+    // CHARACTER function return values passed into outer CHARACTER calls).
+    inline fstring_dyn(detail::_char_value_dyn&& w) noexcept;
+    inline fstring_dyn(const detail::_char_value_dyn& w);
+
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
     // behave like an empty string (Fortran's space-padding convention).
@@ -2929,6 +2937,47 @@ inline typename _ptr_to_arr_type<T, Rank>::type ptr_array<T, Rank>::to_arr() con
 template<typename T, int N>
 inline const arr<T, N>& direct_1based_view(const arr<T, N>& a) noexcept {
     return a;
+}
+
+template<int... Spec>
+constexpr bool _farrs_all_lb1() noexcept {
+    constexpr int N = static_cast<int>(sizeof...(Spec));
+    constexpr int R = N / 2;
+    constexpr int s[N > 0 ? N : 1] = {Spec...};
+    for (int d = 0; d < R; ++d) {
+        if (s[R + d] != 1) return false;
+    }
+    return true;
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<_farrs_all_lb1<Spec...>(), int> = 0>
+inline const farrs<T, Spec...>& direct_1based_view(const farrs<T, Spec...>& a) noexcept {
+    return a;
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<!_farrs_all_lb1<Spec...>(), int> = 0>
+inline arr<T, static_cast<int>(sizeof...(Spec)) / 2> direct_1based_view(const farrs<T, Spec...>& a) {
+    constexpr int R = static_cast<int>(sizeof...(Spec)) / 2;
+    std::array<int, R> dims{};
+    for (int d = 0; d < R; ++d) dims[d] = farrs<T, Spec...>::extent(d);
+    return arr<T, R>(const_cast<T*>(a.data()), dims);
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<_farrs_all_lb1<Spec...>(), int> = 0>
+inline const farrs_view<T, Spec...>& direct_1based_view(const farrs_view<T, Spec...>& a) noexcept {
+    return a;
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<!_farrs_all_lb1<Spec...>(), int> = 0>
+inline arr<T, static_cast<int>(sizeof...(Spec)) / 2> direct_1based_view(const farrs_view<T, Spec...>& a) {
+    constexpr int R = static_cast<int>(sizeof...(Spec)) / 2;
+    std::array<int, R> dims{};
+    for (int d = 0; d < R; ++d) dims[d] = farrs_view<T, Spec...>::extent(d);
+    return arr<T, R>(const_cast<T*>(a.data()), dims);
 }
 
 template<typename T, int Rank,
@@ -5892,8 +5941,20 @@ inline std::string repeat(const S& s, I ncopies) {
     const size_t n = detail::char_scalar_len(s);
     if (!p || n == 0) return result;
     const size_t count = static_cast<size_t>(ncopies);
-    result.reserve(n * count);
-    for (size_t i = 0; i < count; ++i) result.append(p, n);
+    if (n == 1) {
+        result.assign(count, *p);
+        return result;
+    }
+    const size_t total = n * count;
+    result.resize(total);
+    char* dst = &result[0];
+    std::memcpy(dst, p, n);
+    size_t filled = n;
+    while (filled < total) {
+        const size_t chunk = (filled <= total - filled) ? filled : (total - filled);
+        std::memcpy(dst + filled, dst, chunk);
+        filled += chunk;
+    }
     return result;
 }
 
@@ -5941,12 +6002,57 @@ inline std::string _concat_operand(const X& x) {
     }
 }
 
+namespace detail {
+
+// Move-preserving carrier for ``f2c::char_value(fstring_dyn&&)``.
+// Lets ``f2c::fstring_dyn(f2c::char_value(retbuf_rvalue))`` steal the heap
+// buffer in O(1) with zero allocation/copy, while implicitly converting to
+// ``std::string`` (with NO reverse constructor from ``std::string``) so
+// ternary expressions like ``present ? char_value(a) : std::string()`` still
+// resolve unambiguously to ``std::string``.
+struct _char_value_dyn {
+    fstring_dyn s;
+    const char* data() const noexcept { return s.data(); }
+    const char* c_str() const noexcept { return s.data(); }
+    size_t len() const noexcept { return s.len(); }
+    size_t size() const noexcept { return s.len(); }
+    size_t capacity() const noexcept { return s.len(); }
+    bool empty() const noexcept { return s.len() == 0; }
+    operator std::string() const { return std::string(s.data(), s.len()); }
+};
+
+} // namespace detail
+
+template<>
+struct char_scalar_traits<detail::_char_value_dyn> {
+    static constexpr bool is_char_scalar = true;
+    static constexpr bool is_f2c_char = false;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_aliased = false;
+    static constexpr bool is_abi_scalar = false;
+    static constexpr char_length_kind length_kind = char_length_kind::external_cpp;
+    static constexpr std::size_t static_len = 0;
+    static const char* data(const detail::_char_value_dyn& w) { return w.data(); }
+    static size_t len(const detail::_char_value_dyn& w) { return w.len(); }
+};
+
+inline fstring_dyn::fstring_dyn(detail::_char_value_dyn&& w) noexcept
+    : fstring_dyn(std::move(w.s)) {}
+inline fstring_dyn::fstring_dyn(const detail::_char_value_dyn& w)
+    : fstring_dyn(w.s) {}
+
 // A CHARACTER value in its VALUE form (``std::string``), for a context that
 // must hold several CHARACTER spellings under ONE C++ type — the
 // ``std::pair`` terms of the MIN/MAX optional-argument reduction, where a
 // literal, an ``fstring<N>`` and an assumed-length view all appear side by
 // side.  The declared length is the authority, exactly as for ``//`` (see
 // ``_concat_operand``); this is its public spelling.
+inline detail::_char_value_dyn char_value(fstring_dyn&& x) noexcept {
+    return detail::_char_value_dyn{std::move(x)};
+}
+inline std::string char_value(std::string&& x) noexcept {
+    return std::move(x);
+}
 template<typename X>
 inline std::string char_value(const X& x) {
     return _concat_operand(x);

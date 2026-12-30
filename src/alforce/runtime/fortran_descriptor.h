@@ -1359,7 +1359,13 @@ public:
                 T* __restrict dst = reinterpret_cast<T*>(_data_ptr());
                 const int m = static_cast<int>(size());
                 const int cnt = m < en ? m : en;
-                for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at(i));
+                if (e._unit()) {
+                    F2C_IVDEP
+                    for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at_u(i));
+                } else {
+                    F2C_IVDEP
+                    for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at(i));
+                }
                 return true;
             }
             if (!conform) {
@@ -1379,7 +1385,13 @@ public:
             const std::uintptr_t last = reinterpret_cast<std::uintptr_t>(dst + (cnt - 1))
                                       + static_cast<std::uintptr_t>(sizeof(T) - 1);
             if (e._clash(first, last, first, 1)) return false;
-            for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at(i));
+            if (e._unit()) {
+                F2C_IVDEP
+                for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at_u(i));
+            } else {
+                F2C_IVDEP
+                for (int i = 0; i < cnt; ++i) dst[i] = static_cast<T>(e._at(i));
+            }
             return true;
         }
     }
@@ -1888,7 +1900,7 @@ public:
         // folded into ``_base_byte_off``.  All values are pre-resolved (no 0
         // markers — 0 is a legal fixed subscript only with a 0 lower
         // bound, which the caller resolves first).
-        slice_view(fortran_array* arr, ptrdiff_t base_byte_off,
+        __attribute__((always_inline)) slice_view(fortran_array* arr, ptrdiff_t base_byte_off,
                    const int (&dims)[R], const int (&starts)[R],
                    const int (&ends)[R], const int (&steps)[R])
             : _arr(arr), _base_byte_off(base_byte_off) {
@@ -1901,22 +1913,22 @@ public:
         }
 
         // The per-dimension element count of this SECTION (F2018 9.5.3.2).
-        static ptrdiff_t _triplet_count(int start, int end, int step) noexcept {
+        __attribute__((always_inline)) static ptrdiff_t _triplet_count(int start, int end, int step) noexcept {
             if (step == 1) return end >= start ? static_cast<ptrdiff_t>(end - start) + 1 : 0;
             if (step > 0) return end >= start ? (end - start) / step + 1 : 0;
             if (step < 0) return start >= end ? (start - end) / (-step) + 1 : 0;
             return 0;
         }
-        ptrdiff_t _count(int k) const noexcept {
+        __attribute__((always_inline)) ptrdiff_t _count(int k) const noexcept {
             return _triplet_count(_start[k], _end[k], _step[k]);
         }
-        bool _empty() const {
+        __attribute__((always_inline)) bool _empty() const {
             for (int k = 0; k < R; ++k)
                 if (_count(k) <= 0) return true;
             return false;
         }
 
-        ptrdiff_t size() const {
+        __attribute__((always_inline)) ptrdiff_t size() const {
             if (_empty()) return 0;
             ptrdiff_t n = 1;
             for (int k = 0; k < R; ++k) n *= _count(k);
@@ -2272,6 +2284,7 @@ public:
                 if (!_ln) _cnt = static_cast<int>(sv.size());
             }
             __attribute__((always_inline)) bool _lin() const { return _ln; }
+            __attribute__((always_inline)) bool _unit() const { return _ln && _stride == 1; }
             __attribute__((always_inline)) int _n() const { return _cnt; }
             __attribute__((always_inline)) int size() const { return _cnt; }
             __attribute__((always_inline)) int _parent_extent(int k) const {
@@ -2279,6 +2292,7 @@ public:
                 return static_cast<int>(_triplet_count(_start[k], _end[k], _step[k]));
             }
             __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
+            __attribute__((always_inline)) T _at_u(int i) const { return _p0[i]; }
             T _atg(int i) const {
                 ptrdiff_t rem = i;
 #ifdef F2C_ABI_IFORT
@@ -2931,9 +2945,17 @@ public:
                 if (e._clash(lo, hi, first, dstep)) return false;
                 if (e._lin()) {
                     if (dstep == 1) {
-                        for (int i = 0; i < m; ++i)
-                            d[i] = static_cast<T>(e._at(i));
+                        if (e._unit()) {
+                            F2C_IVDEP
+                            for (int i = 0; i < m; ++i)
+                                d[i] = static_cast<T>(e._at_u(i));
+                        } else {
+                            F2C_IVDEP
+                            for (int i = 0; i < m; ++i)
+                                d[i] = static_cast<T>(e._at(i));
+                        }
                     } else {
+                        F2C_IVDEP
                         for (int i = 0; i < m; ++i)
                             d[static_cast<std::ptrdiff_t>(i) * dstep] =
                                 static_cast<T>(e._at(i));
@@ -3683,7 +3705,7 @@ public:
     }
 
     template<typename... Ts>
-    auto operator()(Ts... args)
+    __attribute__((always_inline)) auto operator()(Ts... args)
         -> std::enable_if_t<(Rank == 0 || static_cast<int>(sizeof...(Ts)) == Rank)
                                 && ((std::is_convertible_v<std::decay_t<Ts>, int>
                                      || is_section_tag_v<std::decay_t<Ts>>)
@@ -3695,7 +3717,7 @@ public:
         return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
     }
     template<typename... Ts>
-    auto operator()(Ts... args) const
+    __attribute__((always_inline)) auto operator()(Ts... args) const
         -> std::enable_if_t<(Rank == 0 || static_cast<int>(sizeof...(Ts)) == Rank)
                                 && ((std::is_convertible_v<std::decay_t<Ts>, int>
                                      || is_section_tag_v<std::decay_t<Ts>>)
@@ -3709,7 +3731,7 @@ public:
     }
 
     template<typename... Args, size_t... Is>
-    slice_view<_slice_range_count<Args...>> _slice_desc_impl(
+    __attribute__((always_inline)) slice_view<_slice_range_count<Args...>> _slice_desc_impl(
         std::index_sequence<Is...>, Args... args) {
         constexpr int R = _slice_range_count<Args...>;
         int starts[R] = {}, ends[R] = {}, steps[R] = {};
@@ -4978,14 +5000,20 @@ struct _ew_fa {
     std::array<int, R> _dims{};
     std::array<std::ptrdiff_t, R> _bstrides{};
     __attribute__((always_inline)) bool _lin() const { return _ln; }
+    __attribute__((always_inline)) bool _unit() const {
+        if constexpr (R >= 2) return _ln;
+        else return _ln && _stride0 == 1;
+    }
     __attribute__((always_inline)) int _n() const { return _cnt; }
     __attribute__((always_inline)) int size() const { return _cnt; }
     __attribute__((always_inline)) int _parent_extent(int d) const {
         return (d >= 0 && d < R) ? _dims[d] : 0;
     }
     __attribute__((always_inline)) T _at(int i) const {
-        return _stride0 == 1 ? _p0[i] : _p0[static_cast<std::ptrdiff_t>(i) * _stride0];
+        if constexpr (R >= 2) return _p0[i];
+        else return _stride0 == 1 ? _p0[i] : _p0[static_cast<std::ptrdiff_t>(i) * _stride0];
     }
+    __attribute__((always_inline)) T _at_u(int i) const { return _p0[i]; }
     __attribute__((always_inline)) T _atg(int i) const {
         if (_ln) return _at(i);
         std::ptrdiff_t boff = 0;
@@ -6335,8 +6363,6 @@ __attribute__((always_inline)) inline void _span1d_scan_desc(
     const A& a, int d, std::ptrdiff_t& off, std::ptrdiff_t& step,
     std::ptrdiff_t& n, Arg0 a0, Rest... rest) noexcept {
     using D = std::decay_t<Arg0>;
-    const std::ptrdiff_t lb = a._lbound(d);
-    const std::ptrdiff_t ext = a._extent(d);
 #ifdef F2C_ABI_IFORT
     const std::ptrdiff_t sd = a._dims()[d].stride_bytes;
 #else
@@ -6344,18 +6370,23 @@ __attribute__((always_inline)) inline void _span1d_scan_desc(
 #endif
     if constexpr (std::is_same_v<D, all_bound>) {
         step = sd;
-        n = ext;
+        n = a._extent(d);
     } else if constexpr (std::is_same_v<D, upto_bound>) {
+        const std::ptrdiff_t lb = a._lbound(d);
         const std::ptrdiff_t hi = static_cast<std::ptrdiff_t>(a0.hi);
         step = sd;
         n = _section_count_pd(lb, hi, 1);
     } else if constexpr (std::is_same_v<D, from_bound>) {
+        const std::ptrdiff_t lb = a._lbound(d);
+        const std::ptrdiff_t ext = a._extent(d);
         const std::ptrdiff_t lo = static_cast<std::ptrdiff_t>(a0.lo);
         const std::ptrdiff_t ub = lb + ext - 1;
         off += (lo - lb) * sd;
         step = sd;
         n = _section_count_pd(lo, ub, 1);
     } else if constexpr (std::is_same_v<D, range>) {
+        const std::ptrdiff_t lb = a._lbound(d);
+        const std::ptrdiff_t ext = a._extent(d);
         const std::ptrdiff_t lo = (a0.start == sec_elided) ? lb : static_cast<std::ptrdiff_t>(a0.start);
         const std::ptrdiff_t hi = (a0.end == sec_elided) ? (lb + ext - 1) : static_cast<std::ptrdiff_t>(a0.end);
         const std::ptrdiff_t st = a0.step ? static_cast<std::ptrdiff_t>(a0.step) : 1;
@@ -6363,6 +6394,7 @@ __attribute__((always_inline)) inline void _span1d_scan_desc(
         step = st * sd;
         n = _section_count_pd(lo, hi, st);
     } else {
+        const std::ptrdiff_t lb = a._lbound(d);
         off += (static_cast<std::ptrdiff_t>(a0) - lb) * sd;
     }
     _span1d_scan_desc(a, d + 1, off, step, n, rest...);

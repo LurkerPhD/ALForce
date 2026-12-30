@@ -4134,70 +4134,29 @@ public:
         else return cur + _desc_off<D + 1>(an...);
     }
 
-    template<int D, typename A0, typename... An>
-    __attribute__((always_inline)) ptrdiff_t _desc_off_contig(A0 a0, An... an) const {
-#ifdef F2C_ABI_IFORT
-        const ptrdiff_t cur = (D == 0)
-            ? (static_cast<ptrdiff_t>(a0) - _lbound(0)) * static_cast<ptrdiff_t>(sizeof(T))
-            : (static_cast<ptrdiff_t>(a0) - _lbound(D)) * _dims()[D].stride_bytes;
-#else
-        const ptrdiff_t cur = (D == 0)
-            ? (static_cast<ptrdiff_t>(a0) - _lbound(0))
-            : (static_cast<ptrdiff_t>(a0) - _lbound(D)) * _dims()[D].stride;
-#endif
-        if constexpr (sizeof...(An) == 0) return cur;
-        else return cur + _desc_off_contig<D + 1>(an...);
-    }
-
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     __attribute__((always_inline)) decltype(auto) operator()(I... idx) {
-        if constexpr (_is_char_marker) {
 #ifdef F2C_ABI_IFORT
-            return _marker_elem_bytes(_desc_off<0>(idx...));
+        const ptrdiff_t byte_off = _desc_off<0>(idx...);
 #else
-            return _marker_elem_bytes(_desc_off<0>(idx...) * _elem_span());
+        const ptrdiff_t byte_off = _desc_off<0>(idx...) * _elem_span();
 #endif
-        } else {
-            if (_contig_fast_ok()) {
-#ifdef F2C_ABI_IFORT
-                return *_elem_ptr_bytes_unchecked(_desc_off_contig<0>(idx...));
-#else
-                return base()[_desc_off_contig<0>(idx...)];
-#endif
-            }
-#ifdef F2C_ABI_IFORT
-            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...));
-#else
-            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...) * _elem_span());
-#endif
-        }
+        if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
+        else return *_elem_ptr_bytes_unchecked(byte_off);
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     __attribute__((always_inline)) decltype(auto) operator()(I... idx) const {
-        if constexpr (_is_char_marker) {
 #ifdef F2C_ABI_IFORT
-            return _marker_elem_bytes(_desc_off<0>(idx...));
+        const ptrdiff_t byte_off = _desc_off<0>(idx...);
 #else
-            return _marker_elem_bytes(_desc_off<0>(idx...) * _elem_span());
+        const ptrdiff_t byte_off = _desc_off<0>(idx...) * _elem_span();
 #endif
-        } else {
-            if (_contig_fast_ok()) {
-#ifdef F2C_ABI_IFORT
-                return *_elem_ptr_bytes_unchecked(_desc_off_contig<0>(idx...));
-#else
-                return base()[_desc_off_contig<0>(idx...)];
-#endif
-            }
-#ifdef F2C_ABI_IFORT
-            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...));
-#else
-            return *_elem_ptr_bytes_unchecked(_desc_off<0>(idx...) * _elem_span());
-#endif
-        }
+        if constexpr (_is_char_marker) return _marker_elem_bytes(byte_off);
+        else return *_elem_ptr_bytes_unchecked(byte_off);
     }
 
     // ── Public accessors mirroring f2c::arr's spelling ──────────────

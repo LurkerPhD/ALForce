@@ -309,3 +309,114 @@ def test_the_cpp_protocol_is_derived_through_a_declared_driver_pair(cfg):
     for e in cpp.compilation:
         assert e.language == 'cpp'
     assert any('g++' in e.command for e in cpp.compilation)
+
+
+def test_asymmetric_default_opt_gives_fortran_and_cpp_their_own_levels(cfg):
+    """Fortran's default `-O0` must not leak into derived C++ commands.
+
+    Measured on NASTRAN-95 (`mode_flags.release = ["-O0 -fno-automatic", "-O2"]`):
+    when the recorded Fortran protocol omits `-O*`, stamping `default_fortran_opt`
+    before deriving C++ caused every derived `g++` command to inherit `-O0`,
+    making `_with_default_opt_policy(cpp, "-O2")` a no-op and silently building
+    all 1,831 C++ TUs unoptimized (disabling `-fstrict-aliasing` TBAA too).
+    """
+    from scripts_v2.edd.builder_seam import builder_for
+    b = builder_for(cfg, target_dir=Path(cfg['target_dir']))
+    curr = Path(cfg['target_dir']) / 'curr'
+    b._setup_build_dir(curr)
+    cm, _ = b._generate(curr, {'source/user': 'PASS'},
+                        default_fortran_opt='-O0', default_cpp_opt='-O2')
+    lines = cm.read_text(encoding='utf-8').splitlines()
+    f_cmds = [ln for ln in lines if '"gfortran"' in ln and '"-c"' in ln]
+    c_cmds = [ln for ln in lines if '"g++"' in ln and '"-c"' in ln]
+    assert f_cmds and c_cmds
+    for ln in f_cmds:
+        assert '"-O0"' in ln and '"-O2"' not in ln, ln
+    for ln in c_cmds:
+        assert '"-O2"' in ln and '"-O0"' not in ln, ln
+
+
+def test_regenerate_makefiles_forwards_asymmetric_opt_flags(cfg):
+    """`_regenerate_makefiles` forwards `fflags`/`cxxflags` opt levels to `_generate`."""
+    from scripts_v2.edd.builder_seam import builder_for
+    b = builder_for(cfg, target_dir=Path(cfg['target_dir']))
+    curr = Path(cfg['target_dir']) / 'curr'
+    b._setup_build_dir(curr)
+    b._regenerate_makefiles(curr, {'source/user': 'PASS'},
+                            '-O0 -fno-automatic', '-O2')
+    lines = (curr / 'CMakeLists.txt').read_text(encoding='utf-8').splitlines()
+    f_cmds = [ln for ln in lines if '"gfortran"' in ln and '"-c"' in ln]
+    c_cmds = [ln for ln in lines if '"g++"' in ln and '"-c"' in ln]
+    assert f_cmds and c_cmds
+    for ln in f_cmds:
+        assert '"-O0"' in ln and '"-O2"' not in ln, ln
+    for ln in c_cmds:
+        assert '"-O2"' in ln and '"-O0"' not in ln, ln
+
+
+def test_all_corpus_configs_release_cpp_opt_never_leaks_o0(tmp_path):
+    """Every `configs/f2c_*.json` whose release C++ flag optimizes must never emit `-O0`."""
+    from scripts_v2.edd.builder_seam import builder_for
+    from scripts_v2.edd.generic_builder import _extract_opt_flag
+
+    proto = _write_corpus(tmp_path)
+    (tmp_path / 'cpp_candidates').mkdir(exist_ok=True)
+    cfg_files = sorted((REPO / 'configs').glob('f2c_*.json'))
+    assert cfg_files, 'expected configs/f2c_*.json in repo'
+
+    for cfg_path in cfg_files:
+        raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+        test_cfg = {
+            'protocol': str(proto),
+            'target_dir': str(tmp_path),
+            'tree_root': str(tmp_path / 'build'),
+            'runtime_include': str(REPO / 'src' / 'alforce'),
+            'cpp_root': f'{TREE}/cpp_candidates',
+            'driver_pair': 'gfortran->g++',
+            'binary_name': 'app',
+        }
+        if 'mode_flags' in raw:
+            test_cfg['mode_flags'] = raw['mode_flags']
+        b = builder_for(test_cfg, target_dir=tmp_path)
+        fflags, cxxflags = b._get_flags('release')
+        f_opt = _extract_opt_flag(fflags)
+        c_opt = _extract_opt_flag(cxxflags)
+        if not c_opt or c_opt == '-O0':
+            continue
+        out_dir = tmp_path / f'out_{cfg_path.stem}'
+        b._setup_build_dir(out_dir)
+        cm, _ = b._generate(out_dir, {'source/user': 'PASS'},
+                            default_fortran_opt=f_opt, default_cpp_opt=c_opt)
+        c_cmds = [ln for ln in cm.read_text(encoding='utf-8').splitlines()
+                  if '"g++"' in ln and '"-c"' in ln]
+        assert c_cmds, f'{cfg_path.name}: expected derived C++ compile command'
+        for ln in c_cmds:
+            assert f'"{c_opt}"' in ln and '"-O0"' not in ln, (
+                f'{cfg_path.name} leaked -O0 into derived C++ command: {ln}'
+            )
+
+
+def test_generate_raises_if_derived_cpp_leaks_o0(cfg, monkeypatch):
+    """Mechanical guard: `_generate` refuses derived C++ units that leak `-O0`."""
+    from dataclasses import replace
+    from alcorpora.private_protocol import ProtocolError
+    from scripts_v2.edd.builder_seam import builder_for
+
+    b = builder_for(cfg, target_dir=Path(cfg['target_dir']))
+    curr = Path(cfg['target_dir']) / 'curr'
+    b._setup_build_dir(curr)
+
+    orig_derive = b._derive_cpp_mapping
+
+    def leaky_derive(build_dir, fortran):
+        m = orig_derive(build_dir, fortran)
+        bad = [
+            replace(e, command=e.command.replace('g++ ', 'g++ -O0 ', 1))
+            for e in m.protocol.compilation
+        ]
+        return replace(m, protocol=replace(m.protocol, compilation=bad))
+
+    monkeypatch.setattr(b, '_derive_cpp_mapping', leaky_derive)
+    with pytest.raises(ProtocolError, match='leaked unoptimized/-O0'):
+        b._generate(curr, {'source/user': 'PASS'},
+                    default_fortran_opt='-O0', default_cpp_opt='-O2')

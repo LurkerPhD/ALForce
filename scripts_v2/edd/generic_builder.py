@@ -422,18 +422,39 @@ class GenericBuilder:
         # exists fails exactly on the path that expresses a selection without
         # building one.
         build_dir.mkdir(parents=True, exist_ok=True)
-        fortran = self.layout.load_fortran()
-        if default_fortran_opt:
-            fortran = self._with_default_opt_policy(fortran, default_fortran_opt)
+        raw_fortran = self.layout.load_fortran()
+        fortran = (self._with_default_opt_policy(raw_fortran, default_fortran_opt)
+                   if default_fortran_opt else raw_fortran)
         # The C++ protocol is DERIVED unless one was declared by hand.
+        # Derive from the un-stamped Fortran protocol so an asymmetric
+        # `default_fortran_opt` (e.g. NASTRAN's `-O0` Fortran / `-O2` C++)
+        # does not pre-stamp `-O0` onto derived C++ commands and turn
+        # `_with_default_opt_policy(cpp, default_cpp_opt)` into a no-op.
         cpp = self.layout.load_cpp()
         object_map: dict[str, str] = {}
-        if not cpp.compilation:
-            mapping = self._derive_cpp_mapping(build_dir, fortran)
+        derived_cpp = not cpp.compilation
+        if derived_cpp:
+            mapping = self._derive_cpp_mapping(build_dir, raw_fortran)
             cpp = mapping.protocol
             object_map = mapping.object_map
         if default_cpp_opt:
             cpp = self._with_default_opt_policy(cpp, default_cpp_opt)
+            if derived_cpp and default_cpp_opt != '-O0':
+                unflagged_stems = {
+                    e.stem for e in raw_fortran.compilation
+                    if not _extract_opt_flag(e.command_line())
+                }
+                leaked = [
+                    e.stem for e in cpp.compilation
+                    if (e.language or '') == 'cpp'
+                    and e.stem in unflagged_stems
+                    and _extract_opt_flag(e.command_line()) in ('', '-O0')
+                ]
+                if leaked:
+                    raise ProtocolError(
+                        f'derived C++ units leaked unoptimized/-O0 flags '
+                        f'despite default_cpp_opt={default_cpp_opt!r}: '
+                        f'{", ".join(leaked[:5])}')
         # OpenMP is a fact about the SOURCES, so it is expressed once on each
         # whole protocol — before they are merged — rather than per language:
         # a flip's build must carry the flag whichever form a stem is in.
@@ -530,7 +551,9 @@ class GenericBuilder:
         """
         state = (converted if isinstance(converted, dict)
                  else {stem: 'PASS' for stem in (converted or ())})
-        self._generate(build_dir, state)
+        self._generate(build_dir, state,
+                       default_fortran_opt=_extract_opt_flag(fflags),
+                       default_cpp_opt=_extract_opt_flag(cxxflags))
 
     # ── building ──────────────────────────────────────────────
     def _discard_build_dir(self, build_dir: Path) -> None:

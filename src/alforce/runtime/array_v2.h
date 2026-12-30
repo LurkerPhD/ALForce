@@ -6075,7 +6075,7 @@ struct vector_subscript_proxy {
     long long total_ = 0;
 
     template<size_t... Is>
-    T& _call(const std::array<int, N>& idx, std::index_sequence<Is...>) const {
+    decltype(auto) _call(const std::array<int, N>& idx, std::index_sequence<Is...>) const {
         return a_(idx[Is]...);
     }
 
@@ -6083,7 +6083,7 @@ struct vector_subscript_proxy {
     // (the same accessor ``vector_subscript`` reads through), so strided
     // descriptors, strided views, and non-unit lower bounds are all honoured
     // without assuming contiguous column-major layout.
-    T& _at(long long k, std::vector<int>& pick) const {
+    decltype(auto) _at(long long k, std::vector<int>& pick) const {
         std::array<int, N> idx{};
         for (int d = 0; d < N; ++d)
             idx[d] = lists_[d][static_cast<size_t>(pick[d])];
@@ -6095,7 +6095,7 @@ struct vector_subscript_proxy {
     // ELEMENTAL procedure applied to a vector-subscripted actual walks it
     // element by element (F2018 10.1.5), and this is that walk's element
     // access — the same odometer the scatter uses, so the two agree.
-    T& operator()(long long k) {
+    decltype(auto) operator()(long long k) {
         long long rem = k - 1;
         std::vector<int> pick(N, 0);
         for (int d = 0; d < N; ++d) {
@@ -6105,7 +6105,7 @@ struct vector_subscript_proxy {
         }
         return _at(k, pick);
     }
-    const T& operator()(long long k) const {
+    decltype(auto) operator()(long long k) const {
         return const_cast<vector_subscript_proxy*>(this)->operator()(k);
     }
 
@@ -6116,7 +6116,7 @@ struct vector_subscript_proxy {
     // whole-array part reference over it reads its elements through
     // ``flat_elem``; without it the member walk could not bind this base at
     // all (measured: gap_dg_char_length_15's ``a(iv)%c``).
-    T& flat_elem(int i) const {
+    decltype(auto) flat_elem(int i) const {
         return const_cast<vector_subscript_proxy*>(this)
             ->operator()(static_cast<long long>(i) + 1);
     }
@@ -6132,7 +6132,17 @@ struct vector_subscript_proxy {
     vector_subscript_proxy& operator=(const V& v) {
         using S = std::decay_t<V>;
         std::vector<int> pick(N, 0);
-        if constexpr (std::is_convertible_v<S, T>) {
+        if constexpr (is_common_ref<S>::value) {
+            using UV = typename detail::unwrap_common_ref<S>::type;
+            const T val = static_cast<T>(static_cast<UV>(v));
+            for (long long k = 0; k < total_; ++k) {
+                _at(k, pick) = val;
+                for (int d = 0; d < N; ++d) {
+                    if (++pick[d] < static_cast<int>(lists_[d].size())) break;
+                    pick[d] = 0;
+                }
+            }
+        } else if constexpr (std::is_convertible_v<S, T>) {
             for (long long k = 0; k < total_; ++k) {
                 _at(k, pick) = static_cast<T>(v);
                 for (int d = 0; d < N; ++d) {
@@ -6368,7 +6378,7 @@ template<typename A, typename... Sel,
                   && (is_f2c_array_v<Sel> && ...)),
              int> = 0>
 inline auto vector_subscript(const A& a, Sel... sel) {
-    using T = std::decay_t<decltype(a.flat_elem(0))>;
+    using T = typename detail::unwrap_common_ref<std::decay_t<decltype(a.flat_elem(0))>>::type;
     constexpr int N = static_cast<int>(sizeof...(Sel));
     constexpr int R = _vs_rank_n<Sel...>::value;
     std::vector<int> lists[N];
@@ -8683,10 +8693,10 @@ struct array_traits<vector_subscript_proxy<A, Rank>> {
     }
     static std::ptrdiff_t lbound(const vector_subscript_proxy<A, Rank>&, int) { return 1; }
     static bool runtime_contiguous(const vector_subscript_proxy<A, Rank>&) { return false; }
-    static value_type& flat_elem(const vector_subscript_proxy<A, Rank>& a, std::size_t i) {
+    static decltype(auto) flat_elem(const vector_subscript_proxy<A, Rank>& a, std::size_t i) {
         return a.flat_elem(static_cast<int>(i));
     }
-    static value_type& flat_elem_mut(vector_subscript_proxy<A, Rank>& a, std::size_t i) {
+    static decltype(auto) flat_elem_mut(vector_subscript_proxy<A, Rank>& a, std::size_t i) {
         return a.flat_elem(static_cast<int>(i));
     }
     static arr<value_type, 1> copy_owned_flat(const vector_subscript_proxy<A, Rank>& a) {

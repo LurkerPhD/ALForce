@@ -182,6 +182,7 @@ struct poly_binding_slot {
 struct poly_binding_index {
     const poly_binding_slot* slots;
     size_t mask;
+    bool unique_hashes;
 };
 
 // The STORAGE element of a polymorphic array.  A CHARACTER element is a raw
@@ -1369,14 +1370,18 @@ inline const void* poly_gfortran_synth_vtab(const poly_type* parent,
 inline const poly_binding_index* poly_build_binding_index(
     const poly_binding* own, size_t own_n, const poly_type* parent) {
     std::vector<poly_binding_slot> entries;
+    bool unique_hashes = true;
     auto add_binding = [&](const poly_binding& b) {
         if (b.name == nullptr || b.addr == nullptr) return;
         const size_t len = std::strlen(b.name);
         const uint64_t h = poly_hash_fnv1a(b.name, len);
         for (const auto& e : entries) {
-            if (e.hash == h && e.len == len
-                    && (e.name == b.name || std::memcmp(e.name, b.name, len) == 0)) {
-                return;
+            if (e.hash == h) {
+                if (e.len == len
+                        && (e.name == b.name || std::memcmp(e.name, b.name, len) == 0)) {
+                    return;
+                }
+                unique_hashes = false;
             }
         }
         entries.push_back({h, b.name, len, b.addr});
@@ -1395,7 +1400,7 @@ inline const poly_binding_index* poly_build_binding_index(
         while (slots[i].hash != 0) i = (i + 1) & mask;
         slots[i] = e;
     }
-    return new poly_binding_index{slots, mask};
+    return new poly_binding_index{slots, mask, unique_hashes};
 }
 
 // One token per derived type.  ``extends`` is part of the DECLARATION's
@@ -1493,7 +1498,7 @@ inline const poly_type* tag_of();
 // a type is 16 bytes, ``{data, vptr}``).  A third word would move every
 // following component.
 template<typename T>
-struct class_desc {
+struct F2C_MAY_ALIAS class_desc {
     T* data = nullptr;               // the object this descriptor designates
 #ifdef F2C_ABI_IFORT
     size_t _ifort_elem_len = 0;      // 0x08: sizeof(T)
@@ -2822,7 +2827,7 @@ inline const poly_type* poly_source_tag(const A& src) {
 }
 
 template<int N, typename T = void>
-struct poly_array {
+struct F2C_MAY_ALIAS poly_array {
     void* _data = nullptr;
     const poly_type* type = nullptr;
     size_t len = 0;                 // CHARACTER element length
@@ -3926,8 +3931,13 @@ struct poly_array {
             owns = true;
         }
         const size_t n = count_of_shape();
-        for (size_t i = 0; i < n; ++i)
-            *reinterpret_cast<V*>(_flat_byte_ptr(i)) = v;
+        for (size_t i = 0; i < n; ++i) {
+            if constexpr (std::is_trivially_copyable_v<V>) {
+                std::memcpy(_flat_byte_ptr(i), &v, sizeof(V));
+            } else {
+                *reinterpret_cast<V*>(_flat_byte_ptr(i)) = v;
+            }
+        }
     }
 
     // ``v(i, j, ...)`` — ONE element, as the scalar descriptor of the
@@ -4919,12 +4929,21 @@ inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
 // One lookup for every polymorphic representation, because the question —
 // "the object's dynamic type" — is one question and each representation
 // keeps the tag in its own field.
-inline void* poly_binding_addr_resolved(const poly_type* tag,
-                                        poly_binding_key key) {
-    if (tag == nullptr || key.name == nullptr) return nullptr;
+__attribute__((always_inline, pure)) inline void* poly_binding_addr_resolved(
+        const poly_type* tag, poly_binding_key key) {
+    if (__builtin_expect(tag == nullptr || key.name == nullptr, 0)) return nullptr;
     if (const poly_binding_index* idx = tag->binding_index) {
         const size_t mask = idx->mask;
         const poly_binding_slot* slots = idx->slots;
+        if (__builtin_expect(idx->unique_hashes, 1)) {
+            for (size_t i = static_cast<size_t>(key.hash) & mask; ; i = (i + 1) & mask) {
+                const poly_binding_slot& s = slots[i];
+                if (s.hash == key.hash) {
+                    if (__builtin_expect(s.len == key.len, 1)) return s.addr;
+                }
+                if (s.hash == 0) return nullptr;
+            }
+        }
         for (size_t i = static_cast<size_t>(key.hash) & mask; ; i = (i + 1) & mask) {
             const poly_binding_slot& s = slots[i];
             if (s.hash == 0) return nullptr;
@@ -4971,13 +4990,27 @@ inline void* poly_binding_addr(const poly_array<N, T>& p, poly_binding_key key) 
 }
 
 template<typename T>
-inline void* poly_binding_addr(const class_desc<T>& p, poly_binding_key key) {
-    // An untagged descriptor's dynamic type IS its declared type — the only
-    // type such a descriptor knows (see ``class_desc::assign_from``).
+__attribute__((always_inline)) inline void* poly_binding_addr(
+        const class_desc<T>& p, poly_binding_key key) {
+    // Monomorphic fast path: dynamic type matches declared type T (or untagged,
+    // whose dynamic type IS its declared type per ``class_desc::assign_from``).
+    const poly_type* decl = tag_of<T>();
+#ifdef F2C_ABI_IFORT
+    if (__builtin_expect(p._ifort_dyntype == nullptr
+                         && (p.type_info == decl || p.type_info == nullptr), 1)) {
+        return poly_binding_addr_resolved(decl, key);
+    }
+#else
+    if (__builtin_expect(p.type_info == decl || p.type_info == nullptr
+                         || (decl->native_vtab != nullptr
+                             && static_cast<const void*>(p.type_info) == decl->native_vtab), 1)) {
+        return poly_binding_addr_resolved(decl, key);
+    }
+#endif
     const poly_type* tag = p.resolved_tag();
     if (tag == nullptr) {
         if (p.has_foreign_tag()) poly_abort_foreign_tag();
-        tag = tag_of<T>();
+        tag = decl;
     }
     return poly_binding_addr_resolved(tag, key);
 }

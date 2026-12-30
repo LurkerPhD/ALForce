@@ -199,10 +199,11 @@ def test_derived_member_chooses_storage_according_to_its_declaration(options, ex
 def test_allocatable_array_member_starts_with_an_unallocated_rank_two_descriptor(mixed_build):
     member = TypeMember(name="shape", var_type="REAL", dimension=[[":", ":"], [":"]], is_allocatable=True)
     result = derived_type_member_to_cpp_member(member, TypeMappingFlags(real_width=8, mixed_build=mixed_build))
-    assert type_to_string(result.type) == "f2c::array<f2c_r8, 2, f2c::abi>"
+    assert type_to_string(result.type) == "f2c::array<f2c_r8, 2, f2c::alloc>"
     assert result.array_extents == [] and result.init == "{}"
     if not mixed_build:
         assert result.type.owning_descriptor
+        assert result.type.alloc_contiguous
 
 
 def test_member_type_rename_uses_a_declared_name_and_the_struct_escape():

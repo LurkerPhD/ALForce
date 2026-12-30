@@ -222,9 +222,10 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 + (_lbs if len(_lbs) == len(cpp_type.extents)
                    else ["1"] * len(cpp_type.extents)))
             from alforce.abi.names import farrs_type_name
+            _zinit = " = {}" if cpp_type.zero_init else ""
             lines.append("    " * indent
                          + f"{prefix}{farrs_type_name(elem_str, _spec)} "
-                           f"{stmt.name};{comment}")
+                           f"{stmt.name}{_zinit};{comment}")
         elif _is_poly_array_type(cpp_type):
             # An UNLIMITED POLYMORPHIC array (``class(*), allocatable :: x(:)``)
             # is the tag-carrying DESCRIPTOR, not a container: it has no
@@ -882,15 +883,15 @@ def _lambda_params_text(stmt: CppLambda) -> str:
     return _render_guarded_params(stmt.params, _lambda_param_str)
 
 
-def _render_guarded_return_type(param: CppParam) -> str:
+def _render_guarded_return_type(param: CppParam, prefix: str = "") -> str:
     """Render a preprocessor-guarded return type tree (each directive on its own line)."""
     if not param.guard_arms:
-        return emit_type(param.type)
+        return f"{prefix}{emit_type(param.type)}"
     parts: list[str] = []
     for arm in param.guard_arms:
         if arm.param is None:
             raise ValueError("function return type is missing under a source guard")
-        rendered = _render_guarded_return_type(arm.param)
+        rendered = _render_guarded_return_type(arm.param, prefix=prefix)
         parts.extend((arm.directive, rendered.rstrip("\n")))
     parts.append(param.guard_end_directive)
     return "\n".join(parts) + "\n"
@@ -991,11 +992,12 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
 
 # ── Function emission ───────────────────────────────────────────
 
-def _render_function_return_type(func: CppFunction) -> str:
+def _render_function_return_type(func: CppFunction, prefix: str = "") -> str:
     """Render a guarded return type without hiding preprocessor directives."""
     if func.guarded_return_type is None:
-        return "void" if is_void_cpp_type(func.return_type) else emit_type(func.return_type)
-    return _render_guarded_return_type(func.guarded_return_type)
+        base = "void" if is_void_cpp_type(func.return_type) else emit_type(func.return_type)
+        return f"{prefix}{base}"
+    return _render_guarded_return_type(func.guarded_return_type, prefix=prefix)
 
 
 def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
@@ -1012,14 +1014,14 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     if _emit_constructor_body(func, lines, indent):
         return
 
-    ret = _render_function_return_type(func)
+    static_kw = "static " if (func.is_static_helper or func.is_internal_linkage) else ""
+    ret = _render_function_return_type(func, prefix=static_kw)
     params_str = _emit_function_params(func)
     fn = _emit_function_name(func)
     prefix = "" if func.guarded_return_type is not None else "    " * indent
-    static_kw = "static " if func.is_static_helper else ""
     for omp_dir in func.omp_directives:
         _emit_omp_directive(omp_dir, lines, 0)
-    lines.append(prefix + f"{static_kw}{ret} {fn}({params_str})" + " {")
+    lines.append(prefix + f"{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
     # Early decls (PARAMETER constants + COMMON bindings) before the void*

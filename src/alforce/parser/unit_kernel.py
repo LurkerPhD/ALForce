@@ -3953,7 +3953,7 @@ class UnitKernel:
                     return ReadTokenEffect(consume=True)
                 if wu == "PUBLIC":
                     return ReadTokenEffect(consume=True)
-            if obs.kind is TokenKind.IDENTIFIER and obs.value.upper() == "SEQUENCE":
+            if obs.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and obs.value.upper() == "SEQUENCE":
                 return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE, is_sequence=True))
             if obs.kind in (TokenKind.OMP_DIRECTIVE, TokenKind.CPP_DIRECTIVE):
                 return ContinueProductionEffect(frame.evolve(phase=TypeDeclPhase.SKIP_LINE))

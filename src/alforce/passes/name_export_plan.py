@@ -196,6 +196,69 @@ class NameExportPlanPass(Pass):
                 bn = abi.derived_type_name(builder.entity_name(entity.entity_id).lower())
                 type_name_counts[bn] = type_name_counts.get(bn, 0) + 1
 
+        # Determine which PRIVATE module procedures cannot escape their defining TU
+        # (no submodules / separate module procedures, no interface/generic/TBP/FINAL
+        # references, no module-scope proc-ptr initializers, no cross-file refs/calls).
+        mods_with_submodules: set[str] = {
+            u.ancestor_module_name.lower()
+            for u in builder.units()
+            if u.unit_kind == "Submodule" and u.ancestor_module_name
+        }
+        for u in builder.units():
+            if u.is_separate_module_procedure and u.enclosing_module_name:
+                mods_with_submodules.add(u.enclosing_module_name.lower())
+        escaped_mod_proc_names_by_scope: dict[ScopeID, set[str]] = {}
+        for u in builder.units():
+            if u.unit_kind != "Module":
+                continue
+            esc_names = escaped_mod_proc_names_by_scope.setdefault(u.unit_scope, set())
+            for irec in builder.interfaces_in_scope(u.unit_scope):
+                for mp in irec.module_procedures:
+                    esc_names.add(mp.lower())
+                for iface_proc in irec.procedures:
+                    esc_names.add(iface_proc.lower())
+                for ient in irec.entries:
+                    if ient.proc_name:
+                        esc_names.add(ient.proc_name.lower())
+                    if not irec.generic_name and ient.is_module_procedure:
+                        mods_with_submodules.add(u.name.lower())
+        for dt in builder.derived_types():
+            dt_esc = escaped_mod_proc_names_by_scope.setdefault(dt.scope_id, set())
+            for bnd in dt.bindings:
+                if bnd.target:
+                    dt_esc.add(bnd.target.lower())
+                if bnd.name:
+                    dt_esc.add(bnd.name.lower())
+            for fn_name in dt.finals:
+                dt_esc.add(fn_name.lower())
+            for fn_name, _fg, _fo in dt.guarded_finals:
+                dt_esc.add(fn_name.lower())
+        escaped_proc_eids: set[EntityID] = set()
+        for ref_id, bref in builder.references():
+            is_mod_level_ref = ref_id.owner.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+            for tc in bref.targets.cases:
+                tgt_eid = tc.value
+                if tgt_eid.kind is not EntityKind.PROCEDURE:
+                    continue
+                if is_mod_level_ref or ref_id.owner.file_id != tgt_eid.scope.file_id:
+                    escaped_proc_eids.add(tgt_eid)
+        _call_scope_map = {call.node_id: call.scope_id for call in builder.calls()}
+        for _, op in builder.operations():
+            if not isinstance(op, CallPlan) or not isinstance(op.plan_id.owner, OperationID):
+                continue
+            c_sid = _call_scope_map.get(op.plan_id.owner.node_id)
+            if c_sid is None:
+                continue
+            for vcase in op.variant.cases:
+                tgt = vcase.value.target
+                if isinstance(tgt, BoundProcedureTarget) and tgt.entity.scope.file_id != c_sid.file_id:
+                    escaped_proc_eids.add(tgt.entity)
+            for grp in op.argument_slots:
+                for acase in grp.cases:
+                    pinfo = acase.value.procedure_actual
+                    if isinstance(pinfo, ProcedureActualInfo) and pinfo.entity.scope.file_id != c_sid.file_id:
+                        escaped_proc_eids.add(pinfo.entity)
+
         for entity in sorted_entities:
             eid = entity.entity_id
             if eid.kind is EntityKind.SYNTHETIC:
@@ -229,7 +292,28 @@ class NameExportPlanPass(Pass):
                 mod_name = proc.module_name
                 emitted_name = raw_name.lower()
                 name_kind = NameKind.FIXED_ABI
-                vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
+                g_pub = (
+                    arena.and_(domain, builder.module_export_guard(eid.scope, emitted_name))
+                    if eid.scope.kind is ScopeKind.MODULE
+                    else domain
+                )
+                can_be_private = (
+                    eid.scope.kind is ScopeKind.MODULE
+                    and proc.linkage is LinkageKind.FORTRAN_ABI
+                    and not proc.entry_entities
+                    and proc.guard == arena.true()
+                    and arena.satisfiable(g_pub) is Proof.NO
+                    and mod_name.lower() not in mods_with_submodules
+                    and emitted_name not in escaped_mod_proc_names_by_scope.get(eid.scope, ())
+                    and eid not in escaped_proc_eids
+                )
+                vis_cases = [
+                    GuardedCase(
+                        domain,
+                        Visibility.PRIVATE if can_be_private else Visibility.EXPORTED,
+                        (),
+                    )
+                ]
             elif proc is not None and proc.linkage is LinkageKind.INTERNAL:
                 emitted_name = _alloc_unique(eid.scope, abi.safe_ident(raw_name.lower()))
                 name_kind = NameKind.ALLOCATED

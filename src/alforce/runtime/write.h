@@ -2332,6 +2332,8 @@ inline std::string first_printf_spec(const char* fmt) {
 template<typename U> struct is_common_arr : std::false_type {};
 // The array types
 template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
+template<typename U, int N> struct is_common_arr<f2c::alias_view<U, N>> : std::true_type {};
+template<typename U, int N, bool OneBased> struct is_common_arr<f2c::dyn_view<U, N, OneBased>> : std::true_type {};
 
 // ``is_common_ref`` is defined in common.h, beside the ``common_ref`` wrapper
 // it describes, and is the SINGLE definition: this header used to carry its
@@ -2836,15 +2838,21 @@ inline void write_default_fp(FILE* fp, T val, bool sign_plus = false) {
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
-} else if constexpr (is_common_arr<T>::value) {
-    // common_arr<T,N>: print each element space-separated
-    for (int _i = 0; _i < val.capacity(); _i++) {
-        write_default_fp(fp, val.data()[_i], sign_plus);
+} else if constexpr (is_common_arr<T>::value || has_size_and_bracket<T>::value) {
+    // Array / view (arr, alias_view, dyn_view, farrs, farrs_view, sections):
+    // print each element space-separated.
+    const std::size_t _n = ws_elem_count(val);
+    for (std::size_t _i = 0; _i < _n; ++_i) {
+        write_default_fp(fp, val.flat_elem(static_cast<int>(_i)), sign_plus);
     }
 } else if constexpr (is_common_ref<T>::value) {
     // common_ref<T>: unwrap and print the underlying scalar
-    write_default_fp(fp, static_cast<const typename T::value_type&>(val),
-                     sign_plus);
+    if constexpr (T::uses_memcpy) {
+        write_default_fp(fp, val._load(), sign_plus);
+    } else {
+        write_default_fp(fp, static_cast<const typename T::value_type&>(val),
+                         sign_plus);
+    }
 } else if constexpr (is_fstring<T>::value) {
     // fstring<N>: output full width (trailing spaces preserved)
     // Strip trailing null bytes only (zeros, not spaces)
@@ -2953,14 +2961,18 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         }
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
-    } else if constexpr (is_common_arr<T>::value) {
-        // common_arr<T,N>: print each element space-separated
-        for (int _i = 0; _i < val.capacity(); _i++) {
-            write_default_nospace_fp(fp, val.data()[_i]);
+    } else if constexpr (is_common_arr<T>::value || has_size_and_bracket<T>::value) {
+        const std::size_t _n = ws_elem_count(val);
+        for (std::size_t _i = 0; _i < _n; ++_i) {
+            write_default_nospace_fp(fp, val.flat_elem(static_cast<int>(_i)));
         }
     } else if constexpr (is_common_ref<T>::value) {
         // common_ref<T>: unwrap and print the underlying scalar
-        write_default_nospace_fp(fp, static_cast<const typename T::value_type&>(val));
+        if constexpr (T::uses_memcpy) {
+            write_default_nospace_fp(fp, val._load());
+        } else {
+            write_default_nospace_fp(fp, static_cast<const typename T::value_type&>(val));
+        }
     } else if constexpr (is_fstring<T>::value) {
         // fstring<N>: output trimmed (trailing spaces removed)
         size_t _len = val.capacity();
@@ -3732,12 +3744,12 @@ struct write_builder {
     }
     write_builder& unformatted()          { _discard_batching(); is_unformatted = true; return *this; }
     template<typename T>
-    write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    write_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     // IOMSG= (F2018 R1213): the statement defines it to the message for the
     // error condition it met.
     template<typename S>
-    write_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    write_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
     write_builder& rec(int r) {
@@ -4134,7 +4146,7 @@ struct write_builder {
         }
         if constexpr (is_common_arr<std::decay_t<T>>::value) {
             for (int _i = 0; _i < val.capacity(); _i++) {
-                write_one_fmt(val.data()[_i]);
+                write_one_fmt(val.flat_elem(_i));
             }
             return;
         }
@@ -4865,7 +4877,7 @@ struct write_builder {
             // common_arr<T,N>: iterate elements through write_one_default
             // (which handles wrapping/col_pos tracking per element).
             for (int _i = 0; _i < val.capacity(); _i++) {
-                write_one_default(val.data()[_i]);
+                write_one_default(val.flat_elem(_i));
             }
             prev_char = false;
         } else if constexpr (std::is_array_v<std::decay_t<T>>) {
@@ -5074,6 +5086,11 @@ struct write_builder {
         return *this;
     }
 
+    template<typename T, int N>
+    write_builder& operator,(const f2c::fortran_array_alloc<T, N>& farr) {
+        return (*this), static_cast<const f2c::fortran_array<T, N>&>(farr);
+    }
+
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T, int Rank>
     write_builder& operator,(const f2c::ptr_array<T, Rank>& parr) {
@@ -5126,9 +5143,9 @@ struct write_builder {
         if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            ido.for_each([this](const T& val) { _unf_append_bytes(&val, sizeof(T)); });
+            ido.for_each([this](const T& val) { (*this), val; });
         } else if (fmt) {
-            ido.for_each([this](const T& val) { write_one_fmt(val); });
+            ido.for_each([this](const T& val) { this->write_one_fmt(val); });
         } else {
             ido.for_each([this](const T& val) { this->write_one_default(val); });
             // prev_char is preserved from the last write_one_default call
@@ -5151,10 +5168,10 @@ struct write_builder {
         if (is_unformatted) {
             _unformatted_begin_record();
             rows.for_each([this](const auto& val) {
-                _unf_append_bytes(&val, sizeof(std::decay_t<decltype(val)>));
+                (*this), val;
             });
         } else if (fmt) {
-            rows.for_each([this](const auto& val) { write_one_fmt(val); });
+            rows.for_each([this](const auto& val) { this->write_one_fmt(val); });
         } else {
             rows.for_each([this](const auto& val) {
                 this->write_one_default(val);
@@ -5171,11 +5188,11 @@ struct write_builder {
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
-                _unf_append_bytes(&val, sizeof(std::decay_t<decltype(val)>));
+                (*this), val;
             });
         } else if (fmt) {
             ido.for_each([this](const auto& val) {
-                write_one_fmt(val);
+                this->write_one_fmt(val);
             });
         } else {
             // List-directed
@@ -5277,7 +5294,7 @@ struct write_builder {
                 }
             } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
                 for (int _i = 0; _i < val.capacity(); _i++) {
-                    write_one_fmt(val.data()[_i]);
+                    write_one_fmt(val.flat_elem(_i));
                 }
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(ws_elem_count(val)); ++_i) {
@@ -6233,6 +6250,18 @@ inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
 // declared ``f2c::farrs_view`` made ``WRITE (L,FMT)`` a hard error in 1830-
 // stem NASTRAN (mis/ofppnt.f: ``CHARACTER*1 FMT(1200)``).  Every container
 // surface the concatenation needs.
+template<typename E, int Rank, bool OneBased,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline write_builder write(int unit, const f2c::dyn_view<E, Rank, OneBased>& fmt_arr) {
+    return write(unit, fmt_arr.to_arr());
+}
+
+template<typename E, int... Spec,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline write_builder write(int unit, const f2c::farrs_view<E, Spec...>& fmt_arr) {
+    return write(unit, fmt_arr.to_arr());
+}
+
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline write_builder write(int unit, const Fmt& fmt) {
@@ -6509,7 +6538,7 @@ struct sprintf_builder {
     // what it is assigned.
     iostat_var iostat_ptr;
     template<typename T>
-    sprintf_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    sprintf_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     // Did this statement meet an ERROR CONDITION (F2018 12.11.5)?
     //
     // Set by `operator,` when a data item's type does not match its edit
@@ -6894,6 +6923,20 @@ struct sprintf_builder {
     // gap_dg_deferred_character_19).  Every scalar this arm is for
     // (``fstring``, ``std::string``, arithmetic, ``const char*``, pointers)
     // lacks that pair, so nothing loses a candidate.
+    template<typename T>
+    sprintf_builder& operator,(const common_ref<T>& val) {
+        if constexpr (common_ref<T>::uses_memcpy) {
+            const T _unwrapped = val._load();
+            return operator,(_unwrapped);
+        } else {
+            return operator,(static_cast<const T&>(val));
+        }
+    }
+    template<typename T>
+    sprintf_builder& operator,(const data_var<T>& val) {
+        return operator,(static_cast<const T&>(val));
+    }
+
     template<typename T,
              std::enable_if_t<!has_size_and_bracket<T>::value, int> = 0>
     sprintf_builder& operator,(const T& val) {
@@ -7295,22 +7338,6 @@ struct sprintf_builder {
                 // no pointer can reach here because T is arithmetic.
                 snprintf(part, sizeof(part), spec, val);
             }
-        } else if constexpr (is_common_ref<std::decay_t<T>>::value) {
-            // A COMMON-block member.  `common_ref<T>` is not T — it holds a
-            // pointer and converts through `operator T&()`, which a varargs
-            // call CANNOT use, so `snprintf(spec, ref)` would print the
-            // POINTER.  That was a live defect in NASTRAN's `mis/strscn.cpp`
-            // (`f2c::sprintf(chead, 69, 100, "('EXCLUDING TO ',2(F8.1))"),
-            // amin, amax`, with amin/amax bound to COMMON REALs), found by
-            // the assert below rather than by a wrong number in a report.
-            //
-            // Re-enter the dispatch with the referenced value, so this arm
-            // carries no formatting logic of its own and cannot drift from
-            // the arms it lands on.  The explicit `value_type` cast — NOT
-            // `*val` — because `common_ref` has no `operator*`; it converts
-            // through `operator const T&()`.
-            using _cr_t = std::decay_t<T>;
-            return operator,(static_cast<const typename _cr_t::value_type&>(val));
         } else {
             // A type with NO arm at all.  `spec` may be A-shaped, in which
             // case `snprintf` would hand it the POINTER and print its
@@ -7395,6 +7422,11 @@ struct sprintf_builder {
             (*this), arr(_i);
         }
         return *this;
+    }
+
+    template<typename T, int D>
+    sprintf_builder& operator,(const f2c::fortran_array_alloc<T, D>& arr) {
+        return (*this), static_cast<const f2c::fortran_array<T, D>&>(arr);
     }
 
     // ── operator, for any OTHER array SHAPE ──
@@ -7617,9 +7649,14 @@ struct sprintf_builder {
 };
 
 template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const char* fmt) {
     return sprintf_builder<Target>(target, fmt);
+}
+template<typename T>
+inline sprintf_builder<T> sprintf(common_ref<T> target, const char* fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), fmt);
 }
 inline sprintf_builder<fstring_view> sprintf(fstring_view target, const char* fmt) {
     return sprintf_builder<fstring_view>(target, fmt);
@@ -7642,9 +7679,15 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const char* fm
 // so the character range is the view's, never a NUL check on the same buffer.
 template<typename Target, typename Fmt,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const Fmt& fmt) {
     return sprintf_builder<Target>(target, _materialize_char_fmt(fmt));
+}
+template<typename T, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, const Fmt& fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), _materialize_char_fmt(fmt));
 }
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
@@ -7656,9 +7699,14 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const Fmt& fmt
 // Overwrites only target[lo..hi] (1-based, inclusive), preserving
 // characters outside the range.
 template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi, const char* fmt) {
     return sprintf_builder<Target>(target, lo, hi, fmt);
+}
+template<typename T>
+inline sprintf_builder<T> sprintf(common_ref<T> target, size_t lo, size_t hi, const char* fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), lo, hi, fmt);
 }
 inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, size_t hi, const char* fmt) {
     return sprintf_builder<fstring_view>(target, lo, hi, fmt);
@@ -7668,10 +7716,17 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, siz
 // bounds the TARGET, the format operand's declared length bounds the format.
 template<typename Target, typename Fmt,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const Fmt& fmt) {
     return sprintf_builder<Target>(target, lo, hi, _materialize_char_fmt(fmt));
+}
+template<typename T, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, size_t lo, size_t hi,
+                                  const Fmt& fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), lo, hi, _materialize_char_fmt(fmt));
 }
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
@@ -7736,9 +7791,16 @@ inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && (is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, _array_fmt_text(fmt_arr));
+}
+template<typename T, typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, const FmtArr& fmt_arr) {
+    return sprintf_builder<T>(static_cast<T&>(target), _array_fmt_text(fmt_arr));
 }
 template<typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
@@ -7751,10 +7813,18 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const FmtArr& 
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && (is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, lo, hi, _array_fmt_text(fmt_arr));
+}
+template<typename T, typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, size_t lo, size_t hi,
+                                  const FmtArr& fmt_arr) {
+    return sprintf_builder<T>(static_cast<T&>(target), lo, hi, _array_fmt_text(fmt_arr));
 }
 template<typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
@@ -7870,7 +7940,7 @@ struct sprintf_array_builder {
     // the record formatting, so they bind on the inner builder; the array
     // distribution happens afterwards, in the destructor.
     template<typename T>
-    sprintf_array_builder& iostat(T& v) { _b.iostat(v); return *this; }
+    sprintf_array_builder& iostat(T&& v) { _b.iostat(v); return *this; }
     sprintf_array_builder& err_condition(bool& flag) {
         _b.err_condition(flag); return *this;
     }
@@ -7952,7 +8022,7 @@ struct sprintf_list_builder {
     sprintf_list_builder(_target_t t) : target(t), _pos(0) { _buf[0] = '\0'; }
 
     template<typename T>
-    sprintf_list_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    sprintf_list_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
 
     sprintf_list_builder& err_condition(bool& flag) { err_flag = &flag; return *this; }
 
@@ -8025,6 +8095,20 @@ struct sprintf_list_builder {
             const f2c::part_ref_rows<Base, Accs...>& rows) {
         rows.for_each([this](const auto& v) { (*this), v; });
         return *this;
+    }
+
+    template<typename T>
+    sprintf_list_builder& operator,(const common_ref<T>& val) {
+        if constexpr (common_ref<T>::uses_memcpy) {
+            const T _unwrapped = val._load();
+            return operator,(_unwrapped);
+        } else {
+            return operator,(static_cast<const T&>(val));
+        }
+    }
+    template<typename T>
+    sprintf_list_builder& operator,(const data_var<T>& val) {
+        return operator,(static_cast<const T&>(val));
     }
 
     template<typename T>
@@ -8218,9 +8302,14 @@ struct sprintf_list_builder {
 };
 
 template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline sprintf_list_builder<Target> sprintf(Target& target) {
     return sprintf_list_builder<Target>(target);
+}
+template<typename T>
+inline sprintf_list_builder<T> sprintf(common_ref<T> target) {
+    return sprintf_list_builder<T>(static_cast<T&>(target));
 }
 inline sprintf_list_builder<fstring_view> sprintf(fstring_view target) {
     return sprintf_list_builder<fstring_view>(target);
@@ -8268,7 +8357,7 @@ struct sprintf_array_list_builder {
     sprintf_array_list_builder& operator,(const T& val) { _b, val; return *this; }
 
     template<typename T>
-    sprintf_array_list_builder& iostat(T& v) { _b.iostat(v); return *this; }
+    sprintf_array_list_builder& iostat(T&& v) { _b.iostat(v); return *this; }
     sprintf_array_list_builder& err_condition(bool& flag) {
         _b.err_condition(flag); return *this;
     }
@@ -8295,6 +8384,15 @@ inline sprintf_array_list_builder<Target> sprintf_array(Target&& target) {
 // snprintf %s with a char argument is UB; wrap it to a single-char string.
 template<typename T>
 inline T&& _sprintf_arg(T&& arg) { return std::forward<T>(arg); }
+template<typename T>
+inline T _sprintf_arg(const common_ref<T>& arg) {
+    if constexpr (common_ref<T>::uses_memcpy) return arg._load();
+    else return static_cast<const T&>(arg);
+}
+template<typename T>
+inline const T& _sprintf_arg(const data_var<T>& arg) {
+    return static_cast<const T&>(arg);
+}
 inline const char* _sprintf_arg(char c) {
     thread_local char _f2c_buf[2] = "";
     _f2c_buf[0] = c;
@@ -8315,6 +8413,11 @@ inline void sprintf_to(fstring<N>& target, const char* fmt, Args... args) {
     target = buf;
 }
 
+template<size_t N, typename... Args>
+inline void sprintf_to(common_ref<fstring<N>> target, const char* fmt, Args... args) {
+    sprintf_to(static_cast<fstring<N>&>(target), fmt, args...);
+}
+
 // ── sprintf_to for substring target ──
 // Formats values, strips newline, copies to target(start..end).
 // Usage: f2c::sprintf_to(buf(2:3), "(i1,a1)", i, "*");
@@ -8330,6 +8433,11 @@ inline void sprintf_sub(fstring<N>& target, int start, int end, const char* fmt,
         target(k) = buf[j];
 }
 
+template<size_t N, typename... Args>
+inline void sprintf_sub(common_ref<fstring<N>> target, int start, int end, const char* fmt, Args... args) {
+    sprintf_sub(static_cast<fstring<N>&>(target), start, end, fmt, args...);
+}
+
 inline void write_unformatted(int unit, const void* data, size_t size) {
     FILE* fp = units().get_transfer_fp(unit);
     if (fp) fwrite(data, 1, size, fp);
@@ -8337,7 +8445,7 @@ inline void write_unformatted(int unit, const void* data, size_t size) {
 
 inline void read_unformatted(int unit, void* data, size_t size) {
     FILE* fp = units().get_transfer_fp(unit);
-    if (fp) fread(data, 1, size, fp);
+    if (fp) (void)detail::raw_fread(data, 1, size, fp);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -8370,6 +8478,12 @@ template<>
 struct io_scalar_length<fstring_dyn> {
     static long long value(const fstring_dyn& v) { return (long long)v.size(); }
 };
+template<typename T>
+struct io_scalar_length<common_ref<T>> {
+    static long long value(const common_ref<T>& v) {
+        return io_scalar_length<T>::value(static_cast<const T&>(v));
+    }
+};
 
 template<typename T,
          std::enable_if_t<!has_size_and_bracket<T>::value
@@ -8399,6 +8513,11 @@ inline long long io_item_length(const f2c::fortran_array<T, D>& a) {
         return (long long)a.size()
                * io_scalar_length<std::decay_t<T>>::value(a(1));
     }
+}
+
+template<typename T, int D>
+inline long long io_item_length(const f2c::fortran_array_alloc<T, D>& a) {
+    return io_item_length(static_cast<const f2c::fortran_array<T, D>&>(a));
 }
 
 // Any other array-shaped operand (a section view, a part reference, ...
@@ -8540,7 +8659,8 @@ inline void internal_io_begin() {
 // internal-file target *dest*.  ``Target&`` is `fstring<N>`,
 // `fstring_view`, `fstring_dyn`, or an array of them; nothing here names a
 // type, so no declaration in the generated code has to.
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline void internal_io_end(Target& dest) {
     internal_io_frame* fr = internal_io_top;
     if (fr == nullptr) return;
@@ -8566,6 +8686,11 @@ inline void internal_io_end(Target& dest) {
     }
     if (fr->fp) fclose(fr->fp);
     delete fr;
+}
+
+template<typename T>
+inline void internal_io_end(common_ref<T> dest) {
+    internal_io_end(static_cast<T&>(dest));
 }
 
 } // namespace f2c

@@ -23,8 +23,8 @@ C
 C 只做正向断言就够了: 去掉 static 之后下面这个精确 pattern 就不再匹配。
 C 不断言 f2c_r8{} 那部分 —— 它来自 --finit-local-zero(gfortran 侧才有),
 C 钉它就是钉一个 flag 决定。
-C CHECK: HAS static f2c::array<f2c_r8> tmp(
-C CHECK: HAS static f2c::array<f2c_r8> acc(
+C CHECK: HAS static f2c::array<f2c_r8, 1, f2c::ext<3, 1>, f2c::own> tmp
+C CHECK: HAS static f2c::array<f2c_r8, 1, f2c::ext<3, 1>, f2c::own> acc
       SUBROUTINE DRIVER(K)
       IMPLICIT NONE
       INTEGER K, I, IT

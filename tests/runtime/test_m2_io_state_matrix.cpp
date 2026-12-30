@@ -281,7 +281,7 @@ void test_sequential_formatted_and_unformatted_matrix() {
         CHECK_EQ(sb(8), 6);  // st_size == "AB\nCD\n" (6 bytes, flushed!)
         CHECK_EQ(f2c::fortran_ftell(u), 6);
         f2c::rewind(u);
-        f2c::fstring<1> ch;
+        f2c::fstring<1> ch{};
         f2c_i4 fst = -1;
         f2c::fortran_fgetc(u, ch, fst);
         CHECK_EQ(fst, 0);

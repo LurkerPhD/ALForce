@@ -342,7 +342,7 @@ struct open_builder {
     open_builder& operator=(const open_builder&) = delete;
 
     template<typename T>
-    open_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    open_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     // newunit: auto-assign a free unit number (Fortran NEWUNIT= specifier).
     // Start above the preconnected console units (0/5/6, see
@@ -356,7 +356,7 @@ struct open_builder {
     // file) reporting a unit number, so a caller's "if (un /= 0)" saw a
     // value for a unit that was never connected.
     template<typename V>
-    open_builder& newunit(V& v) {
+    open_builder& newunit(V&& v) {
         newunit_ptr_.bind(v);
         use_newunit_ = true;
         return *this;
@@ -634,11 +634,11 @@ struct close_builder {
     }
 
     template<typename T>
-    close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    close_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     template<typename S>
-    close_builder& iomsg(S& s) {
-        iomsg_ptr_.bind(s.data(), (size_t)s.capacity());
+    close_builder& iomsg(S&& s) {
+        iomsg_ptr_.bind(s);
         return *this;
     }
 
@@ -689,10 +689,10 @@ struct rewind_builder {
 
     rewind_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
-    rewind_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    rewind_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     template<typename S>
-    rewind_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    rewind_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
 
@@ -750,10 +750,10 @@ struct backspace_builder {
 
     backspace_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
-    backspace_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    backspace_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     template<typename S>
-    backspace_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    backspace_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
 
@@ -815,10 +815,10 @@ struct endfile_builder {
     endfile_builder& operator=(const endfile_builder&) = delete;
 
     template<typename T>
-    endfile_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    endfile_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     template<typename S>
-    endfile_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    endfile_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
 
@@ -913,8 +913,10 @@ inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c, T& status) {
         status = -1;
         return status;
     }
-    if (UnitInfo* inf = units().find_info(unit))
+    if (UnitInfo* inf = units().find_info(unit)) {
         inf->flush_pending_output(fp);
+        inf->invalidate_fmt_read_cache();
+    }
     const int ch = fgetc(fp);
     if (ch == EOF) {
         // End-of-file BLANKS the argument; a unit that is not connected (the
@@ -937,6 +939,16 @@ template <size_t N>
 inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c) {
     f2c_i4 status = 0;
     return fortran_fgetc(unit, c, status);
+}
+
+template <size_t N, typename T>
+inline f2c_i4 fortran_fgetc(f2c_i4 unit, common_ref<f2c::fstring<N>> c, T&& status) {
+    return fortran_fgetc(unit, static_cast<f2c::fstring<N>&>(c), status);
+}
+
+template <size_t N>
+inline f2c_i4 fortran_fgetc(f2c_i4 unit, common_ref<f2c::fstring<N>> c) {
+    return fortran_fgetc(unit, static_cast<f2c::fstring<N>&>(c));
 }
 
 // FPUTC(UNIT, C [, STATUS]) — write the first character of C.  A CHARACTER
@@ -977,6 +989,16 @@ inline f2c_i4 fortran_fputc(f2c_i4 unit, const f2c::fstring<N>& c) {
 inline f2c_i4 fortran_fputc(f2c_i4 unit, const char* c) {
     f2c_i4 status = 0;
     return fortran_fputc(unit, c, status);
+}
+
+template <size_t N, typename T>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const common_ref<f2c::fstring<N>>& c, T&& status) {
+    return fortran_fputc(unit, static_cast<const f2c::fstring<N>&>(c), status);
+}
+
+template <size_t N>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const common_ref<f2c::fstring<N>>& c) {
+    return fortran_fputc(unit, static_cast<const f2c::fstring<N>&>(c));
 }
 
 // FTELL(UNIT, OFFSET) — the unit's current byte offset, -1 when the unit is
@@ -1065,7 +1087,7 @@ inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
     const int n = static_cast<int>(sarray.size());
     const int lb = static_cast<int>(sarray.lbound(0));
     const int count = n < 13 ? n : 13;
-    using Elem = std::decay_t<decltype(sarray(lb))>;
+    using Elem = typename detail::unwrap_common_ref<std::decay_t<decltype(sarray(lb))>>::type;
     for (int i = 0; i < count; ++i) {
         sarray(lb + i) = static_cast<Elem>(vals[i]);
     }
@@ -1073,9 +1095,10 @@ inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
 }
 
 template <typename U, typename Arr, typename S>
-inline f2c_i4 fortran_fstat(U unit, Arr&& sarray, S& status) {
+inline f2c_i4 fortran_fstat(U unit, Arr&& sarray, S&& status) {
+    using SE = typename detail::unwrap_common_ref<std::decay_t<S>>::type;
     const f2c_i4 st = fortran_fstat(unit, sarray);
-    status = static_cast<S>(st);
+    status = static_cast<SE>(st);
     return st;
 }
 
@@ -1116,6 +1139,16 @@ template <size_t N>
 inline void unlink(const f2c::fstring<N>& file) {
     f2c_i4 status = 0;
     unlink(file, status);
+}
+
+template <size_t N, typename T>
+inline void unlink(const common_ref<f2c::fstring<N>>& file, T&& status) {
+    unlink(static_cast<const f2c::fstring<N>&>(file), status);
+}
+
+template <size_t N>
+inline void unlink(const common_ref<f2c::fstring<N>>& file) {
+    unlink(static_cast<const f2c::fstring<N>&>(file));
 }
 
 // ── Parsed-read-format cache ──
@@ -2188,6 +2221,10 @@ struct read_builder {
         std::string s(v.data(), v.capacity());
         _set_decimal(s.c_str());
     }
+    template<size_t N>
+    void _set_decimal(const common_ref<fstring<N>>& v) {
+        _set_decimal(static_cast<const fstring<N>&>(v));
+    }
     void _set_decimal(const fstring_view& v) {
         if (!v.data()) return;
         std::string s(v.data(), v.capacity());
@@ -2344,8 +2381,11 @@ struct read_builder {
 
     // ── Unformatted record tracking ──
     int32_t _unformatted_rec_data_size = -1;  // data size from header marker
-    long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
+    long _unformatted_rec_start_pos = -1;     // file offset right after header marker
+    long _unf_bytes_read = 0;                 // data bytes consumed in current seq record
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
+    // Cached result of _fmt_has_dt(): -1 = unknown, 0 = no DT, 1 = has DT.
+    mutable int8_t _fmt_dt_cached = -1;
     // The statement's input list asked for MORE bytes than the current
     // sequential record holds (F2018 12.6.4.2): an I/O error, reported as
     // gfortran's 5016 / "I/O past end of record on unformatted file".  The
@@ -2451,7 +2491,8 @@ struct read_builder {
     explicit read_builder(FILE* f, int u = 0, UnitInfo* inf = nullptr)
         : fp(f), _info(inf), unit_num(u) {
         _record_buf[0] = '\0'; _record_len = 0;
-        if (!inf) { _mark_transfer(); _init_pread_base(); }
+        if (inf) inf->invalidate_fmt_read_cache();
+        else { _mark_transfer(); _init_pread_base(); }
     }
 
     // A READ is a data transfer: it ends the "just rewound, still at BOF"
@@ -2564,7 +2605,9 @@ struct read_builder {
           _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
+          _unf_bytes_read(other._unf_bytes_read),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
+          _fmt_dt_cached(other._fmt_dt_cached),
           _unf_short_record(other._unf_short_record),
           _unf_corrupt(other._unf_corrupt),
           _adv_no(other._adv_no), eor_label(other.eor_label),
@@ -2640,7 +2683,9 @@ struct read_builder {
             _record_consumed = other._record_consumed;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
+            _unf_bytes_read = other._unf_bytes_read;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
+            _fmt_dt_cached = other._fmt_dt_cached;
             _unf_short_record = other._unf_short_record;
             _unf_corrupt = other._unf_corrupt;
             _rejected = other._rejected;
@@ -3121,14 +3166,30 @@ struct read_builder {
             // NUL-safe (memchr finds the newline over raw bytes).  Pre-zero the
             // buffer so a stale '\n' past fgets' terminator can't fake a
             // record boundary.
+            const bool track_fmt = (_info != nullptr && _info->is_sequential
+                                    && !_info->is_unformatted && !_info->is_stream
+                                    && !_info->is_adopted && !_info->registered_with_fortran
+                                    && _info->dtio_child_depth == 0
+                                    && rec_num == 0 && !_adv_no && !_nonadv_active);
+            if (track_fmt && _info->fmt_read_pos < 0) {
+                _info->fmt_read_pos = ftell(fp);
+            }
             memset(_record_buf, 0, sizeof(_record_buf));
             if (fgets(_record_buf, (int)sizeof(_record_buf), fp) == nullptr) {
+                if (_info) _info->invalidate_fmt_read_cache();
                 _record_buf[0] = '\0';
                 _record_ended_with_nl = false;
                 return 0;
             }
             char* nl = static_cast<char*>(memchr(_record_buf, '\n', sizeof(_record_buf)));
             if (nl != nullptr) {
+                const long raw_bytes = static_cast<long>(nl - _record_buf) + 1;
+                if (track_fmt && _info->fmt_read_pos >= 0) {
+                    _info->last_fmt_rec_start = _info->fmt_read_pos;
+                    _info->fmt_read_pos += raw_bytes;
+                } else if (_info) {
+                    _info->invalidate_fmt_read_cache();
+                }
                 n = (int)(nl - _record_buf);
                 saw_nl = true;
                 // A CR immediately before the newline is a DOS record
@@ -3137,16 +3198,19 @@ struct read_builder {
                 // trailing '\r' would otherwise make the numeric parse fail.
                 if (n > 0 && _record_buf[n - 1] == '\r') _record_buf[--n] = '\0';
             } else if (!feof(fp)) {
+                if (_info) _info->invalidate_fmt_read_cache();
                 n = (int)strlen(_record_buf);
                 if (n < (int)sizeof(_record_buf) - 1) n = (int)sizeof(_record_buf) - 1;
                 saw_nl = false;
             } else {
+                if (_info) _info->invalidate_fmt_read_cache();
                 n = (int)strlen(_record_buf);
                 saw_nl = false;
             }
             _record_ended_with_nl = saw_nl;
             return n;
         }
+        if (_info) _info->invalidate_fmt_read_cache();
         // fread + rewind reader (broken-stream regime, or the first read on a
         // unit before the mode is decided).
         while (n < (int)sizeof(_record_buf) - 1) {
@@ -3432,21 +3496,27 @@ struct read_builder {
             try { units().get_info(unit_num).set_unformatted_rec_end(_pread_base); } catch (...) {}
             units().set_adopted_read_offset(unit_num, _pread_base);
         } else {
-            long _cur = ftell(fp);
-            if (_cur >= 0 && _unformatted_rec_data_size >= 0 && !end_of_file) {
-                if (_unformatted_rec_data_size > 0) {
-                    long _consumed = _cur - _unformatted_rec_start_pos;
-                    if (_consumed < _unformatted_rec_data_size) {
-                        // Under-consumed: skip remaining bytes of the record
-                        fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+            if (_unformatted_rec_data_size >= 0 && !end_of_file) {
+                if (_unformatted_rec_data_size > 0 && _unf_bytes_read < _unformatted_rec_data_size) {
+                    // Under-consumed: skip remaining bytes of the record
+                    if (_unformatted_rec_start_pos >= 0) {
+                        fseeko(fp, (off_t)(_unformatted_rec_start_pos + _unformatted_rec_data_size), SEEK_SET);
+                    } else {
+                        fseeko(fp, (off_t)(_unformatted_rec_data_size - _unf_bytes_read), SEEK_CUR);
                     }
+                    _unf_bytes_read = _unformatted_rec_data_size;
                 }
                 // Read and verify end marker (even for 0-byte records)
                 int32_t _end_marker = 0;
-                auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
-                // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
+                size_t _egot = fread(&_end_marker, sizeof(int32_t), 1, fp);
+                if (_egot == 1 && _unformatted_rec_start_pos >= 0) {
+                    long _end_pos = _unformatted_rec_start_pos + (long)_unformatted_rec_data_size
+                                    + (long)sizeof(int32_t);
+                    if (UnitInfo* _inf = _unit_info()) _inf->set_unformatted_rec_end(_end_pos);
+                    return;
+                }
             }
-            // Record position for boundary tracking
+            // Fallback boundary tracking on EOF / error / unknown start
             long _pos = ftell(fp);
             if (_pos >= 0) {
                 if (UnitInfo* _inf = _unit_info()) _inf->set_unformatted_rec_end(_pos);
@@ -3461,23 +3531,32 @@ struct read_builder {
         if (!fp || rec_num != 0) return;  // direct access doesn't use markers
         if (_is_stream()) { _unformatted_rec_marker_read = true; return; }
         _unformatted_rec_marker_read = true;
+        _unf_bytes_read = 0;
         if (_unf_pread()) {
             // Adopted Fortran-runtime stream: pread the marker at the tracked
             // offset — never move the shared kernel offset (see _unf_pread).
             if (_unf_pread_bytes(&_unformatted_rec_data_size, sizeof(int32_t)) != sizeof(int32_t)) {
-                _unformatted_rec_data_size = 0;
+                _unformatted_rec_data_size = -1;
                 end_of_file = true;  // pread past EOF returns 0 bytes
                 return;
             }
+            _unformatted_rec_start_pos = _pread_base;
         } else {
             size_t _got = fread(&_unformatted_rec_data_size, sizeof(int32_t), 1, fp);
             if (_got != 1) {
-                _unformatted_rec_data_size = 0;
+                _unformatted_rec_data_size = -1;
                 if (feof(fp)) end_of_file = true;
                 return;
             }
+            if (_info && !_info->is_adopted && !_info->registered_with_fortran
+                && !_info->is_stream && _info->is_sequential
+                && _info->unformatted_rec_end >= 0) {
+                _unformatted_rec_start_pos = _info->unformatted_rec_end
+                                             + static_cast<long>(sizeof(int32_t));
+            } else {
+                _unformatted_rec_start_pos = ftell(fp);  // right after header marker
+            }
         }
-        _unformatted_rec_start_pos = _unf_pread() ? _pread_base : ftell(fp);  // right after header marker
         if (_unformatted_rec_start_pos < 0) _unformatted_rec_start_pos = 0;
     }
 
@@ -3492,7 +3571,8 @@ struct read_builder {
     // actually read (0 at EOF / on error) — the shared kernel offset is
     // never touched.
     size_t _unf_pread_bytes(void* buf, size_t n) {
-        ssize_t r = pread(fileno(fp), buf, n, _pread_base);
+        void* volatile vbuf = buf;
+        ssize_t r = pread(fileno(fp), vbuf, n, _pread_base);
         if (r > 0) _pread_base += r;
         return r < 0 ? 0 : static_cast<size_t>(r);
     }
@@ -3512,6 +3592,7 @@ struct read_builder {
     read_builder&& advance(const char* v) {
         if (v && strcasecmp(v, "NO") == 0) {
             _adv_no = true;
+            if (_info) _info->invalidate_fmt_read_cache();
             if (unit_num != 0) {
                 try {
                     auto& _i = units().get_info(unit_num);
@@ -3533,15 +3614,16 @@ struct read_builder {
     }
     read_builder&& eor(int lbl) { eor_label = lbl; return std::move(*this); }
     template<typename T>
-    read_builder&& size(T& v) { size_out.bind(v); return std::move(*this); }
+    read_builder&& size(T&& v) { size_out.bind(v); return std::move(*this); }
     template<typename T>
-    read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
+    read_builder&& iostat(T&& v) { iostat_ptr.bind(v); return std::move(*this); }
     // IOMSG= (F2018 R1213): the statement defines it to the message for the
     // error condition it met.  Any CHARACTER object a call site can name
-    // answers data()/capacity() (fstring<N>, fstring_view, substr_proxy).
+    // answers data()/capacity() (fstring<N>, fstring_view, substr_proxy,
+    // common_ref<fstring<N>>).
     template<typename S>
-    read_builder&& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    read_builder&& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return std::move(*this);
     }
 
@@ -3550,11 +3632,11 @@ struct read_builder {
     // DIRECT record is bounded by RECL — see ``_unf_direct_remaining`` — and
     // a STREAM has no markers).
     long _unf_seq_remaining() {
-        if (rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
+        if (end_of_file || rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
         if (_is_stream()) return -1;
         long here = _unf_pread()
                   ? (long)(_pread_base - _unformatted_rec_start_pos)
-                  : (long)(ftell(fp) - _unformatted_rec_start_pos);
+                  : _unf_bytes_read;
         return (long)_unformatted_rec_data_size - here;
     }
 
@@ -3610,7 +3692,8 @@ struct read_builder {
             _unf_short_record = true;
         }
         size_t got = _unf_pread() ? _unf_pread_bytes(p, n)
-                                  : std::fread(p, 1, n, fp);
+                                  : detail::raw_fread(p, 1, n, fp);
+        if (!_unf_pread() && seq) _unf_bytes_read += static_cast<long>(got);
         // A physical shortfall INSIDE a record whose header promised more
         // is a broken unformatted structure, never end-of-file.  A DIRECT
         // record's shortfall is that record's own error (reported by the
@@ -3629,6 +3712,7 @@ struct read_builder {
         if (rec_num == 0 || !fp) return;
         if (_direct_seek_done) return;
         _direct_seek_done = true;
+        if (_info) _info->invalidate_fmt_read_cache();
         auto& info = units().get_info(unit_num);
         if (info.recl > 0) {
             if (_unf_pread()) {
@@ -3702,6 +3786,7 @@ struct read_builder {
               && !is_fstring<std::decay_t<X>>::value
               && !is_fstring_dyn<std::decay_t<X>>::value
               && !is_scalar_ptr<std::decay_t<X>>::value
+              && !is_common_ref<std::decay_t<X>>::value
               && !std::is_same_v<std::decay_t<X>, fstrs_view>> {};
 
     // Does the format text carry a DT edit descriptor?  A cheap pre-test so
@@ -3710,24 +3795,32 @@ struct read_builder {
     // the BN/BZ/P scan that goes with it).
     bool _fmt_has_dt() const {
         if (!fmt) return false;
+        if (__builtin_expect(_fmt_dt_cached >= 0, 1))
+            return _fmt_dt_cached != 0;
+        bool found = false;
         for (const char* q = fmt; *q; ++q) {
-            if (*q == '\'' || *q == '"') {          // quoted literal text
-                char quote = *q++;
+            char c0 = q[0];
+            if (c0 == '\'' || c0 == '"') {          // quoted literal text
+                char quote = c0;
+                ++q;
                 while (*q && *q != quote) ++q;
                 if (!*q) break;
                 continue;
             }
-            if (toupper((unsigned char)q[0]) != 'D') continue;
-            if (toupper((unsigned char)q[1]) != 'T') continue;
+            if ((c0 | 0x20) != 'd') continue;
+            if ((q[1] | 0x20) != 't') continue;
             // `DT` is the descriptor, not the `D` one followed by a literal
             // `T`: the next character must not continue a descriptor body.
-            char n = q[2];
+            unsigned char n = static_cast<unsigned char>(q[2]);
             if (n == '\0' || n == ',' || n == ')' || n == '/' || n == ' ' ||
-                n == '\'' || n == '"' || n == '(' ||
-                std::isalpha((unsigned char)n) || n == '_')
-                return true;
+                n == '\'' || n == '"' || n == '(' || n == '_' ||
+                ((n | 0x20u) >= 'a' && (n | 0x20u) <= 'z')) {
+                found = true;
+                break;
+            }
         }
-        return false;
+        _fmt_dt_cached = found ? 1 : 0;
+        return found;
     }
 
     // Does the spec at the current item index say the item is transferred by
@@ -3737,6 +3830,7 @@ struct read_builder {
     // connected (measured: `read(10,fmt='(dt)',iostat=ios) i` is 5006 with
     // unit 10 closed).
     bool _dt_item() {
+        if (__builtin_expect(_fmt_dt_cached == 0, 1)) return false;
         if (!fmt || is_unformatted) return false;
         if (!_fmt_has_dt()) return false;
         if (!specs_parsed) {
@@ -3806,9 +3900,15 @@ struct read_builder {
             // single bulk transfer.
             bool _contiguous = true;
             if constexpr (has_size_and_bracket<Arr>::value) {
-                if (n > 1)
-                    _contiguous = static_cast<const void*>(&arr.flat_elem(1))
-                               == static_cast<const void*>(arr.data() + 1);
+                if constexpr (std::is_lvalue_reference_v<decltype(arr.flat_elem(0))>) {
+                    if (n > 1)
+                        _contiguous = static_cast<const void*>(&arr.flat_elem(1))
+                                   == static_cast<const void*>(arr.data() + 1);
+                } else if constexpr (is_f2c_array_v<std::decay_t<Arr>>) {
+                    _contiguous = array_traits<std::decay_t<Arr>>::runtime_contiguous(arr);
+                } else {
+                    _contiguous = false;
+                }
             }
             if (!_contiguous) {
                 for (size_t _i = 0; _i < n; ++_i) {
@@ -3838,9 +3938,11 @@ struct read_builder {
                     _got += _one;
                     if (_one < _ew) break;
                 }
-            } else if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
-                // An OWNING (or whole-array view) operand: its elements are
-                // one contiguous run, so the record transfers in one read.
+            } else if constexpr (_is_arr_type<std::decay_t<Arr>>::value
+                                 || is_f2c_array_v<std::decay_t<Arr>>) {
+                // An OWNING (or whole-array contiguous view) operand: its
+                // elements are one contiguous run, so the record transfers
+                // in one read.
                 _got = _unf_seq_read(arr.data(), _want);
             } else {
                 // A SECTION-shaped operand (``a(1:9:2)``, a part reference):
@@ -3852,10 +3954,17 @@ struct read_builder {
                 // filled bda(1..5) with the two interleaved sections' values
                 // instead of bda(1),bda(3),... The elements are transferred
                 // in array element order (F2018 9.5.3.3), one at a time.
-                for (size_t _i = 0; _i < n; ++_i) {
-                    size_t _one = _unf_seq_read(&arr.flat_elem((int)_i), sizeof(T));
-                    _got += _one;
-                    if (_one < sizeof(T)) break;
+                if constexpr (std::is_lvalue_reference_v<decltype(arr.flat_elem(0))>) {
+                    for (size_t _i = 0; _i < n; ++_i) {
+                        size_t _one = _unf_seq_read(&arr.flat_elem((int)_i), sizeof(T));
+                        _got += _one;
+                        if (_one < sizeof(T)) break;
+                    }
+                } else {
+                    for (size_t _i = 0; _i < n; ++_i) {
+                        (*this), arr.flat_elem(static_cast<int>(_i));
+                    }
+                    return *this;
                 }
             }
             if (_got == 0 && !_unf_short_record && !_unf_corrupt)
@@ -3945,7 +4054,14 @@ struct read_builder {
         // plain _VT&, so the recursive call terminates on the value type.
         if constexpr (is_common_ref<std::decay_t<T>>::value) {
             using _VT = typename std::decay_t<T>::value_type;
-            return (*this), static_cast<_VT&>(val);
+            if constexpr (common_ref<_VT>::uses_memcpy) {
+                _VT _tmp = val._load();
+                (*this), _tmp;
+                val._store(_tmp);
+                return *this;
+            } else {
+                return (*this), static_cast<_VT&>(val);
+            }
         }
         // Scalar POINTER / ALLOCATABLE descriptors wrap a pointee and expose
         // ``data()`` only for ABI unwrapping; unwrap to ``*val`` so READ transfers
@@ -4302,7 +4418,7 @@ struct read_builder {
                         // CHARACTER item: the character with that code, then
                         // blanks to the end of the variable (measured: reading
                         // `(z2)` "67" into character(4) gives "g   ").
-                        std::memset(val.data(), ' ', val.capacity());
+                        detail::raw_memset(val.data(), ' ', val.capacity());
                         if (val.capacity() > 0)
                             val.data()[0] = (char)(uval & 0xFFu);
                     } else if constexpr (std::is_floating_point_v<T>) {
@@ -4345,7 +4461,7 @@ struct read_builder {
                             if (_ch != ' ') _digits += _ch;
                         unsigned long long _uv = _digits.empty()
                             ? 0ull : std::strtoull(_digits.c_str(), nullptr, _rdx);
-                        std::memset(val.data(), ' ', val.capacity());
+                        detail::raw_memset(val.data(), ' ', val.capacity());
                         if (val.capacity() > 0)
                             val.data()[0] = (char)(unsigned char)(_uv & 0xFFu);
                         _record_offset += _w;
@@ -4392,20 +4508,20 @@ struct read_builder {
                     std::string _field((size_t)std::max(w, 1), ' ');
                     std::memcpy(_field.data(), _record_buf + _record_offset, (size_t)copy_len);
                     // Apply A-format rules
-                    std::memset(val.data(), ' ', cap);
+                    detail::raw_memset(val.data(), ' ', cap);
                     if (w <= cap) {
-                        std::memcpy(val.data(), _field.data(), (size_t)w);
+                        detail::raw_memcpy(val.data(), _field.data(), (size_t)w);
                     } else {
                         // ifort: always rightmost cap chars.
                         // gfortran: if field was padded (copy_len < w) → leftmost;
                         //           if not padded → rightmost (Fortran standard).
 #if defined(F2C_COMPILER_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
                         if (copy_len < w)
-                            std::memcpy(val.data(), _field.data(), (size_t)cap);
+                            detail::raw_memcpy(val.data(), _field.data(), (size_t)cap);
                         else
-                            std::memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
+                            detail::raw_memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
 #else
-                        std::memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
+                        detail::raw_memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
 #endif
                     }
                     _record_offset += w;
@@ -4497,9 +4613,9 @@ struct read_builder {
                                 _a_src_off += w - (int)sizeof(T);
                             }
                             if (_cpy_sz > 0)
-                                std::memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
+                                detail::raw_memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
                             if (_cpy_sz < (int)sizeof(T))
-                                std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
+                                detail::raw_memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                             n = 1;
                             _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
@@ -4602,9 +4718,9 @@ struct read_builder {
                             _a_src_off += w - (int)sizeof(T);
                         }
                         if (_cpy_sz > 0)
-                            std::memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
+                            detail::raw_memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
                         if (_cpy_sz < (int)sizeof(T))
-                            std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
+                            detail::raw_memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                         n = 1;
                         _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
@@ -4788,7 +4904,7 @@ struct read_builder {
                         iomsg_ptr.assign(
                             "Comma not allowed as separator with DECIMAL='comma'");
                     } else {
-                    std::memset(val.data(), ' ', val.capacity());
+                    detail::raw_memset(val.data(), ' ', val.capacity());
                     const char* src = tok;
                     size_t len = std::strlen(tok);
                     // The tokenizer already keeps a quoted value whole (see
@@ -4801,8 +4917,8 @@ struct read_builder {
                     // The target is blank-padded above; copy the value and
                     // leave the remaining blanks (Fortran blank-pads a
                     // CHARACTER result that is shorter than the variable).
-                    std::memcpy(val.data(), src,
-                                std::min(std::strlen(src), val.capacity()));
+                    detail::raw_memcpy(val.data(), src,
+                                       std::min(std::strlen(src), val.capacity()));
                     n = 1;
                     }
                 }
@@ -5473,16 +5589,28 @@ inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
 // spelled out at the matching WRITE overload (write.h): naming containers
 // makes every new array family silently match nothing.  Whatever array
 // arrives — arr, farrs, or a farrs_view dummy — its elements are
+template<typename E, int Rank, bool OneBased,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline read_builder read(int unit, const f2c::dyn_view<E, Rank, OneBased>& fmt_arr) {
+    return read(unit, fmt_arr.to_arr());
+}
+
+template<typename E, int... Spec,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline read_builder read(int unit, const f2c::farrs_view<E, Spec...>& fmt_arr) {
+    return read(unit, fmt_arr.to_arr());
+}
+
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
-             std::declval<const FmtArr&>()[0])>,
+             std::declval<const FmtArr&>().flat_elem(0))>,
          std::enable_if_t<!_is_scalar_char_fmt_v<FmtArr> && is_fstring<E>::value, int> = 0>
 inline read_builder read(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const E& el = fmt_arr(ai + 1);
+        auto el = fmt_arr.flat_elem(ai);
         // ``el.capacity()`` rather than ``E::capacity()``: the trait also
         // admits proxies whose capacity() is non-static, and an ill-formed
         // call in the BODY is a hard error, not a SFINAE rejection.
@@ -5507,6 +5635,12 @@ inline read_builder sscanf(const fstring<N>& buf, const char* fmt = nullptr) {
     FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
     read_builder r(fp); r.owns_fp = true;
     return r;
+}
+
+// Read from internal file — COMMON/EQUIVALENCE CHARACTER scalar (common_ref<fstring<N>>).
+template<typename T>
+inline read_builder sscanf(const common_ref<T>& buf, const char* fmt = nullptr) {
+    return sscanf(static_cast<const T&>(buf), fmt);
 }
 
 // Read from internal file - fstring_view overload (for CHARACTER*(*) parameters)
@@ -5680,33 +5814,14 @@ struct inquire_unit_builder {
     inquire_unit_builder(const inquire_unit_builder&) = delete;
     inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
 
-    inquire_unit_builder& exist(bool& v)     { exist_.bind(v); return *this; }
-    inquire_unit_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
-    inquire_unit_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
-    inquire_unit_builder& opened(bool& v)     { opened_.bind(v); return *this; }
-    inquire_unit_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
-    inquire_unit_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
-    // f2c_i4 IS int, so a number(f2c_i4&) overload would redefine this one;
-    // f2c_i8 is a distinct type and needs its own.
-    inquire_unit_builder& number(int& v)     { number_.bind(v); return *this; }
-    inquire_unit_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
-    // (f2c_i4 IS int, so a number(f2c_i4&) overload would redefine the
-    // int one above.  The generated code's NUMBER= target is always the
-    // session's default integer, which under -i8 is f2c_i8 — handled by a
-    // widening path in the assignment, not by a separate overload.)
-    inquire_unit_builder& named(bool& v)     { named_.bind(v); return *this; }
-    inquire_unit_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
-    inquire_unit_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
-    // f2c_i4 IS int, so these cover both spellings.
-    inquire_unit_builder& recl(int& v)      { recl_.bind(v); return *this; }
-    inquire_unit_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
-    inquire_unit_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
-    inquire_unit_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
-    // POS=/SIZE= queries (round-24 audit, F-8).
-    inquire_unit_builder& pos(int& v)          { pos_.bind(v); return *this; }
-    inquire_unit_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
-    inquire_unit_builder& size(int& v)         { size_.bind(v); return *this; }
-    inquire_unit_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& exist(T&& v)   { exist_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& opened(T&& v)  { opened_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& number(T&& v)  { number_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& named(T&& v)   { named_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& recl(T&& v)    { recl_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& nextrec(T&& v) { nextrec_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& pos(T&& v)     { pos_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& size(T&& v)    { size_.bind(v); return *this; }
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -5723,7 +5838,7 @@ struct inquire_unit_builder {
     inquire_unit_builder& unformatted(char* buf, int len) { unformatted_ = buf; unformatted_len = len; return *this; }
     inquire_unit_builder& stream(char* buf, int len)      { stream_ = buf; stream_len = len; return *this; }
     template<typename T>
-    inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    inquire_unit_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
         if (!buf || buflen <= 0) return;
@@ -6040,27 +6155,14 @@ struct inquire_file_builder {
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v)     { exist_.bind(v); return *this; }
-    inquire_file_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
-    inquire_file_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
-    inquire_file_builder& opened(bool& v)     { opened_.bind(v); return *this; }
-    inquire_file_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
-    inquire_file_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
-    inquire_file_builder& named(bool& v)     { named_.bind(v); return *this; }
-    inquire_file_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
-    inquire_file_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
-    // f2c_i4 IS int, so these cover both spellings.
-    inquire_file_builder& number(int& v)     { number_.bind(v); return *this; }
-    inquire_file_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
-    inquire_file_builder& recl(int& v)      { recl_.bind(v); return *this; }
-    inquire_file_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
-    inquire_file_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
-    inquire_file_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
-    // POS=/SIZE= queries (round-24 audit, F-8).
-    inquire_file_builder& pos(int& v)          { pos_.bind(v); return *this; }
-    inquire_file_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
-    inquire_file_builder& size(int& v)         { size_.bind(v); return *this; }
-    inquire_file_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& exist(T&& v)   { exist_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& opened(T&& v)  { opened_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& named(T&& v)   { named_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& number(T&& v)  { number_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& recl(T&& v)    { recl_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& nextrec(T&& v) { nextrec_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& pos(T&& v)     { pos_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& size(T&& v)    { size_.bind(v); return *this; }
     inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
     inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
     inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
@@ -6076,7 +6178,7 @@ struct inquire_file_builder {
     inquire_file_builder& unformatted(char* buf, int len) { unformatted_buf = buf; unformatted_len = len; return *this; }
     inquire_file_builder& stream(char* buf, int len)      { stream_buf = buf; stream_len = len; return *this; }
     template<typename T>
-    inquire_file_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    inquire_file_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     // Copy a string value into a fixed-length buffer (space-padded)
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
@@ -6283,7 +6385,7 @@ inline inquire_file_builder inquire_file(const fstring_view& filename) {
 template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
 inline inquire_file_builder inquire_file(const S& s) {
     return inquire_file_builder(
-        fstring_view(s.data(), detail::char_scalar_len(s)));
+        fstring_view(detail::char_scalar_data(s), detail::char_scalar_len(s)));
 }
 
 } // namespace f2c

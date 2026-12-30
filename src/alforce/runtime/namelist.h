@@ -72,8 +72,16 @@ namespace f2c {
 enum class _nml_kind { character, logical, numeric, complex, other };
 
 template<typename T>
+struct _nml_unwrap_elem { using type = std::decay_t<T>; };
+template<typename U>
+struct _nml_unwrap_elem<common_ref<U>> { using type = U; };
+template<typename A>
+using _nml_elem_t = typename _nml_unwrap_elem<
+    std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>::type;
+
+template<typename T>
 constexpr _nml_kind _nml_kind_of() {
-    using D = std::decay_t<T>;
+    using D = typename _nml_unwrap_elem<std::decay_t<T>>::type;
     if constexpr (is_fstring_like<D>::value) return _nml_kind::character;
     else if constexpr (is_f2c_logical<D>::value) return _nml_kind::logical;
     else if constexpr (std::is_same_v<D, f2c_c8>
@@ -588,12 +596,12 @@ struct namelist_write_builder {
     namelist_write_builder& operator=(const namelist_write_builder&) = delete;
 
     template<typename T>
-    namelist_write_builder& iostat(T& v) {
+    namelist_write_builder& iostat(T&& v) {
         iostat_ptr.bind(v);
         return *this;
     }
     template<typename T>
-    namelist_write_builder& iomsg(T& v) {
+    namelist_write_builder& iomsg(T&& v) {
         iomsg_ptr.bind(v);
         return *this;
     }
@@ -808,6 +816,12 @@ struct namelist_write_builder {
         return add(varname, static_cast<const T&>(value));
     }
 
+    template<typename T>
+    namelist_write_builder& add(const char* varname,
+                                const common_ref<T>& value) {
+        return add(varname, static_cast<const T&>(value));
+    }
+
     // Logical (f2c_l4 / f2c_l8) — written as Fortran writes it: `T` or `F`.
     //
     // A LOGICAL is a namelist object like any other, and it is neither
@@ -852,7 +866,7 @@ struct namelist_write_builder {
     // namelist WRITE statement means: F2018 10.11.2.8 writes the object's
     // value, and for an array that is every element in array element order.
     template<typename A,
-        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>,
+        typename T = _nml_elem_t<A>,
         // An array of a derived type never reaches a builder: the emitter
         // expands it into one `add` per leaf component (a CHARACTER/L4/
         // numeric member each), because a namelist knows only intrinsic
@@ -913,7 +927,7 @@ struct namelist_write_builder {
 private:
     // The one spelling of ONE array element, whichever kind it is.
     template<typename A,
-        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>
+        typename T = _nml_elem_t<A>>
     std::string _element_text(const A& value, int i) const {
         if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
             // A CHARACTER element is written padded to its OWN length and
@@ -934,7 +948,7 @@ private:
             // `_nml_complex_token` reads back, at the ELEMENT's own component
             // width: a COMPLEX*8 component holds 4 bytes, so printing it at a
             // REAL*8 precision would state digits the value never had.
-            const auto& e = value.flat_elem(i);
+            const T e = static_cast<T>(value.flat_elem(i));
             if constexpr (std::is_same_v<T, f2c_c8>)
                 return _nml_complex_text((double)e.r, (double)e.i, 7);
             else
@@ -943,10 +957,10 @@ private:
             // Same precision rule as the scalar overload: the ELEMENT type
             // states the kind, so ``sizeof(T)`` is the significant-digit
             // count's authority in both places.
-            return _nml_real_text((double)value.flat_elem(i),
+            return _nml_real_text((double)static_cast<T>(value.flat_elem(i)),
                                   sizeof(T) >= 8 ? 17 : 9);
         } else {
-            return _nml_int_text((long long)value.flat_elem(i),
+            return _nml_int_text((long long)static_cast<T>(value.flat_elem(i)),
                                  _nml_int_width<T>());
         }
     }
@@ -956,16 +970,16 @@ private:
     // the bytes (a CHARACTER element's padding is part of its value, so the
     // string comparison is the byte comparison for it).
     template<typename A,
-        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>
+        typename T = _nml_elem_t<A>>
     bool _same_element(const A& value, int a, int b) const {
         if constexpr (_nml_kind_of<T>() == _nml_kind::character)
             return _element_text(value, a) == _element_text(value, b);
         else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
-            const auto& x = value.flat_elem(a);
-            const auto& y = value.flat_elem(b);
+            const T x = static_cast<T>(value.flat_elem(a));
+            const T y = static_cast<T>(value.flat_elem(b));
             return x.r == y.r && x.i == y.i;
         } else
-            return value.flat_elem(a) == value.flat_elem(b);
+            return static_cast<T>(value.flat_elem(a)) == static_cast<T>(value.flat_elem(b));
     }
 };
 
@@ -1155,7 +1169,7 @@ struct namelist_read_builder {
     // with IOMSG= did not compile at all (measured:
     // gap_dg_namelist_59's ``read(lines,nml=cmd,iostat=ios,iomsg=message)``).
     template<typename T>
-    namelist_read_builder& iomsg(T& v) {
+    namelist_read_builder& iomsg(T&& v) {
         iomsg_ptr.bind(v);
         return *this;
     }
@@ -1555,6 +1569,15 @@ struct namelist_read_builder {
         return *this;
     }
 
+    template<typename T>
+    namelist_read_builder& add(const char* varname, common_ref<T> value) {
+        if (error_code) return *this;
+        T tmp = value._load();
+        add(varname, tmp);
+        if (!error_code) value._store(tmp);
+        return *this;
+    }
+
     // Complex read (f2c_c8 / f2c_c16) — `(re,im)`, or a bare `re` for a value
     // whose imaginary part is absent (Fortran writes the pair, but a
     // hand-written group may state just the real part).
@@ -1640,7 +1663,7 @@ struct namelist_read_builder {
     // rest of the record unconsumed, and a later `add` could then match
     // against this one's leftovers.
     template<typename A,
-        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>,
+        typename T = _nml_elem_t<A>,
         // Same constraint as the WRITE overload, for the same reason: a
         // derived-type array is the emitter's to expand, and an unexpanded
         // one must fail at the call site rather than inside this header.
@@ -2111,7 +2134,7 @@ private:
     template<typename A>
     static int _fill_run(A& value, char*& p, int cursor, int step = 1,
                          int limit = -1, int sub_lo = -1, int sub_hi = -1) {
-        using T = std::decay_t<decltype(value.flat_elem(0))>;
+        using T = _nml_elem_t<A>;
         const int n = (int)value.size();
         if (step < 1) step = 1;
         // The LAST slot this run may write: a ranged designator names a
@@ -2168,10 +2191,9 @@ private:
                 if (!_nml_complex_token(p, re, im)) break;
                 for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
                      ++r, cursor += step) {
-                    auto& e = value.flat_elem(cursor);
-                    using CT = std::decay_t<decltype(e.r)>;
-                    e.r = static_cast<CT>(re);
-                    e.i = static_cast<CT>(im);
+                    using CT = std::decay_t<decltype(std::declval<T&>().r)>;
+                    T e{static_cast<CT>(re), static_cast<CT>(im)};
+                    value.flat_elem(cursor) = e;
                 }
             } else {
                 const std::string tok = _value_token(p);
@@ -3094,14 +3116,14 @@ struct namelist_internal_read_builder {
         return *this;
     }
     template<typename V>
-    namelist_internal_read_builder& iostat(V& v) {
+    namelist_internal_read_builder& iostat(V&& v) {
         if (_b) _b->iostat(v);
         return *this;
     }
     // The IOMSG= target, forwarded like IOSTAT: an internal file's reader
     // reports a message through the same member the external one does.
     template<typename V>
-    namelist_internal_read_builder& iomsg(V& v) {
+    namelist_internal_read_builder& iomsg(V&& v) {
         if (_b) _b->iomsg(v);
         return *this;
     }
@@ -3112,16 +3134,30 @@ struct namelist_internal_read_builder {
     bool ok() const { return _b ? _b->ok() : false; }
 };
 
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline namelist_internal_write_builder<Target>
 write_namelist_internal(Target& target, const char* group_name) {
     return namelist_internal_write_builder<Target>(target, group_name);
 }
 
-template<typename Target>
+template<typename T>
+inline namelist_internal_write_builder<T>
+write_namelist_internal(common_ref<T> target, const char* group_name) {
+    return namelist_internal_write_builder<T>(static_cast<T&>(target), group_name);
+}
+
+template<typename Target,
+         std::enable_if_t<!is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline namelist_internal_read_builder<Target>
 read_namelist_internal(Target& target, const char* group_name) {
     return namelist_internal_read_builder<Target>(target, group_name);
+}
+
+template<typename T>
+inline namelist_internal_read_builder<T>
+read_namelist_internal(common_ref<T> target, const char* group_name) {
+    return namelist_internal_read_builder<T>(static_cast<T&>(target), group_name);
 }
 
 } // namespace f2c

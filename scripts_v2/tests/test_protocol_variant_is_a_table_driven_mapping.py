@@ -326,10 +326,25 @@ def test_the_generated_code_gets_what_it_requires(mapping, deployment):
     """The mandatory set: the standard, the ABI, the runtime, the macros."""
     argv = shlex.split(mapping.protocol.compilation[0].command)
     assert '-std=c++17' in argv
-    assert '-fno-strict-aliasing' in argv
+    assert '-fno-strict-aliasing' not in argv
     assert f'-I{deployment.runtime_include}' in argv
     assert f'-I{deployment.cpp_root}' in argv
     assert '-DF2C_ABI_GFORTRAN' in argv
+
+
+def test_explicit_upstream_no_strict_aliasing_is_preserved(tmp_path):
+    """Retiring ALForce's injected guardrail still respects explicit upstream flags."""
+    from scripts_v2.protocol_variant import Deployment, to_cpp
+    dep = Deployment(tree=tmp_path / 't', cpp_root=f'{TREE}/cpp',
+                     runtime_include=str(tmp_path))
+    proto = Protocol(compilation=[CompileEntry(
+        directory=f'{TREE}',
+        command='gfortran -O2 -fno-strict-aliasing -c src/a.f',
+        file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
+        language='fortran')])
+    argv = shlex.split(to_cpp(proto, 'gfortran->g++', dep).protocol
+                       .compilation[0].command)
+    assert '-fno-strict-aliasing' in argv
 
 
 def test_the_mandatory_flags_come_last_so_a_corpus_cannot_override_them(

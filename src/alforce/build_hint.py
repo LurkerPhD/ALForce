@@ -98,9 +98,6 @@ def write_cmakelists(
         "",
         f'target_include_directories({target_name} PRIVATE "${{CMAKE_CURRENT_SOURCE_DIR}}")',
         f"target_compile_definitions({target_name} PRIVATE {_abi_macro(fc)})",
-        "if(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")",
-        f"  target_compile_options({target_name} PRIVATE -fno-strict-aliasing)",
-        "endif()",
     ]
 
     if info.uses_matmul:
@@ -151,7 +148,7 @@ def format_compile_hint(
         return (
             f"Generated {len(cpp_files)} .cpp files under {out_disp}/. "
             f"Pass --emit-cmake to generate {os.path.join(out_disp, 'CMakeLists.txt')}, "
-            f"or build with CMake/g++ (-std=c++17 -fno-strict-aliasing -D{_abi_macro(fc)}"
+            f"or build with CMake/g++ (-std=c++17 -D{_abi_macro(fc)}"
             + (" -DF2C_NO_BLAS" if info.uses_matmul else "")
             + (" -fopenmp" if info.uses_openmp else "")
             + f" -I {q_out})."
@@ -161,7 +158,6 @@ def format_compile_hint(
         "g++",
         "-std=c++17",
         "-O2",
-        "-fno-strict-aliasing",
         f"-D{_abi_macro(fc)}",
     ]
     if info.uses_matmul:

@@ -82,14 +82,12 @@ inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b < 0 ? -std::abs(a) : std
 // dble_b)`` matched ONLY the float overload, silently rounding
 // REAL*8 operands to single precision (gap_arpack_lanczos_mij).
 template<typename A, typename B>
-inline typename std::decay<A>::type sign(A a, B b) {
+inline intrinsic_scalar_t<std::decay_t<A>> sign(A a, B b) {
     // A/B independently deduced so a COMMON scalar (common_ref<T>) or a
     // mixed-kind literal (SIGN(1.0, x) with x COMMON) binds: common_ref's
-    // operator T& converts in the body.  The result type follows the FIRST
+    // value conversion unwraps in the body.  The result type follows the FIRST
     // operand's scalar kind, matching Fortran's generic SIGN result rule.
-    // Same-kind calls (SIGN(a,a), both f2c_r4) still deduce A==B and
-    // behave exactly as the old single-T template.
-    using T = typename std::decay<A>::type;
+    using T = intrinsic_scalar_t<std::decay_t<A>>;
     T av = static_cast<T>(a);
     T bv = static_cast<T>(b);
     // F2018 16.9.180: SIGN(A,B) is |A| when B >= 0, else -|A|, and a REAL
@@ -1445,7 +1443,7 @@ inline f2c_c32 cotan(const f2c_c32& z) {
 // Fortran starts with y = x if n odd, else y = 0 (not 1),
 // which affects rounding at intermediate steps.
 template<typename T>
-inline constexpr T pow_int(T x, f2c_i4 m) {
+__attribute__((always_inline)) inline constexpr T pow_int(T x, f2c_i4 m) {
     if (m == 2) return x * x;
     if (m == 1) return x;
     if (m == 3) return x * x * x;
@@ -1472,8 +1470,13 @@ inline constexpr T pow_int(T x, f2c_i4 m) {
 
 // pow_int specializations for f2c_c8 (avoids T{1}, T{0} construction issues)
 template<>
-inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
+__attribute__((always_inline)) inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
+    if (m == 2) return x * x;
+    if (m == 1) return x;
+    if (m == 3) return x * x * x;
     if (m == 0) return f2c_c8{1.0f, 0.0f};
+    if (m == -1) return f2c_c8{1.0f, 0.0f} / x;
+    if (m == -2) return f2c_c8{1.0f, 0.0f} / (x * x);
     bool neg = m < 0;
     // See pow_int<T> above: |INT_MIN| must not be negated in f2c_i4.
     std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
@@ -1492,8 +1495,13 @@ inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
 }
 
 template<>
-inline f2c_c16 pow_int(f2c_c16 x, f2c_i4 m) {
+__attribute__((always_inline)) inline f2c_c16 pow_int(f2c_c16 x, f2c_i4 m) {
+    if (m == 2) return x * x;
+    if (m == 1) return x;
+    if (m == 3) return x * x * x;
     if (m == 0) return f2c_c16{1.0, 0.0};
+    if (m == -1) return f2c_c16{1.0, 0.0} / x;
+    if (m == -2) return f2c_c16{1.0, 0.0} / (x * x);
     bool neg = m < 0;
     // See pow_int<T> above: |INT_MIN| must not be negated in f2c_i4.
     std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
@@ -1530,11 +1538,42 @@ inline constexpr f2c_i8 pow(f2c_i8 x, int m) {
 }
 
 // ── Fortran-style exponentiation: x**y with real base ──
-// For real (non-complex) operands, use std::pow for real exponents
-// and pow_int for integer exponents.
+// For real (non-complex) operands, use a pure (no-errno) libm pow binding so
+// compilers can CSE repeated Fortran x**y calls (matching gfortran's default
+// -fno-math-errno), fast-path compile-time integer/half-integer real exponents,
+// and use pow_int for integer exponents.
+
+namespace detail {
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" double f2c_libm_pow(double, double) noexcept __asm__("pow") __attribute__((const));
+extern "C" float  f2c_libm_powf(float, float) noexcept __asm__("powf") __attribute__((const));
+#endif
+} // namespace detail
 
 inline f2c_r4 pow(f2c_r4 x, f2c_r4 y) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(y)) {
+        if (y == 0.0f) return 1.0f;
+        if (y == 1.0f) return x;
+        if (y == 2.0f) return x * x;
+        if (y == 3.0f) return x * x * x;
+        if (y == -1.0f) return 1.0f / x;
+        if (y == -2.0f) return 1.0f / (x * x);
+        if (x > 0.0f) {
+            if (y == 0.5f)  return std::sqrt(x);
+            if (y == -0.5f) return 1.0f / std::sqrt(x);
+            if (y == 1.5f)  return x * std::sqrt(x);
+            if (y == -1.5f) return 1.0f / (x * std::sqrt(x));
+            if (y == 2.5f)  return (x * x) * std::sqrt(x);
+            if (y == -2.5f) return 1.0f / ((x * x) * std::sqrt(x));
+            if (y == -3.5f) return 1.0f / ((x * x * x) * std::sqrt(x));
+            if (y == -4.5f) { f2c_r4 x2 = x * x; return 1.0f / ((x2 * x2) * std::sqrt(x)); }
+        }
+    }
+    return detail::f2c_libm_powf(x, y);
+#else
     return static_cast<f2c_r4>(std::pow(x, y));
+#endif
 }
 
 inline f2c_r4 pow(f2c_r4 x, f2c_i4 m) {
@@ -1545,7 +1584,30 @@ inline f2c_r4 pow(f2c_r4 x, f2c_i4 m) {
 // f2c_r4 overloads above never cover an f2c_r8 operand — these are always
 // needed.
 inline f2c_r8 pow(f2c_r8 x, f2c_r8 y) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(y)) {
+        if (y == 0.0) return 1.0;
+        if (y == 1.0) return x;
+        if (y == 2.0) return x * x;
+        if (y == 3.0) return x * x * x;
+        if (y == 4.0) { f2c_r8 x2 = x * x; return x2 * x2; }
+        if (y == -1.0) return 1.0 / x;
+        if (y == -2.0) return 1.0 / (x * x);
+        if (x > 0.0) {
+            if (y == 0.5)  return std::sqrt(x);
+            if (y == -0.5) return 1.0 / std::sqrt(x);
+            if (y == 1.5)  return x * std::sqrt(x);
+            if (y == -1.5) return 1.0 / (x * std::sqrt(x));
+            if (y == 2.5)  return (x * x) * std::sqrt(x);
+            if (y == -2.5) return 1.0 / ((x * x) * std::sqrt(x));
+            if (y == -3.5) return 1.0 / ((x * x * x) * std::sqrt(x));
+            if (y == -4.5) { f2c_r8 x2 = x * x; return 1.0 / ((x2 * x2) * std::sqrt(x)); }
+        }
+    }
+    return detail::f2c_libm_pow(x, y);
+#else
     return std::pow(x, y);
+#endif
 }
 
 inline f2c_r8 pow(f2c_r8 x, f2c_i4 m) {
@@ -1555,7 +1617,7 @@ inline f2c_r8 pow(f2c_r8 x, f2c_i4 m) {
 // Mixed precision: double ** float — disambiguates overload resolution
 // when arg1 is f2c_r8 (REAL*8) and arg2 is f2c_r4 (default REAL).
 inline f2c_r8 pow(f2c_r8 x, f2c_r4 y) {
-    return std::pow(x, static_cast<f2c_r8>(y));
+    return pow(x, static_cast<f2c_r8>(y));
 }
 
 // An INTEGER base with a REAL exponent: under -i8 a real literal is f2c_r8,
@@ -1796,6 +1858,11 @@ template<typename T>
 struct has_base<T, std::void_t<decltype(std::declval<T&>().base())>>
     : std::is_pointer<decltype(std::declval<T&>().base())> {};
 } // namespace _loc_detail
+
+template<typename T>
+inline f2c_ptr_int loc(const common_ref<T>& x) {
+    return reinterpret_cast<f2c_ptr_int>(&x);
+}
 
 template<typename T>
 inline f2c_ptr_int loc(T& x) {
@@ -2121,6 +2188,11 @@ inline R command_argument_count() {
 // The standard does not fix the KIND of the argument, so accept any real type.
 template <typename T>
 inline void cpu_time(T& t) {
+    using S = intrinsic_scalar_t<std::decay_t<T>>;
+    t = static_cast<S>(std::clock()) / CLOCKS_PER_SEC;
+}
+template <typename T>
+inline void cpu_time(common_ref<T> t) {
     t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
@@ -2133,6 +2205,11 @@ inline void cpu_time(T& t) {
 // gfortran builtin returns (`_gfortran_second_sub`).
 template <typename T>
 inline void second(T& t) {
+    using S = intrinsic_scalar_t<std::decay_t<T>>;
+    t = static_cast<S>(std::clock()) / CLOCKS_PER_SEC;
+}
+template <typename T>
+inline void second(common_ref<T> t) {
     t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
@@ -2389,6 +2466,13 @@ inline void random_number(f2c_r8& r) {
     r = static_cast<f2c_r8>(_rng_state().next_u64() >> 11) * (1.0 / 9007199254740992.0);
 }
 
+template<typename T>
+inline void random_number(common_ref<T> r) {
+    T t;
+    random_number(t);
+    r = t;
+}
+
 // RANDOM_NUMBER into any real kind: the argument is the file's default REAL,
 // or another kind not covered by the direct overloads above.  Arrays are
 // excluded — they have their own overload below, and without the exclusion
@@ -2396,6 +2480,7 @@ inline void random_number(f2c_r8& r) {
 template<typename R,
          typename std::enable_if<!std::is_same<R, f2c_r4>::value &&
                                  !std::is_same<R, f2c_r8>::value &&
+                                 !is_common_ref<std::decay_t<R>>::value &&
                                  !_is_array_harvest<R>::value, int>::type = 0>
 inline void random_number(R& r) {
     f2c_r8 t;
@@ -2628,9 +2713,9 @@ inline T etime(T* array) {
 // ``MVBITS ( ..., K, L, JW(1), ...)`` with the FROM operand in COMMON, and
 // each of those translation units failed to compile.
 template <typename F, typename P, typename L, typename T, typename TP>
-inline void mvbits(F from, P frompos, L len, T& to, TP topos) {
-    using FS = intrinsic_scalar_t<F>;
-    using TS = intrinsic_scalar_t<T>;
+inline void mvbits(F from, P frompos, L len, T&& to, TP topos) {
+    using FS = intrinsic_scalar_t<std::decay_t<F>>;
+    using TS = intrinsic_scalar_t<std::decay_t<T>>;
     using UF = typename std::make_unsigned<FS>::type;
     using UT = typename std::make_unsigned<TS>::type;
     const UF uf = static_cast<UF>(from);

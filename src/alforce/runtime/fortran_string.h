@@ -45,6 +45,11 @@ inline constexpr size_t _clamp_char_len(T n) {
 // with spaces to the longer length (Fortran CHARACTER semantics).
 inline int fortran_str_compare(const char* a, size_t alen,
                                const char* b, size_t blen) {
+    if (alen == 1 && blen == 1) {
+        unsigned char ca = static_cast<unsigned char>(a[0]);
+        unsigned char cb = static_cast<unsigned char>(b[0]);
+        return static_cast<int>(ca) - static_cast<int>(cb);
+    }
     size_t maxlen = alen > blen ? alen : blen;
     for (size_t i = 0; i < maxlen; i++) {
         unsigned char ca = (i < alen) ? static_cast<unsigned char>(a[i]) : ' ';
@@ -97,6 +102,10 @@ class fstring_view;
 class fstring_dyn;
 class fortran_char;
 class char_component_ref;
+struct _char_value_dyn;
+namespace detail {
+using _char_value_dyn = ::f2c::_char_value_dyn;
+} // namespace detail
 template<typename S> class substr_proxy;
 template<typename T> struct common_ref;
 template<typename SA, typename SB> struct _fstr_concat;
@@ -104,13 +113,17 @@ template<typename SA, typename SB> struct _fstr_concat;
 // ── Shared CHARACTER buffer primitives ──────────────────────────
 namespace detail {
 
-inline void assign_char_buf(char* dst, size_t dst_len,
-                            const char* src, size_t src_len) {
-    if (!dst || dst_len == 0) return;
+__attribute__((always_inline)) inline void assign_char_buf(
+        char* dst, size_t dst_len, const char* src, size_t src_len) {
+    if (__builtin_expect(!dst || dst_len == 0, 0)) return;
+    if (dst_len == 1) {
+        dst[0] = (src && src_len >= 1) ? src[0] : ' ';
+        return;
+    }
     if (!src) src_len = 0;
     const size_t copy = src_len < dst_len ? src_len : dst_len;
-    if (copy > 0) std::memmove(dst, src, copy);
-    if (copy < dst_len) std::memset(dst + copy, ' ', dst_len - copy);
+    if (copy > 0) detail::raw_memmove(dst, src, copy);
+    if (copy < dst_len) detail::raw_memset(dst + copy, ' ', dst_len - copy);
 }
 
 inline void write_substr_buf(char* owner_data, size_t owner_cap,
@@ -502,12 +515,12 @@ public:
     // usable in constant expressions in C++17 — which is fine: a type is
     // literal as long as ONE constructor is constexpr.
 
-    constexpr fstring() : data_{} {
-        // Zero-filled: Fortran does not initialize CHARACTER variables, and
-        // zeros match its typical behavior (space-padding is applied on
-        // every assignment, not at declaration).
-        for (size_t i = 0; i < N; ++i) data_[i] = 0;
-    }
+    // Trivial default constructor: automatic stack locals (e.g. OpenFAST's
+    // CHARACTER(8196) :: ErrMsg2) skip the 8KB memset on every call, matching
+    // native Fortran default behavior; static/global/module objects remain
+    // zero-initialized in .bss with zero guard, and value-initialization
+    // (`fstring<N>{}`, used by --finit-local-zero and containers) zero-fills.
+    fstring() = default;
 
     // A POINTER to characters, length found by the terminator scan below.
     // A TEMPLATE (rather than a plain ``const char*`` parameter) so that an
@@ -546,9 +559,9 @@ public:
     }
 
     fstring(const std::string& s) {
-        std::memset(data_, ' ', N);
+        detail::raw_memset(data_, ' ', N);
         size_t copy = s.size() < N ? s.size() : N;
-        std::memcpy(data_, s.data(), copy);
+        if (copy) detail::raw_memcpy(data_, s.data(), copy);
     }
 
     // Construct from a CHARACTER pointer's (address, length) value — the
@@ -834,9 +847,9 @@ private:
 template<size_t N>
 template<typename S>
 fstring<N>::fstring(const substr_proxy<S>& p) {
-    std::memset(data_, ' ', N);
+    detail::raw_memset(data_, ' ', N);
     const size_t copy = p.size() < N ? p.size() : N;
-    if (copy && p.data()) std::memcpy(data_, p.data(), copy);
+    if (copy && p.data()) detail::raw_memcpy(data_, p.data(), copy);
 }
 
 // The same conversion as ASSIGNMENT.  Without it ``str = x(2)(99:1)`` has
@@ -895,7 +908,7 @@ struct _ptr_runtime_char<fstring<0>> : std::true_type {};
 // answered three zero bytes where gfortran answers 0xFF 0xFF 0xFF.)
 template<size_t N>
 inline fstring<N> reduce_ident_extreme_for(bool is_min, fstring<N>) {
-    fstring<N> r;
+    fstring<N> r{};
     if (is_min) {
         char* p = r.data();
         for (size_t i = 0; i < N; ++i) p[i] = static_cast<char>(0xFF);
@@ -1091,12 +1104,12 @@ public:
     // ── Fortran assignment: copy src into this buffer, space-padded ──
 
     // Core assign: copy n chars from s, pad rest with spaces
-    void assign(const char* s, size_t n) {
+    __attribute__((always_inline)) void assign(const char* s, size_t n) {
         detail::assign_char_buf(data_, len_, s, n);
     }
 
     // Assign from fstring_view
-    fstring_view& operator=(const fstring_view& rhs) {
+    __attribute__((always_inline)) fstring_view& operator=(const fstring_view& rhs) {
         assign(rhs.data_, rhs.len_);
         return *this;
     }
@@ -1105,7 +1118,7 @@ public:
     // CHARACTER variable writing into an assumed-length CHARACTER array
     // element, e.g. ``WORDS(NUM_WORDS) = WORD`` with both LEN=MWLEN).
     template<size_t M>
-    fstring_view& operator=(const fstring<M>& rhs) {
+    __attribute__((always_inline)) fstring_view& operator=(const fstring<M>& rhs) {
         assign(rhs.data(), rhs.capacity());
         return *this;
     }
@@ -1123,13 +1136,13 @@ public:
     fstring_view& operator=(const substr_proxy<S>& rhs);
 
     // Assign from char literal / single char: str = 'x'
-    fstring_view& operator=(char c) {
+    __attribute__((always_inline)) fstring_view& operator=(char c) {
         detail::assign_char_buf(data_, len_, &c, 1);
         return *this;
     }
 
     // Assign from const char* (string literal): str = "xy"
-    fstring_view& operator=(const char* s) {
+    __attribute__((always_inline)) fstring_view& operator=(const char* s) {
         assign(s, s ? std::strlen(s) : 0);
         return *this;
     }
@@ -2152,6 +2165,11 @@ public:
         if (len_ > 0) std::memcpy(buf_, s.data(), len_);
     }
 
+    // Zero-copy steal from ``f2c::char_value(fstring_dyn&&)`` (e.g. nested
+    // CHARACTER function return values passed into outer CHARACTER calls).
+    inline fstring_dyn(_char_value_dyn&& w) noexcept;
+    inline fstring_dyn(const _char_value_dyn& w);
+
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
     // behave like an empty string (Fortran's space-padding convention).
@@ -2408,6 +2426,11 @@ inline size_t char_array_elem_len(const fstrs_view::section& s) { return s.elem_
 
 template <size_t N>
 inline size_t char_array_elem_len(const fstring<N>&) { return N; }
+
+template <typename T>
+inline size_t char_array_elem_len(const common_ref<T>& s) {
+    return char_array_elem_len(static_cast<const T&>(s));
+}
 
 inline size_t char_array_elem_len(const fstring_view& s) { return s.len(); }
 inline size_t char_array_elem_len(const fstring_dyn& s) { return s.len(); }
@@ -2929,6 +2952,57 @@ inline typename _ptr_to_arr_type<T, Rank>::type ptr_array<T, Rank>::to_arr() con
 template<typename T, int N>
 inline const arr<T, N>& direct_1based_view(const arr<T, N>& a) noexcept {
     return a;
+}
+
+template<int... Spec>
+constexpr bool _farrs_all_lb1() noexcept {
+    constexpr int N = static_cast<int>(sizeof...(Spec));
+    constexpr int R = N / 2;
+    constexpr int s[N > 0 ? N : 1] = {Spec...};
+    for (int d = 0; d < R; ++d) {
+        if (s[R + d] != 1) return false;
+    }
+    return true;
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<_farrs_all_lb1<Spec...>(), int> = 0>
+inline const farrs<T, Spec...>& direct_1based_view(const farrs<T, Spec...>& a) noexcept {
+    return a;
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<!_farrs_all_lb1<Spec...>(), int> = 0>
+inline arr<T, static_cast<int>(sizeof...(Spec)) / 2> direct_1based_view(const farrs<T, Spec...>& a) {
+    constexpr int R = static_cast<int>(sizeof...(Spec)) / 2;
+    std::array<int, R> dims{};
+    for (int d = 0; d < R; ++d) dims[d] = farrs<T, Spec...>::extent(d);
+    return arr<T, R>(const_cast<T*>(a.data()), dims);
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<_farrs_all_lb1<Spec...>(), int> = 0>
+inline const farrs_view<T, Spec...>& direct_1based_view(const farrs_view<T, Spec...>& a) noexcept {
+    return a;
+}
+
+template<typename T, int... Spec,
+         std::enable_if_t<!_farrs_all_lb1<Spec...>(), int> = 0>
+inline arr<T, static_cast<int>(sizeof...(Spec)) / 2> direct_1based_view(const farrs_view<T, Spec...>& a) {
+    constexpr int R = static_cast<int>(sizeof...(Spec)) / 2;
+    std::array<int, R> dims{};
+    for (int d = 0; d < R; ++d) dims[d] = farrs_view<T, Spec...>::extent(d);
+    return arr<T, R>(const_cast<T*>(a.data()), dims);
+}
+
+template<typename T, int R>
+inline const dyn_view<T, R, true>& direct_1based_view(const dyn_view<T, R, true>& a) noexcept {
+    return a;
+}
+
+template<typename T, int R>
+inline dyn_view<T, R, true> direct_1based_view(const dyn_view<T, R, false>& a) noexcept {
+    return dyn_view<T, R, true>(const_cast<T*>(a.data()), a._dims_array());
 }
 
 template<typename T, int Rank,
@@ -4196,7 +4270,7 @@ inline fortran_char& fortran_char::operator=(const _fstr_concat<SA, SB>& rhs) {
 // (perf_maxreq_char_loop.f).
 template<typename A, typename B,
          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
-inline int char_compare(const A& a, const B& b) {
+__attribute__((always_inline)) inline int char_compare(const A& a, const B& b) {
     using TA = char_scalar_traits<remove_cvref_t<A>>;
     using TB = char_scalar_traits<remove_cvref_t<B>>;
     if constexpr (TA::length_kind == char_length_kind::compile_time
@@ -4204,33 +4278,43 @@ inline int char_compare(const A& a, const B& b) {
                   && TA::static_len == TB::static_len) {
         if constexpr (TA::static_len == 0) {
             return 0;
+        } else if constexpr (TA::static_len == 1) {
+            return static_cast<int>(static_cast<unsigned char>(TA::data(a)[0]))
+                 - static_cast<int>(static_cast<unsigned char>(TB::data(b)[0]));
         } else {
             return std::memcmp(TA::data(a), TB::data(b), TA::static_len);
         }
     } else {
-        return fortran_str_compare(TA::data(a), TA::len(a),
-                                   TB::data(b), TB::len(b));
+        const char* pa = TA::data(a);
+        const size_t la = TA::len(a);
+        const char* pb = TB::data(b);
+        const size_t lb = TB::len(b);
+        if (la == 1 && lb == 1) {
+            return static_cast<int>(static_cast<unsigned char>(pa[0]))
+                 - static_cast<int>(static_cast<unsigned char>(pb[0]));
+        }
+        return fortran_str_compare(pa, la, pb, lb);
     }
 }
 
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator==(const A& a, const B& b) { return char_compare(a, b) == 0; }
+__attribute__((always_inline)) inline bool operator==(const A& a, const B& b) { return char_compare(a, b) == 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator!=(const A& a, const B& b) { return char_compare(a, b) != 0; }
+__attribute__((always_inline)) inline bool operator!=(const A& a, const B& b) { return char_compare(a, b) != 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator<(const A& a, const B& b) { return char_compare(a, b) < 0; }
+__attribute__((always_inline)) inline bool operator<(const A& a, const B& b) { return char_compare(a, b) < 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator<=(const A& a, const B& b) { return char_compare(a, b) <= 0; }
+__attribute__((always_inline)) inline bool operator<=(const A& a, const B& b) { return char_compare(a, b) <= 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator>(const A& a, const B& b) { return char_compare(a, b) > 0; }
+__attribute__((always_inline)) inline bool operator>(const A& a, const B& b) { return char_compare(a, b) > 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator>=(const A& a, const B& b) { return char_compare(a, b) >= 0; }
+__attribute__((always_inline)) inline bool operator>=(const A& a, const B& b) { return char_compare(a, b) >= 0; }
 
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>
@@ -4295,7 +4379,7 @@ inline fstring_view& fstring_view::operator=(const fortran_char& rhs) {
     return *this;
 }
 template<typename S>
-inline fstring_view& fstring_view::operator=(const substr_proxy<S>& rhs) {
+__attribute__((always_inline)) inline fstring_view& fstring_view::operator=(const substr_proxy<S>& rhs) {
     assign(rhs.data(), rhs.size());
     return *this;
 }
@@ -4500,6 +4584,11 @@ inline fstring<N>& assign(fstring<N>& dst, const fstring_view& src) {
     size_t copy = src.len() < N ? src.len() : N;
     if (copy > 0) std::memcpy(dst.data(), src.data(), copy);
     return dst;
+}
+
+template<size_t N>
+inline fstring<N>& assign(common_ref<fstring<N>> dst, const fstring_view& src) {
+    return assign(static_cast<fstring<N>&>(dst), src);
 }
 
 // ── Convenience typedefs ──
@@ -4886,6 +4975,11 @@ R lnblnk(const fstring<N>& s) {
     return 0;
 }
 
+template<typename R = f2c_i4, size_t N>
+inline R lnblnk(const common_ref<fstring<N>>& s) {
+    return lnblnk<R>(static_cast<const fstring<N>&>(s));
+}
+
 // Overload for raw char* with explicit length (common in converted code)
 template<typename R = f2c_i4>
 inline R lnblnk(const char* s, f2c_i4 len) {
@@ -5060,6 +5154,10 @@ template<typename R = f2c_i4, size_t N, int ND>
 inline R len(const arr<fstring<N>, ND>&) {
     return static_cast<R>(N);
 }
+template<typename R = f2c_i4, size_t N, int ND>
+inline R len(const alias_view<fstring<N>, ND>&) {
+    return static_cast<R>(N);
+}
 // ASSOCIATED of a deferred-length CHARACTER POINTER.
 //
 // ``character(len=:), pointer :: p`` is represented by this view, and its
@@ -5167,6 +5265,10 @@ template<typename R = f2c_i4, size_t N, int... Spec>
 inline R len(const farrs_view<fstring<N>, Spec...>&) {
     return static_cast<R>(N);
 }
+template<typename R = f2c_i4, size_t N, int Rank, bool OneBased>
+inline R len(const dyn_view<fstring<N>, Rank, OneBased>&) {
+    return static_cast<R>(N);
+}
 // LEN of a std::string — the shape the other intrinsics here already take
 // (LEN_TRIM, ICHAR, ADJSTR all have a std::string overload; LEN did not),
 // and the shape Fortran produces whenever LEN's argument is a substring
@@ -5263,6 +5365,17 @@ inline void getenv(const fstring_view& name, f2c::fstring<N>& value) {
     getenv(name, fstring_view(value.data(), N));
 }
 
+template<typename Name, size_t N,
+         std::enable_if_t<!is_common_ref<std::decay_t<Name>>::value, int> = 0>
+inline void getenv(const Name& name, common_ref<f2c::fstring<N>> value) {
+    getenv(name, static_cast<f2c::fstring<N>&>(value));
+}
+
+template<size_t NN, typename Value>
+inline void getenv(const common_ref<f2c::fstring<NN>>& name, Value&& value) {
+    getenv(static_cast<const f2c::fstring<NN>&>(name), std::forward<Value>(value));
+}
+
 // ── GET_ENVIRONMENT_VARIABLE — Fortran 2003 intrinsic ───────────
 // Fills VALUE with the named environment variable's value, left-justified
 // and space-padded to VALUE's declared CHARACTER length; LENGTH receives the
@@ -5321,6 +5434,24 @@ inline void get_environment_variable(const f2c::fstring<NN>& name,
     get_environment_variable(name, value, length, status);
 }
 
+template<typename Name, size_t N, typename... Rest,
+         std::enable_if_t<!is_common_ref<std::decay_t<Name>>::value, int> = 0>
+inline void get_environment_variable(const Name& name,
+                                     common_ref<f2c::fstring<N>> value,
+                                     Rest&&... rest) {
+    get_environment_variable(name, static_cast<f2c::fstring<N>&>(value),
+                             std::forward<Rest>(rest)...);
+}
+
+template<size_t NN, typename Value, typename... Rest>
+inline void get_environment_variable(const common_ref<f2c::fstring<NN>>& name,
+                                     Value&& value,
+                                     Rest&&... rest) {
+    get_environment_variable(static_cast<const f2c::fstring<NN>&>(name),
+                             std::forward<Value>(value),
+                             std::forward<Rest>(rest)...);
+}
+
 // ── GETARG — Fortran getarg intrinsic ──────────────────────────
 // Copies the i-th command-line argument into buf, space-padded.
 // i is 0-based (0 = program name, 1 = first arg, etc.)
@@ -5345,6 +5476,11 @@ inline void getarg(f2c_i4 idx, fstring_view buf) {
 template<size_t N>
 inline void getarg(f2c_i4 idx, fstring<N>& buf) {
     getarg(idx, fstring_view(buf.data(), buf.capacity()));
+}
+
+template<size_t N>
+inline void getarg(f2c_i4 idx, common_ref<fstring<N>> buf) {
+    getarg(idx, static_cast<fstring<N>&>(buf));
 }
 
 // ── GET_COMMAND_ARGUMENT — Fortran 2003 command-line intrinsic ──
@@ -5409,6 +5545,12 @@ inline void get_command_argument(I number, fstring<N>& value) {
     f2c_i4 length = 0;
     f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
+}
+
+template<size_t N, typename I, typename... Rest>
+inline void get_command_argument(I number, common_ref<fstring<N>> value, Rest&&... rest) {
+    get_command_argument(number, static_cast<fstring<N>&>(value),
+                         std::forward<Rest>(rest)...);
 }
 
 // ── Optional-slot helpers for F2003/F2018 intrinsic subroutines ──
@@ -5892,8 +6034,20 @@ inline std::string repeat(const S& s, I ncopies) {
     const size_t n = detail::char_scalar_len(s);
     if (!p || n == 0) return result;
     const size_t count = static_cast<size_t>(ncopies);
-    result.reserve(n * count);
-    for (size_t i = 0; i < count; ++i) result.append(p, n);
+    if (n == 1) {
+        result.assign(count, *p);
+        return result;
+    }
+    const size_t total = n * count;
+    result.resize(total);
+    char* dst = &result[0];
+    std::memcpy(dst, p, n);
+    size_t filled = n;
+    while (filled < total) {
+        const size_t chunk = (filled <= total - filled) ? filled : (total - filled);
+        std::memcpy(dst + filled, dst, chunk);
+        filled += chunk;
+    }
     return result;
 }
 
@@ -5941,12 +6095,63 @@ inline std::string _concat_operand(const X& x) {
     }
 }
 
+// Move-preserving carrier for ``f2c::char_value(fstring_dyn&&)``.
+// Lives in ``namespace f2c`` (not ``f2c::detail``) and sets
+// ``char_scalar_traits<_char_value_dyn>::is_f2c_char = true`` so ADL finds
+// ``f2c::operator+`` and the space-padded comparison operators (`==`, `!=`,
+// `<`, `<=`, `>`, `>=`) against ``std::string``, literals, ``fstring<N>``,
+// ``fstring_view``, ``fstring_dyn``, ``substr_proxy``, ``common_ref``, and
+// itself.  Lets ``f2c::fstring_dyn(f2c::char_value(retbuf_rvalue))`` steal the
+// heap buffer in O(1) with zero allocation/copy, while implicitly converting
+// to ``std::string`` (with NO reverse constructor from ``std::string``) so
+// ternary expressions like ``present ? char_value(a) : std::string()`` still
+// resolve unambiguously to ``std::string``.
+struct _char_value_dyn {
+    fstring_dyn s;
+    const char* data() const noexcept { return s.data(); }
+    const char* c_str() const noexcept { return s.data(); }
+    size_t len() const noexcept { return s.len(); }
+    size_t size() const noexcept { return s.len(); }
+    size_t capacity() const noexcept { return s.len(); }
+    bool empty() const noexcept { return s.len() == 0; }
+    operator std::string() const { return std::string(s.data(), s.len()); }
+};
+
+template<>
+struct char_scalar_traits<_char_value_dyn> {
+    static constexpr bool is_char_scalar = true;
+    static constexpr bool is_f2c_char = true;
+    static constexpr bool is_writable = false;
+    static constexpr bool is_aliased = false;
+    static constexpr bool is_abi_scalar = false;
+    static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
+    static constexpr std::size_t static_len = 0;
+    static const char* data(const _char_value_dyn& w) { return w.data(); }
+    static size_t len(const _char_value_dyn& w) { return w.len(); }
+};
+
+template<typename R = f2c_i4>
+inline R len(const _char_value_dyn& w) {
+    return static_cast<R>(w.len());
+}
+
+inline fstring_dyn::fstring_dyn(_char_value_dyn&& w) noexcept
+    : fstring_dyn(std::move(w.s)) {}
+inline fstring_dyn::fstring_dyn(const _char_value_dyn& w)
+    : fstring_dyn(w.s) {}
+
 // A CHARACTER value in its VALUE form (``std::string``), for a context that
 // must hold several CHARACTER spellings under ONE C++ type — the
 // ``std::pair`` terms of the MIN/MAX optional-argument reduction, where a
 // literal, an ``fstring<N>`` and an assumed-length view all appear side by
 // side.  The declared length is the authority, exactly as for ``//`` (see
 // ``_concat_operand``); this is its public spelling.
+inline _char_value_dyn char_value(fstring_dyn&& x) noexcept {
+    return _char_value_dyn{std::move(x)};
+}
+inline std::string char_value(std::string&& x) noexcept {
+    return std::move(x);
+}
 template<typename X>
 inline std::string char_value(const X& x) {
     return _concat_operand(x);

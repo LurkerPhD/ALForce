@@ -61,6 +61,10 @@ namespace f2c {
 // symbol), so it can never be selected by inference from the extent
 // list: the marker says the bytes are not ours to choose.
 struct abi {};
+// ``alloc`` marks a native-descriptor mirror for a Fortran ALLOCATABLE
+// array (F2018 8.5.7 guarantees contiguity: dim-0 stride == 1 and
+// span == sizeof(T) for arithmetic elements).  Layout-identical to ``abi``.
+struct alloc {};
 // ``own`` marks static extents WITH inline storage.  Without it, a
 // static-extent array is the non-owning view — the common case, since a
 // dummy argument never owns its storage.
@@ -85,6 +89,9 @@ struct array_of { using type = arr<T, N>; };
 template<typename T, int N>
 struct array_of<T, N, abi> { using type = fortran_array<T, N>; };
 
+template<typename T, int N>
+struct array_of<T, N, alloc> { using type = fortran_array_alloc<T, N>; };
+
 template<typename T, int N, int... V>
 struct array_of<T, N, ext<V...>> {
     static_assert(ext<V...>::rank == N,
@@ -108,6 +115,12 @@ static_assert(std::is_same_v<array<double, 2>, arr<double, 2>>,
               "f2c::array<T,N> must alias arr<T,N> exactly");
 static_assert(std::is_same_v<array<double, 2, abi>, fortran_array<double, 2>>,
               "f2c::array<T,N,abi> must alias fortran_array<T,N> exactly");
+static_assert(std::is_same_v<array<double, 2, alloc>, fortran_array_alloc<double, 2>>,
+              "f2c::array<T,N,alloc> must alias fortran_array_alloc<T,N> exactly");
+static_assert(sizeof(array<double, 4, alloc>) == sizeof(array<double, 4, abi>)
+              && alignof(array<double, 4, alloc>) == alignof(array<double, 4, abi>)
+              && std::is_standard_layout_v<array<double, 4, alloc>>,
+              "f2c::array<T,N,alloc> must stay ABI-identical to f2c::array<T,N,abi>");
 static_assert(std::is_same_v<array<double, 3, ext<6, 48, 4, 1, 1, 1>>,
                              farrs_view<double, 6, 48, 4, 1, 1, 1>>,
               "f2c::array<T,N,ext<..>> must alias farrs_view exactly");
@@ -118,35 +131,41 @@ static_assert(std::is_same_v<array<double, 3, ext<6, 48, 4, 1, 1, 1>, own>,
 static_assert(sizeof(array<double, 2>) == sizeof(arr<double, 2>),
               "f2c::array must not add storage");
 
-// Reinterpret a storage-associated base as a rank-R array<T, R> view at optional byte_off.
+// Helper alias: alias_view<T, R> for aliasing-sensitive trivially-copyable
+// numeric/logical/complex types, plain array<T, R> for CHARACTER / derived types.
+template<typename T, int R>
+using alias_array_t = std::conditional_t<_is_alias_memcpy_v<T>, alias_view<T, R>, array<T, R>>;
+
+// Reinterpret a storage-associated base as a rank-R aliasing view at optional byte_off.
 template<typename T, int R, typename Base>
-inline array<T, R> alias_arr(Base&& base, std::array<int, R> dims) noexcept {
-    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0)), dims);
+inline alias_array_t<T, R> alias_arr(Base&& base, std::array<int, R> dims) noexcept {
+    return alias_array_t<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0)), dims);
 }
 
 template<typename T, int R, typename Base>
-inline array<T, R> alias_arr(Base&& base, std::array<int, R> dims, std::array<int, R> lbs) noexcept {
-    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0)), dims, lbs);
+inline alias_array_t<T, R> alias_arr(Base&& base, std::array<int, R> dims, std::array<int, R> lbs) noexcept {
+    return alias_array_t<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0)), dims, lbs);
 }
 
 template<typename T, int R, typename Base>
-inline array<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<int, R> dims) noexcept {
-    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims);
+inline alias_array_t<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<int, R> dims) noexcept {
+    return alias_array_t<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims);
 }
 
 template<typename T, int R, typename Base>
-inline array<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<int, R> dims,
-                             std::array<int, R> lbs) noexcept {
-    return array<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims, lbs);
+inline alias_array_t<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::array<int, R> dims,
+                                     std::array<int, R> lbs) noexcept {
+    return alias_array_t<T, R>(reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off), dims, lbs);
 }
 
 // Dummy-argument array bindings.  ``view`` rebinds the caller's storage (the
-// Fortran ``void*`` slot) as a non-owning rank-sized array: the element type is
-// spelled once and the rank is the number of extents.  Extents may be any
-// integer width (-i8 builds pass f2c_i8); they are narrowed here, once.
+// Fortran ``void*`` slot) as a non-owning strict-aliasing-safe rank-sized view:
+// the element type is spelled once and the rank is the number of extents.
+// Extents may be any integer width (-i8 builds pass f2c_i8); they are narrowed
+// here, once.
 template<typename T, typename... Dims>
-inline array<T, static_cast<int>(sizeof...(Dims))> view(void* p, Dims... dims) {
-    return array<T, static_cast<int>(sizeof...(Dims))>(
+__attribute__((always_inline)) inline dyn_view<T, static_cast<int>(sizeof...(Dims)), true> view(void* p, Dims... dims) noexcept {
+    return dyn_view<T, static_cast<int>(sizeof...(Dims)), true>(
         static_cast<T*>(p),
         std::array<int, sizeof...(Dims)>{static_cast<int>(dims)...});
 }
@@ -160,8 +179,8 @@ inline std::array<int, sizeof...(Ds)> dims(Ds... ds) {
 
 // The same view over a non-1 lower bound.
 template<typename T, std::size_t N>
-inline array<T, static_cast<int>(N)> view_lb(void* p, std::array<int, N> extents, std::array<int, N> lbs) {
-    return array<T, static_cast<int>(N)>(static_cast<T*>(p), extents, lbs);
+__attribute__((always_inline)) inline dyn_view<T, static_cast<int>(N), false> view_lb(void* p, std::array<int, N> extents, std::array<int, N> lbs) noexcept {
+    return dyn_view<T, static_cast<int>(N), false>(static_cast<T*>(p), extents, lbs);
 }
 
 // ── OpenMP array reductions over class-type arrays ───────────────
@@ -223,6 +242,12 @@ inline arr<T, N> omp_array_reduction_view(const arr<T, N>& proto, T* p) {
 template<typename T, int... Spec>
 inline farrs_view<T, Spec...> omp_array_reduction_view(const farrs_view<T, Spec...>&, T* p) {
     return farrs_view<T, Spec...>(p);
+}
+
+template<typename T, int R, bool OneBased>
+inline dyn_view<T, R, OneBased> omp_array_reduction_view(const dyn_view<T, R, OneBased>& proto, T* p) {
+    if constexpr (OneBased) return dyn_view<T, R, true>(p, proto._dims_array());
+    else return dyn_view<T, R, false>(p, proto._dims_array(), proto._lbs_array());
 }
 
 template<typename T, int... Spec>

@@ -215,6 +215,7 @@ class BoundLoweringState:
     local_vars: dict[str, str] = field(default_factory=dict)
     hoisted_save_entities: Mapping[EntityID, str] = field(default_factory=dict)
     is_module_scope: bool = False
+    is_program_scope: bool = False
     data_init_counter: int = 0
     where_tmp_counter: int = 0
     forall_tmp_counter: int = 0
@@ -1106,6 +1107,35 @@ def _lower_bound_stmt_body(
                         int_width,
                         real_width,
                         active_state=active_state,
+                    ) or []
+                if not pair_stmts and tgt_tag_raw == "Identifier" and tag != "DataStmt":
+                    from alforce.lowering._call_user_func import try_lower_direct_array_func_assign
+
+                    eff_assign_g = active_g if active_g is not None else bnode.source_guard
+                    pair_stmts = try_lower_direct_array_func_assign(
+                        program,
+                        arena,
+                        eff_assign_g,
+                        tgt.node_id,
+                        val.node_id,
+                        int_width=int_width,
+                        real_width=real_width,
+                        local_vars=active_state.local_vars or None,
+                        optional=active_state.optional_bindings,
+                        assoc_entities=frozenset(active_state.assoc_entities),
+                        non_ptr_shadows=active_state.non_ptr_shadows,
+                        lower_lhs=lambda: lower_bound_expr(
+                            program,
+                            tgt.node_id,
+                            int_width,
+                            real_width,
+                            local_vars=active_state.local_vars or None,
+                            is_lhs=True,
+                            optional_bindings=active_state.optional_bindings,
+                            non_ptr_shadows=active_state.non_ptr_shadows,
+                            arena=expr_arena,
+                            active_guard=active_g,
+                        ),
                     ) or []
                 if not pair_stmts and tgt_tag_raw in ("ArrayRef", "Identifier") and tag != "DataStmt":
                     from alforce.lowering._stmt_array_loop import try_lower_1d_slice_assign

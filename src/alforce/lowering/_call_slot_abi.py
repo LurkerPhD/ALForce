@@ -430,7 +430,7 @@ def _adapt_poly_dummy_arg(
             obj_name = ctx.slot + "_obj"
             before.append(CppVarDecl(
                 name=obj_name,
-                type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
                 init_expr=expr,
             ))
             sync_target = CppVariableRef(name=obj_name)

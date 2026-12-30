@@ -92,9 +92,9 @@ subroutine sub()
 end subroutine sub
 """,
     )
-    assert "f2c_i4& i1 = f2c::alias<f2c_i4>(_f2c_equiv_sub_i1);" in cpp
-    assert "f2c_i4& i2 = f2c::alias<f2c_i4>(i1);" in cpp
-    assert "f2c_r8& r2 = f2c::alias<f2c_r8>(i1);" in cpp
+    assert "f2c::common_ref<f2c_i4> i1 = f2c::alias<f2c_i4>(_f2c_equiv_sub_i1);" in cpp
+    assert "f2c::common_ref<f2c_i4> i2 = f2c::alias<f2c_i4>(i1);" in cpp
+    assert "f2c::common_ref<f2c_r8> r2 = f2c::alias<f2c_r8>(i1);" in cpp
 
 
 def test_p1_2_entry_subroutine_single_impl_and_stubs(tmp_path: Path) -> None:

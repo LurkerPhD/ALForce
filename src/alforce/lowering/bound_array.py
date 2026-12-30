@@ -438,6 +438,7 @@ def decl_cpp_type(
                 element_type=elem_cpp,
                 extents=exts_alloc,
                 owning_descriptor=True,
+                alloc_contiguous=True,
             )
         return shape_to_cpp_array_type(elem_cpp, shape)
 
@@ -688,8 +689,9 @@ def cray_pointee_view_expr(
                         )
                     )
                 lbs.append(CppStaticCast(target_type="ptrdiff_t", inner=lo_expr))
+        from alforce.abi.names import ALIAS_VIEW_TEMPLATE
         return CppTemplateInstantiation(
-            template_name=ARR_TEMPLATE,
+            template_name=ALIAS_VIEW_TEMPLATE,
             template_args=[elem_cpp, str(len(extents))],
             ctor_args=[
                 CppReinterpretCast(target_type=f"{elem_cpp}*", inner=ptr_uptr),
@@ -699,6 +701,18 @@ def cray_pointee_view_expr(
         )
 
     t_str = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+    if isinstance(texpr, IntrinsicTypeExpr) and texpr.category in (
+        IntrinsicCategory.INTEGER,
+        IntrinsicCategory.REAL,
+        IntrinsicCategory.COMPLEX,
+        IntrinsicCategory.LOGICAL,
+    ):
+        from alforce.type_mapping import common_ref_type_name
+
+        return CppFunctionCall(
+            name=common_ref_type_name(t_str),
+            args=[CppReinterpretCast(target_type="void*", inner=ptr_uptr)],
+        )
     return CppParenExpr(
         inner=CppUnaryOp(
             op="*",
@@ -1651,7 +1665,7 @@ def _materialize_rank_sensitive_arg(
         return mat
     rk = rank if rank is not None else expr_rank_in_domain(program, nid)
     if rk > 1 and _is_ptr_array_var_expr(program, nid, expr):
-        return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
+        return CppMethodCall(target=expr, method=f"template to_arr_ranked<{rk}>", args=[])
     return expr
 
 
@@ -1672,7 +1686,7 @@ def _materialize_section_if_needed(
     if _is_direct_section_expr(expr):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)
         if rk > 1:
-            return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
+            return CppMethodCall(target=expr, method=f"template to_arr_ranked<{rk}>", args=[])
         return CppMethodCall(target=expr, method="to_arr", args=[])
     if _expr_may_erase_rank(expr):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)

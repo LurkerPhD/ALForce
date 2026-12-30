@@ -61,7 +61,8 @@ def emit_header(tu: CppTranslationUnit) -> str:
     # therefore required, not cosmetic.
     if tu.forward_decls and tu.struct_defs:
         for sd in tu.struct_defs:
-            lines.append(f"struct {sd.name};")
+            _alias_attr = "F2C_MAY_ALIAS " if sd.is_sequence else ""
+            lines.append(f"struct {_alias_attr}{sd.name};")
         lines.append("")
     # Forward declarations (wrapped in extern "C" for ABI linkage)
     if tu.forward_decls:
@@ -385,7 +386,8 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     # ``decay_t`` is defined).  Declaring every type first is what C++ needs
     # and costs one line each; the definitions below are unchanged.
     for sd in tu.struct_defs:
-        lines.append(f"struct {sd.name};")
+        _alias_attr = "F2C_MAY_ALIAS " if sd.is_sequence else ""
+        lines.append(f"struct {_alias_attr}{sd.name};")
     for sd in tu.struct_defs:
         ext_guard = (
             _ext_struct_guard_name(sd, "F2C_EXT_STRUCT")
@@ -395,7 +397,8 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
         if ext_guard:
             lines.append(f"#ifndef {ext_guard}")
             lines.append(f"#define {ext_guard}")
-        lines.append(f"struct {sd.name}" + " {")
+        _alias_attr = "F2C_MAY_ALIAS " if sd.is_sequence else ""
+        lines.append(f"struct {_alias_attr}{sd.name}" + " {")
         # Every name the class has declared so far — the injected EXTENDS
         # parent component included — hides an enclosing-scope name of the
         # same spelling for the rest of the body ([basic.scope.class]/2).

@@ -409,7 +409,7 @@ def lower_storage_member_binding(
     from alforce.cpp_ir.emitter import emit_type
     from alforce.hir.semantic_plans import ShapeSpec, StorageMember
     from alforce.lowering.bound_array import type_expr_to_cpp
-    from alforce.type_mapping import ARR_TEMPLATE, arr_type_name, common_ref_type_name
+    from alforce.type_mapping import common_ref_type_name
 
     assert isinstance(mem, StorageMember)
     eff_arena = arena if arena is not None else program.guard_arena()
@@ -459,6 +459,8 @@ def lower_storage_member_binding(
         )
 
     if isinstance(shape, ShapeSpec):
+        from alforce.abi.names import ALIAS_VIEW_TEMPLATE, alias_view_type_name, farrs_view_type_name
+
         elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
         extents: list[int] = []
         lbs: list[int] = []
@@ -470,10 +472,27 @@ def lower_storage_member_binding(
             extents.append(max(0, hi - lo + 1))
             lbs.append(lo)
         rank = len(extents)
+        if 1 <= rank <= 5 and all(e > 0 for e in extents):
+            spec_str = ", ".join([str(e) for e in extents] + [str(lb) for lb in lbs])
+            view_t = farrs_view_type_name(elem_cpp, spec_str)
+            init_expr: CppExpression = CppFunctionCall(
+                name=view_t,
+                args=[
+                    CppReinterpretCast(
+                        target_type=f"{elem_cpp}*",
+                        inner=CppLiteral(value=ptr_expr, lit_type="OTHER"),
+                    )
+                ],
+            )
+            return CppVarDecl(
+                name=name,
+                type=CppNamedType(name=view_t),
+                init_expr=init_expr,
+            )
         dims_arg = CppInitializerList(elements=[CppLiteral(value=str(e), lit_type="INTEGER") for e in extents])
         lbs_arg = CppInitializerList(elements=[CppLiteral(value=str(lb), lit_type="INTEGER") for lb in lbs])
         init_expr = CppTemplateInstantiation(
-            template_name=ARR_TEMPLATE,
+            template_name=ALIAS_VIEW_TEMPLATE,
             template_args=[elem_cpp, str(rank)],
             ctor_args=[
                 CppReinterpretCast(
@@ -486,7 +505,7 @@ def lower_storage_member_binding(
         )
         return CppVarDecl(
             name=name,
-            type=CppNamedType(name=arr_type_name(elem_cpp, rank)),
+            type=CppNamedType(name=alias_view_type_name(elem_cpp, rank)),
             init_expr=init_expr,
         )
 
@@ -947,14 +966,20 @@ def _lower_alias_scalar_ref(
     byte_off: int = 0,
 ) -> CppVarDecl:
     from alforce.abi.names import alias_fn_name
+    from alforce.type_mapping import common_ref_type_name
 
     base_expr: CppExpression = CppVariableRef(name=base) if isinstance(base, str) else base
     args: list[CppExpression] = [base_expr]
     if byte_off != 0:
         args.append(CppLiteral(value=str(byte_off), lit_type="INTEGER"))
+    creftype = CppTemplateType(
+        kind=KIND_COMMON_REF,
+        name=common_ref_type_name(t_str),
+        element_type=cpp_t,
+    )
     return CppVarDecl(
         name=name,
-        type=CppReferenceType(pointee_type=cpp_t),
+        type=creftype,
         init_expr=CppTemplateInstantiation(
             template_name=alias_fn_name(),
             template_args=[t_str],
@@ -1031,8 +1056,8 @@ def _lower_uncond_arr_view(
     int_width: int,
     real_width: int,
 ) -> CppVarDecl:
+    from alforce.abi.names import ALIAS_VIEW_TEMPLATE, alias_view_type_name, farrs_view_type_name
     from alforce.cpp_ir.emitter import emit_type
-    from alforce.type_mapping import ARR_TEMPLATE, arr_type_name
 
     elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
     extents: list[int] = []
@@ -1045,10 +1070,21 @@ def _lower_uncond_arr_view(
         extents.append(max(0, hi - lo + 1))
         lbs.append(lo)
     rank = len(extents)
+    if 1 <= rank <= 5 and all(e > 0 for e in extents):
+        spec_str = ", ".join([str(e) for e in extents] + [str(lb) for lb in lbs])
+        view_t = farrs_view_type_name(elem_cpp, spec_str)
+        return CppVarDecl(
+            name=name,
+            type=CppNamedType(name=view_t),
+            init_expr=CppFunctionCall(
+                name=view_t,
+                args=[CppReinterpretCast(target_type=f"{elem_cpp}*", inner=addr_expr)],
+            ),
+        )
     dims_arg = CppInitializerList(elements=[CppLiteral(value=str(e), lit_type="INTEGER") for e in extents])
     lbs_arg = CppInitializerList(elements=[CppLiteral(value=str(lb), lit_type="INTEGER") for lb in lbs])
     init_expr = CppTemplateInstantiation(
-        template_name=ARR_TEMPLATE,
+        template_name=ALIAS_VIEW_TEMPLATE,
         template_args=[elem_cpp, str(rank)],
         ctor_args=[
             CppReinterpretCast(target_type=f"{elem_cpp}*", inner=addr_expr),
@@ -1058,7 +1094,7 @@ def _lower_uncond_arr_view(
     )
     return CppVarDecl(
         name=name,
-        type=CppNamedType(name=arr_type_name(elem_cpp, rank)),
+        type=CppNamedType(name=alias_view_type_name(elem_cpp, rank)),
         init_expr=init_expr,
     )
 
@@ -1146,22 +1182,32 @@ def lower_scope_storage_bindings(
                         cpp_t = type_expr_to_cpp(texpr, int_width, real_width, program=program)
                         t_str = emit_type(cpp_t)
                         if isinstance(shape, ShapeSpec):
+                            from alforce.abi.names import farrs_view_type_name
+
                             extents_c: list[str] = []
                             lbs_c: list[str] = []
+                            extents_int_c: list[int] = []
                             for dim in shape.dimensions:
                                 lo_v = uniform_guarded_value_or_none(dim.lower_value)
                                 hi_v = uniform_guarded_value_or_none(dim.upper_value)
                                 lo = int(lo_v) if lo_v is not None else 1
                                 hi = int(hi_v) if hi_v is not None else 1
-                                extents_c.append(str(max(0, hi - lo + 1)))
+                                ext_i = max(0, hi - lo + 1)
+                                extents_int_c.append(ext_i)
+                                extents_c.append(str(ext_i))
                                 lbs_c.append(str(lo))
-                            arr_t_c = CppArrayType(
-                                element_type=cpp_t,
-                                extents=extents_c,
-                                lower_bounds=lbs_c,
-                                view_base=sym,
-                            )
-                            stmts.append(CppVarDecl(name=pname, type=arr_t_c))
+                            if 1 <= len(extents_int_c) <= 5 and all(e > 0 for e in extents_int_c):
+                                spec_c = ", ".join(extents_c + lbs_c)
+                                stm_type = CppNamedType(name=farrs_view_type_name(t_str, spec_c))
+                                stmts.append(CppVarDecl(name=pname, type=stm_type))
+                            else:
+                                arr_t_c = CppArrayType(
+                                    element_type=cpp_t,
+                                    extents=extents_c,
+                                    lower_bounds=lbs_c,
+                                    view_base=sym,
+                                )
+                                stmts.append(CppVarDecl(name=pname, type=arr_t_c))
                         else:
                             creftype = CppTemplateType(
                                 kind=KIND_COMMON_REF,

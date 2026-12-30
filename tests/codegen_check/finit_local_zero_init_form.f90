@@ -1,10 +1,10 @@
 ! CODEGEN_CHECK
-! CHECK[GFORTRAN]: HAS f2c::array<f2c_r8> w({4}, f2c_r8{});
-! CHECK[GFORTRAN]: HAS f2c::array<f2c_r8, 2> a2({3, 4}, f2c_r8{});
+! CHECK[GFORTRAN]: HAS f2c::array<f2c_r8, 1, f2c::ext<4, 1>, f2c::own> w = {};
+! CHECK[GFORTRAN]: HAS f2c::array<f2c_r8, 2, f2c::ext<3, 4, 1, 1>, f2c::own> a2 = {};
 ! CHECK[GFORTRAN]: HAS f2c::array<f2c::fstring<4>, 2> names({3, 2}, f2c::fstring<4>{});
-! CHECK[IFORT]: HAS f2c::array<f2c_r8> w(4);
-! CHECK[IFORT]: HAS f2c::array<f2c_r8, 2> a2(3, 4);
-! CHECK[IFORT]: NOT a2({3, 4}, f2c_r8{})
+! CHECK[IFORT]: HAS f2c::array<f2c_r8, 1, f2c::ext<4, 1>, f2c::own> w;
+! CHECK[IFORT]: HAS f2c::array<f2c_r8, 2, f2c::ext<3, 4, 1, 1>, f2c::own> a2;
+! CHECK[IFORT]: NOT a2 = {}
 ! CHECK: HAS f2c::array<t> arr(3);
 ! CHECK[I4]: HAS f2c_i4 i = {0};
 ! CHECK[I8]: HAS f2c_i8 i = {0};

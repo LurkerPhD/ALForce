@@ -27,8 +27,8 @@
 ! 断言钉在**当前**发射形状 `f2c::array<f2c_r8, 1, f2c::abi> da = {};` 上:
 ! ALLOCATABLE 体局部数组走原生描述符镜像(rank 与 f2c::abi 插在 `>` 前),
 ! 故旧的 `> da(` 相邻关系已死。宽度是该形状里唯一的判别轴。
-! CHECK: HAS f2c::array<f2c_r8, 1, f2c::abi> da = {};
-! CHECK: HAS f2c::array<f2c_r4, 1, f2c::abi> da = {};
+! CHECK: HAS f2c::array<f2c_r8, 1, f2c::alloc> da = {};
+! CHECK: HAS f2c::array<f2c_r4, 1, f2c::alloc> da = {};
       PROGRAM DMD_TEST
       use iso_fortran_env, only: real64
       IMPLICIT NONE

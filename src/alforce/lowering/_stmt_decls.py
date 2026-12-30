@@ -289,6 +289,201 @@ def _program_ref_index(
     return program.cached_analysis("program_ref_index", _compute)
 
 
+def _program_parent_index(
+    program: BoundProgram,
+) -> dict[NodeID, tuple[NodeID, str]]:
+    """Build compilation-scoped child->(parent_node_id, field_name) map for *program*."""
+    from alforce.hir.source_model import SourceActual
+
+    def _compute() -> dict[NodeID, tuple[NodeID, str]]:
+        parent: dict[NodeID, tuple[NodeID, str]] = {}
+
+        def _walk_val(val: object, pnid: NodeID, fname: str) -> None:
+            if isinstance(val, SourceChild):
+                parent[val.node_id] = (pnid, fname)
+            elif isinstance(val, SourceSequenceValue):
+                for it in val.items:
+                    _walk_val(it, pnid, fname)
+            elif isinstance(val, SourceActual):
+                expr_nid = getattr(val.value, "expression_node", None)
+                if isinstance(expr_nid, NodeID):
+                    parent[expr_nid] = (pnid, fname)
+
+        for bnode in program.nodes:
+            sn = bnode.syntax.source
+            for fld in sn.fields:
+                fname = fld.name.value
+                for it in fld.items:
+                    _walk_val(it, sn.node_id, fname)
+        return parent
+
+    return program.cached_analysis("program_parent_index", _compute)
+
+
+_SMALL_FARRS_MAX_ELEMS = 128
+_SMALL_FARRS_SAFE_INTRINSICS = frozenset({
+    "abs",
+    "dot_product",
+    "lbound",
+    "matmul",
+    "maxval",
+    "minval",
+    "norm2",
+    "product",
+    "shape",
+    "size",
+    "sum",
+    "transpose",
+    "ubound",
+})
+
+
+def _small_farrs_total_elems(cpp_t: CppArrayType) -> int | None:
+    total = 1
+    for ext in cpp_t.extents:
+        s = str(ext).strip()
+        if not s.isdigit():
+            return None
+        v = int(s)
+        if v <= 0:
+            return None
+        total *= v
+        if total > _SMALL_FARRS_MAX_ELEMS:
+            return None
+    return total
+
+
+def _entity_small_whole_array_farrs_ok(
+    program: BoundProgram,
+    eid: EntityID,
+    type_expr: TypeExpr,
+    cpp_t: CppArrayType,
+    decl_role: object | None,
+) -> bool:
+    """Allow stack-inline ``f2c::own`` (``farrs``) for small fixed-shape numeric locals
+    whose whole-array references are all in verified ``farrs``-compatible contexts."""
+    if (
+        not isinstance(type_expr, IntrinsicTypeExpr)
+        or type_expr.category not in (IntrinsicCategory.REAL, IntrinsicCategory.INTEGER)
+    ):
+        return False
+    if not isinstance(cpp_t.element_type, CppFundamentalType):
+        return False
+    if cpp_t.element_type.size not in (4, 8):
+        return False
+    if _small_farrs_total_elems(cpp_t) is None:
+        return False
+    if decl_role is not None and (
+        getattr(decl_role, "dummy", False)
+        or getattr(decl_role, "result", False)
+        or getattr(decl_role, "allocatable", False)
+        or getattr(decl_role, "pointer", False)
+        or getattr(decl_role, "target", False)
+        or getattr(decl_role, "volatile", False)
+        or getattr(decl_role, "asynchronous", False)
+    ):
+        return False
+
+    from alforce.hir.source_model import ActualKeywordToken, SourceActual
+
+    refs_by_eid, _refs_by_file, shared_eids, _ents_by_scope = _program_ref_index(program)
+    if eid in shared_eids:
+        return False
+
+    parent_by_nid = _program_parent_index(program)
+    rank = len(cpp_t.extents)
+
+    def _flatten_sub_items(items: tuple[object, ...]) -> list[object]:
+        flat: list[object] = []
+        for it in items:
+            if isinstance(it, SourceSequenceValue):
+                flat.extend(_flatten_sub_items(it.items))
+            else:
+                flat.append(it)
+        return flat
+
+    def _is_scalar_subscript_item(item: object) -> bool:
+        if isinstance(item, SourceChild):
+            nid = item.node_id
+        elif isinstance(item, SourceActual):
+            if isinstance(item.keyword, ActualKeywordToken):
+                return False
+            val = item.value
+            if not hasattr(val, "expression_node") or not isinstance(getattr(val, "expression_node"), NodeID):
+                return False
+            nid = getattr(val, "expression_node")
+        else:
+            return False
+        sub_syn = program.node(nid).syntax.source
+        sub_sp = sub_syn.node_id.structural_path
+        sub_tag = str(sub_sp[1]) if len(sub_sp) > 1 else ""
+        if sub_tag == "Range":
+            return False
+        return expr_rank_in_domain(program, nid) == 0
+
+    for rid, _ref in refs_by_eid.get(eid, ()):
+        syn = program.node(rid.node_id).syntax.source
+        sp = syn.node_id.structural_path
+        tag = str(sp[1]) if len(sp) > 1 else ""
+        fp = rid.field_path
+        if tag == "Assignment" and fp == ("name",):
+            subs = _flatten_sub_items(source_field(syn, "subscripts"))
+            if not subs or (len(subs) == rank and all(_is_scalar_subscript_item(it) for it in subs)):
+                continue
+            return False
+        if tag == "ArrayRef" and fp == ("name",):
+            decoded = source_array_subscripts(syn)
+            if decoded is None or len(decoded[1]) != rank:
+                return False
+            if any(
+                not sub_spec.is_range
+                and (sub_spec.expr_node is None or expr_rank_in_domain(program, sub_spec.expr_node) != 0)
+                for sub_spec in decoded[1]
+            ):
+                return False
+            continue
+        if tag == "FunctionCall" and fp == ("name",):
+            subs = _flatten_sub_items(source_field(syn, "subscripts") or source_field(syn, "actuals"))
+            if len(subs) == rank and all(_is_scalar_subscript_item(it) for it in subs):
+                continue
+            return False
+        if tag in ("DataStmt", "ImpliedDo") and fp == ("name",):
+            subs = _flatten_sub_items(source_field(syn, "subscripts") or source_field(syn, "actuals"))
+            if len(subs) == rank and all(_is_scalar_subscript_item(it) for it in subs):
+                continue
+            return False
+        if tag == "Identifier" and fp == ("name",):
+            pinfo = parent_by_nid.get(rid.node_id)
+            if pinfo is None:
+                return False
+            pnid, pfield = pinfo
+            psyn = program.node(pnid).syntax.source
+            psp = psyn.node_id.structural_path
+            ptag = str(psp[1]) if len(psp) > 1 else ""
+            if ptag == "Assignment" and pfield in ("designator", "target", "lhs", "value", "rhs", "expr"):
+                continue
+            if ptag == "BinaryOp" and source_scalar_str(psyn, "op").strip() in ("+", "-", "*", "/", "**"):
+                continue
+            if ptag == "UnaryOp" and source_scalar_str(psyn, "op").strip() in ("+", "-"):
+                continue
+            if ptag == "ParenExpr":
+                continue
+            if ptag == "Call" and pfield == "actuals":
+                if program.call_plan_for_node(pnid) is not None:
+                    continue
+                return False
+            if ptag == "FunctionCall" and pfield == "actuals":
+                if program.call_plan_for_node(pnid) is not None:
+                    continue
+                fname = (source_scalar_str(psyn, "name") or source_scalar_str(psyn, "base_name")).strip().lower()
+                if fname in _SMALL_FARRS_SAFE_INTRINSICS:
+                    continue
+                return False
+            return False
+        return False
+    return True
+
+
 def _entity_used_as_whole_array(
     program: BoundProgram,
     eid: EntityID,
@@ -1009,11 +1204,16 @@ def _lower_declaration(
                                 and _array_shape_is_compile_time(cpp_t)
                                 and (
                                     not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
+                                    or _entity_small_whole_array_farrs_ok(program, eid, tc.value, cpp_t, decl_role)
                                     or _entity_is_omp_private(program, eid, state)
                                 )
                             ):
                                 cpp_t.local_inline_storage = True
-                            elif (is_st_entry or state.finit_local_zero) and is_zero_fillable_local_element_type(
+                            if (
+                                is_st_entry
+                                or state.finit_local_zero
+                                or state.is_program_scope
+                            ) and is_zero_fillable_local_element_type(
                                 cpp_t.element_type
                             ):
                                 cpp_t.zero_init = True
@@ -1023,14 +1223,27 @@ def _lower_declaration(
                             and use_init is None
                             and not isinstance(cpp_t, CppArrayType)
                             and isinstance(tc.value, IntrinsicTypeExpr)
-                            and tc.value.category in (
-                                IntrinsicCategory.INTEGER,
-                                IntrinsicCategory.REAL,
-                                IntrinsicCategory.COMPLEX,
-                                IntrinsicCategory.LOGICAL,
+                            and (
+                                tc.value.category in (
+                                    IntrinsicCategory.INTEGER,
+                                    IntrinsicCategory.REAL,
+                                    IntrinsicCategory.COMPLEX,
+                                    IntrinsicCategory.LOGICAL,
+                                )
+                                or (
+                                    tc.value.category is IntrinsicCategory.CHARACTER
+                                    and (is_st_entry or state.finit_local_zero)
+                                    and isinstance(cpp_t, CppStringType)
+                                    and not cpp_t.deferred
+                                    and not cpp_t.pointer_view
+                                )
                             )
                         ):
-                            use_init = CppLiteral(value="{0}")
+                            use_init = (
+                                CppLiteral(value="{}")
+                                if tc.value.category is IntrinsicCategory.CHARACTER
+                                else CppLiteral(value="{0}")
+                            )
                     decl_entries.append(
                         (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and local_scalar_fill, is_st_entry)
                     )
@@ -1243,7 +1456,7 @@ def lower_bound_implicit_decls(
         is_local_imp = not (state is not None and state.is_module_scope) and not is_dummy_or_ext_i
         init_z = bool(
             state is not None
-            and state.finit_local_zero
+            and (state.finit_local_zero or state.is_program_scope)
             and is_local_imp
         )
         for c in bdecl.type.cases:
@@ -1271,23 +1484,37 @@ def lower_bound_implicit_decls(
                         and _array_shape_is_compile_time(cpp_t)
                         and (
                             not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
+                            or _entity_small_whole_array_farrs_ok(program, eid, c.value, cpp_t, None)
                             or _entity_is_omp_private(program, eid, state)
                         )
                     ):
                         cpp_t.local_inline_storage = True
-                    elif (init_z or is_st_entry) and is_zero_fillable_local_element_type(cpp_t.element_type):
+                    if (init_z or is_st_entry) and is_zero_fillable_local_element_type(cpp_t.element_type):
                         cpp_t.zero_init = True
                 elif (
                     is_local_imp
                     and isinstance(c.value, IntrinsicTypeExpr)
-                    and c.value.category in (
-                        IntrinsicCategory.INTEGER,
-                        IntrinsicCategory.REAL,
-                        IntrinsicCategory.COMPLEX,
-                        IntrinsicCategory.LOGICAL,
+                    and (
+                        c.value.category in (
+                            IntrinsicCategory.INTEGER,
+                            IntrinsicCategory.REAL,
+                            IntrinsicCategory.COMPLEX,
+                            IntrinsicCategory.LOGICAL,
+                        )
+                        or (
+                            c.value.category is IntrinsicCategory.CHARACTER
+                            and (init_z or is_st_entry)
+                            and isinstance(cpp_t, CppStringType)
+                            and not cpp_t.deferred
+                            and not cpp_t.pointer_view
+                        )
                     )
                 ):
-                    z_expr = CppLiteral(value="{0}")
+                    z_expr = (
+                        CppLiteral(value="{}")
+                        if c.value.category is IntrinsicCategory.CHARACTER
+                        else CppLiteral(value="{0}")
+                    )
                 entries.append((inter, cpp_t, z_expr, False, is_st_entry))
         if not entries:
             continue

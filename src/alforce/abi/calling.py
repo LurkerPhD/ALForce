@@ -603,36 +603,29 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         # the OPTIONAL skip above, so the two cannot disagree about which
         # dummies are descriptors.
         if p.is_entry_nullable and not _is_descriptor:
+            from alforce.abi.names import alias_load_fn_name
             if p.is_value_copy:
                 deref_lines.append(
                     f"{cpp_type_name} {safe_pname} "
-                    f"= {vname} ? *static_cast<{cpp_type_name}*>({vname}) : {cpp_type_name}{{}};")
+                    f"= {vname} ? {alias_load_fn_name(cpp_type_name)}({vname}) : {cpp_type_name}{{}};")
             elif p.is_const:
                 deref_lines.append(
                     f"const {cpp_type_name} {safe_pname} "
-                    f"= {vname} ? *static_cast<{cpp_type_name}*>({vname}) : {cpp_type_name}{{}};")
+                    f"= {vname} ? {alias_load_fn_name(cpp_type_name)}({vname}) : {cpp_type_name}{{}};")
             else:
                 deref_lines.append(f"F2C_OPT_REF({cpp_type_name}, {safe_pname}, {vname});")
         elif p.is_value_copy and not _is_descriptor:
-            # Fortran VALUE on a non-BIND(C) dummy (F2018 8.5.9): the dummy
-            # is a COPY, so a definition in the body is not visible to the
-            # caller.  The ABI slot is still ``void*`` (a native caller passes
-            # the address either way), so the copy is made here, where every
-            # other dummy is bound.  Without it the reference below aliased
-            # the caller's object and the body's assignment wrote through —
-            # measured on gap_dg_eoshift_3, whose ``integer, value :: shift``
-            # was clamped by the fixture's own statements and left the
-            # caller's loop variable permanently at its upper bound.
-            # ``const`` is the same read-only contract INTENT(IN) states, and
-            # it is what the standard makes true: an INTENT-implied dummy
-            # that is VALUE and not a pointer may not be defined.
+            from alforce.abi.names import alias_load_fn_name
+            # Fortran VALUE on a non-BIND(C) dummy (F2018 8.5.9): copy at entry
+            # via TBAA- and alignment-safe alias_load; body uses a plain local.
             deref_lines.append(
                 f"{cpp_type_name} {safe_pname} "
-                f"= *static_cast<{cpp_type_name}*>({vname});")
+                f"= {alias_load_fn_name(cpp_type_name)}({vname});")
         elif p.is_const and not _is_descriptor:
+            from alforce.abi.names import alias_load_fn_name
             deref_lines.append(
                 f"const {cpp_type_name} {safe_pname} "
-                f"= *static_cast<{cpp_type_name}*>({vname});")
+                f"= {alias_load_fn_name(cpp_type_name)}({vname});")
         elif _is_descriptor:
             if (
                 is_ptr_array_descriptor_type(p.type)

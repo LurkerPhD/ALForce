@@ -160,9 +160,27 @@ void test_dyn_view_slice_1d_and_dot_product() {
         want_dp += bx(k + 1) * bcoef(2 + k, 2, 1, 2, 1, 2);
     CHECK(near_r8(dp, want_dp));
 
+    // all_bound slice on dim 0 returns contiguous section_view_1d<double, 6, true>
+    auto sall = bcoef.slice(sec::all, 1, 2, 1, 2, 1);
+    static_assert(std::is_same_v<decltype(sall), section_view_1d<double, 6, true>>);
+    static_assert(sizeof(sall) <= 16);
+    CHECK_EQ(sall.size(), d1);
+    CHECK(sall.contiguous());
+    for (int i1 = 1; i1 <= d1; ++i1)
+        CHECK(near_r8(sall(i1), bcoef(i1, 1, 2, 1, 2, 1)));
+
+    // 5D arr(sec::all, k, q, r, s) returns contiguous section_view_1d<double, 5, true>
+    arr<double, 5> w5(std::array<int, 5>{4, 2, 2, 2, 2});
+    for (int i = 1; i <= 4; ++i) w5(i, 2, 1, 2, 1) = 10.0 * i;
+    auto w5col = w5(sec::all, 2, 1, 2, 1);
+    static_assert(std::is_same_v<decltype(w5col), section_view_1d<double, 5, true>>);
+    CHECK_EQ(w5col.size(), 4);
+    CHECK(near_r8(f2c::dot_product(bx, w5col), 0.1 * 10 + 0.2 * 20 + 0.3 * 30 + 0.4 * 40));
+
     // Strided positive, reverse, elided, and empty slices
     auto s_str = bcoef.slice(range{1, 6, 2}, 1, 1, 1, 1, 1);
     CHECK_EQ(s_str.size(), 3);
+    CHECK(!s_str.contiguous());
     CHECK(near_r8(s_str(1), bcoef(1, 1, 1, 1, 1, 1)));
     CHECK(near_r8(s_str(2), bcoef(3, 1, 1, 1, 1, 1)));
     CHECK(near_r8(s_str(3), bcoef(5, 1, 1, 1, 1, 1)));
@@ -211,6 +229,8 @@ void test_poly_binding_fast_dispatch() {
     const poly_type* sub_tag = tag_of<P3Sub>();
     CHECK(base_tag != nullptr && base_tag->binding_index != nullptr);
     CHECK(sub_tag != nullptr && sub_tag->binding_index != nullptr);
+    CHECK(base_tag->binding_index->unique_hashes);
+    CHECK(sub_tag->binding_index->unique_hashes);
 
     P3Base b;
     P3Sub s;

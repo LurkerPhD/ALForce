@@ -45,6 +45,11 @@ inline constexpr size_t _clamp_char_len(T n) {
 // with spaces to the longer length (Fortran CHARACTER semantics).
 inline int fortran_str_compare(const char* a, size_t alen,
                                const char* b, size_t blen) {
+    if (alen == 1 && blen == 1) {
+        unsigned char ca = static_cast<unsigned char>(a[0]);
+        unsigned char cb = static_cast<unsigned char>(b[0]);
+        return static_cast<int>(ca) - static_cast<int>(cb);
+    }
     size_t maxlen = alen > blen ? alen : blen;
     for (size_t i = 0; i < maxlen; i++) {
         unsigned char ca = (i < alen) ? static_cast<unsigned char>(a[i]) : ' ';
@@ -107,9 +112,13 @@ template<typename SA, typename SB> struct _fstr_concat;
 // ── Shared CHARACTER buffer primitives ──────────────────────────
 namespace detail {
 
-inline void assign_char_buf(char* dst, size_t dst_len,
-                            const char* src, size_t src_len) {
-    if (!dst || dst_len == 0) return;
+__attribute__((always_inline)) inline void assign_char_buf(
+        char* dst, size_t dst_len, const char* src, size_t src_len) {
+    if (__builtin_expect(!dst || dst_len == 0, 0)) return;
+    if (dst_len == 1) {
+        dst[0] = (src && src_len >= 1) ? src[0] : ' ';
+        return;
+    }
     if (!src) src_len = 0;
     const size_t copy = src_len < dst_len ? src_len : dst_len;
     if (copy > 0) std::memmove(dst, src, copy);
@@ -1094,12 +1103,12 @@ public:
     // ── Fortran assignment: copy src into this buffer, space-padded ──
 
     // Core assign: copy n chars from s, pad rest with spaces
-    void assign(const char* s, size_t n) {
+    __attribute__((always_inline)) void assign(const char* s, size_t n) {
         detail::assign_char_buf(data_, len_, s, n);
     }
 
     // Assign from fstring_view
-    fstring_view& operator=(const fstring_view& rhs) {
+    __attribute__((always_inline)) fstring_view& operator=(const fstring_view& rhs) {
         assign(rhs.data_, rhs.len_);
         return *this;
     }
@@ -1108,7 +1117,7 @@ public:
     // CHARACTER variable writing into an assumed-length CHARACTER array
     // element, e.g. ``WORDS(NUM_WORDS) = WORD`` with both LEN=MWLEN).
     template<size_t M>
-    fstring_view& operator=(const fstring<M>& rhs) {
+    __attribute__((always_inline)) fstring_view& operator=(const fstring<M>& rhs) {
         assign(rhs.data(), rhs.capacity());
         return *this;
     }
@@ -1126,13 +1135,13 @@ public:
     fstring_view& operator=(const substr_proxy<S>& rhs);
 
     // Assign from char literal / single char: str = 'x'
-    fstring_view& operator=(char c) {
+    __attribute__((always_inline)) fstring_view& operator=(char c) {
         detail::assign_char_buf(data_, len_, &c, 1);
         return *this;
     }
 
     // Assign from const char* (string literal): str = "xy"
-    fstring_view& operator=(const char* s) {
+    __attribute__((always_inline)) fstring_view& operator=(const char* s) {
         assign(s, s ? std::strlen(s) : 0);
         return *this;
     }
@@ -4260,7 +4269,7 @@ inline fortran_char& fortran_char::operator=(const _fstr_concat<SA, SB>& rhs) {
 // (perf_maxreq_char_loop.f).
 template<typename A, typename B,
          std::enable_if_t<is_char_scalar_v<A> && is_char_scalar_v<B>, int> = 0>
-inline int char_compare(const A& a, const B& b) {
+__attribute__((always_inline)) inline int char_compare(const A& a, const B& b) {
     using TA = char_scalar_traits<remove_cvref_t<A>>;
     using TB = char_scalar_traits<remove_cvref_t<B>>;
     if constexpr (TA::length_kind == char_length_kind::compile_time
@@ -4268,33 +4277,43 @@ inline int char_compare(const A& a, const B& b) {
                   && TA::static_len == TB::static_len) {
         if constexpr (TA::static_len == 0) {
             return 0;
+        } else if constexpr (TA::static_len == 1) {
+            return static_cast<int>(static_cast<unsigned char>(TA::data(a)[0]))
+                 - static_cast<int>(static_cast<unsigned char>(TB::data(b)[0]));
         } else {
             return std::memcmp(TA::data(a), TB::data(b), TA::static_len);
         }
     } else {
-        return fortran_str_compare(TA::data(a), TA::len(a),
-                                   TB::data(b), TB::len(b));
+        const char* pa = TA::data(a);
+        const size_t la = TA::len(a);
+        const char* pb = TB::data(b);
+        const size_t lb = TB::len(b);
+        if (la == 1 && lb == 1) {
+            return static_cast<int>(static_cast<unsigned char>(pa[0]))
+                 - static_cast<int>(static_cast<unsigned char>(pb[0]));
+        }
+        return fortran_str_compare(pa, la, pb, lb);
     }
 }
 
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator==(const A& a, const B& b) { return char_compare(a, b) == 0; }
+__attribute__((always_inline)) inline bool operator==(const A& a, const B& b) { return char_compare(a, b) == 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator!=(const A& a, const B& b) { return char_compare(a, b) != 0; }
+__attribute__((always_inline)) inline bool operator!=(const A& a, const B& b) { return char_compare(a, b) != 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator<(const A& a, const B& b) { return char_compare(a, b) < 0; }
+__attribute__((always_inline)) inline bool operator<(const A& a, const B& b) { return char_compare(a, b) < 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator<=(const A& a, const B& b) { return char_compare(a, b) <= 0; }
+__attribute__((always_inline)) inline bool operator<=(const A& a, const B& b) { return char_compare(a, b) <= 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator>(const A& a, const B& b) { return char_compare(a, b) > 0; }
+__attribute__((always_inline)) inline bool operator>(const A& a, const B& b) { return char_compare(a, b) > 0; }
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>, int> = 0>
-inline bool operator>=(const A& a, const B& b) { return char_compare(a, b) >= 0; }
+__attribute__((always_inline)) inline bool operator>=(const A& a, const B& b) { return char_compare(a, b) >= 0; }
 
 template<typename A, typename B,
          std::enable_if_t<is_f2c_char_binary_op_v<A, B>
@@ -4359,7 +4378,7 @@ inline fstring_view& fstring_view::operator=(const fortran_char& rhs) {
     return *this;
 }
 template<typename S>
-inline fstring_view& fstring_view::operator=(const substr_proxy<S>& rhs) {
+__attribute__((always_inline)) inline fstring_view& fstring_view::operator=(const substr_proxy<S>& rhs) {
     assign(rhs.data(), rhs.size());
     return *this;
 }

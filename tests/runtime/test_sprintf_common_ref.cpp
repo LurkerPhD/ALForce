@@ -96,6 +96,13 @@ void test_sprintf_list_directed_common_ref() {
     const std::string s = str_of(out);
     // Must format as floating-point (3.25), NOT truncated to int "3"
     assert(s.find("3.25") != std::string::npos);
+
+    alignas(16) char raw[32] = {};
+    auto cr_s = f2c::alias<f2c::fstring<5>>(raw);
+    cr_s = "HELLO";
+    f2c::fstring<16> out_s;
+    f2c::sprintf(out_s), cr_s;
+    assert(str_of(out_s).find("HELLO") != std::string::npos);
 }
 
 }  // namespace

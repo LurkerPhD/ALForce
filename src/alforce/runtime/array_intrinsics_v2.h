@@ -2376,11 +2376,29 @@ inline auto norm2(const A& a) {
     if constexpr (Traits::has_data) {
         if (Traits::runtime_contiguous(a)) {
             const auto* d = Traits::data(a);
+            // Fast single-pass sum-of-squares (0 divisions) when result stays
+            // strictly inside the safe IEEE-754 non-underflow/non-overflow band;
+            // zero, subnormal, huge, Inf, and NaN fall through to scaled 2-pass.
+            T s_fast = T(0);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#elif defined(__clang__)
+#pragma unroll 4
+#endif
+            for (std::size_t i = 0; i < n; ++i) {
+                const T v = static_cast<T>(d[i]);
+                s_fast += v * v;
+            }
+            constexpr T min_safe = sizeof(T) >= 8 ? static_cast<T>(1e-290) : static_cast<T>(1e-30);
+            constexpr T max_safe = sizeof(T) >= 8 ? static_cast<T>(1e290) : static_cast<T>(1e30);
+            if (__builtin_expect(s_fast > min_safe && s_fast < max_safe, 1)) {
+                return static_cast<T>(std::sqrt(s_fast));
+            }
             for (std::size_t i = 0; i < n; ++i) {
                 const T v = std::abs(static_cast<T>(d[i]));
-                if (v > scale) scale = v;
+                if (v > scale || std::isnan(v)) scale = v;
             }
-            if (scale == T(0)) return T(0);
+            if (scale == T(0) || std::isinf(scale) || std::isnan(scale)) return scale;
             T s = T(0);
             for (std::size_t i = 0; i < n; ++i) {
                 const T q = static_cast<T>(d[i]) / scale;
@@ -2391,9 +2409,9 @@ inline auto norm2(const A& a) {
     }
     for (std::size_t i = 0; i < n; ++i) {
         const T v = std::abs(static_cast<T>(Traits::flat_elem(a, i)));
-        if (v > scale) scale = v;
+        if (v > scale || std::isnan(v)) scale = v;
     }
-    if (scale == T(0)) return T(0);
+    if (scale == T(0) || std::isinf(scale) || std::isnan(scale)) return scale;
     T s = T(0);
     for (std::size_t i = 0; i < n; ++i) {
         const T q = static_cast<T>(Traits::flat_elem(a, i)) / scale;
@@ -3078,6 +3096,35 @@ inline arr<T, 2> _mm_ptr2_copy_slow(const ptr_array<T, 2>& p) {
     return p.template to_arr_ranked<2>();
 }
 
+template<typename T>
+__attribute__((always_inline)) inline bool _mm_ptr2_col_contig(const ptr_array<T, 2>& p) noexcept {
+    return p.stride_ == 1 && p.data_ != nullptr
+        && (p.steps_[0] == 0 || p.steps_[0] == 1)
+        && (p.steps_[2] | p.steps_[3] | p.steps_[4] | p.steps_[5] | p.steps_[6]) == 0;
+}
+
+template<typename T>
+__attribute__((always_inline)) inline std::ptrdiff_t _mm_ptr2_ld(const ptr_array<T, 2>& p) noexcept {
+    return p.steps_[1] != 0 ? static_cast<std::ptrdiff_t>(p.steps_[1])
+                            : static_cast<std::ptrdiff_t>(p.extent(0));
+}
+
+template<typename T>
+__attribute__((always_inline)) inline void _mm_strided_small(
+    T* __restrict c, const T* __restrict a, std::ptrdiff_t lda,
+    const T* __restrict b, std::ptrdiff_t ldb, int m, int k, int n) noexcept {
+    for (int j = 0; j < n; ++j) {
+        const T* __restrict bp = b + static_cast<std::ptrdiff_t>(j) * ldb;
+        T* __restrict cp = c + static_cast<std::ptrdiff_t>(j) * m;
+        for (int i = 0; i < m; ++i) cp[i] = T(0);
+        for (int l = 0; l < k; ++l) {
+            const T bv = bp[l];
+            const T* __restrict ap = a + static_cast<std::ptrdiff_t>(l) * lda;
+            for (int i = 0; i < m; ++i) cp[i] += ap[i] * bv;
+        }
+    }
+}
+
 template<typename T, std::enable_if_t<_is_array_elem_v<T> && !_ptr_runtime_char_v<T>, int> = 0>
 inline arr<T, 2> matmul(const ptr_array<T, 2>& a, const ptr_array<T, 2>& b) {
     if (_mm_ptr2_is_contig(a) && _mm_ptr2_is_contig(b)) {
@@ -3085,6 +3132,15 @@ inline arr<T, 2> matmul(const ptr_array<T, 2>& a, const ptr_array<T, 2>& b) {
         arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
         _mm_kernel(r._data.data(), a.data_, b.data_, m, k, n);
         return r;
+    }
+    if (_mm_ptr2_col_contig(a) && _mm_ptr2_col_contig(b)) {
+        const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+        if (m > 0 && k > 0 && n > 0 && m <= 16 && k <= 16 && n <= 16) {
+            arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+            _mm_strided_small(r._data.data(), a.data_, _mm_ptr2_ld(a),
+                              b.data_, _mm_ptr2_ld(b), m, k, n);
+            return r;
+        }
     }
     return matmul(_mm_ptr2_copy_slow(a), _mm_ptr2_copy_slow(b));
 }
@@ -3097,6 +3153,15 @@ inline arr<T, 2> matmul(const arr<T, 2>& a, const ptr_array<T, 2>& b) {
         _mm_kernel(r._data.data(), a.data(), b.data_, m, k, n);
         return r;
     }
+    if (a.contiguous() && _mm_ptr2_col_contig(b)) {
+        const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+        if (m > 0 && k > 0 && n > 0 && m <= 16 && k <= 16 && n <= 16) {
+            arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+            _mm_strided_small(r._data.data(), a.data(), static_cast<std::ptrdiff_t>(m),
+                              b.data_, _mm_ptr2_ld(b), m, k, n);
+            return r;
+        }
+    }
     return matmul(a, _mm_ptr2_copy_slow(b));
 }
 
@@ -3107,6 +3172,15 @@ inline arr<T, 2> matmul(const ptr_array<T, 2>& a, const arr<T, 2>& b) {
         arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
         _mm_kernel(r._data.data(), a.data_, b.data(), m, k, n);
         return r;
+    }
+    if (_mm_ptr2_col_contig(a) && b.contiguous()) {
+        const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+        if (m > 0 && k > 0 && n > 0 && m <= 16 && k <= 16 && n <= 16) {
+            arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+            _mm_strided_small(r._data.data(), a.data_, _mm_ptr2_ld(a),
+                              b.data(), static_cast<std::ptrdiff_t>(k), m, k, n);
+            return r;
+        }
     }
     return matmul(_mm_ptr2_copy_slow(a), b);
 }
@@ -3235,6 +3309,17 @@ inline arr<std::decay_t<f2c_elem_t<A>>, 2> transpose(const A& a) {
         const int n = static_cast<int>(Traits::extent(a, 1));
         arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{n, m});
         T* __restrict rp = r._data.data();
+        if constexpr (_is_mm_ranked_ptr2_v<std::decay_t<A>>) {
+            if (_mm_ptr2_col_contig(a)) {
+                const T* ap = a.data_;
+                const std::ptrdiff_t lda = _mm_ptr2_ld(a);
+                for (int j = 0; j < m; ++j)
+                    for (int i = 0; i < n; ++i)
+                        rp[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] =
+                            ap[static_cast<std::ptrdiff_t>(j) + static_cast<std::ptrdiff_t>(i) * lda];
+                return r;
+            }
+        }
         if constexpr (Traits::has_data) {
             if (Traits::runtime_contiguous(a)) {
                 const auto* ap = Traits::data(a);

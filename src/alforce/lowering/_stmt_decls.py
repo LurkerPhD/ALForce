@@ -320,7 +320,7 @@ def _program_parent_index(
     return program.cached_analysis("program_parent_index", _compute)
 
 
-_SMALL_FARRS_MAX_ELEMS = 64
+_SMALL_FARRS_MAX_ELEMS = 128
 _SMALL_FARRS_SAFE_INTRINSICS = frozenset({
     "abs",
     "dot_product",

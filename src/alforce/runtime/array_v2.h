@@ -2139,6 +2139,21 @@ struct arr {
         if constexpr (_is_ew_expr<V>::value) {
             if (_assign_ew(other)) return *this;
         }
+        using DV = std::decay_t<V>;
+        if constexpr (is_f2c_array_v<DV>) {
+            if constexpr (array_traits<DV>::has_data) {
+                const int cap = capacity();
+                if (cap > 0 && contiguous() && array_traits<DV>::runtime_contiguous(other)) {
+                    const int sz = static_cast<int>(array_traits<DV>::size(other));
+                    const int n = cap < sz ? cap : sz;
+                    if (n > 0) {
+                        T* dest = _is_view() ? _view_ptr : _data.data();
+                        _assign_run(dest, array_traits<DV>::data(other), n);
+                    }
+                    return *this;
+                }
+            }
+        }
         return _assign_from_to_arr(other);
     }
 
@@ -3090,8 +3105,17 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
                  && !std::is_same_v<std::decay_t<SliceLike>, arr<T, 1>>
                  && !_is_section_view_1d_v<SliceLike>, int> = 0>
     __attribute__((always_inline)) section_view_1d& operator=(const SliceLike& src) {
-        if constexpr (_is_ew_expr<std::decay_t<SliceLike>>::value) {
+        using DS = std::decay_t<SliceLike>;
+        if constexpr (_is_ew_expr<DS>::value) {
             if (_assign_ew(src)) return *this;
+        }
+        if constexpr (is_f2c_array_v<DS>) {
+            if constexpr (array_traits<DS>::has_data) {
+                if (array_traits<DS>::runtime_contiguous(src)) {
+                    return _assign_from_ptr(array_traits<DS>::data(src),
+                                            static_cast<int>(array_traits<DS>::size(src)), 1);
+                }
+            }
         }
         return _assign_from_to_arr(src);
     }
@@ -3782,7 +3806,8 @@ public:
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs>, int> = 0>
     __attribute__((always_inline)) farrs& operator=(const V& v) {
-        if constexpr (_is_ew_expr<std::decay_t<V>>::value && _is_ew_elem_v<T> && R == 1) {
+        using DV = std::decay_t<V>;
+        if constexpr (_is_ew_expr<DV>::value && _is_ew_elem_v<T>) {
             if (v._lin() && v._n() == _total) {
                 const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(_buf);
                 const std::uintptr_t lo = base;
@@ -3793,6 +3818,16 @@ public:
                     } else {
                         for (int i = 0; i < _total; ++i) _buf[i] = static_cast<T>(v._at(i));
                     }
+                    return *this;
+                }
+            }
+        }
+        if constexpr (is_f2c_array_v<DV> && !std::is_same_v<DV, farrs>) {
+            if constexpr (array_traits<DV>::has_data) {
+                if (array_traits<DV>::runtime_contiguous(v)) {
+                    const int sz = static_cast<int>(array_traits<DV>::size(v));
+                    const int n = _total < sz ? _total : sz;
+                    if (n > 0) _assign_run(_buf, array_traits<DV>::data(v), n);
                     return *this;
                 }
             }
@@ -3854,10 +3889,12 @@ public:
         return _r.step == 1 ? _as_arr().slice(_r)
                             : _as_arr().slice_stride(_r); }
 
+    __attribute__((always_inline))
     auto operator()(F2C_SEC_R x1, F2C_SEC_R x2) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
         return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    __attribute__((always_inline))
     auto operator()(F2C_SEC_R x1, F2C_SEC_R x2) const {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));
@@ -7379,8 +7416,55 @@ public:
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
     __attribute__((always_inline))
     arrs_section& operator=(const V& v) {
-        if constexpr (_is_ew_expr<V>::value) {
+        using DV = std::decay_t<V>;
+        if constexpr (_is_ew_expr<DV>::value) {
             if (_assign_ew(v)) return *this;
+            return _assign_slow(v);
+        } else if constexpr (R >= 2 && is_f2c_array_v<DV>) {
+            if constexpr (array_traits<DV>::has_data
+                          && f2c_result_rank_v<DV> == 2
+                          && _is_array_elem_v<T>
+                          && _is_array_elem_v<std::decay_t<f2c_elem_t<DV>>>) {
+                using Traits = array_traits<DV>;
+                using U = std::decay_t<f2c_elem_t<DV>>;
+                T* db = nullptr;
+                int dc0 = 0, ds0 = 0, dc1 = 0, ds1 = 0;
+                if (Traits::runtime_contiguous(v) && _plane2d(db, dc0, ds0, dc1, ds1)) {
+                    const int n_src = static_cast<int>(Traits::size(v));
+                    if (dc0 > 0 && dc1 > 0 && n_src == dc0 * dc1) {
+                        const U* sb = Traits::data(v);
+                        const std::ptrdiff_t dsp0 = static_cast<std::ptrdiff_t>(dc0 - 1) * ds0;
+                        const std::ptrdiff_t dsp1 = static_cast<std::ptrdiff_t>(dc1 - 1) * ds1;
+                        const std::ptrdiff_t dmn = (dsp0 < 0 ? dsp0 : 0) + (dsp1 < 0 ? dsp1 : 0);
+                        const std::ptrdiff_t dmx = (dsp0 > 0 ? dsp0 : 0) + (dsp1 > 0 ? dsp1 : 0);
+                        const std::uintptr_t dlo = reinterpret_cast<std::uintptr_t>(db + dmn);
+                        const std::uintptr_t dhi = reinterpret_cast<std::uintptr_t>(db + dmx) + sizeof(T) - 1;
+                        const std::uintptr_t slo = reinterpret_cast<std::uintptr_t>(sb);
+                        const std::uintptr_t shi = reinterpret_cast<std::uintptr_t>(sb + n_src - 1) + sizeof(U) - 1;
+                        if (dhi < slo || shi < dlo) {
+                            if (ds0 == 1) {
+                                for (int j = 0; j < dc1; ++j) {
+                                    T* __restrict dcol = db + static_cast<std::ptrdiff_t>(j) * ds1;
+                                    const U* __restrict scol = sb + static_cast<std::ptrdiff_t>(j) * dc0;
+                                    if constexpr (std::is_same_v<T, U> && std::is_trivially_copyable_v<T>) {
+                                        detail::raw_memcpy(dcol, scol, static_cast<std::size_t>(dc0) * sizeof(T));
+                                    } else {
+                                        for (int i = 0; i < dc0; ++i) dcol[i] = static_cast<T>(scol[i]);
+                                    }
+                                }
+                            } else {
+                                for (int j = 0; j < dc1; ++j) {
+                                    T* dcol = db + static_cast<std::ptrdiff_t>(j) * ds1;
+                                    const U* scol = sb + static_cast<std::ptrdiff_t>(j) * dc0;
+                                    for (int i = 0; i < dc0; ++i)
+                                        dcol[static_cast<std::ptrdiff_t>(i) * ds0] = static_cast<T>(scol[i]);
+                                }
+                            }
+                            return *this;
+                        }
+                    }
+                }
+            }
             return _assign_slow(v);
         } else {
             return _assign_slow(v);
@@ -9049,7 +9133,24 @@ struct _ew_ranked {
     arr<value_type, R> to_arr() const { return _e.template to_arr_ranked<R>(); }
     template<int SR = R>
     arr<value_type, SR> to_arr_ranked() const { return _e.template to_arr_ranked<SR>(); }
+
+    // Forward lazy element-wise hooks when wrapping an _ew_* expression so
+    // reductions like sum(as_rank<1>(...)) stay completely fused without
+    // falling through to generic flat_elem().
+    __attribute__((always_inline)) int _n() const { return _e._n(); }
+    __attribute__((always_inline)) bool _lin() const { return _e._lin(); }
+    __attribute__((always_inline)) bool _unit() const { return _e._unit(); }
+    __attribute__((always_inline)) auto _at_u(int i) const { return _e._at_u(i); }
+    __attribute__((always_inline)) auto _at(int i) const { return _e._at(i); }
+    __attribute__((always_inline)) auto _atg(int i) const { return _e._atg(i); }
+    __attribute__((always_inline)) bool _clash(std::uintptr_t lo, std::uintptr_t hi,
+                                               std::uintptr_t db, std::ptrdiff_t ds) const {
+        return _e._clash(lo, hi, db, ds);
+    }
 };
+
+template<int R, typename E>
+struct _is_ew_expr<_ew_ranked<R, E>> : _is_ew_expr<std::decay_t<E>> {};
 
 template<int R, typename E>
 struct array_traits<_ew_ranked<R, E>> {

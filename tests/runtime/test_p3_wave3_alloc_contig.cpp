@@ -65,7 +65,7 @@ int main() {
                 for (int i = 1; i <= 3; ++i)
                     d4(i, j, k, l) = 1000.0 * l + 100.0 * k + 10.0 * j + i;
     auto sl = d4(f2c::sec::all, 2, 1, 2);
-    static_assert(std::is_same_v<decltype(sl), f2c::section_view_1d<double, 4, false>>);
+    static_assert(std::is_same_v<decltype(sl), f2c::section_view_1d<double, 4, true>>);
     assert(sl.contiguous() && sl.size() == 3);
     assert(near(sl.flat_elem(0), 2121.0) && near(sl.flat_elem(2), 2123.0));
     assert(f2c::size<f2c_i4>(d4) == 24);

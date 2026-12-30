@@ -4929,7 +4929,7 @@ inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
 // One lookup for every polymorphic representation, because the question —
 // "the object's dynamic type" — is one question and each representation
 // keeps the tag in its own field.
-__attribute__((always_inline)) inline void* poly_binding_addr_resolved(
+__attribute__((always_inline, pure)) inline void* poly_binding_addr_resolved(
         const poly_type* tag, poly_binding_key key) {
     if (__builtin_expect(tag == nullptr || key.name == nullptr, 0)) return nullptr;
     if (const poly_binding_index* idx = tag->binding_index) {

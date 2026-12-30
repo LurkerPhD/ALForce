@@ -371,12 +371,12 @@ contains
   subroutine work(n)
     integer, intent(in) :: n
     real :: elem_only(2, 3)
-    real :: whole_used(100)
+    real :: whole_used(200)
     real :: small_whole(4)
     type(pt) :: dt_arr(3)
     integer :: i, vals(2)
     elem_only(1, 2) = 5.0
-    call take_whole(whole_used, 100)
+    call take_whole(whole_used, 200)
     call take_whole(small_whole, 4)
     dt_arr(1)%x = elem_only(1, 2)
     vals = [(i * 2, i = 1, 2)]
@@ -414,7 +414,7 @@ end module w2_m
         assert "f2c_i4 i = {0};" in cpp
         assert "f2c::fstrs_view s(static_cast<char*>(_p_s), _f2c_len_s," in cpp
         assert "f2c::ido(1, 2, [=](f2c_i4 i){ return i * 2; })" in cpp
-    assert "f2c::array<f2c_r4> whole_used({100}, f2c_r4{});" in cpp_on
-    assert "f2c::array<f2c_r4> whole_used(100);" in cpp_off
+    assert "f2c::array<f2c_r4> whole_used({200}, f2c_r4{});" in cpp_on
+    assert "f2c::array<f2c_r4> whole_used(200);" in cpp_off
 
 

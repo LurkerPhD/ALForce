@@ -10,6 +10,7 @@
 // float* via common_ref::operator& and copied 8 bytes per 4-byte float,
 // doubling the payload and corrupting INP1/INP2 (237 diffs on T01-23-1A).
 
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdio>

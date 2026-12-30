@@ -4,6 +4,7 @@
 //   3. f2c::direct_1based_view for farrs and farrs_view (1-based & non-1-based)
 //   4. f2c::char_value(fstring_dyn&&) zero-copy move + ternary disambiguation
 
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdint>

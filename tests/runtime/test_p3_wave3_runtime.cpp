@@ -7,6 +7,7 @@
 //   6. Small 6x6 / 3x3 matmul + contiguous fortran_array matmul
 
 #include "runtime/common.h"
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdint>

@@ -77,6 +77,7 @@ foreach(S ${NATIVE_SRCS})
     list(APPEND FORT_OBJS "${FORT_OBJ}")
 endforeach()
 
+file(GLOB _F2C_RT_HEADERS "${F2C_PROJ_ROOT}/src/alforce/runtime/*.h")
 set(CPP_OBJS "")
 foreach(S ${GENERATED_CPP})
     get_filename_component(S_BASE "${S}" NAME_WE)
@@ -86,7 +87,7 @@ foreach(S ${GENERATED_CPP})
         COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17 -Wno-narrowing -Wno-stringop-overflow
             -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src/alforce"
             -c "${S}" -o "${CPP_OBJ}"
-        DEPENDS "${S}"
+        DEPENDS "${S}" ${_F2C_RT_HEADERS}
         COMMENT "C++ compile: ${S_BASE}.cpp")
     list(APPEND CPP_OBJS "${CPP_OBJ}")
 endforeach()

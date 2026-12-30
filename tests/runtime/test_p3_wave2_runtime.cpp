@@ -7,6 +7,7 @@
 //   5. pow_int (real/int/complex fast exponents) & sum(pow(farrs<double,3,1>, 2))
 
 #include "runtime/common.h"
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdint>

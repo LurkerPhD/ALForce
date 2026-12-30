@@ -2,6 +2,7 @@
 // (f2c::array<T, Rank, f2c::alloc> / f2c::fortran_array_alloc<T, Rank>).
 
 #include "runtime/common.h"
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdio>

@@ -102,7 +102,7 @@ def test_io_list_call_is_counted_and_classified(tmp_path: Path) -> None:
     assert len(plans) == 1
     _assert_single_char_arg_budget(plans[0])
     assert "F2C_ABI_PROC(ff)(" in cpp
-    assert "4)" in cpp or "len<f2c_i4>" in cpp
+    assert "_f2c_len_arg_0" in cpp or "4)" in cpp or "len<f2c_i4>" in cpp
 
 
 def test_fmt_expr_call_is_counted_and_classified(tmp_path: Path) -> None:

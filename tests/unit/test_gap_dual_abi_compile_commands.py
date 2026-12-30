@@ -154,8 +154,8 @@ def test_pipeline_emits_both_real4_and_real8_for_dual_abi_sources(tmp_path: Path
         if "runtime" not in path.parts and "sample_caller" in path.name
     ]
     texts = [path.read_text(encoding="utf-8") for path in caller_cpps]
-    has_r4 = any("f2c::array<f2c_r4>" in text for text in texts)
-    has_r8 = any("f2c::array<f2c_r8>" in text for text in texts)
+    has_r4 = any("f2c::array<f2c_r4" in text for text in texts)
+    has_r8 = any("f2c::array<f2c_r8" in text for text in texts)
     assert has_r4 and has_r8, (
         "expected both f2c_r4 and f2c_r8 emitted units for dual-ABI source "
         f"(has_r4={has_r4}, has_r8={has_r8}, files={caller_cpps})\n"

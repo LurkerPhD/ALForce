@@ -193,7 +193,7 @@ struct UnfBuf {
 private:
     __attribute__((noinline)) void _grow(size_t need) {
         size_t ncap = _cap * 2;
-        if (ncap < (size_t(1) << 16)) ncap = size_t(1) << 16;
+        if (ncap < (size_t(1) << 17)) ncap = size_t(1) << 17;
         if (ncap < need) ncap = need;
         unsigned char* nd = new unsigned char[ncap];
         if (_len > 0) std::memcpy(nd, _data, _len);
@@ -297,6 +297,11 @@ struct UnitInfo {
     // decimal separator, and hence which one cannot separate list values.
     std::string decimal;
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
+    // Cached FILE* offsets for sequential formatted fgets reads on pure-C++
+    // units: enables O(1) in-buffer BACKSPACE without backward scanning or
+    // per-line ftell() syscalls.  Cleared on any write/reposition/non-fgets read.
+    long fmt_read_pos = -1;
+    long last_fmt_rec_start = -1;
     // ── Sequential-WRITE truncate guard ──
     // Known file end (exclusive) after this unit's last sequential write.
     // The Fortran "sequential write truncates old content" semantics only
@@ -468,10 +473,16 @@ struct UnitInfo {
     //    MUST preserve nonadv_pending, record_open, record_pad, sep_pending,
     //    eof_read_pending, and bof_after_rewind (R3: INQUIRE(SIZE=) during
     //    non-advancing READ must not disrupt the pending record).
+    void invalidate_fmt_read_cache() {
+        fmt_read_pos = -1;
+        last_fmt_rec_start = -1;
+    }
+
     void invalidate_position_cache() {
         fmt_append_pos = -1;
         seq_trunc_end = -1;
         unformatted_rec_end = -1;
+        invalidate_fmt_read_cache();
     }
 
     // 3) Flush pending user-space output (unf_buf or fast-append stdio
@@ -521,6 +532,7 @@ struct UnitInfo {
         if (record_open && target) {
             std::fputc('\n', target);
             std::fflush(target);
+            invalidate_fmt_read_cache();
             if (fmt_append_pos >= 0) {
                 fmt_append_pos += 1;
                 seq_trunc_end = fmt_append_pos;
@@ -576,11 +588,13 @@ struct UnitInfo {
         long new_pos = fmt_append_pos + static_cast<long>(bytes);
         seq_trunc_end = new_pos;
         fmt_append_pos = new_pos;
+        invalidate_fmt_read_cache();
     }
 
     void record_formatted_write_pos(long pos, bool allow_fast_append) {
         if (is_sequential) seq_trunc_end = pos;
         if (allow_fast_append) fmt_append_pos = pos;
+        invalidate_fmt_read_cache();
     }
 
     void record_nonadv_cursor_pos(long end_pos, long cursor_pos, long pad,
@@ -589,6 +603,7 @@ struct UnitInfo {
         fmt_append_pos = allow_fast_append ? cursor_pos : -1;
         record_pad = pad;
         record_open = true;
+        invalidate_fmt_read_cache();
     }
 
     void mark_record_open(bool clear_sep = false) {
@@ -1460,6 +1475,8 @@ public:
         if (UnitInfo* inf = _fast_lookup(unit)) {
             if (__builtin_expect(inf->bof_after_rewind, 0))
                 inf->bof_after_rewind = false;
+            if (__builtin_expect(inf->fmt_read_pos >= 0 || inf->last_fmt_rec_start >= 0, 0))
+                inf->invalidate_fmt_read_cache();
             out_fp = inf->fp;
             return inf;
         }
@@ -1909,6 +1926,19 @@ public:
         // first, mirroring the read-side pull in io.h.
         sync_position_from_fortran(unit);
         info.finalize_open_record(fp);
+        if (!info.is_unformatted && !info.is_stream && !info.registered_with_fortran
+            && info.fmt_append_pos < 0 && info.last_fmt_rec_start >= 0) {
+            // Fast path: rewind directly to the cached start of the last
+            // sequential formatted record (stays inside glibc's stdio read
+            // buffer with zero kernel syscalls when within the active window).
+            long target = info.last_fmt_rec_start;
+            if (fseek(fp, target, SEEK_SET) == 0) {
+                info.reset_on_reposition(fp, /*at_bof=*/false);
+                info.fmt_read_pos = target;
+                clearerr(fp);
+                return true;
+            }
+        }
         if (info.fmt_append_pos >= 0) fflush(fp);
         long pos = ftell(fp);
         if (pos <= 0) {
@@ -1919,6 +1949,8 @@ public:
         if (target < 0) return false;
         fseek(fp, target, SEEK_SET);
         info.reset_on_reposition(fp, /*at_bof=*/false);
+        if (!info.is_unformatted && !info.is_stream && !info.registered_with_fortran)
+            info.fmt_read_pos = target;
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so
@@ -2270,44 +2302,47 @@ private:
         // Read one window per chunk (1 fseek + 1 fread, or 1 pread with no
         // offset move) and scan it in memory instead.
         static constexpr long kRewindChunk = 4096;
-        auto scan_nl_back = [&](long from) -> long {
-            // Find the last '\n' strictly before `from`, or -1.  `from` is
-            // the exclusive upper bound of the region scanned.
-            long end = from;
-            while (end > 0) {
-                long lo = end - kRewindChunk;
-                if (lo < 0) lo = 0;
-                long len = end - lo;
-                char buf[kRewindChunk];
-                if (raw_fd) {
-                    // pread: the scan must not move the shared descriptor's
-                    // kernel offset (delegate_backspace's raw-fd path).
-                    if (pread(fd, buf, (size_t)len, lo) != (ssize_t)len) return -1;
-                } else {
-                    if (fseek(fp, lo, SEEK_SET) != 0) return -1;
-                    if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
-                        clearerr(fp);
-                        return -1;
-                    }
+        // Single-chunk backward newline scan: when pos sits right after a
+        // record's trailing '\n' (first_nl == pos - 1), continue scanning the
+        // SAME 4 KB window for the preceding '\n' instead of issuing a second
+        // fseek + fread over 4095 already-read bytes.
+        char buf[kRewindChunk];
+        long end = pos;
+        long first_nl = -1;
+        while (end > 0) {
+            long lo = end - kRewindChunk;
+            if (lo < 0) lo = 0;
+            long len = end - lo;
+            if (raw_fd) {
+                // pread: the scan must not move the shared descriptor's
+                // kernel offset (delegate_backspace's raw-fd path).
+                if (pread(fd, buf, (size_t)len, lo) != (ssize_t)len) return -1;
+            } else {
+                if (fseek(fp, lo, SEEK_SET) != 0) return -1;
+                if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+                    clearerr(fp);
+                    return -1;
                 }
-                for (long k = len - 1; k >= 0; --k) {
-                    if (buf[k] == '\n') return lo + k;
-                }
-                end = lo;
             }
-            return -1;
-        };
-        long first_nl = scan_nl_back(pos);
-        if (first_nl < 0) return 0;  // single-record file: record starts at BOF
-        if (pos == first_nl + 1) {
-            // Record boundary: rewind to the start of the record just
-            // consumed, i.e. just after the PRECEDING newline.
-            long second_nl = scan_nl_back(first_nl);
-            return second_nl + 1;  // just after the preceding newline
+            for (long k = len - 1; k >= 0; --k) {
+                if (buf[k] != '\n') continue;
+                long nl_pos = lo + k;
+                if (first_nl < 0) {
+                    first_nl = nl_pos;
+                    if (pos != first_nl + 1) {
+                        // Mid-record or after a newline-less final record:
+                        // current record starts right after first_nl.
+                        return first_nl + 1;
+                    }
+                    // Record boundary: keep scanning this chunk for the
+                    // preceding newline.
+                } else {
+                    return nl_pos + 1;
+                }
+            }
+            end = lo;
         }
-        // Mid-record or after a newline-less final record: the current
-        // record starts just after first_nl.
-        return first_nl + 1;
+        return 0;  // single-record file or first record: starts at BOF
     }
 
     // Delegate BACKSPACE to the Fortran runtime that owns an adopted
@@ -2871,6 +2906,12 @@ F2C_RT_INLINE bool UnitManager::open_unit(int unit, const char* filename,
         return false;  // OPEN failed
     }
     clearerr(info.fp);
+    // 64 KB stdio buffer (vs glibc's 4 KB default) eliminates split
+    // read/write syscalls on 16-80 KB scratch records and allows in-buffer
+    // BACKSPACE seeks without kernel refills.
+    if (info.fp != stdin && info.fp != stdout && info.fp != stderr) {
+        setvbuf(info.fp, nullptr, _IOFBF, 65536);
+    }
 
     // Handle POSITION
     if (position) {

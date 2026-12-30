@@ -913,8 +913,10 @@ inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c, T& status) {
         status = -1;
         return status;
     }
-    if (UnitInfo* inf = units().find_info(unit))
+    if (UnitInfo* inf = units().find_info(unit)) {
         inf->flush_pending_output(fp);
+        inf->invalidate_fmt_read_cache();
+    }
     const int ch = fgetc(fp);
     if (ch == EOF) {
         // End-of-file BLANKS the argument; a unit that is not connected (the
@@ -2379,8 +2381,11 @@ struct read_builder {
 
     // ── Unformatted record tracking ──
     int32_t _unformatted_rec_data_size = -1;  // data size from header marker
-    long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
+    long _unformatted_rec_start_pos = -1;     // file offset right after header marker
+    long _unf_bytes_read = 0;                 // data bytes consumed in current seq record
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
+    // Cached result of _fmt_has_dt(): -1 = unknown, 0 = no DT, 1 = has DT.
+    mutable int8_t _fmt_dt_cached = -1;
     // The statement's input list asked for MORE bytes than the current
     // sequential record holds (F2018 12.6.4.2): an I/O error, reported as
     // gfortran's 5016 / "I/O past end of record on unformatted file".  The
@@ -2486,7 +2491,8 @@ struct read_builder {
     explicit read_builder(FILE* f, int u = 0, UnitInfo* inf = nullptr)
         : fp(f), _info(inf), unit_num(u) {
         _record_buf[0] = '\0'; _record_len = 0;
-        if (!inf) { _mark_transfer(); _init_pread_base(); }
+        if (inf) inf->invalidate_fmt_read_cache();
+        else { _mark_transfer(); _init_pread_base(); }
     }
 
     // A READ is a data transfer: it ends the "just rewound, still at BOF"
@@ -2599,7 +2605,9 @@ struct read_builder {
           _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
+          _unf_bytes_read(other._unf_bytes_read),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
+          _fmt_dt_cached(other._fmt_dt_cached),
           _unf_short_record(other._unf_short_record),
           _unf_corrupt(other._unf_corrupt),
           _adv_no(other._adv_no), eor_label(other.eor_label),
@@ -2675,7 +2683,9 @@ struct read_builder {
             _record_consumed = other._record_consumed;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
+            _unf_bytes_read = other._unf_bytes_read;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
+            _fmt_dt_cached = other._fmt_dt_cached;
             _unf_short_record = other._unf_short_record;
             _unf_corrupt = other._unf_corrupt;
             _rejected = other._rejected;
@@ -3156,14 +3166,30 @@ struct read_builder {
             // NUL-safe (memchr finds the newline over raw bytes).  Pre-zero the
             // buffer so a stale '\n' past fgets' terminator can't fake a
             // record boundary.
+            const bool track_fmt = (_info != nullptr && _info->is_sequential
+                                    && !_info->is_unformatted && !_info->is_stream
+                                    && !_info->is_adopted && !_info->registered_with_fortran
+                                    && _info->dtio_child_depth == 0
+                                    && rec_num == 0 && !_adv_no && !_nonadv_active);
+            if (track_fmt && _info->fmt_read_pos < 0) {
+                _info->fmt_read_pos = ftell(fp);
+            }
             memset(_record_buf, 0, sizeof(_record_buf));
             if (fgets(_record_buf, (int)sizeof(_record_buf), fp) == nullptr) {
+                if (_info) _info->invalidate_fmt_read_cache();
                 _record_buf[0] = '\0';
                 _record_ended_with_nl = false;
                 return 0;
             }
             char* nl = static_cast<char*>(memchr(_record_buf, '\n', sizeof(_record_buf)));
             if (nl != nullptr) {
+                const long raw_bytes = static_cast<long>(nl - _record_buf) + 1;
+                if (track_fmt && _info->fmt_read_pos >= 0) {
+                    _info->last_fmt_rec_start = _info->fmt_read_pos;
+                    _info->fmt_read_pos += raw_bytes;
+                } else if (_info) {
+                    _info->invalidate_fmt_read_cache();
+                }
                 n = (int)(nl - _record_buf);
                 saw_nl = true;
                 // A CR immediately before the newline is a DOS record
@@ -3172,16 +3198,19 @@ struct read_builder {
                 // trailing '\r' would otherwise make the numeric parse fail.
                 if (n > 0 && _record_buf[n - 1] == '\r') _record_buf[--n] = '\0';
             } else if (!feof(fp)) {
+                if (_info) _info->invalidate_fmt_read_cache();
                 n = (int)strlen(_record_buf);
                 if (n < (int)sizeof(_record_buf) - 1) n = (int)sizeof(_record_buf) - 1;
                 saw_nl = false;
             } else {
+                if (_info) _info->invalidate_fmt_read_cache();
                 n = (int)strlen(_record_buf);
                 saw_nl = false;
             }
             _record_ended_with_nl = saw_nl;
             return n;
         }
+        if (_info) _info->invalidate_fmt_read_cache();
         // fread + rewind reader (broken-stream regime, or the first read on a
         // unit before the mode is decided).
         while (n < (int)sizeof(_record_buf) - 1) {
@@ -3467,21 +3496,27 @@ struct read_builder {
             try { units().get_info(unit_num).set_unformatted_rec_end(_pread_base); } catch (...) {}
             units().set_adopted_read_offset(unit_num, _pread_base);
         } else {
-            long _cur = ftell(fp);
-            if (_cur >= 0 && _unformatted_rec_data_size >= 0 && !end_of_file) {
-                if (_unformatted_rec_data_size > 0) {
-                    long _consumed = _cur - _unformatted_rec_start_pos;
-                    if (_consumed < _unformatted_rec_data_size) {
-                        // Under-consumed: skip remaining bytes of the record
-                        fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+            if (_unformatted_rec_data_size >= 0 && !end_of_file) {
+                if (_unformatted_rec_data_size > 0 && _unf_bytes_read < _unformatted_rec_data_size) {
+                    // Under-consumed: skip remaining bytes of the record
+                    if (_unformatted_rec_start_pos >= 0) {
+                        fseeko(fp, (off_t)(_unformatted_rec_start_pos + _unformatted_rec_data_size), SEEK_SET);
+                    } else {
+                        fseeko(fp, (off_t)(_unformatted_rec_data_size - _unf_bytes_read), SEEK_CUR);
                     }
+                    _unf_bytes_read = _unformatted_rec_data_size;
                 }
                 // Read and verify end marker (even for 0-byte records)
                 int32_t _end_marker = 0;
-                auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
-                // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
+                size_t _egot = fread(&_end_marker, sizeof(int32_t), 1, fp);
+                if (_egot == 1 && _unformatted_rec_start_pos >= 0) {
+                    long _end_pos = _unformatted_rec_start_pos + (long)_unformatted_rec_data_size
+                                    + (long)sizeof(int32_t);
+                    if (UnitInfo* _inf = _unit_info()) _inf->set_unformatted_rec_end(_end_pos);
+                    return;
+                }
             }
-            // Record position for boundary tracking
+            // Fallback boundary tracking on EOF / error / unknown start
             long _pos = ftell(fp);
             if (_pos >= 0) {
                 if (UnitInfo* _inf = _unit_info()) _inf->set_unformatted_rec_end(_pos);
@@ -3496,23 +3531,32 @@ struct read_builder {
         if (!fp || rec_num != 0) return;  // direct access doesn't use markers
         if (_is_stream()) { _unformatted_rec_marker_read = true; return; }
         _unformatted_rec_marker_read = true;
+        _unf_bytes_read = 0;
         if (_unf_pread()) {
             // Adopted Fortran-runtime stream: pread the marker at the tracked
             // offset — never move the shared kernel offset (see _unf_pread).
             if (_unf_pread_bytes(&_unformatted_rec_data_size, sizeof(int32_t)) != sizeof(int32_t)) {
-                _unformatted_rec_data_size = 0;
+                _unformatted_rec_data_size = -1;
                 end_of_file = true;  // pread past EOF returns 0 bytes
                 return;
             }
+            _unformatted_rec_start_pos = _pread_base;
         } else {
             size_t _got = fread(&_unformatted_rec_data_size, sizeof(int32_t), 1, fp);
             if (_got != 1) {
-                _unformatted_rec_data_size = 0;
+                _unformatted_rec_data_size = -1;
                 if (feof(fp)) end_of_file = true;
                 return;
             }
+            if (_info && !_info->is_adopted && !_info->registered_with_fortran
+                && !_info->is_stream && _info->is_sequential
+                && _info->unformatted_rec_end >= 0) {
+                _unformatted_rec_start_pos = _info->unformatted_rec_end
+                                             + static_cast<long>(sizeof(int32_t));
+            } else {
+                _unformatted_rec_start_pos = ftell(fp);  // right after header marker
+            }
         }
-        _unformatted_rec_start_pos = _unf_pread() ? _pread_base : ftell(fp);  // right after header marker
         if (_unformatted_rec_start_pos < 0) _unformatted_rec_start_pos = 0;
     }
 
@@ -3547,6 +3591,7 @@ struct read_builder {
     read_builder&& advance(const char* v) {
         if (v && strcasecmp(v, "NO") == 0) {
             _adv_no = true;
+            if (_info) _info->invalidate_fmt_read_cache();
             if (unit_num != 0) {
                 try {
                     auto& _i = units().get_info(unit_num);
@@ -3586,11 +3631,11 @@ struct read_builder {
     // DIRECT record is bounded by RECL — see ``_unf_direct_remaining`` — and
     // a STREAM has no markers).
     long _unf_seq_remaining() {
-        if (rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
+        if (end_of_file || rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
         if (_is_stream()) return -1;
         long here = _unf_pread()
                   ? (long)(_pread_base - _unformatted_rec_start_pos)
-                  : (long)(ftell(fp) - _unformatted_rec_start_pos);
+                  : _unf_bytes_read;
         return (long)_unformatted_rec_data_size - here;
     }
 
@@ -3647,6 +3692,7 @@ struct read_builder {
         }
         size_t got = _unf_pread() ? _unf_pread_bytes(p, n)
                                   : std::fread(p, 1, n, fp);
+        if (!_unf_pread() && seq) _unf_bytes_read += static_cast<long>(got);
         // A physical shortfall INSIDE a record whose header promised more
         // is a broken unformatted structure, never end-of-file.  A DIRECT
         // record's shortfall is that record's own error (reported by the
@@ -3665,6 +3711,7 @@ struct read_builder {
         if (rec_num == 0 || !fp) return;
         if (_direct_seek_done) return;
         _direct_seek_done = true;
+        if (_info) _info->invalidate_fmt_read_cache();
         auto& info = units().get_info(unit_num);
         if (info.recl > 0) {
             if (_unf_pread()) {
@@ -3747,24 +3794,32 @@ struct read_builder {
     // the BN/BZ/P scan that goes with it).
     bool _fmt_has_dt() const {
         if (!fmt) return false;
+        if (__builtin_expect(_fmt_dt_cached >= 0, 1))
+            return _fmt_dt_cached != 0;
+        bool found = false;
         for (const char* q = fmt; *q; ++q) {
-            if (*q == '\'' || *q == '"') {          // quoted literal text
-                char quote = *q++;
+            char c0 = q[0];
+            if (c0 == '\'' || c0 == '"') {          // quoted literal text
+                char quote = c0;
+                ++q;
                 while (*q && *q != quote) ++q;
                 if (!*q) break;
                 continue;
             }
-            if (toupper((unsigned char)q[0]) != 'D') continue;
-            if (toupper((unsigned char)q[1]) != 'T') continue;
+            if ((c0 | 0x20) != 'd') continue;
+            if ((q[1] | 0x20) != 't') continue;
             // `DT` is the descriptor, not the `D` one followed by a literal
             // `T`: the next character must not continue a descriptor body.
-            char n = q[2];
+            unsigned char n = static_cast<unsigned char>(q[2]);
             if (n == '\0' || n == ',' || n == ')' || n == '/' || n == ' ' ||
-                n == '\'' || n == '"' || n == '(' ||
-                std::isalpha((unsigned char)n) || n == '_')
-                return true;
+                n == '\'' || n == '"' || n == '(' || n == '_' ||
+                ((n | 0x20u) >= 'a' && (n | 0x20u) <= 'z')) {
+                found = true;
+                break;
+            }
         }
-        return false;
+        _fmt_dt_cached = found ? 1 : 0;
+        return found;
     }
 
     // Does the spec at the current item index say the item is transferred by
@@ -3774,6 +3829,7 @@ struct read_builder {
     // connected (measured: `read(10,fmt='(dt)',iostat=ios) i` is 5006 with
     // unit 10 closed).
     bool _dt_item() {
+        if (__builtin_expect(_fmt_dt_cached == 0, 1)) return false;
         if (!fmt || is_unformatted) return false;
         if (!_fmt_has_dt()) return false;
         if (!specs_parsed) {

@@ -2333,6 +2333,7 @@ template<typename U> struct is_common_arr : std::false_type {};
 // The array types
 template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
 template<typename U, int N> struct is_common_arr<f2c::alias_view<U, N>> : std::true_type {};
+template<typename U, int N, bool OneBased> struct is_common_arr<f2c::dyn_view<U, N, OneBased>> : std::true_type {};
 
 // ``is_common_ref`` is defined in common.h, beside the ``common_ref`` wrapper
 // it describes, and is the SINGLE definition: this header used to carry its

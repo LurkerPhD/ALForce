@@ -1477,6 +1477,10 @@ template<typename T, int... Spec>
 struct reduce_rank<farrs_view<T, Spec...>> {
     static constexpr int value = (int)sizeof...(Spec) / 2;
 };
+template<typename T, int R, bool OneBased>
+struct reduce_rank<dyn_view<T, R, OneBased>> {
+    static constexpr int value = R;
+};
 
 // The subscript vector of the first element ``wins`` accepts, over any of the
 // array representations: ``size()`` / ``extent(d)`` / ``flat_elem(i)`` are the

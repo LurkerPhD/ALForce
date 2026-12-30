@@ -2292,6 +2292,13 @@ template<typename T, int Rank>
 inline arr<T, Rank> value_of(const fortran_array<T, Rank>& v) {
     return v.to_arr();
 }
+template<typename T, int R, bool OneBased>
+inline arr<T, R> value_of(const dyn_view<T, R, OneBased>& v) {
+    arr<T, R> r(v._dims_array());
+    const int n = v.size();
+    for (int i = 0; i < n; ++i) r.data()[i] = v.flat_elem(i);
+    return r;
+}
 } // namespace f2c
 
 

@@ -6580,6 +6580,38 @@ __attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
     }
 }
 
+template <typename T, int R, bool OneBased, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<T> slice_span_1d(
+    dyn_view<T, R, OneBased>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
+template <typename T, int R, bool OneBased, typename... Args,
+          std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, int> = 0>
+__attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
+    const dyn_view<T, R, OneBased>& a, Args... args) noexcept {
+    if constexpr (((_is_span_range_arg_v<Args> ? 1 : 0) + ...) != 1) {
+        (void)a; (void)sizeof...(args);
+        return {};
+    } else {
+        const T* base = a.data();
+        std::ptrdiff_t off = 0, step = 0, n = 0;
+        _span1d_scan_shaped(a, 0, 1, off, step, n, args...);
+        const bool ok = (base != nullptr);
+        return {ok ? (base + off) : nullptr, step, n, ok};
+    }
+}
+
 // Dispatch a 1-D element-wise loop with straight-line unrolling for extents
 // 0..4 so -funroll-all-loops avoids emitting an 8-way Duff's-device entry
 // ladder for short vectors (e.g. 2/3/4-component coordinates).

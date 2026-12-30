@@ -151,8 +151,8 @@ inline alias_array_t<T, R> alias_arr(Base&& base, std::ptrdiff_t byte_off, std::
 // Extents may be any integer width (-i8 builds pass f2c_i8); they are narrowed
 // here, once.
 template<typename T, typename... Dims>
-inline alias_array_t<T, static_cast<int>(sizeof...(Dims))> view(void* p, Dims... dims) {
-    return alias_array_t<T, static_cast<int>(sizeof...(Dims))>(
+__attribute__((always_inline)) inline dyn_view<T, static_cast<int>(sizeof...(Dims)), true> view(void* p, Dims... dims) noexcept {
+    return dyn_view<T, static_cast<int>(sizeof...(Dims)), true>(
         static_cast<T*>(p),
         std::array<int, sizeof...(Dims)>{static_cast<int>(dims)...});
 }
@@ -166,8 +166,8 @@ inline std::array<int, sizeof...(Ds)> dims(Ds... ds) {
 
 // The same view over a non-1 lower bound.
 template<typename T, std::size_t N>
-inline alias_array_t<T, static_cast<int>(N)> view_lb(void* p, std::array<int, N> extents, std::array<int, N> lbs) {
-    return alias_array_t<T, static_cast<int>(N)>(static_cast<T*>(p), extents, lbs);
+__attribute__((always_inline)) inline dyn_view<T, static_cast<int>(N), false> view_lb(void* p, std::array<int, N> extents, std::array<int, N> lbs) noexcept {
+    return dyn_view<T, static_cast<int>(N), false>(static_cast<T*>(p), extents, lbs);
 }
 
 // ── OpenMP array reductions over class-type arrays ───────────────
@@ -229,6 +229,12 @@ inline arr<T, N> omp_array_reduction_view(const arr<T, N>& proto, T* p) {
 template<typename T, int... Spec>
 inline farrs_view<T, Spec...> omp_array_reduction_view(const farrs_view<T, Spec...>&, T* p) {
     return farrs_view<T, Spec...>(p);
+}
+
+template<typename T, int R, bool OneBased>
+inline dyn_view<T, R, OneBased> omp_array_reduction_view(const dyn_view<T, R, OneBased>& proto, T* p) {
+    if constexpr (OneBased) return dyn_view<T, R, true>(p, proto._dims_array());
+    else return dyn_view<T, R, false>(p, proto._dims_array(), proto._lbs_array());
 }
 
 template<typename T, int... Spec>

@@ -2980,6 +2980,16 @@ inline arr<T, static_cast<int>(sizeof...(Spec)) / 2> direct_1based_view(const fa
     return arr<T, R>(const_cast<T*>(a.data()), dims);
 }
 
+template<typename T, int R>
+inline const dyn_view<T, R, true>& direct_1based_view(const dyn_view<T, R, true>& a) noexcept {
+    return a;
+}
+
+template<typename T, int R>
+inline dyn_view<T, R, true> direct_1based_view(const dyn_view<T, R, false>& a) noexcept {
+    return dyn_view<T, R, true>(const_cast<T*>(a.data()), a._dims_array());
+}
+
 template<typename T, int Rank,
          std::enable_if_t<(Rank > 0) && !_ptr_runtime_char_v<T>, int> = 0>
 inline arr<T, Rank> direct_1based_view(const ptr_array<T, Rank>& p) {
@@ -5214,6 +5224,10 @@ inline R len(const farrs<fstring<N>, Spec...>&) {
 }
 template<typename R = f2c_i4, size_t N, int... Spec>
 inline R len(const farrs_view<fstring<N>, Spec...>&) {
+    return static_cast<R>(N);
+}
+template<typename R = f2c_i4, size_t N, int Rank, bool OneBased>
+inline R len(const dyn_view<fstring<N>, Rank, OneBased>&) {
     return static_cast<R>(N);
 }
 // LEN of a std::string — the shape the other intrinsics here already take

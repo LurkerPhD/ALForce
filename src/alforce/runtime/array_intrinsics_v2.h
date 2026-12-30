@@ -1835,10 +1835,24 @@ template<typename A,
          std::enable_if_t<is_f2c_array_v<A>
                           && _is_numeric_reduction_elem_v<f2c_elem_t<A>>,
                           int> = 0>
-inline auto sum(const A& a) {
-    using Traits = array_traits<std::decay_t<A>>;
+__attribute__((always_inline)) inline auto sum(const A& a) {
+    using DA = std::decay_t<A>;
+    using Traits = array_traits<DA>;
     using T = std::decay_t<f2c_elem_t<A>>;
     T s = reduce_ident_sum<T>();
+    if constexpr (_is_ew_expr<DA>::value) {
+        const int en = a._n();
+        if (a._lin()) {
+            if (a._unit()) {
+                for (int i = 0; i < en; ++i) s += static_cast<T>(a._at_u(i));
+            } else {
+                for (int i = 0; i < en; ++i) s += static_cast<T>(a._at(i));
+            }
+            return s;
+        }
+        for (int i = 0; i < en; ++i) s += static_cast<T>(a._atg(i));
+        return s;
+    }
     const std::size_t n = Traits::size(a);
     if constexpr (Traits::has_data) {
         if (Traits::runtime_contiguous(a)) {
@@ -5601,6 +5615,28 @@ inline arr<T, R> reshape(std::initializer_list<T> source,
 // the concrete ``int`` both overloads used to spell: a kinded inquiry result
 // matched no candidate at all (measured: ``-i8``
 // gap_dg_contiguous_8's ``reshape<2>(src, f2c::shape<f2c_i8>(res))``).
+template<int R, typename T, int N, typename S,
+         std::enable_if_t<std::is_integral_v<S>, int> = 0>
+inline arr<T, R> reshape(arr<T, N>&& source, const arr<S, 1>& shape) {
+    int dims[R];
+    long long total = 1;
+    for (int k = 0; k < R; ++k) {
+        const int e = (k < shape.capacity()) ? static_cast<int>(shape.flat_elem(k)) : 1;
+        dims[k] = e > 0 ? e : 0;
+        total *= dims[k];
+    }
+    if (!source._is_view() && total > 0
+        && total == static_cast<long long>(source.capacity())
+        && static_cast<long long>(source._data.size()) == total) {
+        arr<T, R> r;
+        for (int k = 0; k < R; ++k) r._dims[k] = dims[k];
+        r._lb.fill(1);
+        r._data = std::move(source._data);
+        r._p = r._data.data();
+        return r;
+    }
+    return _reshape_rv<R>(static_cast<const arr<T, N>&>(source), dims, T{}, nullptr);
+}
 template<int R, typename A, typename S, typename = _reshape_arr_ok<A>,
          std::enable_if_t<std::is_integral_v<S>, int> = 0>
 inline auto reshape(const A& source, const arr<S, 1>& shape) {

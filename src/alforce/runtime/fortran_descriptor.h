@@ -2251,6 +2251,49 @@ public:
             return _linear_unrolled(p0, stride, cnt, std::make_index_sequence<R>{});
         }
 
+        __attribute__((always_inline)) bool _plane2d(
+            T*& base, int& c0, std::ptrdiff_t& s0, int& c1, std::ptrdiff_t& s1) const {
+            if constexpr (R != 2 || _is_char_marker || std::is_void_v<T>) {
+                (void)base; (void)c0; (void)s0; (void)c1; (void)s1;
+                return false;
+            } else {
+                if (!_arr->is_allocated()) return false;
+                const ptrdiff_t es = _arr->_elem_span();
+                if (es != static_cast<ptrdiff_t>(sizeof(T))) return false;
+                const ptrdiff_t n0 = _triplet_count(_start[0], _end[0], _step[0]);
+                const ptrdiff_t n1 = _triplet_count(_start[1], _end[1], _step[1]);
+                c0 = static_cast<int>(n0);
+                c1 = static_cast<int>(n1);
+                if (n0 <= 0 || n1 <= 0) {
+                    base = nullptr;
+                    s0 = 1;
+                    s1 = 1;
+                    return true;
+                }
+                const int d0 = _dim[0], d1 = _dim[1];
+#ifdef F2C_ABI_IFORT
+                const ptrdiff_t sb0 = _arr->_dims()[d0].stride_bytes;
+                const ptrdiff_t sb1 = _arr->_dims()[d1].stride_bytes;
+                if ((sb0 % es) != 0 || (sb1 % es) != 0) return false;
+                const ptrdiff_t st0 = (sb0 / es) * static_cast<ptrdiff_t>(_step[0]);
+                const ptrdiff_t st1 = (sb1 / es) * static_cast<ptrdiff_t>(_step[1]);
+                const ptrdiff_t boff = _base_byte_off
+                    + (static_cast<ptrdiff_t>(_start[0]) - _arr->_lbound(d0)) * sb0
+                    + (static_cast<ptrdiff_t>(_start[1]) - _arr->_lbound(d1)) * sb1;
+#else
+                const ptrdiff_t st0 = _arr->_dims()[d0].stride * static_cast<ptrdiff_t>(_step[0]);
+                const ptrdiff_t st1 = _arr->_dims()[d1].stride * static_cast<ptrdiff_t>(_step[1]);
+                const ptrdiff_t boff = _base_byte_off
+                    + ((static_cast<ptrdiff_t>(_start[0]) - _arr->_lbound(d0)) * _arr->_dims()[d0].stride
+                     + (static_cast<ptrdiff_t>(_start[1]) - _arr->_lbound(d1)) * _arr->_dims()[d1].stride) * es;
+#endif
+                base = _arr->_elem_ptr_bytes_unchecked(boff);
+                s0 = st0;
+                s1 = st1;
+                return true;
+            }
+        }
+
         // The section as a leaf of a lazy element-wise expression (see the
         // ``_ew_*`` family in array_v2.h).  Arithmetic elements only: the
         // other element types keep their eager operators.
@@ -2272,6 +2315,12 @@ public:
             std::ptrdiff_t _stride = 1;
             int _cnt = 0;
             bool _ln = false;
+            const T* _p2 = nullptr;
+            std::ptrdiff_t _s0 = 1;
+            std::ptrdiff_t _s1 = 1;
+            int _c0 = 0;
+            int _c1 = 0;
+            bool _is2d = false;
             __attribute__((always_inline)) explicit _ew_leaf_t(const slice_view& sv)
                 : _arr(sv._arr), _base_byte_off(sv._base_byte_off) {
                 for (int k = 0; k < R; ++k) {
@@ -2282,6 +2331,13 @@ public:
                 }
                 _ln = sv._linear(_p0, _stride, _cnt);
                 if (!_ln) _cnt = static_cast<int>(sv.size());
+                if constexpr (R == 2) {
+                    T* b2 = nullptr;
+                    if (sv._plane2d(b2, _c0, _s0, _c1, _s1)) {
+                        _p2 = b2;
+                        _is2d = true;
+                    }
+                }
             }
             __attribute__((always_inline)) bool _lin() const { return _ln; }
             __attribute__((always_inline)) bool _unit() const { return _ln && _stride == 1; }
@@ -2291,8 +2347,16 @@ public:
                 if (k < 0 || k >= R) return 0;
                 return static_cast<int>(_triplet_count(_start[k], _end[k], _step[k]));
             }
+            __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+                if constexpr (R == 2) return _is2d && _c0 == c0 && _c1 == c1;
+                else { (void)c0; (void)c1; return false; }
+            }
             __attribute__((always_inline)) T _at(int i) const { return _p0[static_cast<std::ptrdiff_t>(i) * _stride]; }
             __attribute__((always_inline)) T _at_u(int i) const { return _p0[i]; }
+            __attribute__((always_inline)) T _at2(int i0, int i1) const {
+                return _p2[static_cast<std::ptrdiff_t>(i0) * _s0
+                         + static_cast<std::ptrdiff_t>(i1) * _s1];
+            }
             T _atg(int i) const {
                 ptrdiff_t rem = i;
 #ifdef F2C_ABI_IFORT
@@ -2355,6 +2419,34 @@ public:
                 if (h < lo || l > hi) return false;
                 if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
                     return false;
+                return true;
+            }
+            __attribute__((always_inline)) bool _clash2d(
+                std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+                int c0, int s0, int c1, int s1) const {
+                if (_cnt <= 0) return false;
+                std::uintptr_t l = 0, h = 0;
+                if (_ln) {
+                    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+                    const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+                        _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride);
+                    l = a < b ? a : b;
+                    h = (a < b ? b : a) + static_cast<std::uintptr_t>(sizeof(T) - 1);
+                } else {
+                    _byte_span_local(l, h);
+                    h += static_cast<std::uintptr_t>(sizeof(T) - 1);
+                }
+                if (h < lo || l > hi) return false;
+                if constexpr (R == 2) {
+                    if (_is2d
+                        && reinterpret_cast<std::uintptr_t>(_p2) == base
+                        && _c0 == c0 && _c1 == c1
+                        && _s0 == static_cast<std::ptrdiff_t>(s0)
+                        && _s1 == static_cast<std::ptrdiff_t>(s1))
+                        return false;
+                } else {
+                    (void)base; (void)c0; (void)s0; (void)c1; (void)s1;
+                }
                 return true;
             }
             arr<T, R> to_arr() const {
@@ -2922,7 +3014,7 @@ public:
         // it other than element-for-element, so the caller falls back to
         // materializing the right-hand side first (F2018 10.2.1.3).
         template <typename V>
-        __attribute__((always_inline)) bool _assign_ew(V e) {
+        __attribute__((always_inline)) bool _assign_ew(const V& e) {
             if constexpr (_is_char_marker || std::is_void_v<T> || std::is_const_v<T>) {
                 (void)e;
                 return false;
@@ -2930,7 +3022,46 @@ public:
                 const T* p0 = nullptr;
                 std::ptrdiff_t dstep = 1;
                 int n = 0;
-                if (!_linear(p0, dstep, n)) return false;
+                if (!_linear(p0, dstep, n)) {
+                    if constexpr (R == 2
+                                  && _ew_node_has_at2<V>::value
+                                  && _ew_node_has_can_at2<V>::value) {
+                        T* d0 = nullptr;
+                        int c0 = 0, c1 = 0;
+                        std::ptrdiff_t s0 = 1, s1 = 1;
+                        if (!_plane2d(d0, c0, s0, c1, s1)) return false;
+                        if (c0 <= 0 || c1 <= 0) return true;
+                        if (!e._can_at2(c0, c1)) return false;
+                        if (s0 != static_cast<int>(s0) || s1 != static_cast<int>(s1))
+                            return false;
+                        const std::ptrdiff_t sp0 = static_cast<std::ptrdiff_t>(c0 - 1) * s0;
+                        const std::ptrdiff_t sp1 = static_cast<std::ptrdiff_t>(c1 - 1) * s1;
+                        const std::ptrdiff_t mn = (sp0 < 0 ? sp0 : 0) + (sp1 < 0 ? sp1 : 0);
+                        const std::ptrdiff_t mx = (sp0 > 0 ? sp0 : 0) + (sp1 > 0 ? sp1 : 0);
+                        const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(d0 + mn);
+                        const std::uintptr_t hi = reinterpret_cast<std::uintptr_t>(d0 + mx)
+                                                + static_cast<std::uintptr_t>(sizeof(T) - 1);
+                        if (_ew_clash2d_of(e, lo, hi, reinterpret_cast<std::uintptr_t>(d0),
+                                           c0, static_cast<int>(s0), c1, static_cast<int>(s1)))
+                            return false;
+                        if (s0 == 1) {
+                            for (int j = 0; j < c1; ++j) {
+                                T* col = d0 + static_cast<std::ptrdiff_t>(j) * s1;
+                                for (int i = 0; i < c0; ++i)
+                                    col[i] = static_cast<T>(e._at2(i, j));
+                            }
+                        } else {
+                            for (int j = 0; j < c1; ++j) {
+                                T* col = d0 + static_cast<std::ptrdiff_t>(j) * s1;
+                                for (int i = 0; i < c0; ++i)
+                                    col[static_cast<std::ptrdiff_t>(i) * s0] =
+                                        static_cast<T>(e._at2(i, j));
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 if (n <= 0) return true;
                 const int en = e._n();
                 const int m = n < en ? n : en;
@@ -2944,21 +3075,37 @@ public:
                                         + static_cast<std::uintptr_t>(sizeof(T) - 1);
                 if (e._clash(lo, hi, first, dstep)) return false;
                 if (e._lin()) {
-                    if (dstep == 1) {
-                        if (e._unit()) {
-                            F2C_IVDEP
-                            for (int i = 0; i < m; ++i)
-                                d[i] = static_cast<T>(e._at_u(i));
+                    if constexpr (std::is_arithmetic_v<T>) {
+                        if (dstep == 1) {
+                            if (e._unit()) {
+                                F2C_IVDEP
+                                for (int i = 0; i < m; ++i)
+                                    d[i] = static_cast<T>(e._at_u(i));
+                            } else {
+                                F2C_IVDEP
+                                for (int i = 0; i < m; ++i)
+                                    d[i] = static_cast<T>(e._at(i));
+                            }
                         } else {
                             F2C_IVDEP
                             for (int i = 0; i < m; ++i)
-                                d[i] = static_cast<T>(e._at(i));
+                                d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                    static_cast<T>(e._at(i));
                         }
                     } else {
-                        F2C_IVDEP
-                        for (int i = 0; i < m; ++i)
-                            d[static_cast<std::ptrdiff_t>(i) * dstep] =
-                                static_cast<T>(e._at(i));
+                        if (dstep == 1) {
+                            if (e._unit()) {
+                                for (int i = 0; i < m; ++i)
+                                    d[i] = static_cast<T>(e._at_u(i));
+                            } else {
+                                for (int i = 0; i < m; ++i)
+                                    d[i] = static_cast<T>(e._at(i));
+                            }
+                        } else {
+                            for (int i = 0; i < m; ++i)
+                                d[static_cast<std::ptrdiff_t>(i) * dstep] =
+                                    static_cast<T>(e._at(i));
+                        }
                     }
                 } else {
                     for (int i = 0; i < m; ++i)
@@ -5014,11 +5161,26 @@ struct _ew_fa {
     __attribute__((always_inline)) int _parent_extent(int d) const {
         return (d >= 0 && d < R) ? _dims[d] : 0;
     }
+    __attribute__((always_inline)) bool _can_at2(int c0, int c1) const {
+        if constexpr (R == 2) return _p0 != nullptr && _dims[0] == c0 && _dims[1] == c1;
+        else { (void)c0; (void)c1; return false; }
+    }
     __attribute__((always_inline)) T _at(int i) const {
         if constexpr (R >= 2) return _p0[i];
         else return _stride0 == 1 ? _p0[i] : _p0[static_cast<std::ptrdiff_t>(i) * _stride0];
     }
     __attribute__((always_inline)) T _at_u(int i) const { return _p0[i]; }
+    __attribute__((always_inline)) T _at2(int i0, int i1) const {
+        if (_ln) {
+            return _p0[static_cast<std::ptrdiff_t>(i0)
+                     + static_cast<std::ptrdiff_t>(i1) * static_cast<std::ptrdiff_t>(_dims[0])];
+        }
+        const std::ptrdiff_t boff =
+            static_cast<std::ptrdiff_t>(i0) * _bstrides[0]
+          + static_cast<std::ptrdiff_t>(i1) * _bstrides[1];
+        return *reinterpret_cast<const T*>(
+            reinterpret_cast<const char*>(_p0) + boff);
+    }
     __attribute__((always_inline)) T _atg(int i) const {
         if (_ln) return _at(i);
         std::ptrdiff_t boff = 0;
@@ -5066,6 +5228,51 @@ struct _ew_fa {
             reinterpret_cast<const char*>(_p0) + omax)
             + static_cast<std::uintptr_t>(sizeof(T) - 1);
         return !(h < lo || l > hi);
+    }
+    __attribute__((always_inline)) bool _clash2d(
+        std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t base,
+        int c0, int s0, int c1, int s1) const {
+        if (_cnt <= 0 || !_p0) return false;
+        if (_ln) {
+            const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+            const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(
+                _p0 + static_cast<std::ptrdiff_t>(_cnt - 1) * _stride0);
+            const std::uintptr_t l = a < b ? a : b;
+            const std::uintptr_t h = (a < b ? b : a)
+                                   + static_cast<std::uintptr_t>(sizeof(T) - 1);
+            if (h < lo || l > hi) return false;
+            if constexpr (R == 2) {
+                if (a == base && _dims[0] == c0 && _dims[1] == c1
+                    && s0 == 1 && s1 == _dims[0])
+                    return false;
+            }
+            return true;
+        }
+        std::ptrdiff_t omin = 0, omax = 0;
+        for (int k = 0; k < R; ++k) {
+            if (_dims[k] > 1) {
+                const std::ptrdiff_t span =
+                    static_cast<std::ptrdiff_t>(_dims[k] - 1) * _bstrides[k];
+                if (span < 0) omin += span;
+                else omax += span;
+            }
+        }
+        const std::uintptr_t l = reinterpret_cast<std::uintptr_t>(
+            reinterpret_cast<const char*>(_p0) + omin);
+        const std::uintptr_t h = reinterpret_cast<std::uintptr_t>(
+            reinterpret_cast<const char*>(_p0) + omax)
+            + static_cast<std::uintptr_t>(sizeof(T) - 1);
+        if (h < lo || l > hi) return false;
+        if constexpr (R == 2) {
+            if (reinterpret_cast<std::uintptr_t>(_p0) == base
+                && _dims[0] == c0 && _dims[1] == c1
+                && _bstrides[0] == static_cast<std::ptrdiff_t>(s0) * static_cast<std::ptrdiff_t>(sizeof(T))
+                && _bstrides[1] == static_cast<std::ptrdiff_t>(s1) * static_cast<std::ptrdiff_t>(sizeof(T)))
+                return false;
+        } else {
+            (void)base; (void)c0; (void)s0; (void)c1; (void)s1;
+        }
+        return true;
     }
     arr<T, R> to_arr() const {
         arr<T, R> r(typename arr<T, R>::_uninit_tag{}, _dims);
@@ -6617,22 +6824,13 @@ __attribute__((always_inline)) inline slice_span_1d_t<const T> slice_span_1d(
     }
 }
 
-// Dispatch a 1-D element-wise loop with straight-line unrolling for extents
-// 0..4 so -funroll-all-loops avoids emitting an 8-way Duff's-device entry
-// ladder for short vectors (e.g. 2/3/4-component coordinates).
+// Dispatch a 1-D element-wise loop compactly so GCC/Clang inline the lambda
+// body even when a single routine contains many short-vector slice updates
+// (e.g. tblite get_amat_sdq_dir_3d) while still unrolling compile-time extents.
 template <typename Fn>
 __attribute__((always_inline)) inline void for_each_1d(
     std::ptrdiff_t n, Fn&& fn) {
-    switch (n) {
-        case 0: break;
-        case 1: fn(0); break;
-        case 2: fn(0); fn(1); break;
-        case 3: fn(0); fn(1); fn(2); break;
-        case 4: fn(0); fn(1); fn(2); fn(3); break;
-        default:
-            for (std::ptrdiff_t i = 0; i < n; ++i) fn(i);
-            break;
-    }
+    for (std::ptrdiff_t i = 0; i < n; ++i) fn(i);
 }
 
 } // namespace f2c

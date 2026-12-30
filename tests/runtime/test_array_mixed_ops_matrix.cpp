@@ -163,9 +163,11 @@ int main() {
         CHECK_EQ(e_scl_r(1), f2c_i2(2));
         CHECK_EQ(e_scl_l(1), f2c_i2(2));
 
-        // Rvalue arr<f2c_i1, 1>&& + f2c_i2
+        // Rvalue arr<f2c_i1, 1>&& + f2c_i2 (lazy _ew_own expression, zero extra copy)
         auto e_rval = arr<f2c_i1, 1>(a1) + f2c_i2(1);
-        static_assert(std::is_same_v<decltype(e_rval), arr<f2c_i2, 1>>);
+        static_assert(_is_ew_expr<decltype(e_rval)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(e_rval)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(e_rval)> == 1);
         CHECK_EQ(e_rval(1), f2c_i2(2));
 
         // (b) section_view_1d (col_proxy & row_proxy)
@@ -246,7 +248,9 @@ int main() {
         CHECK_EQ(pv_sum(2), f2c_i2(12));
 
         auto pv_scl = pv1 + f2c_i2(1);
-        static_assert(std::is_same_v<decltype(pv_scl), arr<f2c_i2, 1>>);
+        static_assert(_is_ew_expr<decltype(pv_scl)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(pv_scl)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(pv_scl)> == 1);
         CHECK_EQ(pv_scl(1), f2c_i2(2));
 
         auto pv_neg = -pv1;
@@ -263,7 +267,9 @@ int main() {
         CHECK_EQ(p_sum(1), f2c_i2(2));
         CHECK_EQ(p_sum(3), f2c_i2(103));
         auto p_scl = f2c_i2(1) + p1;
-        static_assert(std::is_same_v<decltype(p_scl), arr<f2c_i2, 1>>);
+        static_assert(_is_ew_expr<decltype(p_scl)>::value);
+        static_assert(std::is_same_v<f2c_elem_t<decltype(p_scl)>, f2c_i2>);
+        static_assert(f2c_result_rank_v<decltype(p_scl)> == 1);
         CHECK_EQ(p_scl(1), f2c_i2(2));
     }
 

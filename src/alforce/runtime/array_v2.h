@@ -3030,7 +3030,7 @@ struct section_view_1d : _section_view_1d_storage<T, Contiguous> {
     }
 
     template<typename V>
-    __attribute__((always_inline)) bool _assign_ew(V e) {
+    __attribute__((always_inline)) bool _assign_ew(const V& e) {
         const int n = this->_count;
         if (n <= 0) return true;
         const int m = n < e._n() ? n : e._n();
@@ -9092,36 +9092,41 @@ inline constexpr bool _is_ew_scalar_v =
     || std::is_same_v<typename detail::unwrap_common_ref<std::decay_t<S>>::type, f2c_c16>;
 
 template<typename X>
-__attribute__((always_inline)) inline auto _ew_wrap(const X& x) {
+__attribute__((always_inline)) inline auto _ew_wrap(X&& x) {
     using D = std::decay_t<X>;
     if constexpr (_is_ew_scalar_v<D>) {
         using U = typename detail::unwrap_common_ref<D>::type;
         return _ew_scl<U>{static_cast<U>(x)};
-    } else if constexpr (_is_ew_expr<D>::value) return x;
-    else return _ew_wrap_sec(x);
+    } else if constexpr (_is_ew_expr<D>::value) {
+        return std::forward<X>(x);
+    } else if constexpr (_is_arr_type<D>::value && !std::is_lvalue_reference_v<X>) {
+        return _ew_own<typename D::value_type, D::_f2c_rank>(std::move(x));
+    } else {
+        return _ew_wrap_sec(x);
+    }
 }
 template<int Op, typename A, typename B>
-__attribute__((always_inline)) inline auto _ew_make(const A& a, const B& b) {
-    auto wa = _ew_wrap(a);
-    auto wb = _ew_wrap(b);
-    return _ew_bin<decltype(wa), decltype(wb), Op>{wa, wb};
+__attribute__((always_inline)) inline auto _ew_make(A&& a, B&& b) {
+    auto wa = _ew_wrap(std::forward<A>(a));
+    auto wb = _ew_wrap(std::forward<B>(b));
+    return _ew_bin<decltype(wa), decltype(wb), Op>{std::move(wa), std::move(wb)};
 }
 
 #define F2C_EW_OPERATOR(SYM, OPN)                                                \
     template<typename A, typename B,                                             \
              std::enable_if_t<_ew_pair_ok<A, B>::value, int> = 0>                \
-    __attribute__((always_inline)) inline auto operator SYM(const A& a, const B& b) { \
-        return _ew_make<OPN>(a, b);                                              \
+    __attribute__((always_inline)) inline auto operator SYM(A&& a, B&& b) {      \
+        return _ew_make<OPN>(std::forward<A>(a), std::forward<B>(b));            \
     }                                                                            \
     template<typename A, typename S,                                             \
              std::enable_if_t<_ew_operand_v<A> && _is_ew_scalar_v<S>, int> = 0>  \
-    __attribute__((always_inline)) inline auto operator SYM(const A& a, S s) {   \
-        return _ew_make<OPN>(a, s);                                              \
+    __attribute__((always_inline)) inline auto operator SYM(A&& a, S s) {        \
+        return _ew_make<OPN>(std::forward<A>(a), s);                             \
     }                                                                            \
     template<typename S, typename B,                                             \
              std::enable_if_t<_ew_operand_v<B> && _is_ew_scalar_v<S>, int> = 0>  \
-    __attribute__((always_inline)) inline auto operator SYM(S s, const B& b) {   \
-        return _ew_make<OPN>(s, b);                                              \
+    __attribute__((always_inline)) inline auto operator SYM(S s, B&& b) {        \
+        return _ew_make<OPN>(s, std::forward<B>(b));                             \
     }
 F2C_EW_OPERATOR(+, 0)
 F2C_EW_OPERATOR(-, 1)
@@ -9234,135 +9239,10 @@ F2C_EW_CMP_OP(==, eq, false)
 F2C_EW_CMP_OP(!=, ne, false)
 #undef F2C_EW_CMP_OP
 
-// ── Rvalue arr<T, N>&& eager/in-place operators ────────────────────────
-// An rvalue arr temporary (e.g. ``a.to_arr() - b`` inside a forwarding
-// helper, or ``arr<float,1>({2,3,4}) / 9.f``) MUST NOT be captured by raw
-// pointer inside a lazy _ew_flat node: returning that node from a helper
-// would dangle the moment the temporary is destroyed.  Evaluating in-place
-// (when owning and type-preserving) or into a fresh owning arr keeps zero
-// extra allocations while guaranteeing lifetime safety.
-template<int Op, typename T, int N, typename S>
-__attribute__((always_inline)) inline auto _ew_rval_arr_scl(arr<T, N>&& a, S s) {
-    using R = decltype(_ew_apply<Op>(std::declval<T>(), std::declval<S>()));
-    const int n = a.capacity();
-    if constexpr (std::is_same_v<R, T>) {
-        if (!a._is_view() && a.elem_step() == 1) {
-            T* __restrict p = a.data();
-            for (int i = 0; i < n; ++i) p[i] = _ew_apply<Op>(p[i], s);
-            return std::move(a);
-        }
-    }
-    arr<R, N> r(typename arr<R, N>::_uninit_tag{}, a.dims());
-    const int st = a.elem_step();
-    const T* ap = a.data();
-    R* __restrict rp = r.data();
-    if (st == 1) { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(ap[i], s); }
-    else         { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(ap[i * st], s); }
-    return r;
-}
-template<int Op, typename S, typename T, int N>
-__attribute__((always_inline)) inline auto _ew_rval_scl_arr(S s, arr<T, N>&& a) {
-    using R = decltype(_ew_apply<Op>(std::declval<S>(), std::declval<T>()));
-    const int n = a.capacity();
-    if constexpr (std::is_same_v<R, T>) {
-        if (!a._is_view() && a.elem_step() == 1) {
-            T* __restrict p = a.data();
-            for (int i = 0; i < n; ++i) p[i] = _ew_apply<Op>(s, p[i]);
-            return std::move(a);
-        }
-    }
-    arr<R, N> r(typename arr<R, N>::_uninit_tag{}, a.dims());
-    const int st = a.elem_step();
-    const T* ap = a.data();
-    R* __restrict rp = r.data();
-    if (st == 1) { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(s, ap[i]); }
-    else         { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(s, ap[i * st]); }
-    return r;
-}
-template<int Op, typename T, int N, typename B>
-__attribute__((always_inline)) inline auto _ew_rval_arr_ew(arr<T, N>&& a, const B& b) {
-    auto wb = _ew_wrap(b);
-    using BV = typename decltype(wb)::value_type;
-    using R = decltype(_ew_apply<Op>(std::declval<T>(), std::declval<BV>()));
-    const int n = a.capacity() < wb._n() ? a.capacity() : wb._n();
-    if constexpr (std::is_same_v<R, T>) {
-        if (!a._is_view() && a.elem_step() == 1) {
-            T* p = a.data();
-            const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(p);
-            const std::uintptr_t hi = reinterpret_cast<std::uintptr_t>(p + (n > 0 ? n - 1 : 0));
-            if (!wb._clash(lo, hi, lo, 1)) {
-                if (wb._lin()) { for (int i = 0; i < n; ++i) p[i] = _ew_apply<Op>(p[i], wb._at(i)); }
-                else           { for (int i = 0; i < n; ++i) p[i] = _ew_apply<Op>(p[i], wb._atg(i)); }
-                return std::move(a);
-            }
-        }
-    }
-    arr<R, N> r(typename arr<R, N>::_uninit_tag{}, a.dims());
-    const int st = a.elem_step();
-    const T* ap = a.data();
-    R* __restrict rp = r.data();
-    if (st == 1 && wb._lin()) { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(ap[i], wb._at(i)); }
-    else                      { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(ap[i * st], wb.flat_elem(i)); }
-    return r;
-}
-template<int Op, typename A, typename T, int N>
-__attribute__((always_inline)) inline auto _ew_rval_ew_arr(const A& a, arr<T, N>&& b) {
-    auto wa = _ew_wrap(a);
-    using AV = typename decltype(wa)::value_type;
-    using R = decltype(_ew_apply<Op>(std::declval<AV>(), std::declval<T>()));
-    const int n = wa._n() < b.capacity() ? wa._n() : b.capacity();
-    if constexpr (std::is_same_v<R, T>) {
-        if (!b._is_view() && b.elem_step() == 1) {
-            T* p = b.data();
-            const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(p);
-            const std::uintptr_t hi = reinterpret_cast<std::uintptr_t>(p + (n > 0 ? n - 1 : 0));
-            if (!wa._clash(lo, hi, lo, 1)) {
-                if (wa._lin()) { for (int i = 0; i < n; ++i) p[i] = _ew_apply<Op>(wa._at(i), p[i]); }
-                else           { for (int i = 0; i < n; ++i) p[i] = _ew_apply<Op>(wa._atg(i), p[i]); }
-                return std::move(b);
-            }
-        }
-    }
-    arr<R, N> r(typename arr<R, N>::_uninit_tag{}, b.dims());
-    const int st = b.elem_step();
-    const T* bp = b.data();
-    R* __restrict rp = r.data();
-    if (st == 1 && wa._lin()) { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(wa._at(i), bp[i]); }
-    else                      { for (int i = 0; i < n; ++i) rp[i] = _ew_apply<Op>(wa.flat_elem(i), bp[i * st]); }
-    return r;
-}
-
-#define F2C_EW_RVAL_ARR_OP(SYM, OPN)                                             \
-    template<typename T, int N, typename S,                                      \
-             std::enable_if_t<_ew_operand_v<arr<T, N>> && _is_ew_scalar_v<S>, int> = 0> \
-    __attribute__((always_inline)) inline auto operator SYM(arr<T, N>&& a, S s) { \
-        return _ew_rval_arr_scl<OPN>(std::move(a), s);                           \
-    }                                                                            \
-    template<typename S, typename T, int N,                                      \
-             std::enable_if_t<_ew_operand_v<arr<T, N>> && _is_ew_scalar_v<S>, int> = 0> \
-    __attribute__((always_inline)) inline auto operator SYM(S s, arr<T, N>&& a) { \
-        return _ew_rval_scl_arr<OPN>(s, std::move(a));                           \
-    }                                                                            \
-    template<typename T, int N, typename B,                                      \
-             std::enable_if_t<_ew_pair_ok<arr<T, N>, B>::value, int> = 0>        \
-    __attribute__((always_inline)) inline auto operator SYM(arr<T, N>&& a, const B& b) { \
-        return _ew_rval_arr_ew<OPN>(std::move(a), b);                            \
-    }                                                                            \
-    template<typename A, typename T, int N,                                      \
-             std::enable_if_t<_ew_pair_ok<A, arr<T, N>>::value, int> = 0>        \
-    __attribute__((always_inline)) inline auto operator SYM(const A& a, arr<T, N>&& b) { \
-        return _ew_rval_ew_arr<OPN>(a, std::move(b));                            \
-    }                                                                            \
-    template<typename T, int N, typename U, int M,                               \
-             std::enable_if_t<_ew_pair_ok<arr<T, N>, arr<U, M>>::value, int> = 0> \
-    __attribute__((always_inline)) inline auto operator SYM(arr<T, N>&& a, arr<U, M>&& b) { \
-        return _ew_rval_arr_ew<OPN>(std::move(a), static_cast<const arr<U, M>&>(b)); \
-    }
-F2C_EW_RVAL_ARR_OP(+, 0)
-F2C_EW_RVAL_ARR_OP(-, 1)
-F2C_EW_RVAL_ARR_OP(*, 2)
-F2C_EW_RVAL_ARR_OP(/, 3)
-#undef F2C_EW_RVAL_ARR_OP
+// ── Rvalue arr<T, N>&& operators ──────────────────────────────────────
+// Binary ops on rvalue arr<T, N>&& are handled lazily via _ew_own<T, N>
+// inside F2C_EW_OPERATOR above (owning the moved arr by value so expressions
+// never dangle while fusing cleanly into 1D/2D _assign_ew without extra copies).
 
 template<typename T, int N,
          std::enable_if_t<_ew_operand_v<arr<T, N>>, int> = 0>

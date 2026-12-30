@@ -1443,7 +1443,7 @@ inline f2c_c32 cotan(const f2c_c32& z) {
 // Fortran starts with y = x if n odd, else y = 0 (not 1),
 // which affects rounding at intermediate steps.
 template<typename T>
-inline constexpr T pow_int(T x, f2c_i4 m) {
+__attribute__((always_inline)) inline constexpr T pow_int(T x, f2c_i4 m) {
     if (m == 2) return x * x;
     if (m == 1) return x;
     if (m == 3) return x * x * x;
@@ -1470,8 +1470,13 @@ inline constexpr T pow_int(T x, f2c_i4 m) {
 
 // pow_int specializations for f2c_c8 (avoids T{1}, T{0} construction issues)
 template<>
-inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
+__attribute__((always_inline)) inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
+    if (m == 2) return x * x;
+    if (m == 1) return x;
+    if (m == 3) return x * x * x;
     if (m == 0) return f2c_c8{1.0f, 0.0f};
+    if (m == -1) return f2c_c8{1.0f, 0.0f} / x;
+    if (m == -2) return f2c_c8{1.0f, 0.0f} / (x * x);
     bool neg = m < 0;
     // See pow_int<T> above: |INT_MIN| must not be negated in f2c_i4.
     std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
@@ -1490,8 +1495,13 @@ inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
 }
 
 template<>
-inline f2c_c16 pow_int(f2c_c16 x, f2c_i4 m) {
+__attribute__((always_inline)) inline f2c_c16 pow_int(f2c_c16 x, f2c_i4 m) {
+    if (m == 2) return x * x;
+    if (m == 1) return x;
+    if (m == 3) return x * x * x;
     if (m == 0) return f2c_c16{1.0, 0.0};
+    if (m == -1) return f2c_c16{1.0, 0.0} / x;
+    if (m == -2) return f2c_c16{1.0, 0.0} / (x * x);
     bool neg = m < 0;
     // See pow_int<T> above: |INT_MIN| must not be negated in f2c_i4.
     std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)

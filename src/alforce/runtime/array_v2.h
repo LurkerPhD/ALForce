@@ -209,6 +209,11 @@ template<typename... Rest>
 struct _is_fast_nd_col_slice<all_bound, Rest...>
     : std::bool_constant<(sizeof...(Rest) >= 2) && (std::is_integral_v<Rest> && ...)> {};
 
+template<typename... Ts> struct _is_fast_col_all : std::false_type {};
+template<typename... Rest>
+struct _is_fast_col_all<all_bound, Rest...>
+    : std::bool_constant<(std::is_integral_v<Rest> && ...)> {};
+
 // A writable SECTION of a column-major array (defined at the end of this
 // header, where both array types are complete).  Forward-declared here
 // because the brace-subscript overloads inside those classes return one.
@@ -1106,12 +1111,13 @@ struct arr {
         _p = _data.data();
     }
 
-    // Owning: variadic dimension constructor (value-initialized; callers that
-    // immediately overwrite every element should use the `_uninit_tag` overload).
+    // Owning: variadic dimension constructor, UNINITIALIZED — gfortran default
+    // without -finit-local-zero (zero-init locals emit the explicit fill ctor
+    // arr({dims...}, T{}) via CppArrayType.zero_init in _emit_stmts.py).
     template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_convertible_v<D, int> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
         _normalize_dims();
-        _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
     }
@@ -1391,18 +1397,19 @@ struct arr {
     // array hands back writable memory and the out-of-range store survives.
     // The null-store UB cannot be made reproducible either, so it shares the
     // same safe sink (gap_module_auto_array_modvar_dim).
-    T& operator()(int i) {
+    __attribute__((noinline, cold)) static T& _oob_sink() { static T _sink{}; return _sink; }
+    __attribute__((always_inline)) T& operator()(int i) {
         int _idx = i - _lb[0];
-        if (__builtin_expect(_owns, 0)) {
-            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+        if (__builtin_expect(_owns, 1)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) return _oob_sink();
             return _p[_idx];
         }
         return _p[_idx * _step];
     }
-    const T& operator()(int i) const {
+    __attribute__((always_inline)) const T& operator()(int i) const {
         int _idx = i - _lb[0];
-        if (__builtin_expect(_owns, 0)) {
-            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+        if (__builtin_expect(_owns, 1)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) return _oob_sink();
             return _p[_idx];
         }
         return _p[_idx * _step];
@@ -1410,10 +1417,10 @@ struct arr {
     template<typename I,
              std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>
                               && (sizeof(I) > sizeof(int)), int> = 0>
-    T& operator()(I i) {
+    __attribute__((always_inline)) T& operator()(I i) {
         std::ptrdiff_t _idx = static_cast<std::ptrdiff_t>(i) - _lb[0];
-        if (__builtin_expect(_owns, 0)) {
-            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+        if (__builtin_expect(_owns, 1)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) return _oob_sink();
             return _p[_idx];
         }
         return _p[_idx * static_cast<std::ptrdiff_t>(_step)];
@@ -1421,10 +1428,10 @@ struct arr {
     template<typename I,
              std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>
                               && (sizeof(I) > sizeof(int)), int> = 0>
-    const T& operator()(I i) const {
+    __attribute__((always_inline)) const T& operator()(I i) const {
         std::ptrdiff_t _idx = static_cast<std::ptrdiff_t>(i) - _lb[0];
-        if (__builtin_expect(_owns, 0)) {
-            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+        if (__builtin_expect(_owns, 1)) {
+            if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) return _oob_sink();
             return _p[_idx];
         }
         return _p[_idx * static_cast<std::ptrdiff_t>(_step)];
@@ -4832,10 +4839,19 @@ public:
 #undef F2C_DYN_SEC_OP4
 #undef F2C_DYN_SEC_OP5
 
+    template<typename A0, typename... Rest,
+             std::enable_if_t<(sizeof...(Rest) + 1 == R)
+                 && std::is_same_v<std::decay_t<A0>, all_bound>
+                 && (std::is_integral_v<std::decay_t<Rest>> && ...), int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, R, true> operator()(A0, Rest... rest) const noexcept {
+        return this->slice(all_bound{}, static_cast<int>(rest)...);
+    }
+
     template<typename... A,
              std::enable_if_t<(sizeof...(A) == R)
                  && (_is_sec_slot<std::decay_t<A>>::value && ...)
-                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+                 && (_is_open_tag<std::decay_t<A>>::value || ...)
+                 && !_is_fast_col_all<std::decay_t<A>...>::value, int> = 0>
     auto operator()(A... a) {
         int _o[R], _s[R], _c[R], _e[R];
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(a)...);

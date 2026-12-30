@@ -32,9 +32,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# ALForce's void* ABI fundamentally relies on type-punning.
-# Strict aliasing breaks this pattern - disable it at all optimization levels.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
+# Strict-aliasing safety is localized in the C++ runtime (common_ref / alias_view /
+# farrs_view / alias_load / alias_store), so generated C++ builds under default
+# strict aliasing (-fstrict-aliasing at -O2/-O3).
 # Fortran INTEGER + - * wrap around (two's-complement); C++ signed overflow is
 # UB, so gcc may rewrite `a - b < 0` into `a < b` on an arithmetic IF and flip
 # its branch.  That is handled where it occurs — the arithmetic IF lowers to

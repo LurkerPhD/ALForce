@@ -45,9 +45,8 @@ endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-# ALForce's void* ABI type-puns; strict aliasing breaks it.  (Same flags the
-# original tests/CMakeLists.txt carried — the chain must stay byte-identical.)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
+# Strict-aliasing safety is localized in the C++ runtime (common_ref / alias_view /
+# farrs_view / alias_load / alias_store); no global -fno-strict-aliasing needed.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns -Wno-stringop-overflow")

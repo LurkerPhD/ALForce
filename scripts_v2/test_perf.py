@@ -41,7 +41,7 @@ FFLAGS = ('-O2 -w -fno-range-check -fno-automatic -fcray-pointer '
 # -fno-tree-loop-distribute-patterns: g++ turns runtime-bounded zero loops
 # into memset calls (gfortran inlines).  Keep perf cases on the same C++
 # flags as the NASTRAN release build.
-CXXFLAGS = ('-std=c++17 -O2 -fcf-protection=none -fno-strict-aliasing '
+CXXFLAGS = ('-std=c++17 -O2 -fcf-protection=none '
             '-fno-tree-loop-distribute-patterns -DF2C_NO_BLAS -w').split()
 
 

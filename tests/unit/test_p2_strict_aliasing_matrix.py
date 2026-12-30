@@ -43,7 +43,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def _aliasing_modes() -> list[str]:
-    mode = os.environ.get("ALFORCE_TEST_STRICT_ALIASING", "0").strip().lower()
+    mode = os.environ.get("ALFORCE_TEST_STRICT_ALIASING", "1").strip().lower()
     if mode in ("1", "true", "yes", "strict"):
         return ["-fstrict-aliasing"]
     if mode == "both":
@@ -144,7 +144,7 @@ def _compile_and_run_cpp(
     *,
     compiler: str,
     opt: str = "-O3",
-    alias_flag: str = "-fno-strict-aliasing",
+    alias_flag: str = "-fstrict-aliasing",
     separate_tu: bool = False,
     lto: bool = False,
 ) -> str:

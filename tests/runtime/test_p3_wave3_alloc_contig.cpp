@@ -85,6 +85,17 @@ int main() {
     auto mv = f2c::matmul(m, v);
     assert(near(mv(1), 2.0) && near(mv(2), 4.0) && near(mv(3), 6.0));
 
+    // 4b. Unallocated assign_component and abi = alloc deep copy must deallocate cleanly.
+    f2c::array<double, 2, f2c::alloc> unalloc_src = {};
+    f2c::array<double, 2, f2c::alloc> dst_comp = {};
+    dst_comp.resize(2, 2);
+    dst_comp.assign_component(unalloc_src);
+    assert(!dst_comp.is_allocated());
+    f2c::array<double, 2, f2c::abi> abi_dst = {};
+    abi_dst.resize(2, 2);
+    abi_dst = unalloc_src;
+    assert(!abi_dst.is_allocated());
+
     a.deallocate();
     c.deallocate();
     d4.deallocate();

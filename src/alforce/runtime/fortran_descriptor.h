@@ -1416,7 +1416,7 @@ public:
 
     template <typename A,
               typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
-                  && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
+                  && !std::is_base_of_v<fortran_array, std::decay_t<A>>, int> = 0>
     __attribute__((always_inline)) fortran_array& operator=(const A& other) {
         if constexpr (_is_ew_expr<std::decay_t<A>>::value) {
             if (_assign_ew(other, /*conform=*/false)) return *this;
@@ -4770,7 +4770,7 @@ public:
         // the component unallocated (same paragraph: step 2 happens only "if
         // the component of the value of expr is allocated"), and there is no
         // value to materialize.
-        if constexpr (std::is_same_v<std::decay_t<A>, fortran_array>) {
+        if constexpr (std::is_base_of_v<fortran_array, std::decay_t<A>>) {
             if (static_cast<const void*>(&other)
                     == static_cast<const void*>(this)) return *this;
             if (!other.is_allocated()) { deallocate(); return *this; }

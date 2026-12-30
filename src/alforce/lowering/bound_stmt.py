@@ -215,6 +215,7 @@ class BoundLoweringState:
     local_vars: dict[str, str] = field(default_factory=dict)
     hoisted_save_entities: Mapping[EntityID, str] = field(default_factory=dict)
     is_module_scope: bool = False
+    is_program_scope: bool = False
     data_init_counter: int = 0
     where_tmp_counter: int = 0
     forall_tmp_counter: int = 0

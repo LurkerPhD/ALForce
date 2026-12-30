@@ -1329,6 +1329,7 @@ def _lower_bound_program_impl(
                 format_labels=unit_format_lbls,
                 reserved_exit_labels=unit_exit_lbls,
                 finit_local_zero=finit_local_zero,
+                is_program_scope=True,
                 scope_id=first_owner_by_node.get(root_id),
             )
             prog_scope = first_owner_by_node.get(root_id)

@@ -1209,7 +1209,11 @@ def _lower_declaration(
                                 )
                             ):
                                 cpp_t.local_inline_storage = True
-                            if (is_st_entry or state.finit_local_zero) and is_zero_fillable_local_element_type(
+                            if (
+                                is_st_entry
+                                or state.finit_local_zero
+                                or state.is_program_scope
+                            ) and is_zero_fillable_local_element_type(
                                 cpp_t.element_type
                             ):
                                 cpp_t.zero_init = True
@@ -1452,7 +1456,7 @@ def lower_bound_implicit_decls(
         is_local_imp = not (state is not None and state.is_module_scope) and not is_dummy_or_ext_i
         init_z = bool(
             state is not None
-            and state.finit_local_zero
+            and (state.finit_local_zero or state.is_program_scope)
             and is_local_imp
         )
         for c in bdecl.type.cases:

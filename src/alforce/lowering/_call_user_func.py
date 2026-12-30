@@ -1678,3 +1678,398 @@ def lower_bound_user_func_call(
         int_width=int_width,
         real_width=real_width,
     )
+
+
+def _node_subtree_references_entity(program: BoundProgram, root_nid: NodeID, target: EntityID) -> bool:
+    """Return True if any bound reference anywhere inside *root_nid* can resolve to *target*."""
+    from alforce.hir.semantic_values import ReferenceID
+    from alforce.hir.source_model import (
+        ExpressionActual,
+        GuardedExpressionActual,
+        PercentValueActual,
+        SourceActual,
+        SourceChild,
+        SourceChoice,
+        SourceFieldValueChoice,
+        SourceMappingValue,
+        SourceSequenceValue,
+    )
+
+    stack: list[NodeID] = [root_nid]
+    seen: set[NodeID] = set()
+
+    def _push_val(val: object) -> None:
+        if isinstance(val, SourceChild):
+            stack.append(val.node_id)
+        elif isinstance(val, SourceSequenceValue):
+            for item in val.items:
+                _push_val(item)
+        elif isinstance(val, SourceMappingValue):
+            for entry in val.entries:
+                _push_val(entry.value)
+        elif isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                for item in alt.items:
+                    _push_val(item)
+        elif isinstance(val, SourceFieldValueChoice):
+            for fv_alt in val.alternatives:
+                _push_val(fv_alt.value)
+        elif isinstance(val, SourceActual):
+            av = val.value
+            if isinstance(av, (ExpressionActual, PercentValueActual)):
+                stack.append(av.expression_node)
+            elif isinstance(av, GuardedExpressionActual):
+                _push_val(av.choice)
+
+    while stack:
+        nid = stack.pop()
+        if nid in seen:
+            continue
+        seen.add(nid)
+        bn = program.node(nid)
+        recs = bn.records if isinstance(bn.records, tuple) else ()
+        for r in recs:
+            if isinstance(r, ReferenceID):
+                for c in program.reference(r).targets.cases:
+                    if c.value == target:
+                        return True
+        syn = bn.syntax.source
+        for sf in syn.fields:
+            for item in sf.items:
+                _push_val(item)
+    return False
+
+
+def _const_shape_extents_and_lbs(
+    shape: object,
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Return ``(extents, lower_bounds)`` when *shape* has compile-time positive integer extents."""
+    from alforce.hir.semantic_plans import ShapeSpec
+
+    if not isinstance(shape, ShapeSpec) or not shape.dimensions:
+        return None
+    exts: list[int] = []
+    lbs: list[int] = []
+    for dim in shape.dimensions:
+        lo_cases = getattr(dim.lower_value, "cases", ())
+        hi_cases = getattr(dim.upper_value, "cases", ())
+        if not lo_cases or not hi_cases:
+            return None
+        if len(lo_cases) != 1 or len(hi_cases) != 1:
+            return None
+        lo_v = lo_cases[0].value
+        hi_v = hi_cases[0].value
+        if not isinstance(lo_v, int) or not isinstance(hi_v, int):
+            return None
+        ext = hi_v - lo_v + 1
+        if ext <= 0 or ext > 2147483647:
+            return None
+        exts.append(ext)
+        lbs.append(lo_v)
+    return tuple(exts), tuple(lbs)
+
+
+def try_lower_direct_array_func_assign(
+    program: BoundProgram,
+    arena: GuardArena,
+    guard: GuardID,
+    tgt_nid: NodeID,
+    val_nid: NodeID,
+    *,
+    int_width: int,
+    real_width: int,
+    local_vars: Mapping[str, str] | None,
+    optional: OptionalBindings | None,
+    assoc_entities: frozenset[str],
+    non_ptr_shadows: frozenset[str],
+    lower_lhs: Callable[[], CppExpression],
+) -> list[CppStatement] | None:
+    """Lower ``local_arr = arr_func(args...)`` directly into ``lhs`` without an IIFE or temp ``arr``.
+
+    Only fires when ``lhs`` is a local non-escaping ``AUTOMATIC`` explicit-shape numeric/logical
+    array whose compile-time shape and C++ element type match the callee's ``ARRAY_BUFFER`` result,
+    ``lhs`` is not referenced inside ``val_nid``, the callee is not nested in ``lhs``'s scope, and
+    argument adaptation would otherwise force an out-of-line IIFE + 160-byte ``arr`` temporary.
+    """
+    from alforce.abi.names import result_slot_name
+    from alforce.cpp_ir.emitter import emit_type
+    from alforce.cpp_ir.expressions import (
+        CppF2CAbiCall,
+        CppFunctionCall,
+        CppIndirectCall,
+        CppInitializerList,
+        CppLiteral,
+        CppMethodCall,
+    )
+    from alforce.cpp_ir.nodes import CppCompound, CppExprStmt
+    from alforce.hir.semantic_builder import source_scalar_str
+    from alforce.hir.semantic_plans import (
+        BoundProcedureTarget,
+        CallPlan,
+        CallVariant,
+        ExternalContract,
+        NoStorage,
+        ResultKind,
+        ResultProtocol,
+        ShapeSpec,
+        StorageLifetime,
+    )
+    from alforce.hir.semantic_values import (
+        IntrinsicCategory,
+        ReferenceID,
+        Role,
+        ScopeID,
+        ScopeKind,
+    )
+    from alforce.lowering.bound_array import cray_pointee_info
+    from alforce.lowering.bound_call import _call_parts, _call_valid_domain
+    from alforce.lowering.bound_guards import guarded_statements
+
+    def _single_active_value(gv: object, g: GuardID) -> object | None:
+        cases = getattr(gv, "cases", ())
+        found: object | None = None
+        has_found = False
+        for c in cases:
+            if arena.satisfiable(arena.and_(g, c.guard)) is Proof.NO:
+                continue
+            if has_found and c.value != found:
+                return None
+            found = c.value
+            has_found = True
+        return found if has_found else None
+
+    tgt_syn = program.node(tgt_nid).syntax.source
+    tgt_sp = tgt_syn.node_id.structural_path
+    if len(tgt_sp) <= 1 or str(tgt_sp[1]) != "Identifier":
+        return None
+    lhs_name = source_scalar_str(tgt_syn, "name").strip().lower()
+    if lhs_name in assoc_entities:
+        return None
+
+    plan = program.call_plan_for_node(val_nid)
+    if not isinstance(plan, CallPlan) or not plan.variant.cases:
+        return None
+    domain = _call_valid_domain(program, arena, plan, guard)
+    if arena.satisfiable(domain) is Proof.NO:
+        return None
+
+    live_variants: list[tuple[GuardID, CallVariant]] = []
+    for vc in plan.variant.cases:
+        vg = arena.and_(domain, vc.guard)
+        if arena.satisfiable(vg) is Proof.NO:
+            continue
+        if not isinstance(vc.value, CallVariant) or vc.value.is_elemental_call:
+            return None
+        live_variants.append((vg, vc.value))
+    if not live_variants:
+        return None
+
+    is_multi = len(live_variants) > 1
+    lhs_expr_cache: list[CppExpression] = []
+
+    def _get_lhs_expr() -> CppExpression:
+        if not lhs_expr_cache:
+            lhs_expr_cache.append(lower_lhs())
+        return lhs_expr_cache[0]
+
+    def _lower_variant(vg: GuardID, variant: CallVariant) -> list[CppStatement] | None:
+        result = variant.result
+        if not isinstance(result, ResultProtocol) or result.kind is not ResultKind.ARRAY_BUFFER:
+            return None
+        if not isinstance(variant.target, (BoundProcedureTarget, ExternalContract)):
+            return None
+
+        # Resolve single live local DATA entity on LHS under this branch guard.
+        tgt_bn = program.node(tgt_nid)
+        tgt_recs = tgt_bn.records if isinstance(tgt_bn.records, tuple) else ()
+        lhs_eid: EntityID | None = None
+        for r in tgt_recs:
+            if isinstance(r, ReferenceID):
+                for c in program.reference(r).targets.cases:
+                    if arena.satisfiable(arena.and_(vg, c.guard)) is Proof.NO:
+                        continue
+                    if lhs_eid is not None and lhs_eid != c.value:
+                        return None
+                    lhs_eid = c.value
+        if lhs_eid is None or lhs_eid.kind is not EntityKind.DATA:
+            return None
+        if lhs_eid.scope.kind is not ScopeKind.PROCEDURE:
+            return None
+        if not program.has_entity(lhs_eid) or cray_pointee_info(program, lhs_eid) is not None:
+            return None
+
+        # Reject internal CONTAINS callees (and self-recursion) that could access lhs via host scope.
+        if isinstance(variant.target, BoundProcedureTarget):
+            if variant.target.entity.scope == lhs_eid.scope:
+                return None
+            callee_plan = program.procedure_plan_for_entity(variant.target.entity)
+            if callee_plan is not None:
+                sc: ScopeID | None = callee_plan.owner
+                while sc is not None:
+                    if sc == lhs_eid.scope:
+                        return None
+                    sc = sc.parent
+
+        # Verify LHS role & AUTOMATIC non-aliased storage & single compile-time shape.
+        lhs_decls = program.entity(lhs_eid).declarations
+        if not lhs_decls:
+            return None
+        lhs_role = _single_active_value(lhs_decls[0].role, vg)
+        if not isinstance(lhs_role, Role):
+            return None
+        if any((
+            lhs_role.dummy,
+            lhs_role.allocatable,
+            lhs_role.pointer,
+            lhs_role.target,
+            lhs_role.polymorphic,
+            lhs_role.optional,
+            lhs_role.parameter,
+            lhs_role.result,
+            lhs_role.volatile,
+            lhs_role.asynchronous,
+            lhs_role.component,
+        )):
+            return None
+        has_auto_storage = False
+        for decl in lhs_decls:
+            for sc_case in decl.storage.cases:
+                if arena.satisfiable(arena.and_(vg, sc_case.guard)) is Proof.NO:
+                    continue
+                if isinstance(sc_case.value, NoStorage):
+                    return None
+                st_plan = program.storage_plan_or_none(sc_case.value)
+                if (
+                    st_plan is None
+                    or st_plan.lifetime is not StorageLifetime.AUTOMATIC
+                    or len(st_plan.members) != 1
+                    or bool(st_plan.common_block_name)
+                ):
+                    return None
+                has_auto_storage = True
+        if not has_auto_storage:
+            return None
+
+        lhs_shapes = [
+            case.value
+            for decl in lhs_decls
+            for case in decl.shape.cases
+            if isinstance(case.value, ShapeSpec)
+            and arena.satisfiable(arena.and_(vg, case.guard)) is not Proof.NO
+        ]
+        if len(lhs_shapes) != 1:
+            return None
+        lhs_shape_info = _const_shape_extents_and_lbs(lhs_shapes[0])
+        if lhs_shape_info is None:
+            return None
+        lhs_exts, _ = lhs_shape_info
+
+        # Verify callee result has matching single compile-time shape and exact C++ element type.
+        if not program.has_entity(result.entity):
+            return None
+        res_decls = program.entity(result.entity).declarations
+        res_shapes = [
+            case.value
+            for decl in res_decls
+            for case in decl.shape.cases
+            if isinstance(case.value, ShapeSpec)
+            and arena.satisfiable(arena.and_(vg, case.guard)) is not Proof.NO
+        ]
+        if len(res_shapes) != 1:
+            return None
+        res_shape_info = _const_shape_extents_and_lbs(res_shapes[0])
+        if res_shape_info is None:
+            return None
+        res_exts, res_lbs = res_shape_info
+        if res_exts != lhs_exts:
+            return None
+
+        lhs_gv = program.expr_guarded_type(tgt_nid)
+        lhs_type = _single_active_value(lhs_gv, vg) if lhs_gv is not None else None
+        res_type = _single_active_value(result.type, vg)
+        if (
+            not isinstance(lhs_type, IntrinsicTypeExpr)
+            or not isinstance(res_type, IntrinsicTypeExpr)
+            or lhs_type.category is IntrinsicCategory.CHARACTER
+            or res_type.category is IntrinsicCategory.CHARACTER
+            or lhs_type.category is not res_type.category
+        ):
+            return None
+        lhs_elem = emit_type(_cpp_type(lhs_type, int_width, real_width, program=program))
+        res_elem = emit_type(_cpp_type(res_type, int_width, real_width, program=program))
+        if lhs_elem != res_elem:
+            return None
+
+        # Ensure LHS is not referenced anywhere inside the RHS call arguments.
+        if _node_subtree_references_entity(program, val_nid, lhs_eid):
+            return None
+
+        before, invocation, after = _call_parts(
+            program,
+            arena,
+            plan,
+            int_width,
+            real_width,
+            local_vars,
+            optional,
+            selected_variant=variant,
+            selected_guard=vg,
+            non_ptr_shadows=non_ptr_shadows,
+        )
+        if not isinstance(invocation, (CppF2CAbiCall, CppFunctionCall, CppIndirectCall)):
+            return None
+        all_one_lbs = all(lb == 1 for lb in res_lbs)
+        if not is_multi and not before and not after and all_one_lbs:
+            # Simple single-variant calls without adaptation keep concise ``f2c::call_arr_ret``.
+            return None
+
+        lhs_expr = _get_lhs_expr()
+        rank = len(res_exts)
+        rs_args: list[CppExpression] = [lhs_expr]
+        if not all_one_lbs:
+            lb_exprs: list[CppExpression] = [
+                CppStaticCast(target_type="int", inner=CppLiteral(value=str(lb), lit_type="INTEGER"))
+                for lb in res_lbs
+            ]
+            rs_args.append(CppInitializerList(elements=lb_exprs))
+        result_slot = CppFunctionCall(name=result_slot_name(res_elem, rank), args=rs_args)
+        invocation.args.insert(0, CppMethodCall(target=result_slot, method="abi_arg"))
+        if before or after:
+            return [CppCompound(stmts=[*before, CppExprStmt(expr_obj=invocation), *after])]
+        return [CppExprStmt(expr_obj=invocation)]
+
+    if not is_multi:
+        return _lower_variant(live_variants[0][0], live_variants[0][1])
+
+    branches: list[tuple[GuardID, list[CppStatement]]] = []
+    any_direct = False
+    for vg, variant in live_variants:
+        b_stmts = _lower_variant(vg, variant)
+        if b_stmts is not None:
+            any_direct = True
+            branches.append((vg, b_stmts))
+        else:
+            from alforce.cpp_ir.expressions import CppBinaryOp
+
+            fallback_rhs = lower_bound_user_func_call(
+                program,
+                arena,
+                val_nid,
+                plan,
+                int_width,
+                real_width,
+                local_vars,
+                optional,
+                _selected_variant=variant,
+                _selected_guard=vg,
+                non_ptr_shadows=non_ptr_shadows,
+            )
+            branches.append((
+                vg,
+                [CppExprStmt(expr_obj=CppBinaryOp(left=_get_lhs_expr(), op=" = ", right=fallback_rhs))],
+            ))
+    if not any_direct:
+        return None
+    if all(b[1] == branches[0][1] for b in branches[1:]):
+        return branches[0][1]
+    return guarded_statements(program, arena, domain, branches)

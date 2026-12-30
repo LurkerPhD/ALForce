@@ -165,7 +165,7 @@ def _lower_select_rank_stmt(
             prelude_sr.append(
                 CppVarDecl(
                     name=assoc_name,
-                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
                     is_shadow=True,
                     init_expr=sel_expr,
                 )
@@ -284,7 +284,7 @@ def _lower_select_rank_stmt(
             prelude_sr.append(
                 CppVarDecl(
                     name=assoc_name,
-                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True),
                     is_shadow=True,
                     init_expr=sel_expr,
                 )

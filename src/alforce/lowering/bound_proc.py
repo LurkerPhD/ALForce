@@ -1170,11 +1170,19 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
         name = program.name_for(slot.dummy_entity, formal_guard, arena).emitted_name
         if direct_spec is not None:
             if direct_spec.kind == "scalar":
+                scalar_type: CppType = (
+                    CppReferenceType(pointee_type=direct_spec.cpp_type)
+                    if direct_spec.is_const
+                    else CppReferenceType(
+                        pointee_type=CppFundamentalType("auto", 0),
+                        is_rvalue=True,
+                    )
+                )
                 return (
                     CppParam(
                         name=name,
                         cpp_name=name,
-                        type=CppReferenceType(pointee_type=direct_spec.cpp_type),
+                        type=scalar_type,
                         is_void_ptr=False,
                         is_const=direct_spec.is_const,
                     ),
@@ -1229,7 +1237,10 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                 CppParam(
                     name=name,
                     cpp_name=name,
-                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    type=CppReferenceType(
+                        pointee_type=CppFundamentalType("auto", 0),
+                        is_rvalue=True,
+                    ),
                     is_void_ptr=False,
                     is_const=False,
                 ),

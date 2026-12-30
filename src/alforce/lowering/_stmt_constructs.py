@@ -2395,7 +2395,7 @@ def _lower_associate_construct(
             else aname
         )
         decl_type: CppType = (
-            CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
+            CppReferenceType(pointee_type=CppFundamentalType("auto", 0), is_rvalue=True)
             if (is_lv and not is_poly_assoc)
             else CppFundamentalType("auto", 0)
         )

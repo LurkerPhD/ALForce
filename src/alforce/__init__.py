@@ -11,7 +11,7 @@ entry points.
 import sys
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _ALC = Path(__file__).resolve().parent.parent.parent / 'ALCorpora'
 if _ALC.is_dir() and str(_ALC) not in sys.path:

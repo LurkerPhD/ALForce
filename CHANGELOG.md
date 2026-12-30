@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- Localized C1–C5 strict-aliasing protection (`common_ref`, `alias_view`, `farrs_view`, `alias_load`/`alias_store`, `F2C_MAY_ALIAS` on `SEQUENCE` derived types and `class_desc`/`poly_array`, and `raw_memcpy` header loads on assumed-rank/`TYPE(*)` descriptors), allowing ALForce to retire its injected global `-fno-strict-aliasing` default while continuing to honor upstream user flags.
+- Contiguous `ALLOCATABLE` descriptor mirror (`f2c::array<T, Rank, f2c::alloc>` / `fortran_array_alloc`), layout-identical to `f2c::abi` with compile-time dim-0 unit-stride fast paths (`slice_span_1d`, `Contiguous=true` `section_view_1d`, direct contiguous copies).
+- High-throughput runtime and lowering performance optimizations (P1–P3 Waves 1–4) preserving natural Fortran-like C++ readability:
+  - Direct strided/contiguous `slice_view` assignment, lazy rvalue `_ew_own` expression fusion, zero-copy rvalue `reshape`, compact unrolled `for_each_1d`, single-pass IEEE-safe `norm2`, small 2D/3D/6×6 `matmul`/`transpose`, SBO `section_arg`, and 1-byte `fstring` fast paths.
+  - Lowering improvements: stack-inline `f2c::own` up to 128 elements (honoring `--finit-local-zero` and F2018 §8.5.16 main-`PROGRAM` implicit `SAVE`), direct local array-function `result_slot`, hoisted inquiry `DO` bounds (`size`/`lbound`/`ubound`), `static` internal linkage for non-escaping `PRIVATE` module procedures, ordered sibling `CONTAINS` callers, and 64KB stdio buffers / O(1) formatted `BACKSPACE` offset cache.
+- Measured paired-benchmark speedups across all 12 compute corpora (1,770/1,770 PASS under default `-fstrict-aliasing`, `OMP_NUM_THREADS=1`): `nastran` 0.55×, `mystran` 0.82×, `jsonfortran` 0.97× (from 21.56×), `lapack` 1.00×, `njoy2016` 1.01× (from 1.32×), `dftd4` 1.06× (from 2.06×), `fftpack` 1.09× (from 2.69×), `wannier90` 1.10× (from 2.12×), `bspline_fortran` 1.14× (from 3.74×), `tblite` 1.17× (from 3.55×), `dftbplus` 1.22× (from 2.11×), `openfast` 1.28× CPU / 1.09× wall (from 1.98×).
+
+### Fixed
+- Eliminated `-O0` optimization leakage onto derived C++ commands in `scripts_v2/edd/generic_builder.py` (with mechanical `ProtocolError` guard across all 24 corpus configs) and glibc `_FORTIFY_SOURCE=3` `SIGABRT` on cross-TU extended `COMMON` open-core blocks via `f2c::detail::raw_memcpy`/`raw_memmove`/`raw_memset`/`raw_fread`.
+- Fixed `SEQUENCE` keyword parsing in `unit_kernel.py`, `common_ref<T>` unwrapping in `namelist.h` / `loc()` / `sprintf` / unformatted implied-DO / `arr::operator=` / heterogeneous `ENTRY` result aliases, `vector_subscript_proxy` forwarding, `fstring<N>` empty-mask `MAXVAL` zero-initialization, `fortran_array_alloc` `size()`, and `farrs` 4D/5D section indexing.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

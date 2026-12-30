@@ -1065,7 +1065,7 @@ inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
     const int n = static_cast<int>(sarray.size());
     const int lb = static_cast<int>(sarray.lbound(0));
     const int count = n < 13 ? n : 13;
-    using Elem = std::decay_t<decltype(sarray(lb))>;
+    using Elem = typename detail::unwrap_common_ref<std::decay_t<decltype(sarray(lb))>>::type;
     for (int i = 0; i < count; ++i) {
         sarray(lb + i) = static_cast<Elem>(vals[i]);
     }
@@ -1073,9 +1073,10 @@ inline f2c_i4 fortran_fstat(U unit, Arr&& sarray) {
 }
 
 template <typename U, typename Arr, typename S>
-inline f2c_i4 fortran_fstat(U unit, Arr&& sarray, S& status) {
+inline f2c_i4 fortran_fstat(U unit, Arr&& sarray, S&& status) {
+    using SE = typename detail::unwrap_common_ref<std::decay_t<S>>::type;
     const f2c_i4 st = fortran_fstat(unit, sarray);
-    status = static_cast<S>(st);
+    status = static_cast<SE>(st);
     return st;
 }
 
@@ -3945,7 +3946,14 @@ struct read_builder {
         // plain _VT&, so the recursive call terminates on the value type.
         if constexpr (is_common_ref<std::decay_t<T>>::value) {
             using _VT = typename std::decay_t<T>::value_type;
-            return (*this), static_cast<_VT&>(val);
+            if constexpr (common_ref<_VT>::uses_memcpy) {
+                _VT _tmp = val._load();
+                (*this), _tmp;
+                val._store(_tmp);
+                return *this;
+            } else {
+                return (*this), static_cast<_VT&>(val);
+            }
         }
         // Scalar POINTER / ALLOCATABLE descriptors wrap a pointee and expose
         // ``data()`` only for ABI unwrapping; unwrap to ``*val`` so READ transfers

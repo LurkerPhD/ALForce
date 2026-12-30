@@ -808,6 +808,12 @@ struct namelist_write_builder {
         return add(varname, static_cast<const T&>(value));
     }
 
+    template<typename T>
+    namelist_write_builder& add(const char* varname,
+                                const common_ref<T>& value) {
+        return add(varname, static_cast<const T&>(value));
+    }
+
     // Logical (f2c_l4 / f2c_l8) — written as Fortran writes it: `T` or `F`.
     //
     // A LOGICAL is a namelist object like any other, and it is neither
@@ -1552,6 +1558,15 @@ struct namelist_read_builder {
         T tmp{};
         add(varname, tmp);
         if (!error_code) value = tmp;
+        return *this;
+    }
+
+    template<typename T>
+    namelist_read_builder& add(const char* varname, common_ref<T> value) {
+        if (error_code) return *this;
+        T tmp = value._load();
+        add(varname, tmp);
+        if (!error_code) value._store(tmp);
         return *this;
     }
 

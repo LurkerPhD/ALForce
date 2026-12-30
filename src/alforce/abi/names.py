@@ -1083,12 +1083,25 @@ def ext_fn_name() -> str:
 
 
 def alias_fn_name() -> str:
-    """Return the C++ helper reinterpreting storage-associated memory as T&."""
+    """Return the C++ helper reinterpreting storage-associated memory as common_ref<T>."""
     return "f2c::alias"
 
 
+def alias_load_fn_name(elem_name: str) -> str:
+    """Return the C++ helper loading a scalar from void* via TBAA/alignment-safe memcpy."""
+    return f"f2c::alias_load<{elem_name}>"
+
+
+ALIAS_VIEW_TEMPLATE = "f2c::alias_view"
+
+
+def alias_view_type_name(elem_name: str, rank: int) -> str:
+    """Return the C++ strict-aliasing-safe non-owning array view type ``f2c::alias_view<T, R>``."""
+    return f"f2c::alias_view<{elem_name}, {rank}>"
+
+
 def alias_arr_fn_name() -> str:
-    """Return the C++ helper reinterpreting storage-associated memory as f2c::array<T, R>."""
+    """Return the C++ helper reinterpreting storage-associated memory as an aliasing array view."""
     return "f2c::alias_arr"
 
 

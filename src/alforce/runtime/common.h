@@ -143,29 +143,32 @@ struct iostat_var {
     bool is_bound() const { return ptr != nullptr; }
 
     template<typename T>
-    void bind(T& v) {
-        ptr = &v;
-        elem_size = sizeof(T);
+    void bind(T&& v) {
+        using Elem = std::remove_cv_t<std::remove_pointer_t<decltype(&v)>>;
+        ptr = const_cast<void*>(static_cast<const volatile void*>(&v));
+        elem_size = sizeof(Elem);
     }
 
     // The value's type is whatever the CALLER computed in (f2c_i4, f2c_i8,
     // or a plain int); the WIDTH to store through comes from the bound
-    // variable's own size.  The 8-byte case is first: f2c_i4 IS int32_t, so
-    // testing it before the 64-bit size would shadow an IOSTAT target under
-    // -i8 (whose variable is f2c_i8 and whose size is 8) and silently store
-    // NOTHING — the target kept its initial value, which read as "IOSTAT
-    // always 0" (open_status, write_iostat, read_iostat_* under -i8).
+    // variable's own size.  Uses std::memcpy so storing into an aliased or
+    // unaligned COMMON/EQUIVALENCE IOSTAT target is always TBAA- and
+    // alignment-safe.
     template<typename V>
     void assign(V val) {
         if (!ptr) return;
         if (elem_size == sizeof(int64_t)) {
-            *static_cast<int64_t*>(ptr) = static_cast<int64_t>(val);
+            int64_t tmp = static_cast<int64_t>(val);
+            std::memcpy(ptr, &tmp, sizeof(tmp));
         } else if (elem_size == sizeof(int32_t)) {
-            *static_cast<int32_t*>(ptr) = static_cast<int32_t>(val);
+            int32_t tmp = static_cast<int32_t>(val);
+            std::memcpy(ptr, &tmp, sizeof(tmp));
         } else if (elem_size == sizeof(int16_t)) {
-            *static_cast<int16_t*>(ptr) = static_cast<int16_t>(val);
+            int16_t tmp = static_cast<int16_t>(val);
+            std::memcpy(ptr, &tmp, sizeof(tmp));
         } else if (elem_size == sizeof(int8_t)) {
-            *static_cast<int8_t*>(ptr) = static_cast<int8_t>(val);
+            int8_t tmp = static_cast<int8_t>(val);
+            std::memcpy(ptr, &tmp, sizeof(tmp));
         }
     }
 };
@@ -975,6 +978,216 @@ private:
     bool _saved;
 };
 
+// ── Strict-aliasing & unaligned-safe scalar access primitives ──
+// Used by C1 (EQUIVALENCE), C2 (COMMON), C3 (F77 void* dummies), and C4
+// (Cray pointers).  Value-loading std::memcpy compiles to a single register
+// load/store and auto-vectorizes under GCC & Clang -O3 -fstrict-aliasing,
+// while remaining 100% UB-free at unaligned byte offsets and immune to
+// attribute stripping across auto&, templates, and const T& parameters.
+template<typename T>
+inline constexpr bool _is_alias_memcpy_v =
+    std::is_trivially_copyable_v<T>
+    && !std::is_same_v<T, bool>
+    && (std::is_arithmetic_v<T>
+        || std::is_same_v<T, f2c_l4>
+        || std::is_same_v<T, f2c_l8>
+        || std::is_same_v<T, f2c_c8>
+        || std::is_same_v<T, f2c_c16>
+        || std::is_same_v<T, f2c_c32>);
+
+template<typename T>
+__attribute__((always_inline)) inline T alias_load(const void* p) noexcept {
+    if constexpr (_is_alias_memcpy_v<T>) {
+        T v;
+        std::memcpy(&v, p, sizeof(T));
+        return v;
+    } else {
+        return *static_cast<const T*>(p);
+    }
+}
+
+template<typename T>
+__attribute__((always_inline)) inline void alias_store(void* p, const T& v) noexcept {
+    if constexpr (_is_alias_memcpy_v<T>) {
+        std::memcpy(p, &v, sizeof(T));
+    } else {
+        *static_cast<T*>(p) = v;
+    }
+}
+
+template<typename T> struct common_ref;
+template<typename T> struct is_common_ref : std::false_type {};
+template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
+
+namespace detail {
+// Unwrap common_ref<T> to T, otherwise identity.
+template<typename T, bool = is_common_ref<T>::value>
+struct unwrap_common_ref { using type = T; };
+template<typename T>
+struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
+
+// Non-template conversion operator base for common_ref<T>.
+// Keeping `operator T() const` / `operator T&()` non-template is essential so
+// standard C++ implicit conversion sequences (e.g. common_ref<int> -> unsigned,
+// common_ref<float> -> double, common_ref<double> - double) resolve cleanly.
+template<typename Derived, typename T, bool UseMemcpy>
+struct common_ref_access {
+    operator T&()             { return *static_cast<Derived*>(this)->_ptr; }
+    operator const T&() const { return *static_cast<const Derived*>(this)->_ptr; }
+};
+
+template<typename Derived, typename T>
+struct common_ref_access<Derived, T, true> {
+    __attribute__((always_inline)) operator T() const noexcept {
+        return alias_load<T>(static_cast<const Derived*>(this)->_ptr);
+    }
+};
+} // namespace detail
+
+// ── Non-owning COMMON / EQUIVALENCE / F77-view aliasing reference ──
+// For trivially-copyable numeric/logical/complex scalars (uses_memcpy == true),
+// every load and store executes via std::memcpy so TBAA never misoptimizes
+// cross-type storage association and unaligned offsets never trigger UB.
+// Crucially, uses_memcpy exposes value-returning `operator T() const` rather
+// than `operator T&()` so binding to `const T&` (std::max, write_list, etc.)
+// cannot strip aliasing protection.  Non-memcpy types (fstring<N>, derived
+// types, descriptors) retain reference access.
+template<typename T>
+struct common_ref : detail::common_ref_access<common_ref<T>, T, _is_alias_memcpy_v<T>> {
+    using value_type = T;
+    static constexpr bool uses_memcpy = _is_alias_memcpy_v<T>;
+    T* _ptr;
+
+    common_ref() noexcept : _ptr(nullptr) {}
+    explicit common_ref(void* p) noexcept : _ptr(static_cast<T*>(p)) {}
+    common_ref(const common_ref&) = default;
+
+    // Bind to COMMON block memory at base+offset, updating offset.
+    void _bind(char* base, int& offset) {
+        constexpr int _align = (int)alignof(T) > 0 ? (int)alignof(T) : 1;
+        offset = (offset + _align - 1) / _align * _align;
+        _ptr = reinterpret_cast<T*>(base + offset);
+        offset += static_cast<int>(sizeof(T));
+    }
+
+    __attribute__((always_inline)) T _load() const noexcept {
+        return alias_load<T>(_ptr);
+    }
+    __attribute__((always_inline)) void _store(const T& v) noexcept {
+        alias_store<T>(_ptr, v);
+    }
+
+    __attribute__((always_inline)) common_ref& operator=(const T& v) {
+        _store(v);
+        return *this;
+    }
+
+    // common_ref-to-common_ref assignment copies the VALUE, not the pointer.
+    __attribute__((always_inline)) common_ref& operator=(const common_ref& other) {
+        _store(other._load());
+        return *this;
+    }
+
+    // Cross-type assignment: common_ref<T> = common_ref<U>
+    template<typename U>
+    __attribute__((always_inline)) common_ref& operator=(const common_ref<U>& other) {
+        _store(static_cast<T>(other._load()));
+        return *this;
+    }
+
+    // Compound assignment and increment/decrement for memcpy-backed scalars.
+    template<typename U, typename V = T, std::enable_if_t<_is_alias_memcpy_v<V>, int> = 0>
+    __attribute__((always_inline)) common_ref& operator+=(const U& rhs) {
+        using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+        T cur = _load();
+        cur += static_cast<RU>(rhs);
+        _store(cur);
+        return *this;
+    }
+    template<typename U, typename V = T, std::enable_if_t<_is_alias_memcpy_v<V>, int> = 0>
+    __attribute__((always_inline)) common_ref& operator-=(const U& rhs) {
+        using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+        T cur = _load();
+        cur -= static_cast<RU>(rhs);
+        _store(cur);
+        return *this;
+    }
+    template<typename U, typename V = T, std::enable_if_t<_is_alias_memcpy_v<V>, int> = 0>
+    __attribute__((always_inline)) common_ref& operator*=(const U& rhs) {
+        using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+        T cur = _load();
+        cur *= static_cast<RU>(rhs);
+        _store(cur);
+        return *this;
+    }
+    template<typename U, typename V = T, std::enable_if_t<_is_alias_memcpy_v<V>, int> = 0>
+    __attribute__((always_inline)) common_ref& operator/=(const U& rhs) {
+        using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+        T cur = _load();
+        cur /= static_cast<RU>(rhs);
+        _store(cur);
+        return *this;
+    }
+    template<typename V = T, std::enable_if_t<std::is_arithmetic_v<V> && !std::is_same_v<V, bool>, int> = 0>
+    __attribute__((always_inline)) common_ref& operator++() noexcept {
+        T cur = _load(); ++cur; _store(cur); return *this;
+    }
+    template<typename V = T, std::enable_if_t<std::is_arithmetic_v<V> && !std::is_same_v<V, bool>, int> = 0>
+    __attribute__((always_inline)) T operator++(int) noexcept {
+        T cur = _load(); T old = cur; ++cur; _store(cur); return old;
+    }
+    template<typename V = T, std::enable_if_t<std::is_arithmetic_v<V> && !std::is_same_v<V, bool>, int> = 0>
+    __attribute__((always_inline)) common_ref& operator--() noexcept {
+        T cur = _load(); --cur; _store(cur); return *this;
+    }
+    template<typename V = T, std::enable_if_t<std::is_arithmetic_v<V> && !std::is_same_v<V, bool>, int> = 0>
+    __attribute__((always_inline)) T operator--(int) noexcept {
+        T cur = _load(); T old = cur; --cur; _store(cur); return old;
+    }
+
+    // Allow use in boolean contexts (if, while, etc.) for integer/logical types
+    explicit operator bool() const { return static_cast<bool>(_load()); }
+
+    // Allow ptr resolution (yields storage address, not wrapper address)
+    T* operator&() noexcept { return _ptr; }
+    const T* operator&() const noexcept { return _ptr; }
+
+    // Forward len() for string types (needed by write.h)
+    template<typename U = T>
+    auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
+
+    // Forward the section notation for string members.
+    template<typename U = T>
+    auto operator()(std::initializer_list<int> il)
+        -> decltype(std::declval<U>()(il)) {
+        return (*_ptr)(il);
+    }
+    template<typename U = T>
+    auto operator()(std::initializer_list<int> il) const
+        -> decltype(std::declval<const U&>()(il)) {
+        return (*_ptr)(il);
+    }
+
+    // Forward bind_to() for POINTER members of a COMMON block.
+    template<typename A, typename U = T>
+    auto bind_to(A& target) -> decltype(std::declval<U&>().bind_to(target)) {
+        return _ptr->bind_to(target);
+    }
+
+    // Forward to_arr() for array-valued POINTER members of a COMMON block.
+    template<typename U = T>
+    auto to_arr() const -> decltype(std::declval<const U&>().to_arr()) {
+        return _ptr->to_arr();
+    }
+};
+
+// Reinterpret a storage-associated base (pointer, buffer, array, or common_ref)
+// as a strict-aliasing- and alignment-safe common_ref<T> at byte_off.
+template <typename T, typename Base>
+inline common_ref<T> alias(Base&& base, std::ptrdiff_t byte_off = 0) noexcept {
+    return common_ref<T>(detail::alias_ptr_impl(base, 0) + byte_off);
+}
+
 }   // namespace f2c
 
 // ── Non-intrusive array protocol registry (Phase 1a) ──
@@ -998,120 +1211,6 @@ private:
 // write_list compatibility (.data()/.capacity()), and 0-based [].
 
 namespace f2c {
-
-// ── Non-owning COMMON block reference for scalars ────────────
-// Provides transparent access to a T stored at an offset within
-// a COMMON block buffer.  Implicitly converts to T& so it can
-// be used anywhere a plain T or T& is expected.
-template<typename T>
-struct common_ref {
-    using value_type = T;
-    T* _ptr;
-
-    common_ref() : _ptr(nullptr) {}
-
-    // Bind to COMMON block memory at base+offset, updating offset.
-    //
-    // The member starts on its type's NATURAL alignment boundary — a Fortran
-    // compiler places COMMON members that way (``COMMON I, X`` with INTEGER
-    // I and REAL(8) X binds X at byte 8, not 4), and the block layout the
-    // generator computes applies the same rule, so the sequential offsets
-    // here must reproduce it.  ``alignof(T)`` IS that alignment for every
-    // shape reaching this binder: a fundamental type aligns on its size, a
-    // COMPLEX on its REAL component's size, CHARACTER on 1, a derived type
-    // on its strictest component's.
-    void _bind(char* base, int& offset) {
-        constexpr int _align = (int)alignof(T) > 0 ? (int)alignof(T) : 1;
-        offset = (offset + _align - 1) / _align * _align;
-        _ptr = reinterpret_cast<T*>(base + offset);
-        offset += static_cast<int>(sizeof(T));
-    }
-
-    // Transparent access: behaves like T&
-    operator T&()             { return *_ptr; }
-    operator const T&() const { return *_ptr; }
-    T& operator=(const T& v)  { *_ptr = v; return *_ptr; }
-
-    // common_ref-to-common_ref assignment copies the VALUE, not the pointer.
-    // Without this, the implicit copy-assignment operator copies _ptr (pointer
-    // aliasing), breaking COMMON blocks that have separate common_ref instances.
-    common_ref(const common_ref&) = default;
-    common_ref& operator=(const common_ref& other) {
-        *_ptr = *other._ptr;
-        return *this;
-    }
-
-    // Cross-type assignment: common_ref<T> = common_ref<U>
-    // Fortran allows implicit conversion between compatible types (e.g. COMPLEX = REAL
-    // sets the imaginary part to zero). Without this, assignments like
-    // common_ref<f2c_c8> = common_ref<float> fail to compile.
-    template<typename U>
-    common_ref& operator=(const common_ref<U>& other) {
-        *_ptr = static_cast<T>(*other._ptr);
-        return *this;
-    }
-
-    // Allow use in boolean contexts (if, while, etc.) for integer/logical types
-    explicit operator bool() const { return static_cast<bool>(*_ptr); }
-
-    // Allow ptr resolution
-    T* operator&() { return _ptr; }
-
-    // Forward len() for string types (needed by write.h)
-    // Only enabled when T has a len() method
-    template<typename U = T>
-    auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
-
-    // Forward the section notation for string members.  A CHARACTER member
-    // of a COMMON block is subscripted the way Fortran writes it —
-    // ``HDR(1:4)`` — and the emitter renders that as braces for every
-    // string type but this wrapper, which reached the string's own
-    // ``operator()`` through ``operator T&`` before the section operator
-    // existed on it.  Delegating keeps COMMON members written exactly like
-    // module and local CHARACTER variables.
-    template<typename U = T>
-    auto operator()(std::initializer_list<int> il)
-        -> decltype(std::declval<U>()(il)) {
-        return (*_ptr)(il);
-    }
-    template<typename U = T>
-    auto operator()(std::initializer_list<int> il) const
-        -> decltype(std::declval<const U&>()(il)) {
-        return (*_ptr)(il);
-    }
-
-    // (No substr()/substr_from() forwarding: lowering writes a section the
-    // way Fortran does — ``hdr(2:4)`` — and that reaches the string's own
-    // operator() through ``operator T&`` or the section operator above.
-    // Measured: zero call sites in generated code.)
-
-    // A POINTER member of a COMMON block (``real, pointer :: p(:)`` in
-    // ``COMMON /block/ p``) is a runtime pointer container living in the
-    // block, and ``p => target`` is that container's own association
-    // operation.  The wrapper hands it over the same way it hands over
-    // ``len()`` and the section spelling: the member's operation is reached
-    // through ``operator T&``, which a MEMBER call does not consider — C++
-    // looks a member up in the wrapper's own class first — so the wrapper
-    // must state the forwarding (measured: gap_dg_common_pointer_1's
-    // ``x.bind_to(a)`` had no member).
-    template<typename A, typename U = T>
-    auto bind_to(A& target) -> decltype(std::declval<U&>().bind_to(target)) {
-        return _ptr->bind_to(target);
-    }
-
-    // The array-VALUE hook (``to_arr()``) of a member that IS an array
-    // (``ptr_array`` above all): a pointer array denotes its TARGET, which
-    // is an array, so a whole-array operation over ``p`` must read it as
-    // one.  Forwarding it is also what keeps ``p /= (/1.,2./)`` from being
-    // read as ``scalar != array`` — the elementwise family excludes an
-    // operand that HAS ``to_arr()`` from its scalar side, and without the
-    // forwarding this wrapper looked like a scalar to it and the two
-    // families tied (gap_dg_common_pointer_1).
-    template<typename U = T>
-    auto to_arr() const -> decltype(std::declval<const U&>().to_arr()) {
-        return _ptr->to_arr();
-    }
-};
 
 // common_ref<T> overloads for intrinsics that use template argument deduction.
 // Without these, pow_int(common_ref<T>, int) would deduce T=common_ref<T> and fail.
@@ -1148,16 +1247,8 @@ inline T epsilon(common_ref<T> x) { return f2c::epsilon(static_cast<T>(x)); }
 // The trait lives HERE, beside the wrapper it describes, and is the single
 // definition — write.h used to carry its own copy, which is a redefinition
 // the moment both are visible in one translation unit.
-template<typename T> struct is_common_ref : std::false_type {};
-template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
-
-namespace detail {
-// Unwrap common_ref<T> to T, otherwise identity.
-template<typename T, bool = is_common_ref<T>::value>
-struct unwrap_common_ref { using type = T; };
-template<typename T>
-struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
-} // namespace detail
+// The trait ``is_common_ref`` and ``detail::unwrap_common_ref`` are declared
+// above beside ``common_ref`` (ahead of the runtime includes).
 
 // The operand that is NOT a common_ref is constrained by SFINAE so these can
 // never compete with the built-in operators: two wrapped values still compare
@@ -1806,11 +1897,13 @@ struct int_sink {
     size_t width() const { return _width; }
 
     template<typename T>
-    void bind(T& v) {
-        _ptr = &v;
-        _width = sizeof(T);
+    void bind(T&& v) {
+        using Elem = typename unwrap_common_ref<std::decay_t<T>>::type;
+        _ptr = const_cast<void*>(static_cast<const volatile void*>(&v));
+        _width = sizeof(Elem);
         _put = [](void* p, long long x) {
-            *static_cast<T*>(p) = static_cast<T>(x);
+            Elem tmp = static_cast<Elem>(x);
+            alias_store<Elem>(p, tmp);
         };
     }
 
@@ -1831,9 +1924,13 @@ struct logical_sink {
     bool bound() const { return _ptr != nullptr; }
 
     template<typename T>
-    void bind(T& v) {
-        _ptr = &v;
-        _put = [](void* p, bool x) { *static_cast<T*>(p) = T(x ? F2C_LOGICAL_TRUE_4 : 0); };
+    void bind(T&& v) {
+        using Elem = typename unwrap_common_ref<std::decay_t<T>>::type;
+        _ptr = const_cast<void*>(static_cast<const volatile void*>(&v));
+        _put = [](void* p, bool x) {
+            Elem tmp = Elem(x ? F2C_LOGICAL_TRUE_4 : 0);
+            alias_store<Elem>(p, tmp);
+        };
     }
 
     void assign(bool x) {
@@ -2845,9 +2942,22 @@ inline std::string transfer_bits(const A& a) {
     return out;
 }
 
+// A common_ref<T> wrapper: unwrap to the underlying value's bytes (never the
+// wrapper pointer's bytes!).
+template<typename T>
+inline std::string transfer_bits(const common_ref<T>& v) {
+    if constexpr (common_ref<T>::uses_memcpy) {
+        const T val = v._load();
+        return transfer_bits(val);
+    } else {
+        return transfer_bits(*v._ptr);
+    }
+}
+
 // A SCALAR: its own storage — the one case where the C++ object IS the value.
 template<typename T, std::enable_if_t<
     !is_fstring_like<std::decay_t<T>>::value
+    && !is_common_ref<std::decay_t<T>>::value
     && !std::is_same_v<std::decay_t<T>, std::string>
     && !std::is_array_v<T>
     && !tr_detail::is_array_value<std::decay_t<T>>::value, int> = 0>
@@ -2984,11 +3094,32 @@ inline arr<char, 1> transfer(const T& src, const substr_proxy<P>& /*mold*/,
                                               static_cast<long long>(size));
 }
 
+// MOLD is a common_ref<U>: unwrap MOLD to U so transfer produces U / arr<U,1>,
+// never common_ref<U>.
+template<typename T, typename U>
+inline auto transfer(const T& src, const common_ref<U>& mold) {
+    if constexpr (common_ref<U>::uses_memcpy) {
+        return transfer(src, mold._load());
+    } else {
+        return transfer(src, *mold._ptr);
+    }
+}
+template<typename T, typename U, typename S, std::enable_if_t<
+    std::is_integral_v<S>, int> = 0>
+inline auto transfer(const T& src, const common_ref<U>& mold, S size) {
+    if constexpr (common_ref<U>::uses_memcpy) {
+        return transfer(src, mold._load(), size);
+    } else {
+        return transfer(src, *mold._ptr, size);
+    }
+}
+
 // MOLD is a SCALAR: the result is a value of ITS type — the smallest object
 // that can hold SOURCE's bits, i.e. ``min(sizeof MOLD, sizeof SOURCE)`` bytes
 // copied into a zero-initialized value.
 template<typename U, typename T, std::enable_if_t<
     !is_fstring_like<std::decay_t<U>>::value
+    && !is_common_ref<std::decay_t<U>>::value
     && !std::is_same_v<std::decay_t<U>, std::string>
     && !std::is_array_v<U>
     && !tr_detail::is_array_value<std::decay_t<U>>::value, int> = 0>
@@ -3006,6 +3137,7 @@ inline U transfer(const T& src, const U& /*mold*/) {
 template<typename U, typename T, typename S, std::enable_if_t<
     std::is_integral_v<S>
     && !is_fstring_like<std::decay_t<U>>::value
+    && !is_common_ref<std::decay_t<U>>::value
     && !std::is_same_v<std::decay_t<U>, std::string>
     && !std::is_array_v<U>
     && !tr_detail::is_array_value<std::decay_t<U>>::value, int> = 0>
@@ -3223,36 +3355,46 @@ namespace f2c {
 // `ishft(T, S)`.  Unwrap and re-dispatch, mirroring pow_int above.
 template<typename T, typename S>
 inline auto ishft(common_ref<T> i, S shift) {
-    return f2c::ishft(static_cast<T>(i), shift);
+    using RS = typename detail::unwrap_common_ref<std::decay_t<S>>::type;
+    return f2c::ishft(static_cast<T>(i), static_cast<RS>(shift));
 }
 template<typename T> inline auto bit_not(common_ref<T> a) {
     return f2c::bit_not(static_cast<T>(a));
 }
 template<typename T, typename U> inline auto bit_and(common_ref<T> a, U b) {
-    return f2c::bit_and(static_cast<T>(a), b);
+    using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+    return f2c::bit_and(static_cast<T>(a), static_cast<RU>(b));
 }
 template<typename T, typename U> inline auto bit_or(common_ref<T> a, U b) {
-    return f2c::bit_or(static_cast<T>(a), b);
+    using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+    return f2c::bit_or(static_cast<T>(a), static_cast<RU>(b));
 }
 template<typename T, typename U> inline auto bit_xor(common_ref<T> a, U b) {
-    return f2c::bit_xor(static_cast<T>(a), b);
+    using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+    return f2c::bit_xor(static_cast<T>(a), static_cast<RU>(b));
 }
 template<typename T, typename S> inline auto ibclr(common_ref<T> i, S pos) {
-    return f2c::ibclr(static_cast<T>(i), pos);
+    using RS = typename detail::unwrap_common_ref<std::decay_t<S>>::type;
+    return f2c::ibclr(static_cast<T>(i), static_cast<RS>(pos));
 }
 template<typename T, typename S> inline auto ibset(common_ref<T> i, S pos) {
-    return f2c::ibset(static_cast<T>(i), pos);
+    using RS = typename detail::unwrap_common_ref<std::decay_t<S>>::type;
+    return f2c::ibset(static_cast<T>(i), static_cast<RS>(pos));
 }
 template<typename T, typename S> inline auto btest(common_ref<T> i, S pos) {
-    return f2c::btest(static_cast<T>(i), pos);
+    using RS = typename detail::unwrap_common_ref<std::decay_t<S>>::type;
+    return f2c::btest(static_cast<T>(i), static_cast<RS>(pos));
 }
 template<typename T, typename U> inline auto bit_iand(common_ref<T> a, U b) {
-    return f2c::bit_iand(static_cast<T>(a), b);
+    using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+    return f2c::bit_iand(static_cast<T>(a), static_cast<RU>(b));
 }
 template<typename T, typename U> inline auto bit_ior(common_ref<T> a, U b) {
-    return f2c::bit_ior(static_cast<T>(a), b);
+    using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+    return f2c::bit_ior(static_cast<T>(a), static_cast<RU>(b));
 }
 template<typename T, typename U> inline auto bit_ieor(common_ref<T> a, U b) {
-    return f2c::bit_ieor(static_cast<T>(a), b);
+    using RU = typename detail::unwrap_common_ref<std::decay_t<U>>::type;
+    return f2c::bit_ieor(static_cast<T>(a), static_cast<RU>(b));
 }
 } // namespace f2c

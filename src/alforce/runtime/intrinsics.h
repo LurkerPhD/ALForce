@@ -82,14 +82,12 @@ inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b < 0 ? -std::abs(a) : std
 // dble_b)`` matched ONLY the float overload, silently rounding
 // REAL*8 operands to single precision (gap_arpack_lanczos_mij).
 template<typename A, typename B>
-inline typename std::decay<A>::type sign(A a, B b) {
+inline intrinsic_scalar_t<std::decay_t<A>> sign(A a, B b) {
     // A/B independently deduced so a COMMON scalar (common_ref<T>) or a
     // mixed-kind literal (SIGN(1.0, x) with x COMMON) binds: common_ref's
-    // operator T& converts in the body.  The result type follows the FIRST
+    // value conversion unwraps in the body.  The result type follows the FIRST
     // operand's scalar kind, matching Fortran's generic SIGN result rule.
-    // Same-kind calls (SIGN(a,a), both f2c_r4) still deduce A==B and
-    // behave exactly as the old single-T template.
-    using T = typename std::decay<A>::type;
+    using T = intrinsic_scalar_t<std::decay_t<A>>;
     T av = static_cast<T>(a);
     T bv = static_cast<T>(b);
     // F2018 16.9.180: SIGN(A,B) is |A| when B >= 0, else -|A|, and a REAL
@@ -2121,6 +2119,11 @@ inline R command_argument_count() {
 // The standard does not fix the KIND of the argument, so accept any real type.
 template <typename T>
 inline void cpu_time(T& t) {
+    using S = intrinsic_scalar_t<std::decay_t<T>>;
+    t = static_cast<S>(std::clock()) / CLOCKS_PER_SEC;
+}
+template <typename T>
+inline void cpu_time(common_ref<T> t) {
     t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
@@ -2133,6 +2136,11 @@ inline void cpu_time(T& t) {
 // gfortran builtin returns (`_gfortran_second_sub`).
 template <typename T>
 inline void second(T& t) {
+    using S = intrinsic_scalar_t<std::decay_t<T>>;
+    t = static_cast<S>(std::clock()) / CLOCKS_PER_SEC;
+}
+template <typename T>
+inline void second(common_ref<T> t) {
     t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
@@ -2389,6 +2397,13 @@ inline void random_number(f2c_r8& r) {
     r = static_cast<f2c_r8>(_rng_state().next_u64() >> 11) * (1.0 / 9007199254740992.0);
 }
 
+template<typename T>
+inline void random_number(common_ref<T> r) {
+    T t;
+    random_number(t);
+    r = t;
+}
+
 // RANDOM_NUMBER into any real kind: the argument is the file's default REAL,
 // or another kind not covered by the direct overloads above.  Arrays are
 // excluded — they have their own overload below, and without the exclusion
@@ -2396,6 +2411,7 @@ inline void random_number(f2c_r8& r) {
 template<typename R,
          typename std::enable_if<!std::is_same<R, f2c_r4>::value &&
                                  !std::is_same<R, f2c_r8>::value &&
+                                 !is_common_ref<std::decay_t<R>>::value &&
                                  !_is_array_harvest<R>::value, int>::type = 0>
 inline void random_number(R& r) {
     f2c_r8 t;
@@ -2628,9 +2644,9 @@ inline T etime(T* array) {
 // ``MVBITS ( ..., K, L, JW(1), ...)`` with the FROM operand in COMMON, and
 // each of those translation units failed to compile.
 template <typename F, typename P, typename L, typename T, typename TP>
-inline void mvbits(F from, P frompos, L len, T& to, TP topos) {
-    using FS = intrinsic_scalar_t<F>;
-    using TS = intrinsic_scalar_t<T>;
+inline void mvbits(F from, P frompos, L len, T&& to, TP topos) {
+    using FS = intrinsic_scalar_t<std::decay_t<F>>;
+    using TS = intrinsic_scalar_t<std::decay_t<T>>;
     using UF = typename std::make_unsigned<FS>::type;
     using UT = typename std::make_unsigned<TS>::type;
     const UF uf = static_cast<UF>(from);

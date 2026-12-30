@@ -688,8 +688,9 @@ def cray_pointee_view_expr(
                         )
                     )
                 lbs.append(CppStaticCast(target_type="ptrdiff_t", inner=lo_expr))
+        from alforce.abi.names import ALIAS_VIEW_TEMPLATE
         return CppTemplateInstantiation(
-            template_name=ARR_TEMPLATE,
+            template_name=ALIAS_VIEW_TEMPLATE,
             template_args=[elem_cpp, str(len(extents))],
             ctor_args=[
                 CppReinterpretCast(target_type=f"{elem_cpp}*", inner=ptr_uptr),
@@ -699,6 +700,18 @@ def cray_pointee_view_expr(
         )
 
     t_str = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+    if isinstance(texpr, IntrinsicTypeExpr) and texpr.category in (
+        IntrinsicCategory.INTEGER,
+        IntrinsicCategory.REAL,
+        IntrinsicCategory.COMPLEX,
+        IntrinsicCategory.LOGICAL,
+    ):
+        from alforce.type_mapping import common_ref_type_name
+
+        return CppFunctionCall(
+            name=common_ref_type_name(t_str),
+            args=[CppReinterpretCast(target_type="void*", inner=ptr_uptr)],
+        )
     return CppParenExpr(
         inner=CppUnaryOp(
             op="*",

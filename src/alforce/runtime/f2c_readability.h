@@ -94,16 +94,12 @@ inline char* alias_ptr_impl(Obj& obj, long) noexcept {
 
 }  // namespace detail
 
-// Reinterpret a storage-associated base (pointer, buffer, array, or common_ref) as T& at byte_off.
-template <typename T, typename Base>
-inline T& alias(Base&& base, std::ptrdiff_t byte_off = 0) noexcept {
-    return *reinterpret_cast<T*>(detail::alias_ptr_impl(base, 0) + byte_off);
-}
-
 }  // namespace f2c
 
 #ifndef F2C_ATTR_COMMON_BA
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__)
+#define F2C_ATTR_COMMON_BA __attribute__((weak))
+#elif defined(__GNUC__)
 #define F2C_ATTR_COMMON_BA __attribute__((common))
 #else
 #define F2C_ATTR_COMMON_BA

@@ -3926,8 +3926,13 @@ struct poly_array {
             owns = true;
         }
         const size_t n = count_of_shape();
-        for (size_t i = 0; i < n; ++i)
-            *reinterpret_cast<V*>(_flat_byte_ptr(i)) = v;
+        for (size_t i = 0; i < n; ++i) {
+            if constexpr (std::is_trivially_copyable_v<V>) {
+                std::memcpy(_flat_byte_ptr(i), &v, sizeof(V));
+            } else {
+                *reinterpret_cast<V*>(_flat_byte_ptr(i)) = v;
+            }
+        }
     }
 
     // ``v(i, j, ...)`` — ONE element, as the scalar descriptor of the

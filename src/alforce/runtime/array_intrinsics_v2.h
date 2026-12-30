@@ -1459,11 +1459,14 @@ template<typename A, typename = void> struct reduce_rank {
 template<bool B> using reduce_enable = std::enable_if_t<B, int>;
 template<typename T, int N>
 struct reduce_rank<arr<T, N>> { static constexpr int value = N; };
+template<typename T, int N>
+struct reduce_rank<alias_view<T, N>> { static constexpr int value = N; };
 // "This IS the owning container" — needed by the materializing forwards
 // below, which key on ``to_arr()`` and would otherwise bind the container
 // itself and recurse (``arr`` is its own materialization).
 template<typename A> struct _is_owning_arr : std::false_type {};
 template<typename T, int N> struct _is_owning_arr<arr<T, N>> : std::true_type {};
+template<typename T, int N> struct _is_owning_arr<alias_view<T, N>> : std::true_type {};
 template<typename T, int N>
 struct reduce_rank<fortran_array<T, N>> { static constexpr int value = N; };
 template<typename T, int... Spec>

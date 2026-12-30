@@ -2332,6 +2332,7 @@ inline std::string first_printf_spec(const char* fmt) {
 template<typename U> struct is_common_arr : std::false_type {};
 // The array types
 template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
+template<typename U, int N> struct is_common_arr<f2c::alias_view<U, N>> : std::true_type {};
 
 // ``is_common_ref`` is defined in common.h, beside the ``common_ref`` wrapper
 // it describes, and is the SINGLE definition: this header used to carry its
@@ -2839,7 +2840,7 @@ inline void write_default_fp(FILE* fp, T val, bool sign_plus = false) {
 } else if constexpr (is_common_arr<T>::value) {
     // common_arr<T,N>: print each element space-separated
     for (int _i = 0; _i < val.capacity(); _i++) {
-        write_default_fp(fp, val.data()[_i], sign_plus);
+        write_default_fp(fp, val.flat_elem(_i), sign_plus);
     }
 } else if constexpr (is_common_ref<T>::value) {
     // common_ref<T>: unwrap and print the underlying scalar
@@ -2956,7 +2957,7 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     } else if constexpr (is_common_arr<T>::value) {
         // common_arr<T,N>: print each element space-separated
         for (int _i = 0; _i < val.capacity(); _i++) {
-            write_default_nospace_fp(fp, val.data()[_i]);
+            write_default_nospace_fp(fp, val.flat_elem(_i));
         }
     } else if constexpr (is_common_ref<T>::value) {
         // common_ref<T>: unwrap and print the underlying scalar
@@ -4134,7 +4135,7 @@ struct write_builder {
         }
         if constexpr (is_common_arr<std::decay_t<T>>::value) {
             for (int _i = 0; _i < val.capacity(); _i++) {
-                write_one_fmt(val.data()[_i]);
+                write_one_fmt(val.flat_elem(_i));
             }
             return;
         }
@@ -4865,7 +4866,7 @@ struct write_builder {
             // common_arr<T,N>: iterate elements through write_one_default
             // (which handles wrapping/col_pos tracking per element).
             for (int _i = 0; _i < val.capacity(); _i++) {
-                write_one_default(val.data()[_i]);
+                write_one_default(val.flat_elem(_i));
             }
             prev_char = false;
         } else if constexpr (std::is_array_v<std::decay_t<T>>) {
@@ -5277,7 +5278,7 @@ struct write_builder {
                 }
             } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
                 for (int _i = 0; _i < val.capacity(); _i++) {
-                    write_one_fmt(val.data()[_i]);
+                    write_one_fmt(val.flat_elem(_i));
                 }
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(ws_elem_count(val)); ++_i) {

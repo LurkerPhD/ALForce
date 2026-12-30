@@ -102,8 +102,9 @@ class fstring_view;
 class fstring_dyn;
 class fortran_char;
 class char_component_ref;
-namespace detail {
 struct _char_value_dyn;
+namespace detail {
+using _char_value_dyn = ::f2c::_char_value_dyn;
 } // namespace detail
 template<typename S> class substr_proxy;
 template<typename T> struct common_ref;
@@ -2166,8 +2167,8 @@ public:
 
     // Zero-copy steal from ``f2c::char_value(fstring_dyn&&)`` (e.g. nested
     // CHARACTER function return values passed into outer CHARACTER calls).
-    inline fstring_dyn(detail::_char_value_dyn&& w) noexcept;
-    inline fstring_dyn(const detail::_char_value_dyn& w);
+    inline fstring_dyn(_char_value_dyn&& w) noexcept;
+    inline fstring_dyn(const _char_value_dyn& w);
 
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
@@ -6094,12 +6095,15 @@ inline std::string _concat_operand(const X& x) {
     }
 }
 
-namespace detail {
-
 // Move-preserving carrier for ``f2c::char_value(fstring_dyn&&)``.
-// Lets ``f2c::fstring_dyn(f2c::char_value(retbuf_rvalue))`` steal the heap
-// buffer in O(1) with zero allocation/copy, while implicitly converting to
-// ``std::string`` (with NO reverse constructor from ``std::string``) so
+// Lives in ``namespace f2c`` (not ``f2c::detail``) and sets
+// ``char_scalar_traits<_char_value_dyn>::is_f2c_char = true`` so ADL finds
+// ``f2c::operator+`` and the space-padded comparison operators (`==`, `!=`,
+// `<`, `<=`, `>`, `>=`) against ``std::string``, literals, ``fstring<N>``,
+// ``fstring_view``, ``fstring_dyn``, ``substr_proxy``, ``common_ref``, and
+// itself.  Lets ``f2c::fstring_dyn(f2c::char_value(retbuf_rvalue))`` steal the
+// heap buffer in O(1) with zero allocation/copy, while implicitly converting
+// to ``std::string`` (with NO reverse constructor from ``std::string``) so
 // ternary expressions like ``present ? char_value(a) : std::string()`` still
 // resolve unambiguously to ``std::string``.
 struct _char_value_dyn {
@@ -6113,24 +6117,27 @@ struct _char_value_dyn {
     operator std::string() const { return std::string(s.data(), s.len()); }
 };
 
-} // namespace detail
-
 template<>
-struct char_scalar_traits<detail::_char_value_dyn> {
+struct char_scalar_traits<_char_value_dyn> {
     static constexpr bool is_char_scalar = true;
-    static constexpr bool is_f2c_char = false;
+    static constexpr bool is_f2c_char = true;
     static constexpr bool is_writable = false;
     static constexpr bool is_aliased = false;
     static constexpr bool is_abi_scalar = false;
-    static constexpr char_length_kind length_kind = char_length_kind::external_cpp;
+    static constexpr char_length_kind length_kind = char_length_kind::runtime_fixed;
     static constexpr std::size_t static_len = 0;
-    static const char* data(const detail::_char_value_dyn& w) { return w.data(); }
-    static size_t len(const detail::_char_value_dyn& w) { return w.len(); }
+    static const char* data(const _char_value_dyn& w) { return w.data(); }
+    static size_t len(const _char_value_dyn& w) { return w.len(); }
 };
 
-inline fstring_dyn::fstring_dyn(detail::_char_value_dyn&& w) noexcept
+template<typename R = f2c_i4>
+inline R len(const _char_value_dyn& w) {
+    return static_cast<R>(w.len());
+}
+
+inline fstring_dyn::fstring_dyn(_char_value_dyn&& w) noexcept
     : fstring_dyn(std::move(w.s)) {}
-inline fstring_dyn::fstring_dyn(const detail::_char_value_dyn& w)
+inline fstring_dyn::fstring_dyn(const _char_value_dyn& w)
     : fstring_dyn(w.s) {}
 
 // A CHARACTER value in its VALUE form (``std::string``), for a context that
@@ -6139,8 +6146,8 @@ inline fstring_dyn::fstring_dyn(const detail::_char_value_dyn& w)
 // literal, an ``fstring<N>`` and an assumed-length view all appear side by
 // side.  The declared length is the authority, exactly as for ``//`` (see
 // ``_concat_operand``); this is its public spelling.
-inline detail::_char_value_dyn char_value(fstring_dyn&& x) noexcept {
-    return detail::_char_value_dyn{std::move(x)};
+inline _char_value_dyn char_value(fstring_dyn&& x) noexcept {
+    return _char_value_dyn{std::move(x)};
 }
 inline std::string char_value(std::string&& x) noexcept {
     return std::move(x);

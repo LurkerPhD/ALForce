@@ -3734,12 +3734,12 @@ struct write_builder {
     }
     write_builder& unformatted()          { _discard_batching(); is_unformatted = true; return *this; }
     template<typename T>
-    write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    write_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     // IOMSG= (F2018 R1213): the statement defines it to the message for the
     // error condition it met.
     template<typename S>
-    write_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    write_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
     write_builder& rec(int r) {
@@ -6235,6 +6235,18 @@ inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
 // declared ``f2c::farrs_view`` made ``WRITE (L,FMT)`` a hard error in 1830-
 // stem NASTRAN (mis/ofppnt.f: ``CHARACTER*1 FMT(1200)``).  Every container
 // surface the concatenation needs.
+template<typename E, int Rank, bool OneBased,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline write_builder write(int unit, const f2c::dyn_view<E, Rank, OneBased>& fmt_arr) {
+    return write(unit, fmt_arr.to_arr());
+}
+
+template<typename E, int... Spec,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline write_builder write(int unit, const f2c::farrs_view<E, Spec...>& fmt_arr) {
+    return write(unit, fmt_arr.to_arr());
+}
+
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline write_builder write(int unit, const Fmt& fmt) {
@@ -6511,7 +6523,7 @@ struct sprintf_builder {
     // what it is assigned.
     iostat_var iostat_ptr;
     template<typename T>
-    sprintf_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    sprintf_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     // Did this statement meet an ERROR CONDITION (F2018 12.11.5)?
     //
     // Set by `operator,` when a data item's type does not match its edit
@@ -7619,9 +7631,14 @@ struct sprintf_builder {
 };
 
 template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const char* fmt) {
     return sprintf_builder<Target>(target, fmt);
+}
+template<typename T>
+inline sprintf_builder<T> sprintf(common_ref<T> target, const char* fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), fmt);
 }
 inline sprintf_builder<fstring_view> sprintf(fstring_view target, const char* fmt) {
     return sprintf_builder<fstring_view>(target, fmt);
@@ -7644,9 +7661,15 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const char* fm
 // so the character range is the view's, never a NUL check on the same buffer.
 template<typename Target, typename Fmt,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const Fmt& fmt) {
     return sprintf_builder<Target>(target, _materialize_char_fmt(fmt));
+}
+template<typename T, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, const Fmt& fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), _materialize_char_fmt(fmt));
 }
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
@@ -7658,9 +7681,14 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const Fmt& fmt
 // Overwrites only target[lo..hi] (1-based, inclusive), preserving
 // characters outside the range.
 template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi, const char* fmt) {
     return sprintf_builder<Target>(target, lo, hi, fmt);
+}
+template<typename T>
+inline sprintf_builder<T> sprintf(common_ref<T> target, size_t lo, size_t hi, const char* fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), lo, hi, fmt);
 }
 inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, size_t hi, const char* fmt) {
     return sprintf_builder<fstring_view>(target, lo, hi, fmt);
@@ -7670,10 +7698,17 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, size_t lo, siz
 // bounds the TARGET, the format operand's declared length bounds the format.
 template<typename Target, typename Fmt,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && _is_scalar_char_fmt_v<Fmt>, int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const Fmt& fmt) {
     return sprintf_builder<Target>(target, lo, hi, _materialize_char_fmt(fmt));
+}
+template<typename T, typename Fmt,
+         std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, size_t lo, size_t hi,
+                                  const Fmt& fmt) {
+    return sprintf_builder<T>(static_cast<T&>(target), lo, hi, _materialize_char_fmt(fmt));
 }
 template<typename Fmt,
          std::enable_if_t<_is_scalar_char_fmt_v<Fmt>, int> = 0>
@@ -7738,9 +7773,16 @@ inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && (is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, _array_fmt_text(fmt_arr));
+}
+template<typename T, typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, const FmtArr& fmt_arr) {
+    return sprintf_builder<T>(static_cast<T&>(target), _array_fmt_text(fmt_arr));
 }
 template<typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
@@ -7753,10 +7795,18 @@ inline sprintf_builder<fstring_view> sprintf(fstring_view target, const FmtArr& 
 template<typename Target, typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
          std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value
                           && (is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
                                        const FmtArr& fmt_arr) {
     return sprintf_builder<Target>(target, lo, hi, _array_fmt_text(fmt_arr));
+}
+template<typename T, typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<(is_fstring<E>::value || is_fstring_dyn<E>::value), int> = 0>
+inline sprintf_builder<T> sprintf(common_ref<T> target, size_t lo, size_t hi,
+                                  const FmtArr& fmt_arr) {
+    return sprintf_builder<T>(static_cast<T&>(target), lo, hi, _array_fmt_text(fmt_arr));
 }
 template<typename FmtArr,
          typename E = typename _fmt_array_elem<FmtArr>::type,
@@ -7872,7 +7922,7 @@ struct sprintf_array_builder {
     // the record formatting, so they bind on the inner builder; the array
     // distribution happens afterwards, in the destructor.
     template<typename T>
-    sprintf_array_builder& iostat(T& v) { _b.iostat(v); return *this; }
+    sprintf_array_builder& iostat(T&& v) { _b.iostat(v); return *this; }
     sprintf_array_builder& err_condition(bool& flag) {
         _b.err_condition(flag); return *this;
     }
@@ -7954,7 +8004,7 @@ struct sprintf_list_builder {
     sprintf_list_builder(_target_t t) : target(t), _pos(0) { _buf[0] = '\0'; }
 
     template<typename T>
-    sprintf_list_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    sprintf_list_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
 
     sprintf_list_builder& err_condition(bool& flag) { err_flag = &flag; return *this; }
 
@@ -8220,9 +8270,14 @@ struct sprintf_list_builder {
 };
 
 template<typename Target,
-         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>, int> = 0>
+         std::enable_if_t<!std::is_same_v<std::decay_t<Target>, fstring_view>
+                          && !is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline sprintf_list_builder<Target> sprintf(Target& target) {
     return sprintf_list_builder<Target>(target);
+}
+template<typename T>
+inline sprintf_list_builder<T> sprintf(common_ref<T> target) {
+    return sprintf_list_builder<T>(static_cast<T&>(target));
 }
 inline sprintf_list_builder<fstring_view> sprintf(fstring_view target) {
     return sprintf_list_builder<fstring_view>(target);
@@ -8270,7 +8325,7 @@ struct sprintf_array_list_builder {
     sprintf_array_list_builder& operator,(const T& val) { _b, val; return *this; }
 
     template<typename T>
-    sprintf_array_list_builder& iostat(T& v) { _b.iostat(v); return *this; }
+    sprintf_array_list_builder& iostat(T&& v) { _b.iostat(v); return *this; }
     sprintf_array_list_builder& err_condition(bool& flag) {
         _b.err_condition(flag); return *this;
     }
@@ -8317,6 +8372,11 @@ inline void sprintf_to(fstring<N>& target, const char* fmt, Args... args) {
     target = buf;
 }
 
+template<size_t N, typename... Args>
+inline void sprintf_to(common_ref<fstring<N>> target, const char* fmt, Args... args) {
+    sprintf_to(static_cast<fstring<N>&>(target), fmt, args...);
+}
+
 // ── sprintf_to for substring target ──
 // Formats values, strips newline, copies to target(start..end).
 // Usage: f2c::sprintf_to(buf(2:3), "(i1,a1)", i, "*");
@@ -8330,6 +8390,11 @@ inline void sprintf_sub(fstring<N>& target, int start, int end, const char* fmt,
     snprintf(buf, sizeof(buf), pf.c_str(), _sprintf_arg(args)...);
     for (int k = start, j = 0; k <= end && buf[j]; k++, j++)
         target(k) = buf[j];
+}
+
+template<size_t N, typename... Args>
+inline void sprintf_sub(common_ref<fstring<N>> target, int start, int end, const char* fmt, Args... args) {
+    sprintf_sub(static_cast<fstring<N>&>(target), start, end, fmt, args...);
 }
 
 inline void write_unformatted(int unit, const void* data, size_t size) {
@@ -8371,6 +8436,12 @@ struct io_scalar_length<fstring_view> {
 template<>
 struct io_scalar_length<fstring_dyn> {
     static long long value(const fstring_dyn& v) { return (long long)v.size(); }
+};
+template<typename T>
+struct io_scalar_length<common_ref<T>> {
+    static long long value(const common_ref<T>& v) {
+        return io_scalar_length<T>::value(static_cast<const T&>(v));
+    }
 };
 
 template<typename T,
@@ -8542,7 +8613,8 @@ inline void internal_io_begin() {
 // internal-file target *dest*.  ``Target&`` is `fstring<N>`,
 // `fstring_view`, `fstring_dyn`, or an array of them; nothing here names a
 // type, so no declaration in the generated code has to.
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline void internal_io_end(Target& dest) {
     internal_io_frame* fr = internal_io_top;
     if (fr == nullptr) return;
@@ -8568,6 +8640,11 @@ inline void internal_io_end(Target& dest) {
     }
     if (fr->fp) fclose(fr->fp);
     delete fr;
+}
+
+template<typename T>
+inline void internal_io_end(common_ref<T> dest) {
+    internal_io_end(static_cast<T&>(dest));
 }
 
 } // namespace f2c

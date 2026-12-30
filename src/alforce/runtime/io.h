@@ -342,7 +342,7 @@ struct open_builder {
     open_builder& operator=(const open_builder&) = delete;
 
     template<typename T>
-    open_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    open_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     // newunit: auto-assign a free unit number (Fortran NEWUNIT= specifier).
     // Start above the preconnected console units (0/5/6, see
@@ -356,7 +356,7 @@ struct open_builder {
     // file) reporting a unit number, so a caller's "if (un /= 0)" saw a
     // value for a unit that was never connected.
     template<typename V>
-    open_builder& newunit(V& v) {
+    open_builder& newunit(V&& v) {
         newunit_ptr_.bind(v);
         use_newunit_ = true;
         return *this;
@@ -634,11 +634,11 @@ struct close_builder {
     }
 
     template<typename T>
-    close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    close_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     template<typename S>
-    close_builder& iomsg(S& s) {
-        iomsg_ptr_.bind(s.data(), (size_t)s.capacity());
+    close_builder& iomsg(S&& s) {
+        iomsg_ptr_.bind(s);
         return *this;
     }
 
@@ -689,10 +689,10 @@ struct rewind_builder {
 
     rewind_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
-    rewind_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    rewind_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     template<typename S>
-    rewind_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    rewind_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
 
@@ -750,10 +750,10 @@ struct backspace_builder {
 
     backspace_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
-    backspace_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    backspace_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     template<typename S>
-    backspace_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    backspace_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
 
@@ -815,10 +815,10 @@ struct endfile_builder {
     endfile_builder& operator=(const endfile_builder&) = delete;
 
     template<typename T>
-    endfile_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    endfile_builder& iostat(T&& v) { iostat_ptr.bind(v); return *this; }
     template<typename S>
-    endfile_builder& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    endfile_builder& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return *this;
     }
 
@@ -939,6 +939,16 @@ inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c) {
     return fortran_fgetc(unit, c, status);
 }
 
+template <size_t N, typename T>
+inline f2c_i4 fortran_fgetc(f2c_i4 unit, common_ref<f2c::fstring<N>> c, T&& status) {
+    return fortran_fgetc(unit, static_cast<f2c::fstring<N>&>(c), status);
+}
+
+template <size_t N>
+inline f2c_i4 fortran_fgetc(f2c_i4 unit, common_ref<f2c::fstring<N>> c) {
+    return fortran_fgetc(unit, static_cast<f2c::fstring<N>&>(c));
+}
+
 // FPUTC(UNIT, C [, STATUS]) — write the first character of C.  A CHARACTER
 // literal may arrive as a plain C string (``call fputc(10,"2",st)``), so the
 // pointer form is an overload rather than a conversion.
@@ -977,6 +987,16 @@ inline f2c_i4 fortran_fputc(f2c_i4 unit, const f2c::fstring<N>& c) {
 inline f2c_i4 fortran_fputc(f2c_i4 unit, const char* c) {
     f2c_i4 status = 0;
     return fortran_fputc(unit, c, status);
+}
+
+template <size_t N, typename T>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const common_ref<f2c::fstring<N>>& c, T&& status) {
+    return fortran_fputc(unit, static_cast<const f2c::fstring<N>&>(c), status);
+}
+
+template <size_t N>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const common_ref<f2c::fstring<N>>& c) {
+    return fortran_fputc(unit, static_cast<const f2c::fstring<N>&>(c));
 }
 
 // FTELL(UNIT, OFFSET) — the unit's current byte offset, -1 when the unit is
@@ -1117,6 +1137,16 @@ template <size_t N>
 inline void unlink(const f2c::fstring<N>& file) {
     f2c_i4 status = 0;
     unlink(file, status);
+}
+
+template <size_t N, typename T>
+inline void unlink(const common_ref<f2c::fstring<N>>& file, T&& status) {
+    unlink(static_cast<const f2c::fstring<N>&>(file), status);
+}
+
+template <size_t N>
+inline void unlink(const common_ref<f2c::fstring<N>>& file) {
+    unlink(static_cast<const f2c::fstring<N>&>(file));
 }
 
 // ── Parsed-read-format cache ──
@@ -2188,6 +2218,10 @@ struct read_builder {
     void _set_decimal(const fstring<N>& v) {
         std::string s(v.data(), v.capacity());
         _set_decimal(s.c_str());
+    }
+    template<size_t N>
+    void _set_decimal(const common_ref<fstring<N>>& v) {
+        _set_decimal(static_cast<const fstring<N>&>(v));
     }
     void _set_decimal(const fstring_view& v) {
         if (!v.data()) return;
@@ -3534,15 +3568,16 @@ struct read_builder {
     }
     read_builder&& eor(int lbl) { eor_label = lbl; return std::move(*this); }
     template<typename T>
-    read_builder&& size(T& v) { size_out.bind(v); return std::move(*this); }
+    read_builder&& size(T&& v) { size_out.bind(v); return std::move(*this); }
     template<typename T>
-    read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
+    read_builder&& iostat(T&& v) { iostat_ptr.bind(v); return std::move(*this); }
     // IOMSG= (F2018 R1213): the statement defines it to the message for the
     // error condition it met.  Any CHARACTER object a call site can name
-    // answers data()/capacity() (fstring<N>, fstring_view, substr_proxy).
+    // answers data()/capacity() (fstring<N>, fstring_view, substr_proxy,
+    // common_ref<fstring<N>>).
     template<typename S>
-    read_builder&& iomsg(S& s) {
-        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+    read_builder&& iomsg(S&& s) {
+        iomsg_ptr.bind(s);
         return std::move(*this);
     }
 
@@ -3703,6 +3738,7 @@ struct read_builder {
               && !is_fstring<std::decay_t<X>>::value
               && !is_fstring_dyn<std::decay_t<X>>::value
               && !is_scalar_ptr<std::decay_t<X>>::value
+              && !is_common_ref<std::decay_t<X>>::value
               && !std::is_same_v<std::decay_t<X>, fstrs_view>> {};
 
     // Does the format text carry a DT edit descriptor?  A cheap pre-test so
@@ -5481,16 +5517,28 @@ inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
 // spelled out at the matching WRITE overload (write.h): naming containers
 // makes every new array family silently match nothing.  Whatever array
 // arrives — arr, farrs, or a farrs_view dummy — its elements are
+template<typename E, int Rank, bool OneBased,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline read_builder read(int unit, const f2c::dyn_view<E, Rank, OneBased>& fmt_arr) {
+    return read(unit, fmt_arr.to_arr());
+}
+
+template<typename E, int... Spec,
+         std::enable_if_t<!is_fstring<E>::value, int> = 0>
+inline read_builder read(int unit, const f2c::farrs_view<E, Spec...>& fmt_arr) {
+    return read(unit, fmt_arr.to_arr());
+}
+
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
-             std::declval<const FmtArr&>()[0])>,
+             std::declval<const FmtArr&>().flat_elem(0))>,
          std::enable_if_t<!_is_scalar_char_fmt_v<FmtArr> && is_fstring<E>::value, int> = 0>
 inline read_builder read(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const E& el = fmt_arr(ai + 1);
+        auto el = fmt_arr.flat_elem(ai);
         // ``el.capacity()`` rather than ``E::capacity()``: the trait also
         // admits proxies whose capacity() is non-static, and an ill-formed
         // call in the BODY is a hard error, not a SFINAE rejection.
@@ -5515,6 +5563,12 @@ inline read_builder sscanf(const fstring<N>& buf, const char* fmt = nullptr) {
     FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
     read_builder r(fp); r.owns_fp = true;
     return r;
+}
+
+// Read from internal file — COMMON/EQUIVALENCE CHARACTER scalar (common_ref<fstring<N>>).
+template<typename T>
+inline read_builder sscanf(const common_ref<T>& buf, const char* fmt = nullptr) {
+    return sscanf(static_cast<const T&>(buf), fmt);
 }
 
 // Read from internal file - fstring_view overload (for CHARACTER*(*) parameters)
@@ -5688,33 +5742,14 @@ struct inquire_unit_builder {
     inquire_unit_builder(const inquire_unit_builder&) = delete;
     inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
 
-    inquire_unit_builder& exist(bool& v)     { exist_.bind(v); return *this; }
-    inquire_unit_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
-    inquire_unit_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
-    inquire_unit_builder& opened(bool& v)     { opened_.bind(v); return *this; }
-    inquire_unit_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
-    inquire_unit_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
-    // f2c_i4 IS int, so a number(f2c_i4&) overload would redefine this one;
-    // f2c_i8 is a distinct type and needs its own.
-    inquire_unit_builder& number(int& v)     { number_.bind(v); return *this; }
-    inquire_unit_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
-    // (f2c_i4 IS int, so a number(f2c_i4&) overload would redefine the
-    // int one above.  The generated code's NUMBER= target is always the
-    // session's default integer, which under -i8 is f2c_i8 — handled by a
-    // widening path in the assignment, not by a separate overload.)
-    inquire_unit_builder& named(bool& v)     { named_.bind(v); return *this; }
-    inquire_unit_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
-    inquire_unit_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
-    // f2c_i4 IS int, so these cover both spellings.
-    inquire_unit_builder& recl(int& v)      { recl_.bind(v); return *this; }
-    inquire_unit_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
-    inquire_unit_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
-    inquire_unit_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
-    // POS=/SIZE= queries (round-24 audit, F-8).
-    inquire_unit_builder& pos(int& v)          { pos_.bind(v); return *this; }
-    inquire_unit_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
-    inquire_unit_builder& size(int& v)         { size_.bind(v); return *this; }
-    inquire_unit_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& exist(T&& v)   { exist_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& opened(T&& v)  { opened_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& number(T&& v)  { number_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& named(T&& v)   { named_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& recl(T&& v)    { recl_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& nextrec(T&& v) { nextrec_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& pos(T&& v)     { pos_.bind(v); return *this; }
+    template<typename T> inquire_unit_builder& size(T&& v)    { size_.bind(v); return *this; }
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -5731,7 +5766,7 @@ struct inquire_unit_builder {
     inquire_unit_builder& unformatted(char* buf, int len) { unformatted_ = buf; unformatted_len = len; return *this; }
     inquire_unit_builder& stream(char* buf, int len)      { stream_ = buf; stream_len = len; return *this; }
     template<typename T>
-    inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    inquire_unit_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
         if (!buf || buflen <= 0) return;
@@ -6048,27 +6083,14 @@ struct inquire_file_builder {
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v)     { exist_.bind(v); return *this; }
-    inquire_file_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
-    inquire_file_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
-    inquire_file_builder& opened(bool& v)     { opened_.bind(v); return *this; }
-    inquire_file_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
-    inquire_file_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
-    inquire_file_builder& named(bool& v)     { named_.bind(v); return *this; }
-    inquire_file_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
-    inquire_file_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
-    // f2c_i4 IS int, so these cover both spellings.
-    inquire_file_builder& number(int& v)     { number_.bind(v); return *this; }
-    inquire_file_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
-    inquire_file_builder& recl(int& v)      { recl_.bind(v); return *this; }
-    inquire_file_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
-    inquire_file_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
-    inquire_file_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
-    // POS=/SIZE= queries (round-24 audit, F-8).
-    inquire_file_builder& pos(int& v)          { pos_.bind(v); return *this; }
-    inquire_file_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
-    inquire_file_builder& size(int& v)         { size_.bind(v); return *this; }
-    inquire_file_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& exist(T&& v)   { exist_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& opened(T&& v)  { opened_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& named(T&& v)   { named_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& number(T&& v)  { number_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& recl(T&& v)    { recl_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& nextrec(T&& v) { nextrec_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& pos(T&& v)     { pos_.bind(v); return *this; }
+    template<typename T> inquire_file_builder& size(T&& v)    { size_.bind(v); return *this; }
     inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
     inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
     inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
@@ -6084,7 +6106,7 @@ struct inquire_file_builder {
     inquire_file_builder& unformatted(char* buf, int len) { unformatted_buf = buf; unformatted_len = len; return *this; }
     inquire_file_builder& stream(char* buf, int len)      { stream_buf = buf; stream_len = len; return *this; }
     template<typename T>
-    inquire_file_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+    inquire_file_builder& iostat(T&& v) { iostat_ptr_.bind(v); return *this; }
 
     // Copy a string value into a fixed-length buffer (space-padded)
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
@@ -6291,7 +6313,7 @@ inline inquire_file_builder inquire_file(const fstring_view& filename) {
 template<typename S, std::enable_if_t<is_f2c_char_scalar_v<S>, int> = 0>
 inline inquire_file_builder inquire_file(const S& s) {
     return inquire_file_builder(
-        fstring_view(s.data(), detail::char_scalar_len(s)));
+        fstring_view(detail::char_scalar_data(s), detail::char_scalar_len(s)));
 }
 
 } // namespace f2c

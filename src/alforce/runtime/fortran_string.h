@@ -2417,6 +2417,11 @@ inline size_t char_array_elem_len(const fstrs_view::section& s) { return s.elem_
 template <size_t N>
 inline size_t char_array_elem_len(const fstring<N>&) { return N; }
 
+template <typename T>
+inline size_t char_array_elem_len(const common_ref<T>& s) {
+    return char_array_elem_len(static_cast<const T&>(s));
+}
+
 inline size_t char_array_elem_len(const fstring_view& s) { return s.len(); }
 inline size_t char_array_elem_len(const fstring_dyn& s) { return s.len(); }
 inline size_t char_array_elem_len(const std::string& s) { return s.size(); }
@@ -4561,6 +4566,11 @@ inline fstring<N>& assign(fstring<N>& dst, const fstring_view& src) {
     return dst;
 }
 
+template<size_t N>
+inline fstring<N>& assign(common_ref<fstring<N>> dst, const fstring_view& src) {
+    return assign(static_cast<fstring<N>&>(dst), src);
+}
+
 // ── Convenience typedefs ──
 
 using char1  = fstring<1>;
@@ -4945,6 +4955,11 @@ R lnblnk(const fstring<N>& s) {
     return 0;
 }
 
+template<typename R = f2c_i4, size_t N>
+inline R lnblnk(const common_ref<fstring<N>>& s) {
+    return lnblnk<R>(static_cast<const fstring<N>&>(s));
+}
+
 // Overload for raw char* with explicit length (common in converted code)
 template<typename R = f2c_i4>
 inline R lnblnk(const char* s, f2c_i4 len) {
@@ -5117,6 +5132,10 @@ inline R len(const fstring<N>&) {
 // 'no matching function for call to len(...)').
 template<typename R = f2c_i4, size_t N, int ND>
 inline R len(const arr<fstring<N>, ND>&) {
+    return static_cast<R>(N);
+}
+template<typename R = f2c_i4, size_t N, int ND>
+inline R len(const alias_view<fstring<N>, ND>&) {
     return static_cast<R>(N);
 }
 // ASSOCIATED of a deferred-length CHARACTER POINTER.
@@ -5326,6 +5345,17 @@ inline void getenv(const fstring_view& name, f2c::fstring<N>& value) {
     getenv(name, fstring_view(value.data(), N));
 }
 
+template<typename Name, size_t N,
+         std::enable_if_t<!is_common_ref<std::decay_t<Name>>::value, int> = 0>
+inline void getenv(const Name& name, common_ref<f2c::fstring<N>> value) {
+    getenv(name, static_cast<f2c::fstring<N>&>(value));
+}
+
+template<size_t NN, typename Value>
+inline void getenv(const common_ref<f2c::fstring<NN>>& name, Value&& value) {
+    getenv(static_cast<const f2c::fstring<NN>&>(name), std::forward<Value>(value));
+}
+
 // ── GET_ENVIRONMENT_VARIABLE — Fortran 2003 intrinsic ───────────
 // Fills VALUE with the named environment variable's value, left-justified
 // and space-padded to VALUE's declared CHARACTER length; LENGTH receives the
@@ -5384,6 +5414,24 @@ inline void get_environment_variable(const f2c::fstring<NN>& name,
     get_environment_variable(name, value, length, status);
 }
 
+template<typename Name, size_t N, typename... Rest,
+         std::enable_if_t<!is_common_ref<std::decay_t<Name>>::value, int> = 0>
+inline void get_environment_variable(const Name& name,
+                                     common_ref<f2c::fstring<N>> value,
+                                     Rest&&... rest) {
+    get_environment_variable(name, static_cast<f2c::fstring<N>&>(value),
+                             std::forward<Rest>(rest)...);
+}
+
+template<size_t NN, typename Value, typename... Rest>
+inline void get_environment_variable(const common_ref<f2c::fstring<NN>>& name,
+                                     Value&& value,
+                                     Rest&&... rest) {
+    get_environment_variable(static_cast<const f2c::fstring<NN>&>(name),
+                             std::forward<Value>(value),
+                             std::forward<Rest>(rest)...);
+}
+
 // ── GETARG — Fortran getarg intrinsic ──────────────────────────
 // Copies the i-th command-line argument into buf, space-padded.
 // i is 0-based (0 = program name, 1 = first arg, etc.)
@@ -5408,6 +5456,11 @@ inline void getarg(f2c_i4 idx, fstring_view buf) {
 template<size_t N>
 inline void getarg(f2c_i4 idx, fstring<N>& buf) {
     getarg(idx, fstring_view(buf.data(), buf.capacity()));
+}
+
+template<size_t N>
+inline void getarg(f2c_i4 idx, common_ref<fstring<N>> buf) {
+    getarg(idx, static_cast<fstring<N>&>(buf));
 }
 
 // ── GET_COMMAND_ARGUMENT — Fortran 2003 command-line intrinsic ──
@@ -5472,6 +5525,12 @@ inline void get_command_argument(I number, fstring<N>& value) {
     f2c_i4 length = 0;
     f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
+}
+
+template<size_t N, typename I, typename... Rest>
+inline void get_command_argument(I number, common_ref<fstring<N>> value, Rest&&... rest) {
+    get_command_argument(number, static_cast<fstring<N>&>(value),
+                         std::forward<Rest>(rest)...);
 }
 
 // ── Optional-slot helpers for F2003/F2018 intrinsic subroutines ──

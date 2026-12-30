@@ -588,12 +588,12 @@ struct namelist_write_builder {
     namelist_write_builder& operator=(const namelist_write_builder&) = delete;
 
     template<typename T>
-    namelist_write_builder& iostat(T& v) {
+    namelist_write_builder& iostat(T&& v) {
         iostat_ptr.bind(v);
         return *this;
     }
     template<typename T>
-    namelist_write_builder& iomsg(T& v) {
+    namelist_write_builder& iomsg(T&& v) {
         iomsg_ptr.bind(v);
         return *this;
     }
@@ -1161,7 +1161,7 @@ struct namelist_read_builder {
     // with IOMSG= did not compile at all (measured:
     // gap_dg_namelist_59's ``read(lines,nml=cmd,iostat=ios,iomsg=message)``).
     template<typename T>
-    namelist_read_builder& iomsg(T& v) {
+    namelist_read_builder& iomsg(T&& v) {
         iomsg_ptr.bind(v);
         return *this;
     }
@@ -3109,14 +3109,14 @@ struct namelist_internal_read_builder {
         return *this;
     }
     template<typename V>
-    namelist_internal_read_builder& iostat(V& v) {
+    namelist_internal_read_builder& iostat(V&& v) {
         if (_b) _b->iostat(v);
         return *this;
     }
     // The IOMSG= target, forwarded like IOSTAT: an internal file's reader
     // reports a message through the same member the external one does.
     template<typename V>
-    namelist_internal_read_builder& iomsg(V& v) {
+    namelist_internal_read_builder& iomsg(V&& v) {
         if (_b) _b->iomsg(v);
         return *this;
     }
@@ -3127,16 +3127,30 @@ struct namelist_internal_read_builder {
     bool ok() const { return _b ? _b->ok() : false; }
 };
 
-template<typename Target>
+template<typename Target,
+         std::enable_if_t<!is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline namelist_internal_write_builder<Target>
 write_namelist_internal(Target& target, const char* group_name) {
     return namelist_internal_write_builder<Target>(target, group_name);
 }
 
-template<typename Target>
+template<typename T>
+inline namelist_internal_write_builder<T>
+write_namelist_internal(common_ref<T> target, const char* group_name) {
+    return namelist_internal_write_builder<T>(static_cast<T&>(target), group_name);
+}
+
+template<typename Target,
+         std::enable_if_t<!is_common_ref<std::decay_t<Target>>::value, int> = 0>
 inline namelist_internal_read_builder<Target>
 read_namelist_internal(Target& target, const char* group_name) {
     return namelist_internal_read_builder<Target>(target, group_name);
+}
+
+template<typename T>
+inline namelist_internal_read_builder<T>
+read_namelist_internal(common_ref<T> target, const char* group_name) {
+    return namelist_internal_read_builder<T>(static_cast<T&>(target), group_name);
 }
 
 } // namespace f2c

@@ -107,16 +107,34 @@ using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, L
 // object at a call site is an fstring<N> (or a view), and binding through
 // ``data()``/``capacity()`` is the same contract every CHARACTER form here
 // answers, so the width is the target's own.
+namespace f2c {
+template<size_t N> class fstring;
+template<typename T> struct common_ref;
+template<typename T> struct is_common_ref : std::false_type {};
+template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
+
+namespace detail {
+template<typename T> struct _is_fstring_ref_elem : std::false_type {};
+template<size_t N> struct _is_fstring_ref_elem<fstring<N>> : std::true_type {};
+} // namespace detail
+} // namespace f2c
+
 struct iomsg_var {
     char* ptr = nullptr;
     size_t len = 0;
 
     bool is_bound() const { return ptr != nullptr; }
 
-    template<typename T>
+    template<typename T,
+             std::enable_if_t<!f2c::is_common_ref<std::decay_t<T>>::value, int> = 0>
     void bind(T& v) {
         ptr = v.data();
         len = v.capacity();
+    }
+
+    template<typename T>
+    void bind(f2c::common_ref<T> v) {
+        if (v._ptr) bind(*v._ptr);
     }
 
     void bind(char* p, size_t n) { ptr = p; len = n; }
@@ -1015,10 +1033,6 @@ __attribute__((always_inline)) inline void alias_store(void* p, const T& v) noex
     }
 }
 
-template<typename T> struct common_ref;
-template<typename T> struct is_common_ref : std::false_type {};
-template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
-
 namespace detail {
 // Unwrap common_ref<T> to T, otherwise identity.
 template<typename T, bool = is_common_ref<T>::value>
@@ -1095,6 +1109,17 @@ struct common_ref : detail::common_ref_access<common_ref<T>, T, _is_alias_memcpy
         return *this;
     }
 
+    // Direct assignment for fstring<N> from any RHS accepted by fstring<N>::operator=
+    // (const char*, std::string, fstring<M>, fstring_view, _fstr_concat, etc.).
+    template<typename Rhs, typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value
+                              && !is_common_ref<std::decay_t<Rhs>>::value
+                              && !std::is_same_v<std::decay_t<Rhs>, T>, int> = 0>
+    auto operator=(const Rhs& rhs) -> decltype(*_ptr = rhs, *this) {
+        *_ptr = rhs;
+        return *this;
+    }
+
     // Compound assignment and increment/decrement for memcpy-backed scalars.
     template<typename U, typename V = T, std::enable_if_t<_is_alias_memcpy_v<V>, int> = 0>
     __attribute__((always_inline)) common_ref& operator+=(const U& rhs) {
@@ -1155,6 +1180,42 @@ struct common_ref : detail::common_ref_access<common_ref<T>, T, _is_alias_memcpy
     // Forward len() for string types (needed by write.h)
     template<typename U = T>
     auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
+
+    // Forward fstring<N> buffer/substring surface so INQUIRE(NAME=...),
+    // IOMSG=, .substr(), .write_substr(), and 1-based char indexing work on
+    // COMMON/EQUIVALENCE CHARACTER scalars identically to plain fstring<N>.
+    // Restricted strictly to fstring<N> so numeric/derived/descriptor
+    // common_ref<T> never satisfy f2c_has_data_ptr.
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    char* data() { return _ptr->data(); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    const char* data() const { return _ptr->data(); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    size_t capacity() const { return _ptr->capacity(); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    size_t size() const { return _ptr->size(); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    char& operator()(size_t i) { return (*_ptr)(i); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    char operator()(size_t i) const { return (*_ptr)(i); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    auto substr(size_t i, size_t j) const { return _ptr->substr(i, j); }
+    template<typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    auto substr_from(size_t i) const { return _ptr->substr_from(i); }
+    template<typename... Args, typename U = T,
+             std::enable_if_t<detail::_is_fstring_ref_elem<U>::value, int> = 0>
+    auto write_substr(Args&&... args)
+        -> decltype(std::declval<U&>().write_substr(std::forward<Args>(args)...)) {
+        return _ptr->write_substr(std::forward<Args>(args)...);
+    }
 
     // Forward the section notation for string members.
     template<typename U = T>

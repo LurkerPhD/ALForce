@@ -261,3 +261,71 @@ def test_module_with_separate_module_proc_keeps_private_extern_c(tmp_path: Path)
 
     assert "priv_used_by_submod" in h_text, h_text
     assert "static void F2C_ABI_MODULE(mod_with_submod, priv_used_by_submod)" not in cpp_text, cpp_text
+
+
+_GUARDED_RETURN_PRIVATE_SOURCE = """\
+module mod_priv_guarded_ret
+  use iso_fortran_env, only: real32, real64
+  implicit none
+  private
+#ifdef USE_R4
+  integer, parameter :: wp = real32
+#else
+  integer, parameter :: wp = real64
+#endif
+  public :: scaled_norm
+
+contains
+
+  pure function priv_scale(x) result(r)
+    real(wp), intent(in) :: x
+    real(wp) :: r
+    r = x * 2.0_wp
+  end function priv_scale
+
+  subroutine scaled_norm(x, out)
+    real(wp), intent(in) :: x
+    real(wp), intent(out) :: out
+    out = priv_scale(x) + 1.0_wp
+  end subroutine scaled_norm
+
+end module mod_priv_guarded_ret
+"""
+
+
+def test_private_module_function_with_guarded_return_type(tmp_path: Path) -> None:
+    """PRIVATE module function with #ifdef-guarded return type must never emit `static #ifdef`."""
+    src = tmp_path / "mod_priv_guarded_ret.F90"
+    src.write_text(_GUARDED_RETURN_PRIVATE_SOURCE)
+    ctx, result, _ = _run_bound_pipeline(src)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    emitted = ctx._emitted[str(src)]
+    h_text = emitted["h"]
+    cpp_text = emitted["cpp"]
+    (tmp_path / "mod_priv_guarded_ret.h").write_text(h_text)
+    cpp_path = tmp_path / "mod_priv_guarded_ret.cpp"
+    cpp_path.write_text(cpp_text)
+
+    assert "priv_scale" not in h_text, h_text
+    assert "static #" not in cpp_text, cpp_text
+    assert "static f2c_r4" in cpp_text and "static f2c_r8" in cpp_text, cpp_text
+
+    # Compile cleanly under both preprocessor configurations (-O3 -fstrict-aliasing -fPIC -shared).
+    for extra_flags, tag in (([], "r8"), (["-DUSE_R4"], "r4")):
+        so_path = tmp_path / f"libmod_priv_guarded_ret_{tag}.so"
+        comp = subprocess.run(
+            [
+                "g++", "-std=c++17", "-O3", "-fstrict-aliasing", "-fPIC", "-shared",
+                *extra_flags,
+                f"-I{tmp_path}", f"-I{REPO_ROOT / 'src' / 'alforce'}",
+                str(cpp_path), "-o", str(so_path),
+            ],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        assert comp.returncode == 0, f"[{tag}] {comp.stderr}\n--- CPP ---\n{cpp_text}"
+        nm = subprocess.run(
+            ["nm", "-g", "--defined-only", str(so_path)],
+            capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,
+        )
+        assert "scaled_norm" in nm.stdout, nm.stdout
+        assert "priv_scale" not in nm.stdout, nm.stdout

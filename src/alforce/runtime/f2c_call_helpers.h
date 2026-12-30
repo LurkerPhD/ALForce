@@ -966,7 +966,16 @@ struct is_abi_char_container : std::false_type {};
 template <typename T>
 struct is_abi_char_container<
     T,
-    std::void_t<typename T::value_type, decltype(std::declval<const T&>().data())>>
+    std::enable_if_t<is_f2c_array_v<T> && is_f2c_has_data_v<T>>>
+    : is_abi_char<std::decay_t<f2c_elem_t<T>>> {};
+
+template <typename T>
+struct is_abi_char_container<
+    T,
+    std::enable_if_t<
+        !(is_f2c_array_v<T> && is_f2c_has_data_v<T>),
+        std::void_t<typename T::value_type,
+                    decltype(std::declval<const T&>().data())>>>
     : is_abi_char<std::decay_t<typename T::value_type>> {};
 
 template <typename T>
@@ -975,14 +984,21 @@ struct is_abi_char_arg
           is_abi_char<std::decay_t<T>>::value ||
           is_abi_char_container<std::decay_t<T>>::value> {};
 
-template <std::size_t N>
-struct is_abi_char_arg<const char[N]> : std::true_type {};
+template <typename T, std::size_t M>
+struct is_abi_char_arg<const T[M]>
+    : std::bool_constant<std::is_same_v<std::remove_cv_t<T>, char> ||
+                         is_abi_char<std::decay_t<T>>::value> {};
 
-template <std::size_t N>
-struct is_abi_char_arg<char[N]> : std::true_type {};
+template <typename T, std::size_t M>
+struct is_abi_char_arg<T[M]>
+    : std::bool_constant<std::is_same_v<std::remove_cv_t<T>, char> ||
+                         is_abi_char<std::decay_t<T>>::value> {};
 
 template <typename T>
 struct is_abi_char_arg<intent_out_arg<T>> : is_abi_char_arg<std::remove_reference_t<T>> {};
+
+template <typename T>
+struct is_abi_char_arg<abi_ref_arg<T>> : is_abi_char_arg<std::remove_reference_t<T>> {};
 
 template <typename Arg>
 inline void prepare_intent_out(Arg&& arg) {
@@ -1017,7 +1033,10 @@ template <typename Arg>
 inline auto abi_char_lens(const Arg& arg) {
     if constexpr (is_intent_out_arg<std::decay_t<Arg>>::value) {
         return abi_char_lens(arg.ref);
-    } else if constexpr (std::is_array_v<Arg>) {
+    } else if constexpr (is_abi_ref_arg<std::decay_t<Arg>>::value) {
+        return abi_char_lens(arg.ref);
+    } else if constexpr (std::is_array_v<Arg> &&
+                         std::is_same_v<std::remove_cv_t<std::remove_extent_t<Arg>>, char>) {
         constexpr std::size_t N = std::extent_v<Arg>;
         return std::tuple<f2c_len_t>{static_cast<f2c_len_t>(N > 0 ? N - 1 : 0)};
     } else if constexpr (is_common_ref_fstring<std::decay_t<Arg>>::value) {

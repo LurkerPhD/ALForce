@@ -2353,6 +2353,21 @@ template<typename T, int Rank>
 inline arr<T, Rank> value_of(const fortran_array<T, Rank>& v) {
     return v.to_arr();
 }
+template<typename T>
+inline T value_of(const common_ref<T>& v) { return v._load(); }
+
+template<typename T, int... Spec>
+inline arr<T, static_cast<int>(sizeof...(Spec)) / 2>
+value_of(const farrs_view<T, Spec...>& v) {
+    constexpr int R = static_cast<int>(sizeof...(Spec)) / 2;
+    std::array<int, R> dims{};
+    for (int d = 0; d < R; ++d) dims[d] = farrs_view<T, Spec...>::extent(d);
+    arr<T, R> r(dims);
+    const int n = v.size();
+    for (int i = 0; i < n; ++i) r.data()[i] = v.flat_elem(i);
+    return r;
+}
+
 template<typename T, int R, bool OneBased>
 inline arr<T, R> value_of(const dyn_view<T, R, OneBased>& v) {
     arr<T, R> r(v._dims_array());

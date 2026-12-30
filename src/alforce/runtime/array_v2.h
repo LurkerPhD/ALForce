@@ -3992,6 +3992,7 @@ public:
     // See ``farrs::_f2c_rank`` — the same fact under the name every array
     // representation shares.
     static constexpr int _f2c_rank = R;
+    using value_type = T;
     static constexpr int _spec[sizeof...(Spec)] = {Spec...};
     template<int D, typename Idx>
     static constexpr Idx _off(const Idx* is) {

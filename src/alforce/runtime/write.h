@@ -2838,15 +2838,21 @@ inline void write_default_fp(FILE* fp, T val, bool sign_plus = false) {
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
-} else if constexpr (is_common_arr<T>::value) {
-    // common_arr<T,N>: print each element space-separated
-    for (int _i = 0; _i < val.capacity(); _i++) {
-        write_default_fp(fp, val.flat_elem(_i), sign_plus);
+} else if constexpr (is_common_arr<T>::value || has_size_and_bracket<T>::value) {
+    // Array / view (arr, alias_view, dyn_view, farrs, farrs_view, sections):
+    // print each element space-separated.
+    const std::size_t _n = ws_elem_count(val);
+    for (std::size_t _i = 0; _i < _n; ++_i) {
+        write_default_fp(fp, val.flat_elem(static_cast<int>(_i)), sign_plus);
     }
 } else if constexpr (is_common_ref<T>::value) {
     // common_ref<T>: unwrap and print the underlying scalar
-    write_default_fp(fp, static_cast<const typename T::value_type&>(val),
-                     sign_plus);
+    if constexpr (T::uses_memcpy) {
+        write_default_fp(fp, val._load(), sign_plus);
+    } else {
+        write_default_fp(fp, static_cast<const typename T::value_type&>(val),
+                         sign_plus);
+    }
 } else if constexpr (is_fstring<T>::value) {
     // fstring<N>: output full width (trailing spaces preserved)
     // Strip trailing null bytes only (zeros, not spaces)
@@ -2955,14 +2961,18 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         }
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
-    } else if constexpr (is_common_arr<T>::value) {
-        // common_arr<T,N>: print each element space-separated
-        for (int _i = 0; _i < val.capacity(); _i++) {
-            write_default_nospace_fp(fp, val.flat_elem(_i));
+    } else if constexpr (is_common_arr<T>::value || has_size_and_bracket<T>::value) {
+        const std::size_t _n = ws_elem_count(val);
+        for (std::size_t _i = 0; _i < _n; ++_i) {
+            write_default_nospace_fp(fp, val.flat_elem(static_cast<int>(_i)));
         }
     } else if constexpr (is_common_ref<T>::value) {
         // common_ref<T>: unwrap and print the underlying scalar
-        write_default_nospace_fp(fp, static_cast<const typename T::value_type&>(val));
+        if constexpr (T::uses_memcpy) {
+            write_default_nospace_fp(fp, val._load());
+        } else {
+            write_default_nospace_fp(fp, static_cast<const typename T::value_type&>(val));
+        }
     } else if constexpr (is_fstring<T>::value) {
         // fstring<N>: output trimmed (trailing spaces removed)
         size_t _len = val.capacity();

@@ -44,6 +44,16 @@ void mock_k2b_1char(void* a8, void* a, void* n, f2c_len_t a8_len) {
     if (copy > 0) std::memcpy(g_rec.head, a8, copy);
 }
 
+void mock_2char_and_int_arr(void* c1, void* iarr, void* c2,
+                            f2c_len_t c1_len, f2c_len_t c2_len) {
+    g_rec = {};
+    g_rec.p0 = c1;
+    g_rec.p1 = c2;
+    g_rec.len0 = c1_len;
+    g_rec.len1 = c2_len;
+    (void)iarr;
+}
+
 void test_abi_char_traits_and_calls() {
     // Trait coverage across every CHARACTER view/container family
     CHECK((f2c::detail::is_abi_char_arg_v<f2c::farrs_view<f2c::fstring<8>, 10, 1>&>));
@@ -61,6 +71,20 @@ void test_abi_char_traits_and_calls() {
     f2c_i4 dummy_i = 7;
     f2c_i4 dummy_n = 10;
 
+    // 1. farrs_view<fstring<8>, 10, 1> — exact NASTRAN mis/ffread.cpp:402,520 shape
+    f2c::fstring<8> buf8[10];
+    buf8[0] = "NASTRAN ";
+    f2c::farrs_view<f2c::fstring<8>, 10, 1> fv8(buf8);
+    f2c::abi_call(mock_k2b_1char, fv8, dummy_i, dummy_n);
+    CHECK(g_rec.p0 == static_cast<const void*>(buf8));
+    CHECK_EQ(g_rec.len0, static_cast<f2c_len_t>(8));
+    CHECK_EQ(std::string(g_rec.head, 8), std::string("NASTRAN "));
+
+    // 1b. abi_ref(farrs_view<fstring<8>, 10, 1>)
+    f2c::abi_call(mock_k2b_1char, f2c::abi_ref(fv8), dummy_i, dummy_n);
+    CHECK(g_rec.p0 == static_cast<const void*>(buf8));
+    CHECK_EQ(g_rec.len0, static_cast<f2c_len_t>(8));
+
     f2c::farrs<f2c::fstring<8>, 10, 1> fa8;
     fa8(1) = "FARRS8  ";
     f2c::abi_call(mock_k2b_1char, fa8, dummy_i, dummy_n);
@@ -68,7 +92,6 @@ void test_abi_char_traits_and_calls() {
     CHECK_EQ(g_rec.len0, static_cast<f2c_len_t>(8));
     CHECK_EQ(std::string(g_rec.head, 8), std::string("FARRS8  "));
 
-    f2c::fstring<8> buf8[10];
     buf8[0] = "DYN8    ";
     f2c::dyn_view<f2c::fstring<8>, 1, true> dv8(buf8, std::array<int, 1>{10});
     f2c::abi_call(mock_k2b_1char, dv8, dummy_i, dummy_n);
@@ -98,6 +121,18 @@ void test_abi_char_traits_and_calls() {
     CHECK(g_rec.p0 == static_cast<const void*>(raw12.data()));
     CHECK_EQ(g_rec.len0, static_cast<f2c_len_t>(12));
     CHECK_EQ(std::string(g_rec.head, 12), std::string("COMMONREF12 "));
+
+    // Bare C array fstring<5>[3] + non-char int[3] + farrs_view<fstring<1>, 5, 1>
+    f2c::fstring<5> carr5[3];
+    carr5[0] = "CARR5";
+    f2c_i4 iarr3[3] = {1, 2, 3};
+    f2c::fstring<1> buf1[5];
+    f2c::farrs_view<f2c::fstring<1>, 5, 1> fv1(buf1);
+    f2c::abi_call(mock_2char_and_int_arr, carr5, iarr3, fv1);
+    CHECK(g_rec.p0 == static_cast<const void*>(carr5));
+    CHECK(g_rec.p1 == static_cast<const void*>(buf1));
+    CHECK_EQ(g_rec.len0, static_cast<f2c_len_t>(5));
+    CHECK_EQ(g_rec.len1, static_cast<f2c_len_t>(1));
 }
 
 void test_value_of_non_aliasing() {
@@ -105,12 +140,14 @@ void test_value_of_non_aliasing() {
     auto cr_x = f2c::alias<f2c_i4>(raw_x);
     auto copy_x = f2c::value_of(cr_x);
     copy_x = 999;
+    CHECK_EQ(copy_x, 999);
     CHECK_EQ(raw_x, 42);
 
     f2c_i4 raw_arr[4] = {10, 20, 30, 40};
     f2c::farrs_view<f2c_i4, 4, 1> fv(raw_arr);
     auto copy_arr = f2c::value_of(fv);
     copy_arr(1) = -1;
+    CHECK_EQ(copy_arr(1), -1);
     CHECK_EQ(raw_arr[0], 10);
 }
 

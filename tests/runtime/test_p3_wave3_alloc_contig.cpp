@@ -96,6 +96,34 @@ int main() {
     abi_dst = unalloc_src;
     assert(!abi_dst.is_allocated());
 
+    // 7. Generic overload / trait parity with fortran_array:
+    //    ac_values (including derived-type elements), value_of (deep copy),
+    //    _is_packed_char_desc_v, sprintf_builder, and io_item_length.
+    struct Item { int k; double w; };
+    f2c::array<Item, 1, f2c::alloc> items = {};
+    items.resize(2);
+    items(1) = Item{10, 1.5};
+    items(2) = Item{20, 2.5};
+    auto combined = f2c::ac_values<Item>(std::make_tuple(items, Item{30, 3.5}));
+    assert(combined.capacity() == 3);
+    assert(combined(1).k == 10 && combined(2).k == 20 && combined(3).k == 30);
+
+    auto v_copy = f2c::value_of(v);
+    v_copy(1) = 99.0;
+    assert(near(v(0), 1.0));  // deep copy, not aliased!
+
+    static_assert(f2c::_is_packed_char_desc_v<f2c::array<f2c::fstring<0>, 1, f2c::alloc>>);
+    f2c::array<double, 1, f2c::alloc> v1 = {};
+    v1.resize(3);
+    v1(1) = 1.0; v1(2) = 2.0; v1(3) = 3.0;
+    f2c::fstring<32> buf{};
+    f2c::sprintf(buf, "(3F6.1)"), v1;
+    assert(buf.to_string().find("1.0") != std::string::npos);
+    assert(buf.to_string().find("3.0") != std::string::npos);
+    assert(f2c::io_item_length(v1) == 3 * static_cast<long long>(sizeof(double)));
+    v1.deallocate();
+    items.deallocate();
+
     a.deallocate();
     c.deallocate();
     d4.deallocate();

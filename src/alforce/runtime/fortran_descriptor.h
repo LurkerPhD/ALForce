@@ -6168,7 +6168,11 @@ struct array_traits<fortran_array_alloc<T, Rank>> : array_traits<fortran_array<T
 template <typename T, int N>
 inline const T* ac_value_data(const fortran_array<T, N>& v) { return v.base(); }
 template <typename T, int N>
+inline const T* ac_value_data(const fortran_array_alloc<T, N>& v) { return v.base(); }
+template <typename T, int N>
 inline ptrdiff_t ac_value_count(const fortran_array<T, N>& v) { return v.size(); }
+template <typename T, int N>
+inline ptrdiff_t ac_value_count(const fortran_array_alloc<T, N>& v) { return v.size(); }
 
 template <typename T, typename... Pieces>
 inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {

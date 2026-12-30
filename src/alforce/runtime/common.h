@@ -2399,6 +2399,10 @@ template<typename T, int Rank>
 inline arr<T, Rank> value_of(const fortran_array<T, Rank>& v) {
     return v.to_arr();
 }
+template<typename T, int Rank>
+inline arr<T, Rank> value_of(const fortran_array_alloc<T, Rank>& v) {
+    return v.to_arr();
+}
 template<typename T>
 inline T value_of(const common_ref<T>& v) { return v._load(); }
 

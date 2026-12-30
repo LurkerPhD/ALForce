@@ -5086,6 +5086,11 @@ struct write_builder {
         return *this;
     }
 
+    template<typename T, int N>
+    write_builder& operator,(const f2c::fortran_array_alloc<T, N>& farr) {
+        return (*this), static_cast<const f2c::fortran_array<T, N>&>(farr);
+    }
+
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T, int Rank>
     write_builder& operator,(const f2c::ptr_array<T, Rank>& parr) {
@@ -7419,6 +7424,11 @@ struct sprintf_builder {
         return *this;
     }
 
+    template<typename T, int D>
+    sprintf_builder& operator,(const f2c::fortran_array_alloc<T, D>& arr) {
+        return (*this), static_cast<const f2c::fortran_array<T, D>&>(arr);
+    }
+
     // ── operator, for any OTHER array SHAPE ──
     // A section of a native-Fortran descriptor
     // (``fortran_array<T,D>::slice_view``) is a view with the same
@@ -8503,6 +8513,11 @@ inline long long io_item_length(const f2c::fortran_array<T, D>& a) {
         return (long long)a.size()
                * io_scalar_length<std::decay_t<T>>::value(a(1));
     }
+}
+
+template<typename T, int D>
+inline long long io_item_length(const f2c::fortran_array_alloc<T, D>& a) {
+    return io_item_length(static_cast<const f2c::fortran_array<T, D>&>(a));
 }
 
 // Any other array-shaped operand (a section view, a part reference, ...

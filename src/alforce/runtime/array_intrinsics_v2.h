@@ -520,6 +520,8 @@ template<typename A>
 struct _is_packed_char_desc : std::false_type {};
 template<int Rank>
 struct _is_packed_char_desc<fortran_array<fstring<0>, Rank>> : std::true_type {};
+template<int Rank>
+struct _is_packed_char_desc<fortran_array_alloc<fstring<0>, Rank>> : std::true_type {};
 template<typename A>
 inline constexpr bool _is_packed_char_desc_v = _is_packed_char_desc<std::decay_t<A>>::value;
 

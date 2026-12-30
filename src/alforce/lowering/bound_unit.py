@@ -1269,22 +1269,34 @@ def _lower_bound_program_impl(
                         for fn_guard, grouped_fn in grouped:
                             append_procedure(fn_guard, grouped_fn)
                         continue
-                append_procedure(
-                    proc.guard,
-                    lower_bound_procedure(
-                        program,
-                        arena,
-                        root_id,
-                        proc,
-                        int_width,
-                        real_width,
-                        source_path,
-                        hoisted_save_entities=hoisted_map,
-                        hoisted_equiv_buffers=hoisted_equiv_map,
-                        hoisted_assign_vars=hoisted_assign_map,
-                        finit_local_zero=finit_local_zero,
-                    )
+                lowered_proc = lower_bound_procedure(
+                    program,
+                    arena,
+                    root_id,
+                    proc,
+                    int_width,
+                    real_width,
+                    source_path,
+                    hoisted_save_entities=hoisted_map,
+                    hoisted_equiv_buffers=hoisted_equiv_map,
+                    hoisted_assign_vars=hoisted_assign_map,
+                    finit_local_zero=finit_local_zero,
                 )
+                if (
+                    proc.linkage is LinkageKind.FORTRAN_ABI
+                    and bool(proc.module_name)
+                    and not proc.entry_entities
+                    and proc.guard == arena.true()
+                    and not lowered_proc.is_program
+                    and not lowered_proc.is_static_helper
+                    and not lowered_proc.guard_arms
+                ):
+                    from alforce.hir.semantic_plans import Visibility
+
+                    p_np = program.single_name_for(proc.procedure)
+                    if guarded_case_value_or_none(p_np.visibility, proc.guard, arena) is Visibility.PRIVATE:
+                        lowered_proc = replace(lowered_proc, is_internal_linkage=True)
+                append_procedure(proc.guard, lowered_proc)
                 if proc.entry_entities:
                     for e_idx, e_item in enumerate(entry_items):
                         ep = program.procedure_plan_for_node(e_item.node_id)
@@ -2040,6 +2052,49 @@ def _lower_bound_program_impl(
             ext_fwd_decls[file_id] = [emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program]
             ext_deps[file_id] = tuple(sorted(dependency_ids, key=lambda item: repr(item.key)))
             continue
+        from alforce.abi.target import DEFAULT_TARGET
+        from alforce.lowering.bound_call import build_external_contract_fwd_decl
+        # Defense-in-depth: never mark a procedure static if any struct definition
+        # emitted in the header references it as a TBP, FINAL, or member initializer.
+        if any(fn.is_internal_linkage for fn in functions):
+            hdr_refs: set[str] = set()
+            for sd in struct_defs:
+                def _walk_sd_bindings(bseq: Sequence[CppStructBinding]) -> None:
+                    for b in bseq:
+                        if b.guarded_arms is not None:
+                            for _d, ab in b.guarded_arms:
+                                _walk_sd_bindings(ab)
+                            continue
+                        if b.target:
+                            hdr_refs.add(b.target.lower())
+                _walk_sd_bindings(sd.bindings)
+                if sd.scalar_final:
+                    hdr_refs.add(sd.scalar_final.lower())
+                for af_n, _af_r in sd.array_finals:
+                    if af_n:
+                        hdr_refs.add(af_n.lower())
+                for sd_mem in sd.members:
+                    if sd_mem.init:
+                        hdr_refs.add(sd_mem.init)
+                    if sd_mem.init_expr is not None:
+                        hdr_refs.add(sd_mem.init_expr.render())
+            functions = [
+                replace(fn, is_internal_linkage=False)
+                if (
+                    fn.is_internal_linkage
+                    and (
+                        fn.name.lower() in hdr_refs
+                        or any(
+                            DEFAULT_TARGET.declared_symbol(
+                                fn.name, fn.module_name, fn.is_bind_c, fn.is_program
+                            ) in r
+                            for r in hdr_refs
+                        )
+                    )
+                )
+                else fn
+                for fn in functions
+            ]
         own_dir = output_dirs.get(Path(source_path).resolve(), "")
         tu_header_name = f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions) or bool(struct_defs)) else ""
         tu = CppTranslationUnit(
@@ -2051,12 +2106,14 @@ def _lower_bound_program_impl(
             extern_c_blocks=[CppExternBlock(functions=functions)] if functions else [],
             global_vars=global_vars,
             common_blocks=tu_common_blocks,
-            forward_decls=[emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program],
+            forward_decls=[
+                emit_fwd_decl(fn, param_void_ptr_name)
+                for fn in functions
+                if not fn.is_program and not fn.is_static_helper and not fn.is_internal_linkage
+            ],
             constructor_functions=[],
             struct_defs=struct_defs,
         )
-        from alforce.abi.target import DEFAULT_TARGET
-        from alforce.lowering.bound_call import build_external_contract_fwd_decl
         visited_ext: set[FileID] = set()
         ordered_ext_deps: list[FileID] = []
 
@@ -2191,6 +2248,14 @@ def _lower_bound_program_impl(
             return head.rsplit(None, 1)[-1] if head else decl_str
 
         seen_cpp_fwd_syms = {_c_decl_symbol(d) for d in tu.cpp_forward_decls}
+        for blk in tu.extern_c_blocks:
+            for fn in blk.functions:
+                if isinstance(fn, CppFunction) and fn.is_internal_linkage:
+                    seen_cpp_fwd_syms.add(
+                        DEFAULT_TARGET.module_symbol(fn.module_name, fn.name)
+                        if fn.module_name
+                        else DEFAULT_TARGET.mangle(fn.name)
+                    )
         # Included procedures keep their origin FileID but share the
         # translation unit's declarations with the enclosing source.
         tu_calls = [

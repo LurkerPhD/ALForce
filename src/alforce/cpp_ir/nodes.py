@@ -289,6 +289,7 @@ class CppFunction:
     guard_arms: List[CppPreprocessorFunctionArm] = field(default_factory=list)
     guard_end_directive: str = "#endif"
     is_static_helper: bool = False       # file-scope static helper (e.g. ENTRY _impl)
+    is_internal_linkage: bool = False    # TU-private module procedure (static with ABI symbol name)
     skip_void_deref: bool = False        # thin forwarding stub: skip expand_void_params()
     #: Function-level declarative OpenMP pragmas (e.g. ``declare simd``) that
     #: must immediately precede the function declaration and definition.

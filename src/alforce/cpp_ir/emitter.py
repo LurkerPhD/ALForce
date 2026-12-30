@@ -373,7 +373,7 @@ def _emit_fwd_decls_for_funcs(cblock_funcs: List[CppFunction],
     from alforce.abi.calling import param_void_ptr_name as _pvn
     lines: List[str] = []
     for func in cblock_funcs:
-        if func.is_static_helper:
+        if func.is_static_helper or func.is_internal_linkage:
             continue
         fwd_text = emit_fwd_decl(func, _pvn)
         if fwd_text not in fwd_seen:
@@ -429,8 +429,8 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             fwd_seen.add(decl)
     extern_c_lines.extend(_emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen))
 
-    static_helpers = [f for f in cblock_funcs if f.is_static_helper]
-    extern_funcs = [f for f in cblock_funcs if not f.is_static_helper]
+    static_helpers = [f for f in cblock_funcs if f.is_static_helper or f.is_internal_linkage]
+    extern_funcs = [f for f in cblock_funcs if not (f.is_static_helper or f.is_internal_linkage)]
 
     if not static_helpers:
         if extern_c_lines or extern_funcs:
@@ -448,6 +448,16 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             for ecl in extern_c_lines:
                 lines.append(ecl)
             lines.append("} // extern \"C\"")
+            lines.append("")
+        from alforce.abi.calling import param_void_ptr_name as _pvn_s
+        static_fwds = [
+            emit_fwd_decl(f, _pvn_s)
+            for f in static_helpers
+            if f.is_internal_linkage
+        ]
+        if static_fwds:
+            for sfwd in static_fwds:
+                lines.append(sfwd)
             lines.append("")
         for func in static_helpers:
             _emit_function(func, lines, 0)
@@ -585,6 +595,8 @@ def _fmt_fwd_param(p: CppParam, used_names: Set[str],
 
 def _abi_fwd_decl_name(func: CppFunction) -> str:
     """Compute the C++ symbol name for a forward declaration."""
+    if func.is_static_helper:
+        return func.name
     from alforce.abi.mangle import abi_fwd_decl_name as _abi_fwd_name
     return _abi_fwd_name(func.name, func.module_name, func.is_bind_c)
 
@@ -611,7 +623,8 @@ def emit_fwd_decl(func: CppFunction,
     params = _render_guarded_params(
         func.params, lambda p, used: _fmt_fwd_param(p, used, param_void_ptr_name, func.is_bind_c))
     fname = _abi_fwd_decl_name(func)
-    decl = f"{ret} {fname}({params});"
+    static_kw = "static " if (func.is_static_helper or func.is_internal_linkage) else ""
+    decl = f"{static_kw}{ret} {fname}({params});"
     if not func.omp_directives:
         return decl
     pragma_lines: list[str] = []

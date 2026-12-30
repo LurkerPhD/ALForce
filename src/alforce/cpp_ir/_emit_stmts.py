@@ -1016,7 +1016,7 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     params_str = _emit_function_params(func)
     fn = _emit_function_name(func)
     prefix = "" if func.guarded_return_type is not None else "    " * indent
-    static_kw = "static " if func.is_static_helper else ""
+    static_kw = "static " if (func.is_static_helper or func.is_internal_linkage) else ""
     for omp_dir in func.omp_directives:
         _emit_omp_directive(omp_dir, lines, 0)
     lines.append(prefix + f"{static_kw}{ret} {fn}({params_str})" + " {")

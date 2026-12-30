@@ -1304,6 +1304,8 @@ def lower_bound_call_stmt(
                                     int_width,
                                     real_width,
                                     state.local_vars or None,
+                                    optional_bindings=state.optional_bindings,
+                                    non_ptr_shadows=state.non_ptr_shadows,
                                 )
                             )
                     if len(direct_args) == len(direct_specs):

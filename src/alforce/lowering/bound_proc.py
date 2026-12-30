@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Mapping
 import re
 from typing import Any
@@ -329,6 +329,7 @@ class DirectInternalDummy:
     kind_width: int
     rank: int
     cpp_type: CppType
+    needs_1based_view: bool = False
 
 
 def _resolved_intrinsic_kind_width(te: IntrinsicTypeExpr, int_width: int, real_width: int) -> int:
@@ -422,6 +423,150 @@ def _host_body_node_ids(program: BoundProgram, host_node_id: NodeID) -> set[Node
     return found
 
 
+def _contained_proc_order(
+    program: BoundProgram,
+    host_root_id: NodeID,
+) -> tuple[list[tuple[NodeID, ProcedurePlan]], set[NodeID], dict[NodeID, int]]:
+    """Topologically order CONTAINS procedures of *host_root_id* and mark forward-decl needs."""
+    from alforce.hir.semantic_plans import (
+        BoundProcedureTarget,
+        CallPlan,
+        ProcedureActualInfo,
+        ProcedureActualKind,
+    )
+    from alforce.hir.semantic_values import PlanID
+    from alforce.hir.source_model import SourceChild, SourceChoice
+
+    host_syntax = program.node(host_root_id).syntax.source
+    body = source_single_field(host_syntax, "unit_body")
+    if not isinstance(body, SourceUnitBodySyntax):
+        return [], set(), {}
+    contained_ids: list[NodeID] = []
+    c_stack: list[object] = [
+        item.child for item in reversed(body.source_order)
+        if item.phase in (SourceUnitBodyPhase.CONTAINED_UNIT, SourceUnitBodyPhase.GUARDED)
+    ]
+    while c_stack:
+        item = c_stack.pop()
+        if isinstance(item, SourceChild):
+            if program.node(item.node_id).syntax.source.syntax_class in (
+                SourceSyntaxClass.FUNCTION,
+                SourceSyntaxClass.SUBROUTINE,
+            ):
+                contained_ids.append(item.node_id)
+        elif isinstance(item, SourceChoice):
+            for alt in reversed(item.alternatives):
+                c_stack.extend(reversed(alt.items))
+    if not contained_ids:
+        return [], set(), {}
+
+    contained_entries: list[tuple[NodeID, ProcedurePlan]] = []
+    for cid in contained_ids:
+        csyn = program.node(cid).syntax.source
+        if csyn.syntax_class is SourceSyntaxClass.SUBROUTINE and source_scalar_bool(csyn, "is_entry", False):
+            continue
+        proc = program.procedure_plan_for_node(cid)
+        if proc is None:
+            continue
+        contained_entries.append((cid, proc))
+
+    plan_to_cid: dict[PlanID, NodeID] = {proc.plan_id: cid for cid, proc in contained_entries}
+    eid_to_cid: dict[EntityID, NodeID] = {proc.procedure: cid for cid, proc in contained_entries}
+    edges: dict[NodeID, set[NodeID]] = {cid: set() for cid, _ in contained_entries}
+
+    def _collect_sibling_calls(owner_cid: NodeID, src_nid: NodeID, visited_nodes: set[NodeID]) -> None:
+        if src_nid in visited_nodes:
+            return
+        visited_nodes.add(src_nid)
+        bnode = program.node(src_nid)
+        if isinstance(bnode.records, tuple):
+            for rec in bnode.records:
+                if isinstance(rec, PlanID):
+                    try:
+                        op = program.operation(rec)
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        op = None
+                    if isinstance(op, CallPlan):
+                        for vcase in op.variant.cases:
+                            tgt = vcase.value.target
+                            if isinstance(tgt, BoundProcedureTarget) and tgt.procedure_plan in plan_to_cid:
+                                edges[owner_cid].add(plan_to_cid[tgt.procedure_plan])
+                        for grp in op.argument_slots:
+                            for acase in grp.cases:
+                                pinfo = acase.value.procedure_actual
+                                if (
+                                    isinstance(pinfo, ProcedureActualInfo)
+                                    and pinfo.kind is ProcedureActualKind.INTERNAL_PROCEDURE
+                                    and pinfo.entity in eid_to_cid
+                                ):
+                                    edges[owner_cid].add(eid_to_cid[pinfo.entity])
+        for fld in bnode.syntax.source.fields:
+            for item in fld.items:
+                stack_i: list[object] = [item]
+                while stack_i:
+                    it = stack_i.pop()
+                    if isinstance(it, SourceChild):
+                        _collect_sibling_calls(owner_cid, it.node_id, visited_nodes)
+                    elif isinstance(it, SourceChoice):
+                        for alt in it.alternatives:
+                            stack_i.extend(alt.items)
+                    elif hasattr(it, "value") and not isinstance(it, (str, int, float, bool, type(None))):
+                        stack_i.append(getattr(it, "value"))
+                    elif hasattr(it, "choice"):
+                        stack_i.append(getattr(it, "choice"))
+                    elif hasattr(it, "entries"):
+                        stack_i.extend(entry.value for entry in getattr(it, "entries") if hasattr(entry, "value"))
+                    elif hasattr(it, "items"):
+                        stack_i.extend(getattr(it, "items"))
+                    elif hasattr(it, "source_order"):
+                        stack_i.extend(bi.child for bi in getattr(it, "source_order"))
+                    elif hasattr(it, "expression_node"):
+                        en = getattr(it, "expression_node")
+                        if isinstance(en, NodeID):
+                            _collect_sibling_calls(owner_cid, en, visited_nodes)
+
+    for cid, _proc in contained_entries:
+        _collect_sibling_calls(cid, cid, set())
+
+    ordered_entries: list[tuple[NodeID, ProcedurePlan]] = []
+    proc_map = {cid: proc for cid, proc in contained_entries}
+    visit_state: dict[NodeID, int] = {}  # 1 = visiting, 2 = done
+    cycle_nodes: set[NodeID] = set()
+
+    def _dfs_sort(cid: NodeID) -> None:
+        st = visit_state.get(cid, 0)
+        if st == 2:
+            return
+        if st == 1:
+            cycle_nodes.add(cid)
+            return
+        visit_state[cid] = 1
+        for dep in edges.get(cid, ()):
+            if dep == cid:
+                cycle_nodes.add(cid)
+                continue
+            _dfs_sort(dep)
+            if visit_state.get(dep) == 1:
+                cycle_nodes.add(dep)
+                cycle_nodes.add(cid)
+        visit_state[cid] = 2
+        ordered_entries.append((cid, proc_map[cid]))
+
+    for cid, _ in contained_entries:
+        _dfs_sort(cid)
+
+    emitted_so_far: set[NodeID] = set()
+    need_fwd: set[NodeID] = set(cycle_nodes)
+    for cid, _ in ordered_entries:
+        emitted_so_far.add(cid)
+        for dep in edges.get(cid, ()):
+            if dep not in emitted_so_far:
+                need_fwd.add(dep)
+
+    order_index = {cid: idx for idx, (cid, _) in enumerate(ordered_entries)}
+    return ordered_entries, need_fwd, order_index
+
+
 def direct_internal_subroutine_specs(
     program: BoundProgram,
     arena: GuardArena,
@@ -460,7 +605,8 @@ def direct_internal_subroutine_specs(
     if parent_scope_id is None or parent_scope_id.kind not in (ScopeKind.PROGRAM, ScopeKind.PROCEDURE):
         return None
     # Ensure every reference to this procedure entity is a direct CallPlan target
-    # owned by the host unit (never a sibling contained unit, procedure pointer target, etc.).
+    # owned by the host unit or a non-recursive sibling contained procedure emitted
+    # strictly after this callee in topological order (never forward-declared or escaping).
     call_plans = program.call_plans_for_target(proc_plan.procedure)
     if not call_plans:
         return None
@@ -469,8 +615,16 @@ def direct_internal_subroutine_specs(
         if not isinstance(cp.plan_id.owner, OperationID):
             return None
         call_plan_nodes.add(cp.plan_id.owner.node_id)
-    host_nodes = _host_body_node_ids(program, parent_scope_id.owner_node)
-    if not call_plan_nodes.issubset(host_nodes):
+    ordered_entries, need_fwd, order_index = _contained_proc_order(program, parent_scope_id.owner_node)
+    proc_cid = owner_scope.owner_node
+    if proc_cid in need_fwd or proc_cid not in order_index:
+        return None
+    proc_order_idx = order_index[proc_cid]
+    allowed_nodes = _host_body_node_ids(program, parent_scope_id.owner_node)
+    for sib_cid, _sib_proc in ordered_entries:
+        if order_index[sib_cid] > proc_order_idx:
+            allowed_nodes.update(_host_body_node_ids(program, sib_cid))
+    if not call_plan_nodes.issubset(allowed_nodes):
         return None
     from alforce.lowering._stmt_decls import _program_ref_index
 
@@ -552,8 +706,9 @@ def direct_internal_subroutine_specs(
                 category=te.category, kind_width=kw, rank=rank, cpp_type=cpp_t,
             ))
 
-    # Verify every call site targets this exact plan from the host scope (not a sibling
-    # contained proc, which could require forward declaration) and passes direct-compatible actuals.
+    # Verify every call site targets this exact plan from the host or an ordered sibling
+    # contained proc and passes direct-compatible actuals.
+    needs_1based = [False] * len(specs)
     for cp in call_plans:
         if cp.guard != arena.true() or len(cp.variant.cases) != 1:
             return None
@@ -567,7 +722,7 @@ def direct_internal_subroutine_specs(
             or len(cp.argument_slots) != len(specs)
         ):
             return None
-        for grp, dspec in zip(cp.argument_slots, specs):
+        for idx_s, (grp, dspec) in enumerate(zip(cp.argument_slots, specs)):
             if len(grp.cases) != 1:
                 return None
             (arg_case,) = grp.cases
@@ -628,10 +783,14 @@ def direct_internal_subroutine_specs(
                 if act_role.pointer:
                     if not dspec.is_const:
                         return None
+                    needs_1based[idx_s] = True
                 else:
                     if act.actual_is_descriptor or not _is_direct_1based_shape(act_shape, arena):
                         return None
-    return tuple(specs)
+    return tuple(
+        replace(s, needs_1based_view=True) if need else s
+        for s, need in zip(specs, needs_1based)
+    )
 
 
 def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id: NodeID,
@@ -1209,7 +1368,7 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                     stmts_pa,
                     True,
                 )
-            if direct_spec.is_const:
+            if direct_spec.needs_1based_view:
                 from alforce.abi.names import direct_1based_view_fn_name
 
                 pname = f"_p_{name}"
@@ -2541,141 +2700,12 @@ def lower_bound_internal_lambdas(
 ) -> list[CppStatement]:
     """Lower internal CONTAINS procedures as capturing C++ lambdas."""
     from alforce.cpp_ir.nodes import CppLambda
-    from alforce.hir.source_model import SourceChild, SourceChoice
+
+    ordered_entries, need_fwd, _order_index = _contained_proc_order(program, host_root_id)
+    if not ordered_entries:
+        return []
     host_syntax = program.node(host_root_id).syntax.source
-    body = source_single_field(host_syntax, 'unit_body')
-    if not isinstance(body, SourceUnitBodySyntax):
-        return []
-    contained_ids: list[NodeID] = []
-    c_stack: list[object] = [
-        item.child for item in reversed(body.source_order)
-        if item.phase in (SourceUnitBodyPhase.CONTAINED_UNIT, SourceUnitBodyPhase.GUARDED)
-    ]
-    while c_stack:
-        item = c_stack.pop()
-        if isinstance(item, SourceChild):
-            if program.node(item.node_id).syntax.source.syntax_class in (
-                SourceSyntaxClass.FUNCTION,
-                SourceSyntaxClass.SUBROUTINE,
-            ):
-                contained_ids.append(item.node_id)
-        elif isinstance(item, SourceChoice):
-            for alt in reversed(item.alternatives):
-                c_stack.extend(reversed(alt.items))
-    if not contained_ids:
-        return []
-
-    from alforce.hir.semantic_plans import (
-        BoundProcedureTarget,
-        CallPlan,
-        ProcedureActualInfo,
-        ProcedureActualKind,
-    )
-    from alforce.hir.semantic_values import PlanID
-    from alforce.hir.source_model import SourceChild, SourceChoice
-
-    contained_entries: list[tuple[NodeID, ProcedurePlan]] = []
-    for cid in contained_ids:
-        csyn = program.node(cid).syntax.source
-        if csyn.syntax_class is SourceSyntaxClass.SUBROUTINE and source_scalar_bool(csyn, 'is_entry', False):
-            continue
-        proc = program.procedure_plan_for_node(cid)
-        if proc is None:
-            continue
-        contained_entries.append((cid, proc))
-
-    plan_to_cid: dict[PlanID, NodeID] = {proc.plan_id: cid for cid, proc in contained_entries}
-    eid_to_cid: dict[EntityID, NodeID] = {proc.procedure: cid for cid, proc in contained_entries}
-    edges: dict[NodeID, set[NodeID]] = {cid: set() for cid, _ in contained_entries}
-
-    def _collect_sibling_calls(owner_cid: NodeID, src_nid: NodeID, visited_nodes: set[NodeID]) -> None:
-        if src_nid in visited_nodes:
-            return
-        visited_nodes.add(src_nid)
-        bnode = program.node(src_nid)
-        if isinstance(bnode.records, tuple):
-            for rec in bnode.records:
-                if isinstance(rec, PlanID):
-                    try:
-                        op = program.operation(rec)
-                    except (KeyError, ValueError, TypeError, AttributeError):
-                        op = None
-                    if isinstance(op, CallPlan):
-                        for vcase in op.variant.cases:
-                            tgt = vcase.value.target
-                            if isinstance(tgt, BoundProcedureTarget) and tgt.procedure_plan in plan_to_cid:
-                                edges[owner_cid].add(plan_to_cid[tgt.procedure_plan])
-                        for grp in op.argument_slots:
-                            for acase in grp.cases:
-                                pinfo = acase.value.procedure_actual
-                                if (
-                                    isinstance(pinfo, ProcedureActualInfo)
-                                    and pinfo.kind is ProcedureActualKind.INTERNAL_PROCEDURE
-                                    and pinfo.entity in eid_to_cid
-                                ):
-                                    edges[owner_cid].add(eid_to_cid[pinfo.entity])
-        for fld in bnode.syntax.source.fields:
-            for item in fld.items:
-                stack_i: list[object] = [item]
-                while stack_i:
-                    it = stack_i.pop()
-                    if isinstance(it, SourceChild):
-                        _collect_sibling_calls(owner_cid, it.node_id, visited_nodes)
-                    elif isinstance(it, SourceChoice):
-                        for alt in it.alternatives:
-                            stack_i.extend(alt.items)
-                    elif hasattr(it, 'value') and not isinstance(it, (str, int, float, bool, type(None))):
-                        stack_i.append(getattr(it, 'value'))
-                    elif hasattr(it, 'choice'):
-                        stack_i.append(getattr(it, 'choice'))
-                    elif hasattr(it, 'entries'):
-                        stack_i.extend(entry.value for entry in getattr(it, 'entries') if hasattr(entry, 'value'))
-                    elif hasattr(it, 'items'):
-                        stack_i.extend(getattr(it, 'items'))
-                    elif hasattr(it, 'source_order'):
-                        stack_i.extend(bi.child for bi in getattr(it, 'source_order'))
-                    elif hasattr(it, 'expression_node'):
-                        en = getattr(it, 'expression_node')
-                        if isinstance(en, NodeID):
-                            _collect_sibling_calls(owner_cid, en, visited_nodes)
-
-    for cid, _proc in contained_entries:
-        _collect_sibling_calls(cid, cid, set())
-
-    ordered_entries: list[tuple[NodeID, ProcedurePlan]] = []
-    proc_map = {cid: proc for cid, proc in contained_entries}
-    visit_state: dict[NodeID, int] = {}  # 1 = visiting, 2 = done
-    cycle_nodes: set[NodeID] = set()
-
-    def _dfs_sort(cid: NodeID) -> None:
-        st = visit_state.get(cid, 0)
-        if st == 2:
-            return
-        if st == 1:
-            cycle_nodes.add(cid)
-            return
-        visit_state[cid] = 1
-        for dep in edges.get(cid, ()):
-            if dep == cid:
-                cycle_nodes.add(cid)
-                continue
-            _dfs_sort(dep)
-            if visit_state.get(dep) == 1:
-                cycle_nodes.add(dep)
-                cycle_nodes.add(cid)
-        visit_state[cid] = 2
-        ordered_entries.append((cid, proc_map[cid]))
-
-    for cid, _ in contained_entries:
-        _dfs_sort(cid)
-
-    emitted_so_far: set[NodeID] = set()
-    need_fwd: set[NodeID] = set(cycle_nodes)
-    for cid, _ in ordered_entries:
-        emitted_so_far.add(cid)
-        for dep in edges.get(cid, ()):
-            if dep not in emitted_so_far:
-                need_fwd.add(dep)
+    eid_to_cid: dict[EntityID, NodeID] = {proc.procedure: cid for cid, proc in ordered_entries}
 
     fwd_decls: list[CppStatement] = []
     defs: list[CppStatement] = []

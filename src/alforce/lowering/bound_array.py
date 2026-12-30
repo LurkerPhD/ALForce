@@ -1664,7 +1664,7 @@ def _materialize_rank_sensitive_arg(
         return mat
     rk = rank if rank is not None else expr_rank_in_domain(program, nid)
     if rk > 1 and _is_ptr_array_var_expr(program, nid, expr):
-        return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
+        return CppMethodCall(target=expr, method=f"template to_arr_ranked<{rk}>", args=[])
     return expr
 
 
@@ -1685,7 +1685,7 @@ def _materialize_section_if_needed(
     if _is_direct_section_expr(expr):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)
         if rk > 1:
-            return CppMethodCall(target=expr, method=f"to_arr_ranked<{rk}>", args=[])
+            return CppMethodCall(target=expr, method=f"template to_arr_ranked<{rk}>", args=[])
         return CppMethodCall(target=expr, method="to_arr", args=[])
     if _expr_may_erase_rank(expr):
         rk = rank if rank is not None else expr_rank_in_domain(program, nid)

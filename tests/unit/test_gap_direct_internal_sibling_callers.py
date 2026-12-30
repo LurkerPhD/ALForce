@@ -150,7 +150,7 @@ int main() {
     # All three sibling-called helpers must use direct typed parameters (no void* ABI or ptr_array_dummy_scope).
     assert "ptr_array_dummy_scope" not in cpp, cpp
     assert "ptr_array_dummy_arg" not in cpp, cpp
-    assert "auto update_sum = [&](const auto&" in cpp, cpp
+    assert "auto update_sum = [&](auto&&" in cpp, cpp
     assert "auto transpose_block = [&](const auto&" in cpp, cpp
 
 

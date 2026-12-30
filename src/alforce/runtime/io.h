@@ -3571,7 +3571,8 @@ struct read_builder {
     // actually read (0 at EOF / on error) — the shared kernel offset is
     // never touched.
     size_t _unf_pread_bytes(void* buf, size_t n) {
-        ssize_t r = pread(fileno(fp), buf, n, _pread_base);
+        void* volatile vbuf = buf;
+        ssize_t r = pread(fileno(fp), vbuf, n, _pread_base);
         if (r > 0) _pread_base += r;
         return r < 0 ? 0 : static_cast<size_t>(r);
     }
@@ -3691,7 +3692,7 @@ struct read_builder {
             _unf_short_record = true;
         }
         size_t got = _unf_pread() ? _unf_pread_bytes(p, n)
-                                  : std::fread(p, 1, n, fp);
+                                  : detail::raw_fread(p, 1, n, fp);
         if (!_unf_pread() && seq) _unf_bytes_read += static_cast<long>(got);
         // A physical shortfall INSIDE a record whose header promised more
         // is a broken unformatted structure, never end-of-file.  A DIRECT
@@ -4417,7 +4418,7 @@ struct read_builder {
                         // CHARACTER item: the character with that code, then
                         // blanks to the end of the variable (measured: reading
                         // `(z2)` "67" into character(4) gives "g   ").
-                        std::memset(val.data(), ' ', val.capacity());
+                        detail::raw_memset(val.data(), ' ', val.capacity());
                         if (val.capacity() > 0)
                             val.data()[0] = (char)(uval & 0xFFu);
                     } else if constexpr (std::is_floating_point_v<T>) {
@@ -4460,7 +4461,7 @@ struct read_builder {
                             if (_ch != ' ') _digits += _ch;
                         unsigned long long _uv = _digits.empty()
                             ? 0ull : std::strtoull(_digits.c_str(), nullptr, _rdx);
-                        std::memset(val.data(), ' ', val.capacity());
+                        detail::raw_memset(val.data(), ' ', val.capacity());
                         if (val.capacity() > 0)
                             val.data()[0] = (char)(unsigned char)(_uv & 0xFFu);
                         _record_offset += _w;
@@ -4507,20 +4508,20 @@ struct read_builder {
                     std::string _field((size_t)std::max(w, 1), ' ');
                     std::memcpy(_field.data(), _record_buf + _record_offset, (size_t)copy_len);
                     // Apply A-format rules
-                    std::memset(val.data(), ' ', cap);
+                    detail::raw_memset(val.data(), ' ', cap);
                     if (w <= cap) {
-                        std::memcpy(val.data(), _field.data(), (size_t)w);
+                        detail::raw_memcpy(val.data(), _field.data(), (size_t)w);
                     } else {
                         // ifort: always rightmost cap chars.
                         // gfortran: if field was padded (copy_len < w) → leftmost;
                         //           if not padded → rightmost (Fortran standard).
 #if defined(F2C_COMPILER_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
                         if (copy_len < w)
-                            std::memcpy(val.data(), _field.data(), (size_t)cap);
+                            detail::raw_memcpy(val.data(), _field.data(), (size_t)cap);
                         else
-                            std::memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
+                            detail::raw_memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
 #else
-                        std::memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
+                        detail::raw_memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
 #endif
                     }
                     _record_offset += w;
@@ -4612,9 +4613,9 @@ struct read_builder {
                                 _a_src_off += w - (int)sizeof(T);
                             }
                             if (_cpy_sz > 0)
-                                std::memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
+                                detail::raw_memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
                             if (_cpy_sz < (int)sizeof(T))
-                                std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
+                                detail::raw_memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                             n = 1;
                             _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
@@ -4717,9 +4718,9 @@ struct read_builder {
                             _a_src_off += w - (int)sizeof(T);
                         }
                         if (_cpy_sz > 0)
-                            std::memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
+                            detail::raw_memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
                         if (_cpy_sz < (int)sizeof(T))
-                            std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
+                            detail::raw_memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                         n = 1;
                         _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
@@ -4903,7 +4904,7 @@ struct read_builder {
                         iomsg_ptr.assign(
                             "Comma not allowed as separator with DECIMAL='comma'");
                     } else {
-                    std::memset(val.data(), ' ', val.capacity());
+                    detail::raw_memset(val.data(), ' ', val.capacity());
                     const char* src = tok;
                     size_t len = std::strlen(tok);
                     // The tokenizer already keeps a quoted value whole (see
@@ -4916,8 +4917,8 @@ struct read_builder {
                     // The target is blank-padded above; copy the value and
                     // leave the remaining blanks (Fortran blank-pads a
                     // CHARACTER result that is shorter than the variable).
-                    std::memcpy(val.data(), src,
-                                std::min(std::strlen(src), val.capacity()));
+                    detail::raw_memcpy(val.data(), src,
+                                       std::min(std::strlen(src), val.capacity()));
                     n = 1;
                     }
                 }

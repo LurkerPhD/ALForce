@@ -8435,7 +8435,7 @@ inline void write_unformatted(int unit, const void* data, size_t size) {
 
 inline void read_unformatted(int unit, void* data, size_t size) {
     FILE* fp = units().get_transfer_fp(unit);
-    if (fp) fread(data, 1, size, fp);
+    if (fp) (void)detail::raw_fread(data, 1, size, fp);
 }
 
 // ═══════════════════════════════════════════════════════════════

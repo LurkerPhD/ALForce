@@ -59,11 +59,57 @@
   #endif
 #endif
 
+namespace f2c {
+namespace detail {
+// Unfortified raw byte-transfer helpers for Fortran COMMON / EQUIVALENCE /
+// assumed-size / open-core storage.  In legacy F77 (e.g. NASTRAN-95's
+// COMMON /ZZZZZZ/), a subroutine TU legitimately declares a smaller COMMON
+// prefix (e.g. char zzzzzz_[2800000] or CORE(1)) than the linker-merged
+// block (56 MB) and indexes beyond its local TU extent.  Under glibc
+// _FORTIFY_SOURCE>=2 (Ubuntu GCC -O2 default), std::memcpy/memmove/memset
+// and std::fread expand to __*_chk(..., __builtin_dynamic_object_size),
+// which falsely aborts with SIGABRT on valid cross-TU COMMON indexing AND
+// degrades scalar alias_store() into out-of-line __memcpy_chk@PLT calls.
+// Calling the compiler builtins directly preserves identical TBAA-safe,
+// unaligned-safe, register-inlined codegen without per-TU object-size aborts.
+__attribute__((always_inline)) inline void* raw_memcpy(
+        void* dst, const void* src, std::size_t n) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_memcpy(dst, src, n);
+#else
+    return std::memcpy(dst, src, n);
+#endif
+}
+__attribute__((always_inline)) inline void* raw_memmove(
+        void* dst, const void* src, std::size_t n) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_memmove(dst, src, n);
+#else
+    return std::memmove(dst, src, n);
+#endif
+}
+__attribute__((always_inline)) inline void* raw_memset(
+        void* dst, int c, std::size_t n) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_memset(dst, c, n);
+#else
+    return std::memset(dst, c, n);
+#endif
+}
+inline std::size_t raw_fread(
+        void* dst, std::size_t sz, std::size_t nm, std::FILE* fp) {
+    // Volatile pointer copy hides per-TU COMMON extent from glibc __fread_chk.
+    void* volatile vp = dst;
+    return std::fread(vp, sz, nm, fp);
+}
+} // namespace detail
+} // namespace f2c
+
 // ── Character buffer helper (for CHARACTER*(*) function result) ──
 // Copies a string to a char buffer with Fortran space-padding semantics
 inline void f2c_strcpy(char* dst, size_t dst_len, const char* src, size_t src_len) {
     size_t copy = src_len < dst_len ? src_len : dst_len;
-    if (copy) std::memcpy(dst, src, copy);
+    if (copy) f2c::detail::raw_memcpy(dst, src, copy);
     for (size_t i = copy; i < dst_len; i++) dst[i] = ' ';
 }
 
@@ -177,16 +223,16 @@ struct iostat_var {
         if (!ptr) return;
         if (elem_size == sizeof(int64_t)) {
             int64_t tmp = static_cast<int64_t>(val);
-            std::memcpy(ptr, &tmp, sizeof(tmp));
+            f2c::detail::raw_memcpy(ptr, &tmp, sizeof(tmp));
         } else if (elem_size == sizeof(int32_t)) {
             int32_t tmp = static_cast<int32_t>(val);
-            std::memcpy(ptr, &tmp, sizeof(tmp));
+            f2c::detail::raw_memcpy(ptr, &tmp, sizeof(tmp));
         } else if (elem_size == sizeof(int16_t)) {
             int16_t tmp = static_cast<int16_t>(val);
-            std::memcpy(ptr, &tmp, sizeof(tmp));
+            f2c::detail::raw_memcpy(ptr, &tmp, sizeof(tmp));
         } else if (elem_size == sizeof(int8_t)) {
             int8_t tmp = static_cast<int8_t>(val);
-            std::memcpy(ptr, &tmp, sizeof(tmp));
+            f2c::detail::raw_memcpy(ptr, &tmp, sizeof(tmp));
         }
     }
 };
@@ -1017,7 +1063,7 @@ template<typename T>
 __attribute__((always_inline)) inline T alias_load(const void* p) noexcept {
     if constexpr (_is_alias_memcpy_v<T>) {
         T v;
-        std::memcpy(&v, p, sizeof(T));
+        detail::raw_memcpy(&v, p, sizeof(T));
         return v;
     } else {
         return *static_cast<const T*>(p);
@@ -1027,7 +1073,7 @@ __attribute__((always_inline)) inline T alias_load(const void* p) noexcept {
 template<typename T>
 __attribute__((always_inline)) inline void alias_store(void* p, const T& v) noexcept {
     if constexpr (_is_alias_memcpy_v<T>) {
-        std::memcpy(p, &v, sizeof(T));
+        detail::raw_memcpy(p, &v, sizeof(T));
     } else {
         *static_cast<T*>(p) = v;
     }

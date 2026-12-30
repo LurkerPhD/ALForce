@@ -118,8 +118,8 @@ inline void _assign_run(TD* dst, const TS* src, int n) {
     if (n <= 0) return;
     if constexpr (std::is_same_v<TD, TS>
                   && std::is_trivially_copyable_v<TD>) {
-        std::memmove(static_cast<void*>(dst), static_cast<const void*>(src),
-                     static_cast<std::size_t>(n) * sizeof(TD));
+        detail::raw_memmove(static_cast<void*>(dst), static_cast<const void*>(src),
+                            static_cast<std::size_t>(n) * sizeof(TD));
     } else if constexpr (_is_alias_memcpy_v<TD> && _is_alias_memcpy_v<TS>) {
         uintptr_t lo, hi;
         _run_span(dst, n, 1, lo, hi);
@@ -1361,9 +1361,9 @@ struct arr {
     // allocator — see the copy constructor.
     static void _bulk_copy(T* dst, const T* src, int n) {
         if constexpr (std::is_trivially_copyable_v<T>) {
-            if (n > 0) std::memcpy(static_cast<void*>(dst),
-                                   static_cast<const void*>(src),
-                                   static_cast<std::size_t>(n) * sizeof(T));
+            if (n > 0) detail::raw_memcpy(static_cast<void*>(dst),
+                                          static_cast<const void*>(src),
+                                          static_cast<std::size_t>(n) * sizeof(T));
         } else {
             std::copy(src, src + n, dst);
         }
@@ -3161,7 +3161,7 @@ private:
                       && std::is_trivially_copyable_v<T>
                       && std::is_trivially_copy_assignable_v<T>) {
             if (dst_step == 1 && step == 1) {
-                std::memmove(this->_start, src, static_cast<std::size_t>(n) * sizeof(T));
+                detail::raw_memmove(this->_start, src, static_cast<std::size_t>(n) * sizeof(T));
                 return *this;
             }
         }
@@ -10326,9 +10326,9 @@ inline void ptr_array<T, Rank>::assign_elements(const arr<U, M>& a) {
                               && !std::is_same_v<T, bool>
                               && std::is_trivially_copyable_v<T>) {
                     if (m > 0)
-                        std::memcpy(static_cast<void*>(data_),
-                                    static_cast<const void*>(a.data()),
-                                    static_cast<std::size_t>(m) * sizeof(T));
+                        detail::raw_memcpy(static_cast<void*>(data_),
+                                           static_cast<const void*>(a.data()),
+                                           static_cast<std::size_t>(m) * sizeof(T));
                 } else {
                     for (int i = 0; i < m; ++i)
                         _assign_elem(data_[i], a.data()[i]);

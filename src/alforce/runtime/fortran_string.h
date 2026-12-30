@@ -122,8 +122,8 @@ __attribute__((always_inline)) inline void assign_char_buf(
     }
     if (!src) src_len = 0;
     const size_t copy = src_len < dst_len ? src_len : dst_len;
-    if (copy > 0) std::memmove(dst, src, copy);
-    if (copy < dst_len) std::memset(dst + copy, ' ', dst_len - copy);
+    if (copy > 0) detail::raw_memmove(dst, src, copy);
+    if (copy < dst_len) detail::raw_memset(dst + copy, ' ', dst_len - copy);
 }
 
 inline void write_substr_buf(char* owner_data, size_t owner_cap,
@@ -559,9 +559,9 @@ public:
     }
 
     fstring(const std::string& s) {
-        std::memset(data_, ' ', N);
+        detail::raw_memset(data_, ' ', N);
         size_t copy = s.size() < N ? s.size() : N;
-        std::memcpy(data_, s.data(), copy);
+        if (copy) detail::raw_memcpy(data_, s.data(), copy);
     }
 
     // Construct from a CHARACTER pointer's (address, length) value — the
@@ -847,9 +847,9 @@ private:
 template<size_t N>
 template<typename S>
 fstring<N>::fstring(const substr_proxy<S>& p) {
-    std::memset(data_, ' ', N);
+    detail::raw_memset(data_, ' ', N);
     const size_t copy = p.size() < N ? p.size() : N;
-    if (copy && p.data()) std::memcpy(data_, p.data(), copy);
+    if (copy && p.data()) detail::raw_memcpy(data_, p.data(), copy);
 }
 
 // The same conversion as ASSIGNMENT.  Without it ``str = x(2)(99:1)`` has

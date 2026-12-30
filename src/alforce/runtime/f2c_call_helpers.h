@@ -822,8 +822,8 @@ private:
 
 // Invoke an explicit-shape ARRAY-returning Fortran ABI procedure without an IIFE.
 template <typename T, int R, typename Fn, typename... Args>
-inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args) {
-    array<T, R> _res(dims);
+__attribute__((always_inline)) inline array<T, R> call_arr_ret(std::array<int, R> dims, Fn&& fn, Args&&... args) {
+    array<T, R> _res(typename array<T, R>::_uninit_tag{}, dims);
     fn(result_slot<T, R>(_res).abi_arg(), std::forward<Args>(args)...);
     return _res;
 }

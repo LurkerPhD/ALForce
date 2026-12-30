@@ -1095,7 +1095,7 @@ struct arr {
 
     __attribute__((always_inline)) explicit arr(std::array<int, N> dims) : _dims(dims) {
         _normalize_dims();
-        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
+        _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
     }

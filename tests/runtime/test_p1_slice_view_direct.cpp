@@ -215,11 +215,17 @@ void test_2d_3d_slice_view_direct_and_overlap() {
         for (int i = 2; i <= 4; ++i)
             CHECK_EQ(m(i, j), static_cast<double>((i - 1) + 10 * j));
 
-    // 2D non-contiguous dim-0 (strided dim-0): _try_assign_direct returns false,
-    // operator= still copies accurately.
+    // 2D non-contiguous dim-0 (strided dim-0): Wave 3 handles disjoint strided
+    // dim-0 directly without staging while keeping overlapping strided slices safe.
     b = -5.0;
-    CHECK(!b.slice(range{1, 3, 2}, range{1, 3, 1})
-               ._try_assign_direct(a.slice(range{1, 3, 2}, range{1, 3, 1})));
+    CHECK(b.slice(range{1, 3, 2}, range{1, 3, 1})
+              ._try_assign_direct(a.slice(range{1, 3, 2}, range{1, 3, 1})));
+    for (int j = 1; j <= 3; ++j) {
+        CHECK_EQ(b(1, j), a(1, j));
+        CHECK_EQ(b(3, j), a(3, j));
+        CHECK_EQ(b(2, j), -5.0);
+    }
+    b = -5.0;
     b.slice(range{1, 3, 2}, range{1, 3, 1}) = a.slice(range{1, 3, 2}, range{1, 3, 1});
     for (int j = 1; j <= 3; ++j) {
         CHECK_EQ(b(1, j), a(1, j));

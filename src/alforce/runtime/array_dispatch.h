@@ -61,6 +61,10 @@ namespace f2c {
 // symbol), so it can never be selected by inference from the extent
 // list: the marker says the bytes are not ours to choose.
 struct abi {};
+// ``alloc`` marks a native-descriptor mirror for a Fortran ALLOCATABLE
+// array (F2018 8.5.7 guarantees contiguity: dim-0 stride == 1 and
+// span == sizeof(T) for arithmetic elements).  Layout-identical to ``abi``.
+struct alloc {};
 // ``own`` marks static extents WITH inline storage.  Without it, a
 // static-extent array is the non-owning view — the common case, since a
 // dummy argument never owns its storage.
@@ -85,6 +89,9 @@ struct array_of { using type = arr<T, N>; };
 template<typename T, int N>
 struct array_of<T, N, abi> { using type = fortran_array<T, N>; };
 
+template<typename T, int N>
+struct array_of<T, N, alloc> { using type = fortran_array_alloc<T, N>; };
+
 template<typename T, int N, int... V>
 struct array_of<T, N, ext<V...>> {
     static_assert(ext<V...>::rank == N,
@@ -108,6 +115,12 @@ static_assert(std::is_same_v<array<double, 2>, arr<double, 2>>,
               "f2c::array<T,N> must alias arr<T,N> exactly");
 static_assert(std::is_same_v<array<double, 2, abi>, fortran_array<double, 2>>,
               "f2c::array<T,N,abi> must alias fortran_array<T,N> exactly");
+static_assert(std::is_same_v<array<double, 2, alloc>, fortran_array_alloc<double, 2>>,
+              "f2c::array<T,N,alloc> must alias fortran_array_alloc<T,N> exactly");
+static_assert(sizeof(array<double, 4, alloc>) == sizeof(array<double, 4, abi>)
+              && alignof(array<double, 4, alloc>) == alignof(array<double, 4, abi>)
+              && std::is_standard_layout_v<array<double, 4, alloc>>,
+              "f2c::array<T,N,alloc> must stay ABI-identical to f2c::array<T,N,abi>");
 static_assert(std::is_same_v<array<double, 3, ext<6, 48, 4, 1, 1, 1>>,
                              farrs_view<double, 6, 48, 4, 1, 1, 1>>,
               "f2c::array<T,N,ext<..>> must alias farrs_view exactly");

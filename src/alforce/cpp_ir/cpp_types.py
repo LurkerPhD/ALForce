@@ -268,6 +268,11 @@ class CppArrayType(CppType):
     # DeclResolutionPass; never on a dummy (its ABI slot is already the
     # descriptor) and never for a SHAPE that has no deferred dimension.
     owning_descriptor: bool = False
+    # True → genuine Fortran ALLOCATABLE descriptor (F2018 8.5.7 contiguous):
+    # renders ``f2c::array<T, N, f2c::alloc>`` (layout-identical to ``f2c::abi``,
+    # folding dim-0 stride to 1 and arithmetic span to sizeof(T)).  Never set
+    # for POINTER, assumed-shape dummies, or packed CHARACTER descriptors.
+    alloc_contiguous: bool = False
 
 
 # ── String types ────────────────────────────────────────────────────

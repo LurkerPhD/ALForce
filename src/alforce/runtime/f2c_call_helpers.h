@@ -959,6 +959,8 @@ struct is_common_ref_fstring<common_ref<fstring<N>>> : std::true_type {};
 
 template <typename T, int Rank>
 struct is_abi_char<fortran_array<T, Rank>> : is_abi_char<std::decay_t<T>> {};
+template <typename T, int Rank>
+struct is_abi_char<fortran_array_alloc<T, Rank>> : is_abi_char<std::decay_t<T>> {};
 
 template <typename T, typename = void>
 struct is_abi_char_container : std::false_type {};

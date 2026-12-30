@@ -438,6 +438,7 @@ def decl_cpp_type(
                 element_type=elem_cpp,
                 extents=exts_alloc,
                 owning_descriptor=True,
+                alloc_contiguous=True,
             )
         return shape_to_cpp_array_type(elem_cpp, shape)
 

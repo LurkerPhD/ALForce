@@ -299,6 +299,20 @@ template<typename V>
 struct _is_desc_slice_view_t<V, std::void_t<decltype(V::_f2c_is_descriptor_slice)>>
     : std::true_type {};
 
+template<typename U>
+inline constexpr bool _fast_desc_1d_elem_v =
+    std::is_arithmetic_v<U> && !std::is_same_v<U, bool>;
+
+template<typename... Ts>
+struct _is_fast_desc_1d_slice {
+    static constexpr int n_all =
+        (static_cast<int>(std::is_same_v<std::decay_t<Ts>, all_bound>) + ... + 0);
+    static constexpr bool all_ok =
+        ((std::is_same_v<std::decay_t<Ts>, all_bound>
+          || std::is_integral_v<std::decay_t<Ts>>) && ...);
+    static constexpr bool value = (sizeof...(Ts) >= 2) && (n_all == 1) && all_ok;
+};
+
 template <typename T, int Rank>
 struct fortran_array {
     // The descriptor's RANK, mirroring ``f2c::arr``'s constant so a helper
@@ -3827,10 +3841,6 @@ public:
     // directly instead of an 88-byte slice_view<1>.  Restricted to arithmetic
     // T (where sizeof(T) == alignof(T) on x86_64) so byte-stride / sizeof(T)
     // is exact even for derived-type component array descriptors.
-    template<typename U = T>
-    static constexpr bool _fast_2d_desc_elem_v =
-        std::is_arithmetic_v<U> && !std::is_same_v<U, bool>;
-
     __attribute__((always_inline)) ptrdiff_t _fast_elem_stride(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
         return _dims()[k].stride_bytes / static_cast<ptrdiff_t>(sizeof(T));
@@ -3841,16 +3851,6 @@ public:
         return (_dims()[k].stride * es) / static_cast<ptrdiff_t>(sizeof(T));
 #endif
     }
-
-    template<typename... Ts>
-    struct _is_fast_1d_slice {
-        static constexpr int n_all =
-            (static_cast<int>(std::is_same_v<std::decay_t<Ts>, all_bound>) + ... + 0);
-        static constexpr bool all_ok =
-            ((std::is_same_v<std::decay_t<Ts>, all_bound>
-              || std::is_integral_v<std::decay_t<Ts>>) && ...);
-        static constexpr bool value = (sizeof...(Ts) >= 2) && (n_all == 1) && all_ok;
-    };
 
     template<typename... Ts, size_t... Is>
     __attribute__((always_inline)) section_view_1d<T, Rank, false> _fast_1d_slice_impl(
@@ -3876,15 +3876,15 @@ public:
 
     template<typename... Ts, int _R = Rank, typename _U = T,
              std::enable_if_t<(_R >= 2) && (static_cast<int>(sizeof...(Ts)) == _R)
-                 && _fast_2d_desc_elem_v<_U>
-                 && _is_fast_1d_slice<Ts...>::value, int> = 0>
+                 && _fast_desc_1d_elem_v<_U>
+                 && _is_fast_desc_1d_slice<Ts...>::value, int> = 0>
     __attribute__((always_inline)) section_view_1d<T, Rank, false> operator()(Ts... args) {
         return _fast_1d_slice_impl(std::index_sequence_for<Ts...>{}, args...);
     }
     template<typename... Ts, int _R = Rank, typename _U = T,
              std::enable_if_t<(_R >= 2) && (static_cast<int>(sizeof...(Ts)) == _R)
-                 && _fast_2d_desc_elem_v<_U>
-                 && _is_fast_1d_slice<Ts...>::value, int> = 0>
+                 && _fast_desc_1d_elem_v<_U>
+                 && _is_fast_desc_1d_slice<Ts...>::value, int> = 0>
     __attribute__((always_inline)) section_view_1d<T, Rank, false> operator()(Ts... args) const {
         return const_cast<fortran_array*>(this)->_fast_1d_slice_impl(
             std::index_sequence_for<Ts...>{}, args...);
@@ -3897,8 +3897,8 @@ public:
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
                                 && (is_section_tag_v<std::decay_t<Ts>> || ...)
-                                && !(Rank >= 2 && _fast_2d_desc_elem_v<T>
-                                     && _is_fast_1d_slice<std::decay_t<Ts>...>::value),
+                                && !(Rank >= 2 && _fast_desc_1d_elem_v<T>
+                                     && _is_fast_desc_1d_slice<std::decay_t<Ts>...>::value),
                             slice_view<_slice_range_count<Ts...>>> {
         return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
     }
@@ -3909,8 +3909,8 @@ public:
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
                                 && (is_section_tag_v<std::decay_t<Ts>> || ...)
-                                && !(Rank >= 2 && _fast_2d_desc_elem_v<T>
-                                     && _is_fast_1d_slice<std::decay_t<Ts>...>::value),
+                                && !(Rank >= 2 && _fast_desc_1d_elem_v<T>
+                                     && _is_fast_desc_1d_slice<std::decay_t<Ts>...>::value),
                             slice_view<_slice_range_count<Ts...>>> {
         return const_cast<fortran_array*>(this)->_slice_desc_impl(
             std::index_sequence_for<Ts...>{}, args...);
@@ -5079,6 +5079,151 @@ public:
     }
 };
 
+// ── Contiguous ALLOCATABLE descriptor mirror (F2018 8.5.7) ──────────
+// Fortran guarantees every ALLOCATABLE array is simply contiguous: dim 0
+// always has element stride 1 and, for intrinsic arithmetic element types,
+// byte span == sizeof(T).  Inheriting from fortran_array<T, Rank> with ZERO
+// extra members preserves identical sizeof, alignof, standard-layout ABI,
+// and standard C++ implicit derived-to-base conversion to
+// ``fortran_array<T, Rank>&`` with zero strict-aliasing UB, while letting
+// GCC/Clang eliminate the runtime _elem_span() branch and dim-0 stride
+// multiply on every element access and 1-D slice.
+template<typename T, int Rank = 1>
+struct fortran_array_alloc : fortran_array<T, Rank> {
+    using Base = fortran_array<T, Rank>;
+    using value_type = typename Base::value_type;
+    static constexpr int _f2c_rank = Rank;
+    static constexpr bool _is_char_marker = Base::_is_char_marker;
+    static constexpr bool _alloc_fast_arith =
+        !std::is_void_v<T> && !_is_char_marker && std::is_arithmetic_v<T>;
+
+    fortran_array_alloc() = default;
+    fortran_array_alloc(const fortran_array_alloc&) = default;
+    fortran_array_alloc& operator=(const fortran_array_alloc& other) {
+        Base::operator=(other);
+        return *this;
+    }
+    using Base::operator=;
+    using Base::operator();
+
+    __attribute__((always_inline)) constexpr bool contiguous() const noexcept { return true; }
+
+    __attribute__((always_inline)) ptrdiff_t _elem_span() const noexcept {
+        if constexpr (_alloc_fast_arith) return static_cast<ptrdiff_t>(sizeof(T));
+        else return Base::_elem_span();
+    }
+
+    __attribute__((always_inline)) ptrdiff_t _fast_elem_stride(int k) const noexcept {
+        if constexpr (_alloc_fast_arith) {
+            if (k == 0) return 1;
+#ifdef F2C_ABI_IFORT
+            return this->_dims()[k].stride_bytes / static_cast<ptrdiff_t>(sizeof(T));
+#else
+            return this->_dims()[k].stride;
+#endif
+        } else {
+            return Base::_fast_elem_stride(k);
+        }
+    }
+
+    __attribute__((always_inline)) decltype(auto) operator()(int i1) {
+        if constexpr (_alloc_fast_arith) {
+            return this->base()[static_cast<ptrdiff_t>(i1) - this->_lbound(0)];
+        } else {
+            return Base::operator()(i1);
+        }
+    }
+    __attribute__((always_inline)) decltype(auto) operator()(int i1) const {
+        if constexpr (_alloc_fast_arith) {
+            return this->base()[static_cast<ptrdiff_t>(i1) - this->_lbound(0)];
+        } else {
+            return Base::operator()(i1);
+        }
+    }
+
+    template<int D, typename A0, typename... An>
+    __attribute__((always_inline)) ptrdiff_t _desc_off_alloc(A0 a0, An... an) const noexcept {
+#ifdef F2C_ABI_IFORT
+        const ptrdiff_t cur = (D == 0)
+            ? (static_cast<ptrdiff_t>(a0) - this->_lbound(0)) * static_cast<ptrdiff_t>(sizeof(T))
+            : (static_cast<ptrdiff_t>(a0) - this->_lbound(D)) * this->_dims()[D].stride_bytes;
+#else
+        const ptrdiff_t cur = (D == 0)
+            ? (static_cast<ptrdiff_t>(a0) - this->_lbound(0))
+            : (static_cast<ptrdiff_t>(a0) - this->_lbound(D)) * this->_dims()[D].stride;
+#endif
+        if constexpr (sizeof...(An) == 0) return cur;
+        else return cur + _desc_off_alloc<D + 1>(an...);
+    }
+
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
+    __attribute__((always_inline)) decltype(auto) operator()(I... idx) {
+        if constexpr (_alloc_fast_arith) {
+#ifdef F2C_ABI_IFORT
+            return *this->_elem_ptr_bytes_unchecked(_desc_off_alloc<0>(idx...));
+#else
+            return this->base()[_desc_off_alloc<0>(idx...)];
+#endif
+        } else {
+            return Base::operator()(idx...);
+        }
+    }
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
+    __attribute__((always_inline)) decltype(auto) operator()(I... idx) const {
+        if constexpr (_alloc_fast_arith) {
+#ifdef F2C_ABI_IFORT
+            return *this->_elem_ptr_bytes_unchecked(_desc_off_alloc<0>(idx...));
+#else
+            return this->base()[_desc_off_alloc<0>(idx...)];
+#endif
+        } else {
+            return Base::operator()(idx...);
+        }
+    }
+
+    template<typename... Ts, size_t... Is>
+    __attribute__((always_inline)) section_view_1d<T, Rank, false> _fast_1d_slice_alloc_impl(
+        std::index_sequence<Is...>, Ts... args) {
+        ptrdiff_t off = 0;
+        ptrdiff_t cnt_raw = 0;
+        ptrdiff_t st = 1;
+        auto step_dim = [&](auto arg, int dim) __attribute__((always_inline)) {
+            using AT = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<AT, all_bound>) {
+                cnt_raw = this->_extent(dim);
+                st = _fast_elem_stride(dim);
+            } else {
+                off += (static_cast<ptrdiff_t>(arg) - this->_lbound(dim)) * _fast_elem_stride(dim);
+            }
+        };
+        int _unused[] = {0, (step_dim(args, static_cast<int>(Is)), 0)...};
+        (void)_unused;
+        const int cnt = cnt_raw > 0 ? static_cast<int>(cnt_raw) : 0;
+        T* p0 = (cnt > 0 && this->is_allocated()) ? (this->base() + off) : nullptr;
+        return section_view_1d<T, Rank, false>(p0, cnt, static_cast<int>(st));
+    }
+
+    template<typename... Ts, int _R = Rank, typename _U = T,
+             std::enable_if_t<(_R >= 2) && (static_cast<int>(sizeof...(Ts)) == _R)
+                 && _fast_desc_1d_elem_v<_U>
+                 && _is_fast_desc_1d_slice<Ts...>::value, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, Rank, false> operator()(Ts... args) {
+        return _fast_1d_slice_alloc_impl(std::index_sequence_for<Ts...>{}, args...);
+    }
+    template<typename... Ts, int _R = Rank, typename _U = T,
+             std::enable_if_t<(_R >= 2) && (static_cast<int>(sizeof...(Ts)) == _R)
+                 && _fast_desc_1d_elem_v<_U>
+                 && _is_fast_desc_1d_slice<Ts...>::value, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, Rank, false> operator()(Ts... args) const {
+        return const_cast<fortran_array_alloc*>(this)->_fast_1d_slice_alloc_impl(
+            std::index_sequence_for<Ts...>{}, args...);
+    }
+};
+
 // Borrow a dense descriptor or own a temporary for a strided descriptor.
 // The caller schedules copy-back immediately after the call.
 template <typename Descriptor>
@@ -5956,6 +6101,8 @@ inline size_t ac_char_len(char) { return 1; }
 
 template <typename T, int N>
 struct is_array_descriptor<fortran_array<T, N>> : std::true_type {};
+template <typename T, int N>
+struct is_array_descriptor<fortran_array_alloc<T, N>> : std::true_type {};
 
 template <typename T, int Rank>
 struct array_traits<fortran_array<T, Rank>> {
@@ -6006,6 +6153,17 @@ struct array_traits<fortran_array<T, Rank>> {
 // owning dynamic strings an array constructor's ac-values convert from.
 template <int N>
 struct ac_materializes_first<fortran_array<fstring<0>, N>> : std::true_type {};
+template <int N>
+struct ac_materializes_first<fortran_array_alloc<fstring<0>, N>> : std::true_type {};
+
+template <typename T, int Rank>
+struct array_traits<fortran_array_alloc<T, Rank>> : array_traits<fortran_array<T, Rank>> {
+    static constexpr bool is_contiguous_static = !fortran_array<T, Rank>::_is_char_marker;
+    static bool runtime_contiguous(const fortran_array_alloc<T, Rank>& a) {
+        if constexpr (fortran_array<T, Rank>::_is_char_marker) return false;
+        else return a.is_allocated();
+    }
+};
 
 template <typename T, int N>
 inline const T* ac_value_data(const fortran_array<T, N>& v) { return v.base(); }
@@ -6484,6 +6642,8 @@ inline T* result_data(void* p) {
 // primary template before including this header.
 template <typename T, int Rank>
 struct is_abi_descriptor<fortran_array<T, Rank>> : std::true_type {};
+template <typename T, int Rank>
+struct is_abi_descriptor<fortran_array_alloc<T, Rank>> : std::true_type {};
 
 // ── MOVE_ALLOC(FROM, TO) — F2018 16.9.137 ─────────────────────────
 // An intrinsic SUBROUTINE that transfers FROM's allocation to TO.  The

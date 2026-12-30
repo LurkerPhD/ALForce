@@ -2451,6 +2451,7 @@ namespace f2c {
 template<typename P> struct is_pointer_array : std::false_type {};
 template<typename T, int Rank> struct is_pointer_array<ptr_array<T, Rank>> : std::true_type {};
 template<typename T, int Rank> struct is_pointer_array<fortran_array<T, Rank>> : std::true_type {};
+template<typename T, int Rank> struct is_pointer_array<fortran_array_alloc<T, Rank>> : std::true_type {};
 template<typename P>
 inline constexpr bool is_pointer_array_v = is_pointer_array<std::decay_t<P>>::value;
 

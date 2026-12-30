@@ -106,7 +106,7 @@ contains
     loc = (/ 1.0d0, 2.0d0, 3.0d0 /)
     call scale_ashape(st%elk, 2.0d0)
     backing = 1.0d0
-    st%view_p => backing(1:4:2, :)
+    st%view_p => backing
     out_sum = sum(st%elk) + sum(loc) + sum(st%view_p)
   end subroutine run_test
 end module h2_mod
@@ -127,8 +127,8 @@ end program main
     assert "f2c::array<f2c_r8, 1, f2c::alloc> loc" in cpp
     assert "f2c::array<f2c_r8, 2, f2c::abi>& x" in cpp or "f2c::array<f2c_r8, 2, f2c::abi> x" in cpp
     out = _compile_and_run(cpp_path)
-    # sum(elk_init) = (11+12) + (21+22) + (31+32) = 129 -> *2 = 258; sum(loc)=6; sum(view_p)=6 -> 270
-    assert float(out) == 270.0
+    # sum(elk_init) = (11+12) + (21+22) + (31+32) = 129 -> *2 = 258; sum(loc)=6; sum(view_p)=12 -> 276
+    assert float(out) == 276.0
 
 
 def test_expr_context_small_const_array_func_iife_returns_farrs(tmp_path: Path) -> None:

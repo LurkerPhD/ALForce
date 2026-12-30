@@ -756,19 +756,20 @@ def arr_type_name(elem_name: str, ndim: int,
     return f"{prefix}<{elem_name}, {ndim}>"
 
 
-def fortran_descriptor_type_name(elem_name: str, rank: int) -> str:
+def fortran_descriptor_type_name(elem_name: str, rank: int, *, alloc_contiguous: bool = False) -> str:
     """C++ runtime type name for a native-Fortran array descriptor view.
 
     Used for USE-imported ALLOCATABLE (deferred-shape) module variables whose
     defining module stays native Fortran: the linker symbol is a compiler-
     specific descriptor object, referenced through ``f2c::fortran_array``.
 
-    Spelled as ``f2c::array<T, N, f2c::abi>`` — the one declaration name —
-    and NOT by inference from the shape: the ``abi`` marker records that the
-    bytes belong to the native ABI, so the type can never be picked by
-    guessing from an extent list.
+    Spelled as ``f2c::array<T, N, f2c::abi>`` (or ``f2c::array<T, N, f2c::alloc>``
+    for genuine contiguous Fortran ALLOCATABLE declarations per F2018 8.5.7) —
+    the one declaration name — and NOT by inference from the shape: the marker
+    records that the bytes belong to the native ABI.
     """
-    return f"{ARR_TEMPLATE}<{elem_name}, {rank}, f2c::abi>"
+    marker = "f2c::alloc" if alloc_contiguous else "f2c::abi"
+    return f"{ARR_TEMPLATE}<{elem_name}, {rank}, {marker}>"
 
 
 def is_char_result_descriptor_type(t: Any) -> bool:
@@ -2359,9 +2360,14 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             # The NOT-mixed branch below states the same rule for the same
             # reason; the two branches differ only in which descriptor type
             # the native side's layout forces.
+            is_alloc_contig = bool(
+                member.is_allocatable
+                and not member.is_pointer
+                and not (isinstance(cpp_elem, CppStringType) and cpp_elem.deferred)
+            )
             desc_type = CppTemplateType(
                 kind=KIND_DESC_ARRAY,
-                name=fortran_descriptor_type_name(elem_name, len(extents)),
+                name=fortran_descriptor_type_name(elem_name, len(extents), alloc_contiguous=is_alloc_contig),
                 element_type=cpp_elem)
             return CppStructMember(name=member.name.lower(), type=desc_type,
                                    array_extents=[], init="{}")
@@ -2400,7 +2406,13 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         arr_type = CppArrayType(
             element_type=cpp_elem,
             extents=["0"] * len(extents),
-            owning_descriptor=True)
+            owning_descriptor=True,
+            alloc_contiguous=bool(
+                member.is_allocatable
+                and not member.is_pointer
+                and not (isinstance(cpp_elem, CppStringType) and cpp_elem.deferred)
+            ),
+        )
         return CppStructMember(name=member.name.lower(), type=arr_type,
                                array_extents=[], init="{}")
 

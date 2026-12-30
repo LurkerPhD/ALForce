@@ -115,9 +115,14 @@ def type_to_string(t: CppType, *, is_const: bool = False) -> str:
             # keeps ``fstring_dyn`` — that is what a section/temporary holds
             # — so the two spellings differ on purpose and this is the ONE
             # place the declaration's is decided.
-            if is_packed_char_array(t):
+            is_packed = is_packed_char_array(t)
+            if is_packed:
                 elem = fstring_type_name(0)
-            return fortran_descriptor_type_name(elem, len(t.extents))
+            return fortran_descriptor_type_name(
+                elem,
+                len(t.extents),
+                alloc_contiguous=bool(getattr(t, 'alloc_contiguous', False) and not is_packed),
+            )
         if getattr(t, 'is_assumed_shape', False):
             # An assumed-SHAPE (or assumed-RANK) array's C++ object IS the
             # compiler's descriptor — that is what the ABI binds a dummy to

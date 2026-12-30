@@ -1463,8 +1463,42 @@ def lower_bound_user_func_call(
             )
         else:
             buffer = "_f2c_call_result"
-            before.append(CppVarDecl(name=buffer, type=CppNamedType(name=buffer_type),
-                                     init_expr=CppFunctionCall(name=buffer_type, args=[extent_array])))
+            small_farrs_type: str | None = None
+            if (
+                not is_spec_char_array_res
+                and isinstance(selected_result_type, IntrinsicTypeExpr)
+                and selected_result_type.category is not IntrinsicCategory.CHARACTER
+                and len(extents) == rank
+                and len(lower_bounds) == rank
+                and all(isinstance(e, CppLiteral) and str(e.value).isdigit() for e in extents)
+                and all(
+                    isinstance(lb_e, CppStaticCast)
+                    and isinstance(lb_e.inner, CppLiteral)
+                    and str(lb_e.inner.value).lstrip("-").isdigit()
+                    for lb_e in lower_bounds
+                )
+            ):
+                ext_ints = [int(str(e.value)) for e in extents if isinstance(e, CppLiteral)]
+                lb_ints = [
+                    int(str(lb_e.inner.value))
+                    for lb_e in lower_bounds
+                    if isinstance(lb_e, CppStaticCast) and isinstance(lb_e.inner, CppLiteral)
+                ]
+                prod_ext = 1
+                for ev in ext_ints:
+                    prod_ext *= ev
+                if 1 <= prod_ext <= 16:
+                    from alforce.abi.names import farrs_type_name
+
+                    spec = ", ".join([*(str(ev) for ev in ext_ints), *(str(lv) for lv in lb_ints)])
+                    small_farrs_type = farrs_type_name(element_type, spec)
+            if small_farrs_type is not None:
+                ret_buf_type = small_farrs_type
+                before.append(CppVarDecl(name=buffer, type=CppNamedType(name=ret_buf_type)))
+            else:
+                ret_buf_type = buffer_type
+                before.append(CppVarDecl(name=buffer, type=CppNamedType(name=ret_buf_type),
+                                         init_expr=CppFunctionCall(name=ret_buf_type, args=[extent_array])))
             from alforce.abi.names import result_slot_name
 
             rs_args: list[CppExpression] = [CppVariableRef(name=buffer)]
@@ -1474,7 +1508,7 @@ def lower_bound_user_func_call(
             invocation.args.insert(0, CppMethodCall(target=result_slot, method="abi_arg"))
             arr_call_expr = CppIifeExpr(stmts=[*before, CppExprStmt(expr_obj=invocation), *after,
                                       CppReturn(value_expr=CppVariableRef(name=buffer))],
-                               return_type=CppNamedType(name=buffer_type))
+                               return_type=CppNamedType(name=ret_buf_type))
         from alforce.lowering.bound_final import capture_finalizable_result_temp
         return capture_finalizable_result_temp(
             program, arr_call_expr, selected_result_type, rank,

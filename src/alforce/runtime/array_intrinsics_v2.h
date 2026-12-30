@@ -1469,6 +1469,8 @@ template<typename T, int N> struct _is_owning_arr<arr<T, N>> : std::true_type {}
 template<typename T, int N> struct _is_owning_arr<alias_view<T, N>> : std::true_type {};
 template<typename T, int N>
 struct reduce_rank<fortran_array<T, N>> { static constexpr int value = N; };
+template<typename T, int N>
+struct reduce_rank<fortran_array_alloc<T, N>> { static constexpr int value = N; };
 template<typename T, int... Spec>
 struct reduce_rank<farrs<T, Spec...>> {
     static constexpr int value = (int)sizeof...(Spec) / 2;

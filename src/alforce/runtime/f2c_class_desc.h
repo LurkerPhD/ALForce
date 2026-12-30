@@ -1498,7 +1498,7 @@ inline const poly_type* tag_of();
 // a type is 16 bytes, ``{data, vptr}``).  A third word would move every
 // following component.
 template<typename T>
-struct class_desc {
+struct F2C_MAY_ALIAS class_desc {
     T* data = nullptr;               // the object this descriptor designates
 #ifdef F2C_ABI_IFORT
     size_t _ifort_elem_len = 0;      // 0x08: sizeof(T)
@@ -2827,7 +2827,7 @@ inline const poly_type* poly_source_tag(const A& src) {
 }
 
 template<int N, typename T = void>
-struct poly_array {
+struct F2C_MAY_ALIAS poly_array {
     void* _data = nullptr;
     const poly_type* type = nullptr;
     size_t len = 0;                 // CHARACTER element length

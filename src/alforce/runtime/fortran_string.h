@@ -908,7 +908,7 @@ struct _ptr_runtime_char<fstring<0>> : std::true_type {};
 // answered three zero bytes where gfortran answers 0xFF 0xFF 0xFF.)
 template<size_t N>
 inline fstring<N> reduce_ident_extreme_for(bool is_min, fstring<N>) {
-    fstring<N> r;
+    fstring<N> r{};
     if (is_min) {
         char* p = r.data();
         for (size_t i = 0; i < N; ++i) p[i] = static_cast<char>(0xFF);

@@ -2036,6 +2036,7 @@ def _lower_bound_program_impl(
                             (mod_name_str, dt_fortran_name), ()
                         )
                     ),
+                    is_sequence=source_scalar_bool(dt_syntax, "is_sequence", False),
                 )
             )
 

@@ -59,6 +59,18 @@
   #endif
 #endif
 
+// Strict-aliasing escape hatch for Fortran storage-associated aggregates
+// (SEQUENCE derived types shared across scoping units, polymorphic class_desc
+// views cast across base/derived).  Applied strictly locally — never on
+// ordinary compute structs or Rank>=1 numeric descriptors.
+#ifndef F2C_MAY_ALIAS
+  #if defined(__GNUC__) || defined(__clang__)
+    #define F2C_MAY_ALIAS __attribute__((__may_alias__))
+  #else
+    #define F2C_MAY_ALIAS
+  #endif
+#endif
+
 namespace f2c {
 namespace detail {
 // Unfortified raw byte-transfer helpers for Fortran COMMON / EQUIVALENCE /

@@ -93,6 +93,10 @@ class CppStructDef:
     #: stub, so the emitter wraps both the definition and its poly_* trait
     #: specializations in per-type include guards.
     is_ext_module_stub: bool = False
+    #: True when the Fortran derived type carries the SEQUENCE attribute
+    #: (F2018 7.5.2.4): identical-layout SEQUENCE types in different scoping
+    #: units are storage-associated and may alias across void* call boundaries.
+    is_sequence: bool = False
 
 
 @dataclass

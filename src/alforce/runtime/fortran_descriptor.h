@@ -395,11 +395,30 @@ struct fortran_array {
     dim_t* _dims() { return &dim[0]; }
 
     // ── Compiler-specific field access (single unified formula below) ──
+    // Assumed-rank (Rank == 0) and assumed-type TYPE(*) (T == char) dummies
+    // receive descriptors constructed with a different <U, R> template
+    // instantiation via void* (e.g. fortran_array<double, 1> ->
+    // fortran_array<char, 0>).  Reading header fields via raw_memcpy in those
+    // two paths only is 100% strict-aliasing safe under -O3 -fstrict-aliasing
+    // with zero codegen impact on ordinary Rank >= 1 numeric descriptors.
+    static constexpr bool _alias_header = (Rank == 0 || std::is_same_v<T, char>);
+
+    template <typename F>
+    __attribute__((always_inline)) static F _load_hdr_field(const F* p) noexcept {
+        if constexpr (_alias_header) {
+            F v;
+            detail::raw_memcpy(&v, p, sizeof(F));
+            return v;
+        } else {
+            return *p;
+        }
+    }
+
     void* _data_ptr() const noexcept {
 #ifdef F2C_ABI_IFORT
-        return base_addr;
+        return _load_hdr_field(&base_addr);
 #else
-        return data;
+        return _load_hdr_field(&data);
 #endif
     }
     bool is_allocated() const noexcept { return _data_ptr() != nullptr; }
@@ -408,35 +427,35 @@ struct fortran_array {
 #ifdef F2C_ABI_IFORT
         return 0;
 #else
-        return offset;
+        return _load_hdr_field(&offset);
 #endif
     }
     size_t elem_storage_size() const noexcept {
 #ifdef F2C_ABI_IFORT
-        return elem_len;
+        return _load_hdr_field(&elem_len);
 #else
-        return dtype.elem_len;
+        return _load_hdr_field(&dtype.elem_len);
 #endif
     }
     ptrdiff_t _lbound(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
-        return _dims()[k].lower_bound;
+        return _load_hdr_field(&_dims()[k].lower_bound);
 #else
-        return _dims()[k].lbound;
+        return _load_hdr_field(&_dims()[k].lbound);
 #endif
     }
     __attribute__((always_inline)) ptrdiff_t _extent(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
-        return _dims()[k].extent;
+        return _load_hdr_field(&_dims()[k].extent);
 #else
-        return _dims()[k].ubound - _dims()[k].lbound + 1;
+        return _load_hdr_field(&_dims()[k].ubound) - _load_hdr_field(&_dims()[k].lbound) + 1;
 #endif
     }
     ptrdiff_t _stride_bytes(int k) const noexcept {
 #ifdef F2C_ABI_IFORT
-        return _dims()[k].stride_bytes;
+        return _load_hdr_field(&_dims()[k].stride_bytes);
 #else
-        return _dims()[k].stride * _elem_span();
+        return _load_hdr_field(&_dims()[k].stride) * _elem_span();
 #endif
     }
     ptrdiff_t _stride_elems(int k) const noexcept {
@@ -449,10 +468,11 @@ struct fortran_array {
         // (measured: gap_dg_zero_sized_15's ``cc(1:0)``).  A zero-size
         // element has no bytes to step over, so every element sits at the
         // same address and the offset contributed by an index is 0.
-        if (elem_len == 0) return 0;
-        return _dims()[k].stride_bytes / (ptrdiff_t)elem_len;
+        const size_t el = _load_hdr_field(&elem_len);
+        if (el == 0) return 0;
+        return _load_hdr_field(&_dims()[k].stride_bytes) / (ptrdiff_t)el;
 #else
-        return _dims()[k].stride;
+        return _load_hdr_field(&_dims()[k].stride);
 #endif
     }
 
@@ -493,9 +513,9 @@ struct fortran_array {
             return Rank;
         } else {
 #ifdef F2C_ABI_IFORT
-            return static_cast<int>(_rank);
+            return static_cast<int>(_load_hdr_field(&_rank));
 #else
-            return static_cast<int>(dtype.rank);
+            return static_cast<int>(_load_hdr_field(&dtype.rank));
 #endif
         }
     }
@@ -523,14 +543,14 @@ struct fortran_array {
         if (es == 0) return true;
         long long run_bytes = static_cast<long long>(es);
         for (int k = 0; k < _r; ++k) {
-            if (static_cast<long long>(_dims()[k].stride_bytes) != run_bytes) return false;
+            if (static_cast<long long>(_load_hdr_field(&_dims()[k].stride_bytes)) != run_bytes) return false;
             run_bytes *= static_cast<long long>(_extent(k));
         }
         return true;
 #else
         long long run = 1;
         for (int k = 0; k < _r; ++k) {
-            if (static_cast<long long>(_dims()[k].stride) != run) return false;
+            if (static_cast<long long>(_load_hdr_field(&_dims()[k].stride)) != run) return false;
             run *= static_cast<long long>(_extent(k));
         }
         return true;
@@ -558,13 +578,14 @@ struct fortran_array {
     // legitimately have both fields at 0 and still yield 0.
     __attribute__((always_inline)) ptrdiff_t _elem_span() const noexcept {
 #ifdef F2C_ABI_IFORT
-        return static_cast<ptrdiff_t>(elem_len);
+        return static_cast<ptrdiff_t>(_load_hdr_field(&elem_len));
 #else
+        const ptrdiff_t sp = _load_hdr_field(&span);
         if constexpr (!std::is_void_v<T> && !_is_char_marker && std::is_arithmetic_v<T>) {
-            if (__builtin_expect(span == static_cast<ptrdiff_t>(sizeof(T)), 1))
+            if (__builtin_expect(sp == static_cast<ptrdiff_t>(sizeof(T)), 1))
                 return static_cast<ptrdiff_t>(sizeof(T));
         }
-        return span != 0 ? span : static_cast<ptrdiff_t>(dtype.elem_len);
+        return sp != 0 ? sp : static_cast<ptrdiff_t>(_load_hdr_field(&dtype.elem_len));
 #endif
     }
     // Byte-correct element pointer: data + byte_off (or flat_off * span).
@@ -5794,6 +5815,10 @@ template<typename R = f2c_i4, typename T, int Rank>
 inline R size(const fortran_array<T, Rank>& a, int dim = 0) {
     return dim > 0 ? static_cast<R>(a._extent(dim - 1))
                    : static_cast<R>(a.size());
+}
+template<typename R = f2c_i4, typename T, int Rank>
+inline R size(const fortran_array_alloc<T, Rank>& a, int dim = 0) {
+    return size<R>(static_cast<const fortran_array<T, Rank>&>(a), dim);
 }
 
 // ── The rank-1 array-KIND intrinsics over a native array descriptor ──

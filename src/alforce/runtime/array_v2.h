@@ -4003,6 +4003,79 @@ public:
         _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));
         return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
 
+#define F2C_FARRS_SEC_I int
+#define F2C_FARRS_SEC_OP4(T1, T2, T3, T4)                                \
+    template<int _R = R, std::enable_if_t<_R == 4, int> = 0>            \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {                       \
+        int _o[R], _s[R], _c[R], _e[R];                                 \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4)); \
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }              \
+    template<int _R = R, std::enable_if_t<_R == 4, int> = 0>            \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) const {                 \
+        int _o[R], _s[R], _c[R], _e[R];                                 \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4)); \
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
+#define F2C_FARRS_SEC_OP5(T1, T2, T3, T4, T5)                            \
+    template<int _R = R, std::enable_if_t<_R == 5, int> = 0>            \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {                \
+        int _o[R], _s[R], _c[R], _e[R];                                 \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4), _as_range(x5)); \
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }              \
+    template<int _R = R, std::enable_if_t<_R == 5, int> = 0>            \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) const {          \
+        int _o[R], _s[R], _c[R], _e[R];                                 \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4), _as_range(x5)); \
+        return arrs_section<T, R>(const_cast<T*>(_buf), _o, _s, _c, _e); }
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP4(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R, F2C_FARRS_SEC_I)
+    F2C_FARRS_SEC_OP5(F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_FARRS_SEC_I, F2C_SEC_R)
+#undef F2C_FARRS_SEC_I
+#undef F2C_FARRS_SEC_OP4
+#undef F2C_FARRS_SEC_OP5
+
     // A section whose dims are all BARE — no braced bound anywhere, at least
     // one open-bound tag (``a(:)`` → ``a(f2c::sec::all)``, ``a(:, 2)``).
     // Same rule as ``arr``'s identically-named overload, and the same

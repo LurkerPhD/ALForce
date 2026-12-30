@@ -1860,6 +1860,11 @@ struct has_base<T, std::void_t<decltype(std::declval<T&>().base())>>
 } // namespace _loc_detail
 
 template<typename T>
+inline f2c_ptr_int loc(const common_ref<T>& x) {
+    return reinterpret_cast<f2c_ptr_int>(&x);
+}
+
+template<typename T>
 inline f2c_ptr_int loc(T& x) {
     using D = std::remove_cv_t<T>;
     if constexpr (_loc_detail::has_data<D>::value) {

@@ -222,9 +222,10 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 + (_lbs if len(_lbs) == len(cpp_type.extents)
                    else ["1"] * len(cpp_type.extents)))
             from alforce.abi.names import farrs_type_name
+            _zinit = " = {}" if cpp_type.zero_init else ""
             lines.append("    " * indent
                          + f"{prefix}{farrs_type_name(elem_str, _spec)} "
-                           f"{stmt.name};{comment}")
+                           f"{stmt.name}{_zinit};{comment}")
         elif _is_poly_array_type(cpp_type):
             # An UNLIMITED POLYMORPHIC array (``class(*), allocatable :: x(:)``)
             # is the tag-carrying DESCRIPTOR, not a container: it has no

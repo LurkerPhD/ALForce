@@ -1209,7 +1209,7 @@ def _lower_declaration(
                                 )
                             ):
                                 cpp_t.local_inline_storage = True
-                            elif (is_st_entry or state.finit_local_zero) and is_zero_fillable_local_element_type(
+                            if (is_st_entry or state.finit_local_zero) and is_zero_fillable_local_element_type(
                                 cpp_t.element_type
                             ):
                                 cpp_t.zero_init = True
@@ -1485,7 +1485,7 @@ def lower_bound_implicit_decls(
                         )
                     ):
                         cpp_t.local_inline_storage = True
-                    elif (init_z or is_st_entry) and is_zero_fillable_local_element_type(cpp_t.element_type):
+                    if (init_z or is_st_entry) and is_zero_fillable_local_element_type(cpp_t.element_type):
                         cpp_t.zero_init = True
                 elif (
                     is_local_imp

@@ -2194,10 +2194,15 @@ def _lower_bound_procedure_impl(program: BoundProgram, arena: GuardArena, unit_n
                         sib_cpp_t = type_expr_to_cpp(sib_t_expr, int_width, real_width, program=program)
                         if sib_cpp_t == return_type:
                             emitted.add(sib_reid)
+                            alias_t = (
+                                CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
+                                if has_hetero_entry_res
+                                else CppReferenceType(pointee_type=return_type)
+                            )
                             result_bindings.append(
                                 CppVarDecl(
                                     name=sib_res_name,
-                                    type=CppReferenceType(pointee_type=return_type),
+                                    type=alias_t,
                                     init_expr=CppVariableRef(name=return_name),
                                 )
                             )

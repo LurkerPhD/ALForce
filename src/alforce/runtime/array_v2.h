@@ -1093,9 +1093,9 @@ struct arr {
         _lb.fill(1);
     }
 
-    explicit arr(std::array<int, N> dims) : _dims(dims) {
+    __attribute__((always_inline)) explicit arr(std::array<int, N> dims) : _dims(dims) {
         _normalize_dims();
-        _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
+        _resize_data_uninit(static_cast<std::size_t>(_extent_count(_dims)));
         _p = _data.data();
         _lb.fill(1);
     }
@@ -3744,8 +3744,18 @@ public:
     // only a raw element pointer, a stride and a count, so they never
     // reference the arr they came from and outlive the temporary.  Keeping
     // ONE set of proxies is the point; a second copy is how the two drift.
-    arr<T, R> to_arr() const { return _as_arr(); }
-    arr<T, R> to_arr() { return _as_arr(); }
+    arr<T, R> to_arr() const & { return _as_arr(); }
+    arr<T, R> to_arr() & { return _as_arr(); }
+    arr<T, R> to_arr() && {
+        std::array<int, R> d{}, l{};
+        for (int k = 0; k < R; ++k) { d[k] = _spec[k]; l[k] = _spec[R + k]; }
+        arr<T, R> res(d, l);
+        if constexpr (_total > 0) {
+            T* dst = res.data();
+            for (int i = 0; i < _total; ++i) dst[i] = _buf[i];
+        }
+        return res;
+    }
     template<typename U = T,
              std::enable_if_t<_is_ew_elem_v<U>, int> = 0>
     __attribute__((always_inline)) inline _ew_flat<T, R> _ew_leaf() const;
@@ -3771,7 +3781,25 @@ public:
     const T& flat_elem(int i) const { return _buf[i]; }
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs>, int> = 0>
-    farrs& operator=(const V& v) { _as_arr() = v; return *this; }
+    __attribute__((always_inline)) farrs& operator=(const V& v) {
+        if constexpr (_is_ew_expr<std::decay_t<V>>::value && _is_ew_elem_v<T> && R == 1) {
+            if (v._lin() && v._n() == _total) {
+                const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(_buf);
+                const std::uintptr_t lo = base;
+                const std::uintptr_t hi = base + static_cast<std::uintptr_t>(_total) * sizeof(T) - 1;
+                if (!v._clash(lo, hi, base, 1)) {
+                    if (v._unit()) {
+                        for (int i = 0; i < _total; ++i) _buf[i] = static_cast<T>(v._at_u(i));
+                    } else {
+                        for (int i = 0; i < _total; ++i) _buf[i] = static_cast<T>(v._at(i));
+                    }
+                    return *this;
+                }
+            }
+        }
+        _as_arr() = v;
+        return *this;
+    }
     // ``X = (/1, 2, 3/)`` — a constructor list assigned to the WHOLE array.
     // Non-template on purpose: a braced-init-list does not participate in
     // template deduction, so the ``const V&`` overload above can never
@@ -7945,8 +7973,16 @@ struct _ew_flat {
         const std::uintptr_t l = a < b ? a : b;
         const std::uintptr_t h = a < b ? b : a;
         if (h < lo || l > hi) return false;
-        if (a == base && _stride == stride)
-            return false;
+        if (_stride == stride) {
+            if (a == base) return false;
+            const std::ptrdiff_t abs_st = stride < 0 ? -stride : stride;
+            if (abs_st > 1) {
+                const std::uintptr_t step_b = static_cast<std::uintptr_t>(abs_st) * sizeof(T);
+                const std::uintptr_t diff = a > base ? (a - base) : (base - a);
+                const std::uintptr_t rem = diff % step_b;
+                if (rem >= sizeof(T) && rem <= step_b - sizeof(T)) return false;
+            }
+        }
         return true;
     }
     __attribute__((always_inline)) bool _clash2d(
@@ -10370,6 +10406,25 @@ struct _section_arg_has_elem_len<
     : std::true_type {};
 
 
+template<typename P, typename = void>
+struct _section_arg_has_assoc_base : std::false_type {};
+template<typename P>
+struct _section_arg_has_assoc_base<
+    P, std::void_t<decltype(std::declval<P&>().assoc_base_nonempty())>>
+    : std::true_type {};
+
+template<typename T>
+struct _section_arg_buf_of {
+    static constexpr bool is_sbo =
+        _is_array_elem_v<T> && !std::is_same_v<T, bool>
+        && std::is_trivially_copyable_v<T>;
+    using type = std::conditional_t<
+        is_sbo,
+        _small_buffer<T, (sizeof(T) <= 8 ? 8 : 4)>,
+        std::vector<T>>;
+};
+
+
 template<typename P>
 class section_arg {
 public:
@@ -10387,7 +10442,7 @@ public:
     // actual is a definable variable).  A read-only actual is copied in but
     // never written back, so a section of a temporary cannot be scribbled
     // on after the callee returns.
-    explicit section_arg(const P& p, bool copy_back = true)
+    __attribute__((always_inline)) explicit section_arg(const P& p, bool copy_back = true)
         : _p(p), _buf(), _alias(nullptr), _copy_back(copy_back), _copied_back(false) {
         if constexpr (is_abi_descriptor<std::decay_t<P>>::value) {
             if (!_p.is_allocated()) return;
@@ -10403,15 +10458,37 @@ public:
             if (span_ok && _p.contiguous()) {
                 // Simply contiguous: the callee's element list IS the
                 // parent's run, so hand that run over (F2018 15.5.2.4).
-                _alias = &_p.flat_elem(0);
+                if constexpr (_section_arg_has_assoc_base<P>::value) {
+                    _alias = _p.assoc_base_nonempty();
+                } else if constexpr (_is_section_view_1d_v<std::decay_t<P>>) {
+                    _alias = _p.first_elem();
+                } else {
+                    _alias = &_p.flat_elem(0);
+                }
                 return;
             }
         }
-        _buf.resize(static_cast<std::size_t>(n));
-        for (std::ptrdiff_t i = 0; i < n; ++i)
-            _buf[static_cast<std::size_t>(i)] = _p.flat_elem(static_cast<int>(i));
+        if constexpr (_section_arg_buf_of<T>::is_sbo) {
+            _buf.resize_uninit(static_cast<std::size_t>(n));
+        } else {
+            _buf.resize(static_cast<std::size_t>(n));
+        }
+        T* dst = _buf.data();
+        if constexpr (_is_section_view_1d_v<std::decay_t<P>>) {
+            const T* src = _p.first_elem();
+            const std::ptrdiff_t st = static_cast<std::ptrdiff_t>(_p.elem_stride(0));
+            for (std::ptrdiff_t i = 0; i < n; ++i) dst[i] = src[i * st];
+        } else if constexpr (_section_arg_has_assoc_base<P>::value && P::_f2c_rank == 1) {
+            const char* sb = reinterpret_cast<const char*>(_p.assoc_base_nonempty());
+            const std::ptrdiff_t sb0 = _p.assoc_stride_bytes(0);
+            for (std::ptrdiff_t i = 0; i < n; ++i)
+                dst[i] = *reinterpret_cast<const T*>(sb + i * sb0);
+        } else {
+            for (std::ptrdiff_t i = 0; i < n; ++i)
+                dst[i] = _p.flat_elem(static_cast<int>(i));
+        }
     }
-    ~section_arg() { copy_back(); }
+    __attribute__((always_inline)) ~section_arg() { copy_back(); }
     // Write the callee's definitions back to the parent's elements.  The
     // DESTRUCTOR calls it as the automatic copy-back (the legacy ABI path
     // relies on that); the lowering may also call it EXPLICITLY right after
@@ -10419,13 +10496,27 @@ public:
     // named local whose scope ends later than the call — an explicit call
     // keeps the copy-back ordered before the next statement reads the
     // actual.  Idempotent, so both spellings coexist.
-    void copy_back() {
+    __attribute__((always_inline)) void copy_back() {
         if (_copied_back || _alias != nullptr || !_copy_back) return;
         _copied_back = true;
         const int n = _p.size();
         const int m = static_cast<int>(_buf.size());
         const int k = n < m ? n : m;
-        for (int i = 0; i < k; ++i) _p.flat_elem(i) = _buf[static_cast<std::size_t>(i)];
+        const T* src = _buf.data();
+        if constexpr (_is_section_view_1d_v<std::decay_t<P>>) {
+            T* dst = _p.first_elem();
+            const std::ptrdiff_t st = static_cast<std::ptrdiff_t>(_p.elem_stride(0));
+            for (int i = 0; i < k; ++i) dst[static_cast<std::ptrdiff_t>(i) * st] = src[i];
+        } else if constexpr (_section_arg_has_assoc_base<P>::value && P::_f2c_rank == 1) {
+            if (k > 0) {
+                char* db = reinterpret_cast<char*>(_p.assoc_base_nonempty());
+                const std::ptrdiff_t db0 = _p.assoc_stride_bytes(0);
+                for (int i = 0; i < k; ++i)
+                    *reinterpret_cast<T*>(db + static_cast<std::ptrdiff_t>(i) * db0) = src[i];
+            }
+        } else {
+            for (int i = 0; i < k; ++i) _p.flat_elem(i) = src[i];
+        }
     }
     section_arg(const section_arg&) = delete;
     section_arg& operator=(const section_arg&) = delete;
@@ -10434,7 +10525,7 @@ public:
     int size() const { return _alias != nullptr ? _p.size() : static_cast<int>(_buf.size()); }
     int capacity() const { return size(); }
     const T& flat_elem(int i) const {
-        return _alias != nullptr ? _alias[i] : _buf[static_cast<std::size_t>(i)];
+        return _alias != nullptr ? _alias[i] : _buf.data()[static_cast<std::size_t>(i)];
     }
     // The k-th (0-based) KEPT dimension's extent — the section's own shape,
     // which is what a descriptor built over this temporary must state.  Read
@@ -10445,14 +10536,14 @@ public:
     int extent(int k) const { return _section_arg_extent(_p, k); }
 private:
     P _p;
-    std::vector<T> _buf;
+    typename _section_arg_buf_of<T>::type _buf;
     T* _alias;         // non-null: the section's own (contiguous) storage
     bool _copy_back;
     bool _copied_back; // explicit/destructor copy-back already ran
 };
 
 template<typename P>
-inline section_arg<P> arg_section(const P& p, bool copy_back = true) {
+__attribute__((always_inline)) inline section_arg<P> arg_section(const P& p, bool copy_back = true) {
     return section_arg<P>(p, copy_back);
 }
 

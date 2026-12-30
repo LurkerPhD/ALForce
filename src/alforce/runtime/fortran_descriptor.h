@@ -845,7 +845,7 @@ public:
     //
     // A step of 1 in every dimension IS the contiguous form, so this
     // delegates rather than restating it.
-    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+    __attribute__((always_inline)) static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
         if (elems == nullptr) {
@@ -878,7 +878,7 @@ public:
         d._write_dims(Rank, extents, lbs, steps, sizeof(T));
         return d;
     }
-    static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
+    __attribute__((always_inline)) static fortran_array from_strides(const T* elems, const ptrdiff_t (&extents)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&lbs)[Rank > 0 ? Rank : 1],
                                       const ptrdiff_t (&steps)[Rank > 0 ? Rank : 1]) {
         return from_strides(const_cast<T*>(elems), extents, lbs, steps);
@@ -2417,8 +2417,17 @@ public:
                     h += static_cast<std::uintptr_t>(sizeof(T) - 1);
                 }
                 if (h < lo || l > hi) return false;
-                if (_ln && reinterpret_cast<std::uintptr_t>(_p0) == base && _stride == stride)
-                    return false;
+                if (_ln && _stride == stride) {
+                    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(_p0);
+                    if (a == base) return false;
+                    const std::ptrdiff_t abs_st = stride < 0 ? -stride : stride;
+                    if (abs_st > 1) {
+                        const std::uintptr_t step_b = static_cast<std::uintptr_t>(abs_st) * sizeof(T);
+                        const std::uintptr_t diff = a > base ? (a - base) : (base - a);
+                        const std::uintptr_t rem = diff % step_b;
+                        if (rem >= sizeof(T) && rem <= step_b - sizeof(T)) return false;
+                    }
+                }
                 return true;
             }
             __attribute__((always_inline)) bool _clash2d(
@@ -2805,9 +2814,8 @@ public:
                             if constexpr (R == 3) {
                                 if (assoc_extent(2) != src.assoc_extent(2)) return false;
                             }
-                            if (assoc_stride_bytes(0) != static_cast<ptrdiff_t>(sizeof(T))
-                                || src.assoc_stride_bytes(0) != static_cast<ptrdiff_t>(sizeof(S)))
-                                return false;
+                            const ptrdiff_t ds0 = assoc_stride_bytes(0);
+                            const ptrdiff_t ss0 = src.assoc_stride_bytes(0);
                             uintptr_t dlo, dhi, slo, shi;
                             _byte_span(dlo, dhi);
                             src._byte_span(slo, shi);
@@ -2818,7 +2826,7 @@ public:
                             const ptrdiff_t ds1 = assoc_stride_bytes(1);
                             const ptrdiff_t ss1 = src.assoc_stride_bytes(1);
                             if constexpr (std::is_same_v<T, S>) {
-                                bool exact_self = (db == sb && ds1 == ss1);
+                                bool exact_self = (db == sb && ds0 == ss0 && ds1 == ss1);
                                 if constexpr (R == 3) {
                                     exact_self = exact_self
                                         && (assoc_stride_bytes(2) == src.assoc_stride_bytes(2));
@@ -2826,16 +2834,28 @@ public:
                                 if (exact_self) return true;
                             }
                             if (dhi < slo || shi < dlo) {
+                                const bool unit0 = (ds0 == static_cast<ptrdiff_t>(sizeof(T))
+                                                    && ss0 == static_cast<ptrdiff_t>(sizeof(S)));
                                 if constexpr (R == 2) {
-                                    for (ptrdiff_t j = 0; j < n1; ++j) {
-                                        T* __restrict dp = reinterpret_cast<T*>(db + j * ds1);
-                                        const S* __restrict sp = reinterpret_cast<const S*>(sb + j * ss1);
-                                        if constexpr (std::is_same_v<T, S>) {
-                                            std::memcpy(dp, sp,
-                                                        static_cast<std::size_t>(n0) * sizeof(T));
-                                        } else {
+                                    if (unit0) {
+                                        for (ptrdiff_t j = 0; j < n1; ++j) {
+                                            T* __restrict dp = reinterpret_cast<T*>(db + j * ds1);
+                                            const S* __restrict sp = reinterpret_cast<const S*>(sb + j * ss1);
+                                            if constexpr (std::is_same_v<T, S>) {
+                                                std::memcpy(dp, sp,
+                                                            static_cast<std::size_t>(n0) * sizeof(T));
+                                            } else {
+                                                for (ptrdiff_t i = 0; i < n0; ++i)
+                                                    dp[i] = static_cast<T>(sp[i]);
+                                            }
+                                        }
+                                    } else {
+                                        for (ptrdiff_t j = 0; j < n1; ++j) {
+                                            char* dp = db + j * ds1;
+                                            const char* sp = sb + j * ss1;
                                             for (ptrdiff_t i = 0; i < n0; ++i)
-                                                dp[i] = static_cast<T>(sp[i]);
+                                                *reinterpret_cast<T*>(dp + i * ds0) =
+                                                    static_cast<T>(*reinterpret_cast<const S*>(sp + i * ss0));
                                         }
                                     }
                                     return true;
@@ -2843,18 +2863,32 @@ public:
                                     const ptrdiff_t n2 = assoc_extent(2);
                                     const ptrdiff_t ds2 = assoc_stride_bytes(2);
                                     const ptrdiff_t ss2 = src.assoc_stride_bytes(2);
-                                    for (ptrdiff_t k = 0; k < n2; ++k) {
-                                        char* dbk = db + k * ds2;
-                                        const char* sbk = sb + k * ss2;
-                                        for (ptrdiff_t j = 0; j < n1; ++j) {
-                                            T* __restrict dp = reinterpret_cast<T*>(dbk + j * ds1);
-                                            const S* __restrict sp = reinterpret_cast<const S*>(sbk + j * ss1);
-                                            if constexpr (std::is_same_v<T, S>) {
-                                                std::memcpy(dp, sp,
-                                                            static_cast<std::size_t>(n0) * sizeof(T));
-                                            } else {
+                                    if (unit0) {
+                                        for (ptrdiff_t k = 0; k < n2; ++k) {
+                                            char* dbk = db + k * ds2;
+                                            const char* sbk = sb + k * ss2;
+                                            for (ptrdiff_t j = 0; j < n1; ++j) {
+                                                T* __restrict dp = reinterpret_cast<T*>(dbk + j * ds1);
+                                                const S* __restrict sp = reinterpret_cast<const S*>(sbk + j * ss1);
+                                                if constexpr (std::is_same_v<T, S>) {
+                                                    std::memcpy(dp, sp,
+                                                                static_cast<std::size_t>(n0) * sizeof(T));
+                                                } else {
+                                                    for (ptrdiff_t i = 0; i < n0; ++i)
+                                                        dp[i] = static_cast<T>(sp[i]);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for (ptrdiff_t k = 0; k < n2; ++k) {
+                                            char* dbk = db + k * ds2;
+                                            const char* sbk = sb + k * ss2;
+                                            for (ptrdiff_t j = 0; j < n1; ++j) {
+                                                char* dp = dbk + j * ds1;
+                                                const char* sp = sbk + j * ss1;
                                                 for (ptrdiff_t i = 0; i < n0; ++i)
-                                                    dp[i] = static_cast<T>(sp[i]);
+                                                    *reinterpret_cast<T*>(dp + i * ds0) =
+                                                        static_cast<T>(*reinterpret_cast<const S*>(sp + i * ss0));
                                             }
                                         }
                                     }
@@ -3808,47 +3842,52 @@ public:
 #endif
     }
 
-    template<typename A0, typename A1, int _R = Rank, typename _U = T,
-             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
-                 && std::is_same_v<std::decay_t<A0>, all_bound>
-                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
-    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0, A1 x2) {
-        const ptrdiff_t c0 = _extent(0);
-        const int cnt = c0 > 0 ? static_cast<int>(c0) : 0;
-        const ptrdiff_t st0 = _fast_elem_stride(0);
-        const ptrdiff_t st1 = _fast_elem_stride(1);
-        T* p0 = (cnt > 0 && is_allocated())
-            ? (base() + (static_cast<ptrdiff_t>(x2) - _lbound(1)) * st1)
-            : nullptr;
-        return section_view_1d<T, 2, false>(p0, cnt, static_cast<int>(st0));
+    template<typename... Ts>
+    struct _is_fast_1d_slice {
+        static constexpr int n_all =
+            (static_cast<int>(std::is_same_v<std::decay_t<Ts>, all_bound>) + ... + 0);
+        static constexpr bool all_ok =
+            ((std::is_same_v<std::decay_t<Ts>, all_bound>
+              || std::is_integral_v<std::decay_t<Ts>>) && ...);
+        static constexpr bool value = (sizeof...(Ts) >= 2) && (n_all == 1) && all_ok;
+    };
+
+    template<typename... Ts, size_t... Is>
+    __attribute__((always_inline)) section_view_1d<T, Rank, false> _fast_1d_slice_impl(
+        std::index_sequence<Is...>, Ts... args) {
+        ptrdiff_t off = 0;
+        ptrdiff_t cnt_raw = 0;
+        ptrdiff_t st = 1;
+        auto step_dim = [&](auto arg, int dim) __attribute__((always_inline)) {
+            using AT = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<AT, all_bound>) {
+                cnt_raw = _extent(dim);
+                st = _fast_elem_stride(dim);
+            } else {
+                off += (static_cast<ptrdiff_t>(arg) - _lbound(dim)) * _fast_elem_stride(dim);
+            }
+        };
+        int _unused[] = {0, (step_dim(args, static_cast<int>(Is)), 0)...};
+        (void)_unused;
+        const int cnt = cnt_raw > 0 ? static_cast<int>(cnt_raw) : 0;
+        T* p0 = (cnt > 0 && is_allocated()) ? (base() + off) : nullptr;
+        return section_view_1d<T, Rank, false>(p0, cnt, static_cast<int>(st));
     }
-    template<typename A0, typename A1, int _R = Rank, typename _U = T,
-             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
-                 && std::is_same_v<std::decay_t<A0>, all_bound>
-                 && std::is_integral_v<std::decay_t<A1>>, int> = 0>
-    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0, A1 x2) const {
-        return const_cast<fortran_array*>(this)->operator()(all_bound{}, x2);
+
+    template<typename... Ts, int _R = Rank, typename _U = T,
+             std::enable_if_t<(_R >= 2) && (static_cast<int>(sizeof...(Ts)) == _R)
+                 && _fast_2d_desc_elem_v<_U>
+                 && _is_fast_1d_slice<Ts...>::value, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, Rank, false> operator()(Ts... args) {
+        return _fast_1d_slice_impl(std::index_sequence_for<Ts...>{}, args...);
     }
-    template<typename A0, typename A1, int _R = Rank, typename _U = T,
-             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
-                 && std::is_integral_v<std::decay_t<A0>>
-                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
-    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0 x1, A1) {
-        const ptrdiff_t c1 = _extent(1);
-        const int cnt = c1 > 0 ? static_cast<int>(c1) : 0;
-        const ptrdiff_t st0 = _fast_elem_stride(0);
-        const ptrdiff_t st1 = _fast_elem_stride(1);
-        T* p0 = (cnt > 0 && is_allocated())
-            ? (base() + (static_cast<ptrdiff_t>(x1) - _lbound(0)) * st0)
-            : nullptr;
-        return section_view_1d<T, 2, false>(p0, cnt, static_cast<int>(st1));
-    }
-    template<typename A0, typename A1, int _R = Rank, typename _U = T,
-             std::enable_if_t<_R == 2 && _fast_2d_desc_elem_v<_U>
-                 && std::is_integral_v<std::decay_t<A0>>
-                 && std::is_same_v<std::decay_t<A1>, all_bound>, int> = 0>
-    __attribute__((always_inline)) section_view_1d<T, 2, false> operator()(A0 x1, A1) const {
-        return const_cast<fortran_array*>(this)->operator()(x1, all_bound{});
+    template<typename... Ts, int _R = Rank, typename _U = T,
+             std::enable_if_t<(_R >= 2) && (static_cast<int>(sizeof...(Ts)) == _R)
+                 && _fast_2d_desc_elem_v<_U>
+                 && _is_fast_1d_slice<Ts...>::value, int> = 0>
+    __attribute__((always_inline)) section_view_1d<T, Rank, false> operator()(Ts... args) const {
+        return const_cast<fortran_array*>(this)->_fast_1d_slice_impl(
+            std::index_sequence_for<Ts...>{}, args...);
     }
 
     template<typename... Ts>
@@ -3858,8 +3897,8 @@ public:
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
                                 && (is_section_tag_v<std::decay_t<Ts>> || ...)
-                                && !(Rank == 2 && _fast_2d_desc_elem_v<T>
-                                     && _is_fast_2d_slice<std::decay_t<Ts>...>::value),
+                                && !(Rank >= 2 && _fast_2d_desc_elem_v<T>
+                                     && _is_fast_1d_slice<std::decay_t<Ts>...>::value),
                             slice_view<_slice_range_count<Ts...>>> {
         return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
     }
@@ -3870,8 +3909,8 @@ public:
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
                                 && (is_section_tag_v<std::decay_t<Ts>> || ...)
-                                && !(Rank == 2 && _fast_2d_desc_elem_v<T>
-                                     && _is_fast_2d_slice<std::decay_t<Ts>...>::value),
+                                && !(Rank >= 2 && _fast_2d_desc_elem_v<T>
+                                     && _is_fast_1d_slice<std::decay_t<Ts>...>::value),
                             slice_view<_slice_range_count<Ts...>>> {
         return const_cast<fortran_array*>(this)->_slice_desc_impl(
             std::index_sequence_for<Ts...>{}, args...);
@@ -3885,7 +3924,7 @@ public:
         int dims[R] = {};
         ptrdiff_t base_off = 0;
         int r_idx = 0;
-        auto norm = [&](auto arg, int dim) {
+        auto norm = [&](auto arg, int dim) __attribute__((always_inline)) {
             using AT = std::decay_t<decltype(arg)>;
             if constexpr (is_section_tag_v<AT>) {
                 // Every tag resolves through the ONE bound authority, which
@@ -4275,7 +4314,7 @@ public:
 #endif
         }
     }
-    decltype(auto) operator()(int i1) const {
+    __attribute__((always_inline)) decltype(auto) operator()(int i1) const {
         if constexpr (_is_char_marker) {
 #ifdef F2C_ABI_IFORT
             return _marker_elem_bytes((i1 - _lbound(0)) * _dims()[0].stride_bytes);

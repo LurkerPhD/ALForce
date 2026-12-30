@@ -2703,6 +2703,7 @@ template<typename T, bool LOGICAL = false>
 inline void _mm_portable(T* __restrict c, const T* __restrict a,
                          const T* __restrict b, int m, int k, int n) {
     if constexpr (!LOGICAL && std::is_floating_point_v<T>) {
+        if (m == 6 && k == 6 && n == 6) { _mm_fixed<6, 6, 6>(c, a, b); return; }
         if (m == 4 && k == 4 && n == 4) { _mm_fixed<4, 4, 4>(c, a, b); return; }
         if (m == 3 && k == 3 && n == 3) { _mm_fixed<3, 3, 3>(c, a, b); return; }
         if (m == 2 && k == 2 && n == 2) { _mm_fixed<2, 2, 2>(c, a, b); return; }
@@ -2828,18 +2829,42 @@ static_assert(sizeof(f2c_c16) == 2 * sizeof(f2c_r8) &&
 // result; the operand bounds do not enter the product (a section's own lower
 // bound is baked into the pointer the caller passes).
 template<typename T>
-inline arr<T, 2> _matmul_2d(const arr<T, 2>& a, const arr<T, 2>& b) {
+__attribute__((always_inline)) inline arr<T, 2> _matmul_2d(const arr<T, 2>& a, const arr<T, 2>& b) {
     const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
     arr<T, 2> r(typename arr<T, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+    if constexpr (std::is_floating_point_v<T>) {
+        if (m == 3 && k == 3 && n == 3) {
+            _mm_fixed<3, 3, 3>(r._data.data(), a.data(), b.data());
+            return r;
+        }
+        if (m == 6 && k == 6 && n == 6) {
+            _mm_fixed<6, 6, 6>(r._data.data(), a.data(), b.data());
+            return r;
+        }
+    }
     _mm_kernel(r._data.data(), a.data(), b.data(), m, k, n);
     return r;
 }
 
 // Fortran MATMUL(matrix, vector) -> vector: A(m,n) * x(n) = y(m).
 template<typename T>
-inline arr<T, 1> _matmul_mv(const arr<T, 2>& a, const arr<T, 1>& b) {
+__attribute__((always_inline)) inline arr<T, 1> _matmul_mv(const arr<T, 2>& a, const arr<T, 1>& b) {
     const int m = a.extent(0), n = a.extent(1);
     arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{m});
+    if constexpr (std::is_floating_point_v<T>) {
+        if (m > 0 && n > 0 && m <= 6 && n <= 6) {
+            T* __restrict rp = r._data.data();
+            const T* __restrict ap = a.data();
+            const T* __restrict bp = b.data();
+            for (int i = 0; i < m; ++i) {
+                T s = ap[i] * bp[0];
+                for (int l = 1; l < n; ++l)
+                    s += ap[i + static_cast<size_t>(l) * m] * bp[l];
+                rp[i] = s;
+            }
+            return r;
+        }
+    }
     // A * x is A * (x as an n x 1 matrix); the destination is m x 1, so the
     // same column-major kernel serves it with no copy of either operand.
     _mm_kernel(r._data.data(), a.data(), b.data(), m, n, 1);
@@ -2852,7 +2877,7 @@ inline arr<T, 1> _matmul_mv(const arr<T, 2>& a, const arr<T, 1>& b) {
 // the dot product is written out: it walks A by column, which is A's
 // contiguous direction.
 template<typename T>
-inline arr<T, 1> _matmul_vm(const arr<T, 1>& a, const arr<T, 2>& b) {
+__attribute__((always_inline)) inline arr<T, 1> _matmul_vm(const arr<T, 1>& a, const arr<T, 2>& b) {
     using O = _mm_ops<T>;
     const int n = a.extent(0), m = b.extent(1);
     arr<T, 1> r(typename arr<T, 1>::_uninit_tag{}, std::array<int, 1>{m});
@@ -3110,8 +3135,72 @@ template <typename A, typename B,
               f2c_value_policy_v<A> != array_value_policy::materialize_at_rank
               && f2c_value_policy_v<B> != array_value_policy::materialize_at_rank,
               int> = 0>
-inline auto matmul(const A& a, const B& b)
+__attribute__((always_inline)) inline auto matmul(const A& a, const B& b)
     -> decltype(f2c::matmul(a.to_arr(), b.to_arr())) {
+    if constexpr (is_f2c_array_v<A> && is_f2c_array_v<B>) {
+        using TA = array_traits<std::decay_t<A>>;
+        using TB = array_traits<std::decay_t<B>>;
+        using EA = std::decay_t<f2c_elem_t<A>>;
+        using EB = std::decay_t<f2c_elem_t<B>>;
+        constexpr int RA = TA::static_result_rank;
+        constexpr int RB = TB::static_result_rank;
+        if constexpr (TA::has_data && TB::has_data
+                      && std::is_same_v<EA, EB>
+                      && std::is_floating_point_v<EA>
+                      && ((RA == 2 && RB == 2) || (RA == 2 && RB == 1) || (RA == 1 && RB == 2))) {
+            auto span_ok = [](const auto& x) __attribute__((always_inline)) -> bool {
+                using X = std::decay_t<decltype(x)>;
+                if constexpr (_section_arg_has_elem_len<X>::value) {
+                    return x.elem_len_bytes()
+                           == static_cast<decltype(x.elem_len_bytes())>(sizeof(EA));
+                }
+                return true;
+            };
+            if (span_ok(a) && span_ok(b)
+                && TA::runtime_contiguous(a) && TB::runtime_contiguous(b)) {
+                const EA* ap = TA::data(a);
+                const EA* bp = TB::data(b);
+                if constexpr (RA == 2 && RB == 2) {
+                    const int m = static_cast<int>(TA::extent(a, 0));
+                    const int k = static_cast<int>(TA::extent(a, 1));
+                    const int n = static_cast<int>(TB::extent(b, 1));
+                    arr<EA, 2> r(typename arr<EA, 2>::_uninit_tag{}, std::array<int, 2>{m, n});
+                    if (m == 3 && k == 3 && n == 3) { _mm_fixed<3, 3, 3>(r._data.data(), ap, bp); return r; }
+                    if (m == 6 && k == 6 && n == 6) { _mm_fixed<6, 6, 6>(r._data.data(), ap, bp); return r; }
+                    _mm_kernel(r._data.data(), ap, bp, m, k, n);
+                    return r;
+                } else if constexpr (RA == 2 && RB == 1) {
+                    const int m = static_cast<int>(TA::extent(a, 0));
+                    const int n = static_cast<int>(TA::extent(a, 1));
+                    arr<EA, 1> r(typename arr<EA, 1>::_uninit_tag{}, std::array<int, 1>{m});
+                    if (m > 0 && n > 0 && m <= 6 && n <= 6) {
+                        EA* __restrict rp = r._data.data();
+                        for (int i = 0; i < m; ++i) {
+                            EA s = ap[i] * bp[0];
+                            for (int l = 1; l < n; ++l)
+                                s += ap[i + static_cast<size_t>(l) * m] * bp[l];
+                            rp[i] = s;
+                        }
+                        return r;
+                    }
+                    _mm_kernel(r._data.data(), ap, bp, m, n, 1);
+                    return r;
+                } else {
+                    const int n = static_cast<int>(TA::extent(a, 0));
+                    const int m = static_cast<int>(TB::extent(b, 1));
+                    arr<EA, 1> r(typename arr<EA, 1>::_uninit_tag{}, std::array<int, 1>{m});
+                    EA* __restrict rp = r._data.data();
+                    for (int j = 0; j < m; ++j) {
+                        const EA* __restrict bpj = bp + static_cast<size_t>(j) * n;
+                        EA s = EA(0);
+                        for (int i = 0; i < n; ++i) s += ap[i] * bpj[i];
+                        rp[j] = s;
+                    }
+                    return r;
+                }
+            }
+        }
+    }
     return f2c::matmul(a.to_arr(), b.to_arr());
 }
 

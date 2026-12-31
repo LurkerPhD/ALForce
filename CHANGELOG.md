@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+- Placed main `PROGRAM` trivially-destructible inline `farrs` (`f2c::own`) arrays in `static` `.bss` storage per F2018 §8.5.16(4) implicit `SAVE`, preserving zero-initialization without redundant runtime `= {}` and fixing `test_param_text_fold.py` in CI (`212adea13`).
+
+### Changed
+- Updated `AGENTS.md` Rule 4 to reflect the retired global `-fno-strict-aliasing` default and protect `-falign-functions=64`, localized aliasing guards, and upstream `keep` whitelists.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

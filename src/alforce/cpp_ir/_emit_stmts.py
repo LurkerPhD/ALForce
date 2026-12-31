@@ -222,7 +222,10 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 + (_lbs if len(_lbs) == len(cpp_type.extents)
                    else ["1"] * len(cpp_type.extents)))
             from alforce.abi.names import farrs_type_name
-            _zinit = " = {}" if cpp_type.zero_init else ""
+            # A static aggregate farrs (sole member ``T _buf[N]``) is already
+            # statically zero-initialized in .bss per C++17 [basic.start.static];
+            # only automatic (stack) farrs needs an explicit ``= {}`` initializer.
+            _zinit = " = {}" if (cpp_type.zero_init and not stmt.is_static) else ""
             lines.append("    " * indent
                          + f"{prefix}{farrs_type_name(elem_str, _spec)} "
                            f"{stmt.name}{_zinit};{comment}")

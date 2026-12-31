@@ -1199,20 +1199,32 @@ def _lower_declaration(
                             from alforce.cpp_ir.cpp_types import is_zero_fillable_local_element_type
                             from alforce.type_mapping import _array_shape_is_compile_time
 
+                            is_omp_priv = _entity_is_omp_private(program, eid, state)
                             if (
                                 isinstance(cpp_t.element_type, CppFundamentalType)
                                 and _array_shape_is_compile_time(cpp_t)
                                 and (
                                     not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
                                     or _entity_small_whole_array_farrs_ok(program, eid, tc.value, cpp_t, decl_role)
-                                    or _entity_is_omp_private(program, eid, state)
+                                    or is_omp_priv
                                 )
                             ):
                                 cpp_t.local_inline_storage = True
+                                # F2018 8.5.16(4): main PROGRAM variables implicitly
+                                # have the SAVE attribute. Placing trivially-destructible
+                                # inline farrs in static (.bss) storage preserves both
+                                # implicit SAVE and zero-initialization without stack
+                                # runtime memset or redundant ``= {}``.
+                                if (
+                                    state.is_program_scope
+                                    and eid.scope.kind is ScopeKind.PROGRAM
+                                    and not is_omp_priv
+                                ):
+                                    is_st_entry = True
                             if (
                                 is_st_entry
                                 or state.finit_local_zero
-                                or state.is_program_scope
+                                or (state.is_program_scope and eid.scope.kind is ScopeKind.PROGRAM)
                             ) and is_zero_fillable_local_element_type(
                                 cpp_t.element_type
                             ):
@@ -1456,7 +1468,10 @@ def lower_bound_implicit_decls(
         is_local_imp = not (state is not None and state.is_module_scope) and not is_dummy_or_ext_i
         init_z = bool(
             state is not None
-            and (state.finit_local_zero or state.is_program_scope)
+            and (
+                state.finit_local_zero
+                or (state.is_program_scope and eid.scope.kind is ScopeKind.PROGRAM)
+            )
             and is_local_imp
         )
         for c in bdecl.type.cases:
@@ -1478,6 +1493,7 @@ def lower_bound_implicit_decls(
                     from alforce.cpp_ir.cpp_types import is_zero_fillable_local_element_type
                     from alforce.type_mapping import _array_shape_is_compile_time
 
+                    is_omp_priv_i = _entity_is_omp_private(program, eid, state)
                     if (
                         is_local_imp
                         and isinstance(cpp_t.element_type, CppFundamentalType)
@@ -1485,10 +1501,17 @@ def lower_bound_implicit_decls(
                         and (
                             not _entity_used_as_whole_array(program, eid, len(cpp_t.extents))
                             or _entity_small_whole_array_farrs_ok(program, eid, c.value, cpp_t, None)
-                            or _entity_is_omp_private(program, eid, state)
+                            or is_omp_priv_i
                         )
                     ):
                         cpp_t.local_inline_storage = True
+                        if (
+                            state is not None
+                            and state.is_program_scope
+                            and eid.scope.kind is ScopeKind.PROGRAM
+                            and not is_omp_priv_i
+                        ):
+                            is_st_entry = True
                     if (init_z or is_st_entry) and is_zero_fillable_local_element_type(cpp_t.element_type):
                         cpp_t.zero_init = True
                 elif (
